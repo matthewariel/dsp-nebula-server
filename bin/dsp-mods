@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Mods for the server: the mod profile from Thunderstore, plus the user's own mods.
+
+  dsp-mods build DIR PACKAGE[-VERSION] ...   build the mod profile in DIR from Thunderstore packages
+  dsp-mods user SRC GAMEDIR [LOCKFILE]       add the user's own mods from SRC to a staged game folder
+
+A profile is laid out the way r2modman does it and is copied over the game folder:
+  DIR/{winhttp.dll,doorstop_config.ini,BepInEx/...}, DIR/profile.lock (what is in it), DIR/managed.txt (what it
+  was built from), DIR/cache (the downloaded zips). DIR/user is the user's and is never touched by build.
+While a build swaps the old profile for the new one, managed.txt says "incomplete", so a build that was cut short
+is simply run again.
+Dependencies are resolved recursively. A version given on the command line wins; otherwise the version named by
+the first dependant is used, and a package named without a version gets the newest one.
+User mods (SRC) are Thunderstore zips as downloaded, plugin folders, or single .dll files. Their dependencies are
+not downloaded; a missing one is named in one line. Config files in them are only added, never written over, so
+changes made on the server survive a restart.
+Downloads: https only. A package version listed in SHA256 (the set this image was tested with) must match it.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import urllib.request
+import zipfile
+from pathlib import Path
+
+BASE = os.environ.get("THUNDERSTORE_URL", "https://thunderstore.io").rstrip("/")
+API = BASE + "/api/experimental/package/{ns}/{name}/"
+DL = BASE + "/package/download/{ns}/{name}/{ver}/"
+# Top-level folders in a package that map onto BepInEx folders of the same name.
+ROUTED = {"plugins", "patchers", "config", "core", "monomod"}
+# Entries of DIR that a rebuild leaves alone.
+KEEP = {"cache", "user", ".build"}
+INCOMPLETE = "incomplete\n"
+# Thunderstore package versions never change once published. These are the files of the tested set (the image's
+# Nebula pin and its dependencies), as downloaded on 2026-12-13; any other version is taken as it comes.
+SHA256 = {
+    "nebula-NebulaMultiplayerMod-0.9.27": "8a225f43ac20c4b8332e9f6495397466bd5ec16700288689edffcd3d859c1a04",
+    "nebula-NebulaMultiplayerModApi-2.1.0": "e3e7849c616798ef45bd2b50938bafe632e8fda10c5d2da4ebd7bbbe7e83bba0",
+    "xiaoye97-BepInEx-5.4.17": "ea24d1c33fa63be98768d65057a79002a77a5fb20dab3c7e072cbd3044a1b9fe",
+    "PhantomGamers-IlLine-1.0.0": "b10a7cf714c5fe60d50d77e0636a7bef3ad1283879265d5befbbb97a07a523fe",
+    "starfi5h-BulletTime-1.6.0": "c6ac9fa0064620d0d895a6c1fdc373cc60f96f0d58568068af0b4f699325eb8a",
+    "starfi5h-ErrorAnalyzer-1.3.3": "b05c0b94375772c90c8464a1b5108a189a4c62b5bb49415431c7c7e26d77e144",
+    "starfi5h-NebulaCompatibilityAssist-0.5.1": "a7b7cc545843f813b9920a22fe75f63a137e1c32c6cadeec11990e1d3f7c5604",
+    "CommonAPI-DSPModSave-1.2.2": "89f7e2aba66b633da3bb5bc28a64c71fd4538f6edd427919264281661ca8b8b0",
+}
+
+
+class Problem(Exception):
+    pass
+
+
+def get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "dsp-mods"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        # urllib follows a redirect from https to plain http; refuse that.
+        if url.startswith("https://") and not r.geturl().startswith("https://"):
+            raise Problem(f"refused a download that was sent to a plain http address: {r.geturl()}")
+        return r.read()
+
+
+def split(spec):
+    """'ns-name-1.2.3' or 'ns-name' -> (ns, name, version or None)."""
+    parts = spec.split("-")
+    if len(parts) >= 3 and parts[-1][:1].isdigit():
+        ns, name, ver = parts[0], "-".join(parts[1:-1]), parts[-1]
+    else:
+        ns, name, ver = parts[0], "-".join(parts[1:]), None
+    if not name or not all(re.fullmatch(r"[A-Za-z0-9_.]+", x) for x in (ns, name, ver or "0")):
+        raise Problem(f"not a Thunderstore package name: {spec}")
+    return ns, name, ver
+
+
+def fetch(cache, ns, name, ver):
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / f"{ns}-{name}-{ver}.zip"
+    if not path.exists():
+        tmp = path.with_suffix(".part")
+        data = get(DL.format(ns=ns, name=name, ver=ver))
+        want = SHA256.get(f"{ns}-{name}-{ver}")
+        if want and hashlib.sha256(data).hexdigest() != want:
+            raise Problem(f"{path.name} is not the file this image was tested with (checksum differs)")
+        tmp.write_bytes(data)
+        try:
+            with zipfile.ZipFile(tmp) as z:
+                bad = z.testzip()
+        except zipfile.BadZipFile:
+            bad = path.name
+        if bad:
+            tmp.unlink()
+            raise Problem(f"corrupt download: {path.name}")
+        os.replace(tmp, path)
+    return path
+
+
+def resolve(cache, specs):
+    chosen, order, todo = {}, [], [split(s) for s in specs]
+    while todo:
+        ns, name, ver = todo.pop(0)
+        key = f"{ns}-{name}"
+        if key in chosen:
+            continue
+        if ver is None:
+            ver = json.loads(get(API.format(ns=ns, name=name)))["latest"]["version_number"]
+            if not re.fullmatch(r"[0-9][A-Za-z0-9_.]*", str(ver)):
+                raise Problem(f"{key}: Thunderstore named an odd version")
+        chosen[key] = ver
+        order.append((ns, name, ver))
+        with zipfile.ZipFile(fetch(cache, ns, name, ver)) as z:
+            manifest = json.loads(z.read("manifest.json").decode("utf-8-sig"))
+        todo += [split(d) for d in manifest.get("dependencies", [])]
+    return order
+
+
+def install(profile, zip_path, full, loader=True):
+    """Unpacks one package into the profile. Returns False when it was the mod loader and loader=False.
+    With loader=False (the user's own zips, unpacked into the staged game) a config file that exists is kept."""
+    bep = profile / "BepInEx"
+    with zipfile.ZipFile(zip_path) as z:
+        names = [i for i in z.infolist() if not i.is_dir()]
+        if not loader and any(i.filename.replace("\\", "/").startswith("BepInExPack/") for i in names):
+            return False
+        plan = []
+        for info in names:
+            # Package zips are untrusted: no absolute names, no drive letters, no dot-dot.
+            parts = tuple(x for x in info.filename.replace("\\", "/").split("/") if x not in ("", "."))
+            if not parts or ".." in parts or ":" in parts[0]:
+                raise Problem(f"{full}: unsafe path in zip: {info.filename!r}")
+            if parts[0] == "BepInExPack":            # the loader itself: goes to the game root
+                if len(parts) == 1:
+                    continue
+                dest = profile.joinpath(*parts[1:])
+            elif parts[0].lower() == "bepinex" and len(parts) > 2 and parts[1].lower() in ROUTED:
+                sub = parts[1].lower()
+                dest = bep / sub / Path(*parts[2:]) if sub == "config" else bep / sub / full / Path(*parts[2:])
+            elif parts[0].lower() in ROUTED and len(parts) > 1:
+                sub = parts[0].lower()
+                dest = bep / sub / Path(*parts[1:]) if sub == "config" else bep / sub / full / Path(*parts[1:])
+            else:
+                dest = bep / "plugins" / full / Path(*parts)
+            if not dest.resolve().is_relative_to(profile.resolve()):
+                raise Problem(f"{full}: {info.filename!r} escapes the folder")
+            if not loader and dest.is_relative_to(bep / "config") and dest.exists():
+                continue
+            plan.append((info, dest))
+        # Nothing is written until every name has passed.
+        for info, dest in plan:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(z.read(info))
+    return True
+
+
+def build(root, specs):
+    root = Path(root)
+    cache = root / "cache"
+    order = resolve(cache, specs)  # all downloads first, so a network error leaves the old profile intact
+    tmp = root / ".build"
+    shutil.rmtree(tmp, ignore_errors=True)
+    for ns, name, ver in order:
+        install(tmp, fetch(cache, ns, name, ver), f"{ns}-{name}")
+    if not (tmp / "BepInEx" / "core").is_dir():
+        raise Problem("the packages do not contain the BepInEx mod loader")
+    (tmp / "profile.lock").write_text("".join(f"{ns}-{name}-{ver}\n" for ns, name, ver in order))
+    # From here until the last line the folder is neither the old profile nor the new one.
+    (root / "managed.txt").write_text(INCOMPLETE)
+    for entry in root.iterdir():
+        if entry.name not in KEEP and entry.name != "managed.txt":
+            shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+    for entry in tmp.iterdir():
+        entry.rename(root / entry.name)
+    tmp.rmdir()
+    used = {f"{ns}-{name}-{ver}.zip" for ns, name, ver in order}
+    for old in cache.iterdir():
+        if old.name not in used:
+            old.unlink()
+    # Last: only a complete profile says what it was built from.
+    (root / "managed.txt").write_text(" ".join(specs) + "\n")
+    versions = dict((f"{ns}-{name}", ver) for ns, name, ver in order)
+    print(f"Mods: Nebula {versions.get('nebula-NebulaMultiplayerMod', 'none')}, "
+          f"BepInEx {versions.get('xiaoye97-BepInEx', 'none')} and {max(len(order) - 2, 0)} more "
+          f"from Thunderstore (list: profile.lock in the mods folder)", flush=True)
+
+
+def user(src, game, lock=None):
+    src, plugins = Path(src), Path(game) / "BepInEx" / "plugins"
+    have = set()
+    if lock and Path(lock).is_file():
+        have = {"-".join(line.split("-")[:-1]).lower() for line in Path(lock).read_text().split()}
+    zips = sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() == ".zip")
+    have_zips = [p.stem.lower() for p in zips]
+    added, wanted = [], {}
+    for item in sorted(src.iterdir()):
+        name = item.name
+        if name.startswith("."):
+            continue
+        try:
+            if item.is_dir():
+                dest = plugins / name
+                shutil.rmtree(dest, ignore_errors=True)
+                shutil.copytree(item, dest)
+            elif item.suffix.lower() == ".dll":
+                (plugins / "user").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, plugins / "user" / name)
+            elif item.suffix.lower() == ".zip":
+                full = re.sub(r"[^A-Za-z0-9_.-]", "_", item.stem)
+                shutil.rmtree(plugins / full, ignore_errors=True)
+                if not install(Path(game), item, full, loader=False):
+                    print(f"Mods: skipped {name}: the mod loader is already part of the server", flush=True)
+                    continue
+                with zipfile.ZipFile(item) as z:
+                    if "manifest.json" in z.namelist():
+                        deps = json.loads(z.read("manifest.json").decode("utf-8-sig")).get("dependencies", [])
+                        wanted[name] = ["-".join(d.split("-")[:-1]) for d in deps if isinstance(d, str)]
+            else:
+                continue
+            added.append(name)
+        except (Problem, OSError, zipfile.BadZipFile, ValueError, KeyError) as err:
+            print(f"Mods: skipped {name}: {err}", flush=True)
+    if added:
+        print(f"Mods: added {len(added)} of your own: {', '.join(added)}", flush=True)
+    for name, deps in wanted.items():
+        missing = [d for d in deps if d and d.lower() not in have and not any(z.startswith(d.lower()) for z in have_zips)]
+        if missing:
+            print(f"Mods: {name} needs {', '.join(missing)}, not installed. Add it to MODS or drop its zip in too.", flush=True)
+
+
+def main(argv):
+    try:
+        if len(argv) >= 3 and argv[0] == "build":
+            build(argv[1], argv[2:])
+        elif len(argv) in (3, 4) and argv[0] == "user":
+            user(*argv[1:])
+        else:
+            sys.exit(__doc__)
+    except Problem as err:
+        sys.exit(f"Mods: {err}")
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as err:  # network errors are OSError
+        sys.exit(f"Mods: {type(err).__name__}: {err}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,9 @@
+# Game files, Steam state and saves never go in git.
+/dsp-nebula/
+/data/
+/steam/
+/game/
+/mods/
+*.log
+.DS_Store
+Thumbs.db

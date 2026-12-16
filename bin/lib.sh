@@ -1,0 +1,353 @@
+# shellcheck shell=bash
+# Shared helpers for the container scripts.
+# shellcheck disable=SC2034  # DSP_APP_ID_DEFAULT is used by the scripts that source this file
+DSP_APP_ID_DEFAULT="${DSP_APP_ID:-1366540}"
+STEAM_DIR="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
+
+start_display() {
+  xdpyinfo >/dev/null 2>&1 && return 0
+  # A restarted container keeps its filesystem: clear the previous run's X lock.
+  local n="${DISPLAY#:}"; n="${n%%.*}"
+  rm -f "/tmp/.X${n}-lock" "/tmp/.X11-unix/X${n}"
+  Xvfb "$DISPLAY" -screen 0 "${XVFB_SCREEN:-1280x800x24}" -nolisten tcp >/tmp/xvfb.log 2>&1 &
+  for _ in $(seq 50); do xdpyinfo >/dev/null 2>&1 && return 0; sleep 0.1; done
+  die "Xvfb did not start: $(tail -n 3 /tmp/xvfb.log 2>/dev/null)"
+}
+
+init_prefix() {
+  if [[ ! -f "$WINEPREFIX/system.reg" ]]; then
+    log "Creating Wine prefix at $WINEPREFIX"
+    mkdir -p "$WINEPREFIX"
+    # No Wine Mono or Gecko: neither Steam nor the game uses them, and their install prompt blocks headless.
+    WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init >/tmp/wineboot.log 2>&1 || die "wineboot failed, see /tmp/wineboot.log"
+    wineserver -w
+  fi
+}
+
+# The installer names it Steam.exe; Linux paths are case-sensitive.
+steam_exe() { find "$STEAM_DIR" -maxdepth 1 -iname steam.exe 2>/dev/null | head -1; }
+
+install_steam() {
+  [[ -n "$(steam_exe)" ]] && return 0
+  log "Installing the Steam client into the prefix"
+  curl -fsSL -o /tmp/SteamSetup.exe https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe \
+    || setup_failed "Could not download the Steam installer. Check the internet connection, then start again."
+  wine /tmp/SteamSetup.exe /S >/tmp/steamsetup.log 2>&1 || true
+  wineserver -w || true
+  [[ -n "$(steam_exe)" ]] || setup_failed "Steam did not install. Details: /tmp/steamsetup.log in the container. Start again to retry."
+}
+
+# Prints the logged-in Steam user id from the registry, 0x0 when nobody is logged in.
+steam_user() {
+  wine reg query 'HKCU\Software\Valve\Steam\ActiveProcess' /v ActiveUser 2>/dev/null \
+    | tr -d '\r' | awk '/ActiveUser/ {print $3}'
+}
+steam_logged_in() { [[ "$(steam_user)" =~ ^0x0*[1-9a-f] ]]; }
+# "Since this start" in one of Steam's logs. log_mark FILE prints "INODE:LINES" (0:0 for no file); log_since FILE MARK
+# prints the lines written after the mark. Steam moves a big log to *.previous.txt at start: a new file, or one
+# shorter than the mark, is read from its first line. Never fails, so it is safe under set -e.
+log_mark() {
+  if [[ -f "$1" ]]; then echo "$(stat -c %i "$1" 2>/dev/null || echo 0):$(wc -l <"$1" 2>/dev/null || echo 0)"; else echo 0:0; fi
+}
+log_since() {
+  local file="$1" mark="${2:-0:0}" ino lines
+  [[ -f "$file" ]] || return 0
+  if [[ "$mark" == *:* ]]; then ino="${mark%%:*}"; lines="${mark#*:}"; else ino=""; lines="$mark"; fi
+  [[ "$lines" =~ ^[0-9]+$ ]] || lines=0
+  if [[ -n "$ino" && "$ino" != "$(stat -c %i "$file" 2>/dev/null)" ]] || (($(wc -l <"$file") < lines)); then lines=0; fi
+  tail -n "+$((lines + 1))" "$file" 2>/dev/null || true
+}
+# Offline mode never sets that registry value, so there the sign is Steam's own login log reaching
+# "Success" after this start. STEAM_LOG_MARK is the log's mark (log_mark) from before the start.
+steam_ready() {
+  if [[ "${STEAM_OFFLINE:-1}" == 1 ]]; then
+    log_since "$STEAM_DIR/logs/steamui_login.txt" "${STEAM_LOG_MARK:-0:0}" | grep -q 'SetLoginState: Success'
+  else
+    steam_logged_in
+  fi
+}
+# Steam's current sign-in state since this start, from the same log (e.g. Success, WaitingForCredentials); empty when none yet.
+steam_login_state() {
+  log_since "$STEAM_DIR/logs/steamui_login.txt" "${STEAM_LOG_MARK:-0:0}" | tr -d '\r' \
+    | sed -n 's/.*SetLoginState: \([A-Za-z]*\).*/\1/p' | tail -n 1 || true
+}
+# Steam is showing its sign-in window: it has no usable saved sign-in.
+steam_needs_login() { [[ "$(steam_login_state)" == WaitingForCredentials ]]; }
+steam_running() { pgrep -ix 'steam\.exe' >/dev/null || pgrep -if '^([A-Z]:.*\\)?steam\.exe( |$)' >/dev/null; }
+
+# Offline mode lets the account owner play on another machine while the server runs.
+# Steam forgets the "skip warning" flag on every start, so this runs before each start.
+# The file is never printed. The new text goes to a temporary file that then replaces the old one, so a full disk
+# or a kill halfway leaves the old file (and the saved sign-in) as it was.
+steam_set_offline() {
+  local want="$1" file="$STEAM_DIR/config/loginusers.vdf"
+  [[ -f "$file" ]] || return 0
+  python - "$file" "$want" <<'PY'
+import os, re, shutil, sys, pathlib
+path, want = pathlib.Path(sys.argv[1]), sys.argv[2]
+keys = {"WantsOfflineMode": want, "SkipOfflineModeWarning": want}
+out, depth, seen = [], 0, set()
+for line in path.read_text(errors="replace").splitlines():
+    s = line.strip()
+    if s == "{":
+        depth += 1
+    elif s == "}":
+        if depth == 2:
+            out += [f'\t\t"{k}"\t\t"{v}"' for k, v in keys.items() if k not in seen]
+            seen = set()
+        depth -= 1
+    elif depth == 2:
+        m = re.match(r'"(\w+)"\s+"', s)
+        if m and m.group(1) in keys:
+            seen.add(m.group(1))
+            line = f'\t\t"{m.group(1)}"\t\t"{keys[m.group(1)]}"'
+    out.append(line)
+tmp = path.with_name(path.name + ".tmp")
+try:
+    tmp.write_text("\n".join(out) + "\n")
+    shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+except OSError as err:
+    tmp.unlink(missing_ok=True)
+    sys.exit(f"could not update Steam's offline setting: {err.strerror}")
+PY
+}
+
+# Steam's sign-in page asks for Arial, which Wine does not ship, and then draws no text at all
+# (empty labels and buttons). Wine's font replacement hands it Liberation Sans instead.
+steam_fonts() {
+  wine reg add 'HKCU\Software\Wine\Fonts\Replacements' /v Arial /t REG_SZ /d 'Liberation Sans' /f >/dev/null 2>&1 || true
+}
+
+# Progress of the setup (sign-in, game download, mods), polled by the setup page: a state and an optional short
+# detail such as "40% of 1.8 GB". Never an account name or id.
+LOGIN_STATUS_FILE=/tmp/dsp-login/status.json
+login_status() {
+  local detail="${2:-}"
+  detail="${detail//[\"\\]/}"
+  mkdir -p "${LOGIN_STATUS_FILE%/*}"
+  printf '{"state":"%s","detail":"%s","since":%s}\n' "$1" "$detail" "$(date +%s)" >"$LOGIN_STATUS_FILE.tmp"
+  mv -f "$LOGIN_STATUS_FILE.tmp" "$LOGIN_STATUS_FILE"
+}
+# Steam's sign-in window is on screen (its title depends on the language, its window class does not).
+steam_window_up() { xdotool search --onlyvisible --classname steamwebhelper >/dev/null 2>&1; }
+
+start_steam() {
+  steam_running && return 0
+  wine reg add 'HKCU\Software\Valve\Steam\ActiveProcess' /v ActiveUser /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
+  # Steam's autostart entry would make wineboot launch a second, broken copy.
+  wine reg delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v Steam /f >/dev/null 2>&1 || true
+  STEAM_LOG_MARK="$(log_mark "$STEAM_DIR/logs/steamui_login.txt")"
+  log "Starting Steam${*:+ ($*)}"
+  (cd "$STEAM_DIR" && exec wine "$(basename "$(steam_exe)")" "$@" >>/data/logs/steam-wine.log 2>&1) &
+}
+
+# steam_shutdown [WAIT] [ASK]: asks Steam to close itself, so its files are written out properly, and waits up to
+# WAIT seconds (default 60) for it to go; after that every Wine process is ended. The request has a time limit of
+# its own, ASK seconds (default 30): a call that hangs must not hold up a stop (a trap only runs once the command
+# in the foreground has ended).
+steam_shutdown() {
+  local wait="${1:-60}" ask="${2:-30}"
+  steam_running || return 0
+  (cd "$STEAM_DIR" && timeout "$ask" wine "$(basename "$(steam_exe)")" -shutdown >/dev/null 2>&1) || true
+  for _ in $(seq $(((wait + 1) / 2))); do steam_running || return 0; sleep 2; done
+  log "Steam did not close within $wait s; ending it"
+  wineserver -k 2>/dev/null || true
+}
+
+# hold_then_exit CODE: waits STEAM_FAIL_HOLD seconds (default 300, 0 = none), then exits with CODE, so a restart
+# policy does not loop fast. A stop request during the wait ends it at once.
+hold_then_exit() {
+  local code="$1" hold="${STEAM_FAIL_HOLD:-300}"
+  [[ "$hold" =~ ^[0-9]+$ ]] || hold=300
+  if ((hold > 0)); then
+    sleep "$hold" &
+    local pid=$!
+    # shellcheck disable=SC2064  # the pid and the code are meant to be filled in now
+    trap "kill $pid 2>/dev/null; exit $code" TERM INT
+    wait "$pid" || true
+  fi
+  exit "$code"
+}
+# The server cannot start until somebody signs in to Steam again. Prints one message, closes Steam, waits (see
+# hold_then_exit), then exit 78.
+steam_login_needed() {
+  log "ERROR: $*" >&2
+  steam_shutdown
+  hold_then_exit 78
+}
+# The first-run setup cannot go on. One message (also on the setup page), Steam closed, the same wait, exit 1.
+setup_failed() {
+  log "ERROR: $*" >&2
+  login_status failed "$*"
+  steam_shutdown
+  hold_then_exit 1
+}
+
+# --- Game files and version ---
+# Steam's own folder for the app, where it downloads to (first-run setup moves the result to /game).
+steam_game_dir() { echo "$STEAM_DIR/steamapps/common/Dyson Sphere Program"; }
+app_manifest() { echo "$STEAM_DIR/steamapps/appmanifest_${DSP_APP_ID_DEFAULT}.acf"; }
+game_present() { [[ -f "${1:-/game}/DSPGAME.exe" ]]; }
+# The smallest app record Steam accepts. StateFlags 2 means "update required": a signed-in client that finds
+# this at start downloads the app by itself, with no window and no click.
+app_manifest_stub() {
+  mkdir -p "$STEAM_DIR/steamapps/downloading"
+  printf '"AppState"\n{\n\t"appid"\t\t"%s"\n\t"Universe"\t\t"1"\n\t"StateFlags"\t\t"2"\n\t"installdir"\t\t"Dyson Sphere Program"\n}\n' \
+    "$DSP_APP_ID_DEFAULT" >"$(app_manifest)"
+}
+# StateFlags of the app record; 4 = fully installed. Empty when there is no record.
+app_state_flags() {
+  [[ -f "$(app_manifest)" ]] || return 0
+  tr -d '\r' <"$(app_manifest)" | sed -n 's/^[[:space:]]*"StateFlags"[[:space:]]*"\([0-9]*\)".*/\1/p' | head -n 1
+}
+app_installed() { [[ "$(app_state_flags)" == 4 ]] && game_present "$(steam_game_dir)"; }
+# Steam's download log since CONTENT_MARK (a log_mark), lines about our app only.
+content_log_app() {
+  log_since "$STEAM_DIR/logs/content_log.txt" "${CONTENT_MARK:-0:0}" | tr -d '\r' \
+    | grep -F "AppID $DSP_APP_ID_DEFAULT " || true
+}
+# game_progress USED_KB: one short text from the totals Steam logged when the download started
+# ("update started : download 0/D, ..., stage 0/S") and the space the download folder uses so far.
+# Empty until Steam has logged the totals.
+game_progress() {
+  local used_kb="${1:-0}" totals dl stage pct
+  totals="$(content_log_app | sed -n 's|.* update started : download [0-9]*/\([0-9]*\),.* stage [0-9]*/\([0-9]*\).*|\1 \2|p' | tail -n 1)"
+  [[ -n "$totals" ]] || return 0
+  read -r dl stage <<<"$totals"
+  ((stage > 0)) || return 0
+  pct=$((used_kb * 1024 * 100 / stage)); ((pct <= 99)) || pct=99
+  echo "$pct% of $(bytes_gb "$dl") GB"
+}
+bytes_gb() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1e9 }'; }
+# What Steam is doing with the app right now, from the same log: Downloading, Verifying, Committing, ... or empty.
+game_phase() {
+  content_log_app | sed -n 's/.* App update changed : \(.*\)$/\1/p' | tail -n 1 \
+    | awk -F, '{ for (i = NF; i > 0; i--) if ($i != "" && $i != "Running Update" && $i != "Staging") { print $i; exit } }'
+}
+# game_version DIR: the game's version, the newest entry of its own version list (Updates/Versions.txt,
+# lines like "0.10.35.29659,False,2026-12-07"). Empty when the file is missing or has no such line.
+game_version() {
+  [[ -f "$1/Updates/Versions.txt" ]] || return 0
+  tr -d '\r' <"$1/Updates/Versions.txt" | sed -n 's/^[^0-9]*\([0-9]\+\(\.[0-9]\+\)\{3\}\),.*/\1/p' | sort -V | tail -n 1
+}
+# nebula_version LOCKFILE: the Nebula version of a mod profile, from its profile.lock.
+nebula_version() { sed -n 's/^nebula-NebulaMultiplayerMod-\([0-9][0-9.]*\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
+# version_line GAME NEBULA: one line for the log. Each Nebula release works with exactly one game build; the
+# image knows one pair (DSP_NEBULA_PIN + DSP_GAME_PIN). Returns 1 when the pair on disk is known to be wrong.
+version_line() {
+  local game="${1:-unknown}" nebula="${2:-unknown}" npin="${DSP_NEBULA_PIN:-}" gpin="${DSP_GAME_PIN:-}"
+  if [[ -z "$npin" || -z "$gpin" || "$nebula" != "$npin" ]]; then
+    echo "Versions: game $game, Nebula $nebula (not the pair this image was tested with; Nebula's own check follows in the log)"
+  elif [[ "$game" == "$gpin" ]]; then
+    echo "Versions: game $game, Nebula $nebula (a matching pair)"
+  else
+    echo "WARNING: game $game does not match Nebula $nebula, which needs game $gpin. The server may not load; see Updating in the README."
+    return 1
+  fi
+}
+# game_adopt SRC DST: moves a complete game folder into DST. The exe goes last, so DST only counts as a game
+# (game_present) when everything else has arrived; a move that was cut short is simply run again.
+game_adopt() {
+  local src="$1" dst="$2" entry name
+  [[ -f "$src/DSPGAME.exe" ]] || return 1
+  shopt -s nullglob dotglob
+  for entry in "$src"/*; do
+    name="${entry##*/}"
+    [[ "$name" == DSPGAME.exe ]] && continue
+    rm -rf "${dst:?}/$name"
+    mv "$entry" "$dst/" || { shopt -u nullglob dotglob; return 1; }
+  done
+  shopt -u nullglob dotglob
+  mv "$src/DSPGAME.exe" "$dst/"
+}
+
+# --- Worker threads (WORKERS) ---
+# How many cpus a list like "0-3,8,10-11" names.
+cpu_list_count() {
+  local n=0 part lo hi; local -a parts
+  IFS=, read -ra parts <<<"${1//[[:space:]]/}"
+  for part in "${parts[@]}"; do
+    [[ "$part" =~ ^([0-9]+)(-([0-9]+))?$ ]] || continue
+    lo="${BASH_REMATCH[1]}"; hi="${BASH_REMATCH[3]:-$lo}"
+    ((hi >= lo)) && ((n += hi - lo + 1))
+  done
+  echo "$n"
+}
+# Cpus this container may use: the smaller of its cpu set and its cpu quota (rounded up). Cgroup v2, then v1.
+cpus_allowed() {
+  local root="${DSP_CGROUP_ROOT:-/sys/fs/cgroup}" set=0 quota=0 q p f
+  for f in "$root/cpuset.cpus.effective" "$root/cpuset/cpuset.effective_cpus"; do
+    if [[ -r "$f" ]]; then set="$(cpu_list_count "$(<"$f")")"; break; fi
+  done
+  ((set > 0)) || set="$(nproc)"
+  if [[ -r "$root/cpu.max" ]]; then read -r q p <"$root/cpu.max" || true
+  elif [[ -r "$root/cpu/cpu.cfs_quota_us" ]]; then q="$(<"$root/cpu/cpu.cfs_quota_us")"; p="$(<"$root/cpu/cpu.cfs_period_us")"
+  fi
+  if [[ "${q:-}" =~ ^[1-9][0-9]*$ && "${p:-}" =~ ^[1-9][0-9]*$ ]]; then quota=$(((q + p - 1) / p)); fi
+  if ((quota > 0 && quota < set)); then echo "$quota"; else echo "$set"; fi
+}
+# Logical cpus of the host. Wine reports these to the game whatever the container's limits are.
+cpus_host() {
+  local f="${DSP_CPU_ONLINE:-/sys/devices/system/cpu/online}" n=0
+  if [[ -r "$f" ]]; then n="$(cpu_list_count "$(<"$f")")"; fi
+  ((n > 0)) || n="$(nproc --all)"
+  echo "$n"
+}
+# workers_pick WORKERS ALLOWED_CPUS HOST_CPUS: prints the value for the game's "parallel thread count" option
+# (0 = the game's own automatic count, 1 = no worker threads, N >= 2 = N workers), or "game" to change nothing.
+# Returns 1 for a value it does not know.
+#   auto: 3 or more cpus -> cpus minus 1 (the main thread needs one too); 2 cpus -> 2 (the game cannot run
+#         exactly one worker); 1 cpu -> 1 (no workers).
+#   Never more than host cpus minus 1: the game drops a higher value and goes back to its automatic count.
+workers_pick() {
+  local want="${1,,}" cpus="$2" host="$3" n max
+  case "$want" in
+    game) echo game; return 0 ;;
+    auto) if ((cpus >= 3)); then n=$((cpus - 1)); elif ((cpus == 2)); then n=2; else n=1; fi ;;
+    *) [[ "$want" =~ ^[0-9]{1,3}$ ]] || return 1; n=$((10#$want)) ;;
+  esac
+  max=$((host > 1 ? host - 1 : 0))
+  ((n <= max)) || n="$max"
+  echo "$n"
+}
+# workers_describe VALUE HOST_CPUS: the same value in words, for the log.
+workers_describe() {
+  case "$1" in
+    0) echo "the game's automatic count (host cpus minus 1 = $(($2 > 2 ? $2 - 1 : 0)))" ;;
+    1) echo "no worker threads (main thread only)" ;;
+    *) echo "$1 worker threads" ;;
+  esac
+}
+# options_set_workers FILE VALUE: writes the thread count into the game's options.xml. The game reads it at every
+# start (Gameplay/ParallelFramework/ParallelThreadCount). Returns 1 when the file is missing or is not XML.
+options_set_workers() {
+  [[ -f "$1" ]] || return 1
+  python - "$1" "$2" <<'PY'
+import os, sys, xml.etree.ElementTree as ET
+path, value = sys.argv[1], sys.argv[2]
+try:
+    tree = ET.parse(path)
+except ET.ParseError:
+    sys.exit(1)
+root = tree.getroot()
+if root.tag != "Options":
+    sys.exit(1)
+def child(parent, tag):
+    node = parent.find(tag)
+    return node if node is not None else ET.SubElement(parent, tag)
+frame = child(child(root, "Gameplay"), "ParallelFramework")
+count = child(frame, "ParallelThreadCount")
+# The game stops reading the whole file when this attribute is missing.
+if (count.text or "").strip() == value and "enabled" in frame.attrib:
+    sys.exit(0)
+frame.attrib.setdefault("enabled", "1")
+count.text = value
+tree.write(path + ".tmp", encoding="unicode")
+os.replace(path + ".tmp", path)
+PY
+}
+
+screenshot() { import -display "$DISPLAY" -window root "$1" 2>/dev/null || true; }

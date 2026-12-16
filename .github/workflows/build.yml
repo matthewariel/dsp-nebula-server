@@ -1,0 +1,105 @@
+# Push and pull request: run the tests, build the image, look inside it. Nothing is pushed.
+# Tag like 0.9.27-r1 (Nebula version, then the image's own revision): the same, then push the image to
+# ghcr.io/<owner>/dsp-nebula-server with that tag, and with "latest" when it is the newest release.
+# A released tag is never pushed twice.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9]+.[0-9]+.[0-9]+-r[0-9]+']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Repository checks
+        run: tests/test-repo.sh
+      - name: Shell helpers
+        run: tests/test-lib.sh
+      - name: Mod tool
+        run: python3 tests/test_mods.py
+
+  build:
+    if: github.ref_type != 'tag'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: scripts/build.sh dsp-nebula-server:ci
+      - name: Look inside
+        run: scripts/inspect-image.sh dsp-nebula-server:ci | tee inspect.txt
+      - name: Summary
+        run: |
+          { echo '### Image (not pushed)'; echo '```'; cat inspect.txt; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # all tags, to find the newest release
+      - name: Check the tag
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-r[1-9][0-9]*$ ]] || { echo "::error::tag $GITHUB_REF_NAME is not <nebula>-r<N>"; exit 1; }
+          pin="$(sed -n 's/^ARG NEBULA_VERSION=//p' Dockerfile)"
+          [[ "${BASH_REMATCH[1]}" == "$pin" ]] || { echo "::error::tag $GITHUB_REF_NAME does not match the Dockerfile's Nebula version $pin"; exit 1; }
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >>"$GITHUB_ENV"
+          # "latest" moves only to the newest release, so a fix for an older Nebula never takes it back.
+          newest="$( { git tag -l; echo "$GITHUB_REF_NAME"; } | scripts/newest-release.sh)"
+          if [[ "$newest" == "$GITHUB_REF_NAME" ]]; then echo "LATEST=1" >>"$GITHUB_ENV"; else
+            echo "LATEST=0" >>"$GITHUB_ENV"; echo "::notice::$newest is newer, so latest stays where it is"; fi
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Refuse a tag that is already released
+        run: |
+          if docker manifest inspect "$IMAGE:$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$GITHUB_REF_NAME already exists. A released tag never changes: make a new revision."; exit 1
+          fi
+      - name: Build
+        env:
+          IMAGE_VERSION: ${{ github.ref_name }}
+        run: |
+          tags=("$IMAGE:$GITHUB_REF_NAME"); if [[ "$LATEST" == 1 ]]; then tags+=("$IMAGE:latest"); fi
+          IMAGE_SOURCE="https://github.com/$GITHUB_REPOSITORY" scripts/build.sh "${tags[@]}"
+      - name: Look inside
+        run: scripts/inspect-image.sh "$IMAGE:$GITHUB_REF_NAME" | tee inspect.txt
+      - name: Push
+        run: |
+          docker push "$IMAGE:$GITHUB_REF_NAME"
+          if [[ "$LATEST" == 1 ]]; then docker push "$IMAGE:latest"; fi
+      - name: Summary
+        run: |
+          {
+            echo "### $IMAGE:$GITHUB_REF_NAME$([[ "$LATEST" == 1 ]] && echo ' (also latest)')"
+            echo "Nebula $(sed -n 's/^ARG NEBULA_VERSION=//p' Dockerfile), game $(sed -n 's/^ARG DSP_GAME_VERSION=//p' Dockerfile)"
+            echo '```'; cat inspect.txt; echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Log out
+        if: always()
+        run: docker logout ghcr.io

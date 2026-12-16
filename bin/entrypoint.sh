@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Modes: server (default) | steam-login | shell.
+#   health is the image's HEALTHCHECK (Dockerfile), not a mode to start a container with.
+# An image built on this one can add modes: an executable /usr/local/lib/dsp-nebula-server/modes/<name> is run for
+# mode <name>, after the switch to PUID:PGID, with DSP_MODE=<name> and the container's arguments.
+set -euo pipefail
+
+# Health check, run by Docker as root next to whatever the container runs. Healthy when this container does not
+# run the server (another mode), when the server listens on its port, or while the first-run setup is busy
+# (signing in, downloading; the setup page shows how far it is). One short line for `docker inspect`.
+if [[ "${1:-}" == health ]]; then
+  [[ "$(cat /tmp/dsp-mode 2>/dev/null || echo server)" == server ]] || { echo "not a server container"; exit 0; }
+  # The port the server logged at this start (Nebula's setting), else Nebula's default.
+  port="$(grep -m1 -o 'Listening server on port [0-9]*' /data/game/BepInEx/LogOutput.log 2>/dev/null | grep -o '[0-9]*$' || true)"
+  port="${port:-8469}"
+  # A listening socket, looked up without connecting: a bare connect makes Nebula log an error with a stack trace.
+  if [[ -n "$(ss -Hltn "sport = :$port" 2>/dev/null)" ]]; then echo "server listens on $port"; exit 0; fi
+  status="$(cat /tmp/dsp-login/status.json 2>/dev/null || true)"
+  state="$(sed -n 's/.*"state":"\([a-z-]*\)".*/\1/p' <<<"$status")"
+  since="$(sed -n 's/.*"since":\([0-9]*\).*/\1/p' <<<"$status")"
+  case "$state" in
+    starting|waiting-for-sign-in|saving|game-download|game-move|mods) echo "first-run setup: $state"; exit 0 ;;
+    # The setup has just finished and the server is loading; the start period is long gone after a long setup.
+    server-starting) if (($(date +%s) - ${since:-0} < 1800)); then echo "server starting after setup"; exit 0; fi ;;
+  esac
+  echo "server does not listen on $port"
+  exit 1
+fi
+
+# What this image can do: the built-in modes, plus any added ones (see the top).
+modes_dir=/usr/local/lib/dsp-nebula-server/modes
+modes="server steam-login shell"
+for f in "$modes_dir"/*; do
+  name="${f##*/}"
+  if [[ -f "$f" && -x "$f" && "$name" =~ ^[a-z][a-z0-9-]*$ && " $modes " != *" $name "* ]]; then modes+=" $name"; fi
+done
+mode="${1:-server}"
+case " $modes " in
+  *" $mode "*) ;;
+  *) echo "Unknown mode '$mode'. This image has: ${modes// /, }." >&2; exit 2 ;;
+esac
+
+# Started as root: make the mounted folders belong to the dsp user (PUID/PGID, e.g. 99/100 on Unraid),
+# then run everything else without root.
+if [[ "$(id -u)" == 0 ]]; then
+  [[ "${PUID:-1000}" =~ ^[1-9][0-9]*$ && "${PGID:-1000}" =~ ^[1-9][0-9]*$ ]] || { echo "PUID and PGID must be numbers above 0" >&2; exit 1; }
+  [[ "$(id -g dsp)" == "$PGID" ]] || groupmod -o -g "$PGID" dsp
+  [[ "$(id -u dsp)" == "$PUID" ]] || usermod -o -u "$PUID" dsp
+  chown "$PUID:$PGID" /home/dsp
+  # One folder for everything: a volume at /appdata holds steam/, game/, mods/ and data/, and the usual four
+  # paths become links into it. A path with a volume of its own stays as it is.
+  if [[ -d /appdata ]]; then
+    cd /
+    for d in steam game mods data; do
+      mkdir -p "/appdata/$d"
+      if [[ -L "/$d" ]] || mountpoint -q "/$d"; then continue; fi
+      rmdir "/$d" && ln -s "/appdata/$d" "/$d"
+    done
+    [[ "$(stat -c %u:%g /appdata)" == "$PUID:$PGID" ]] || chown "$PUID:$PGID" /appdata
+    cd /data
+  fi
+  for d in /data /steam /game /mods; do
+    # Only when the folder itself has the wrong owner, so a large existing folder is not walked on every start.
+    # Read-only folders (a game or mods mounted that way) are left alone.
+    if [[ -w "$d/." && "$(stat -c %u:%g "$d/.")" != "$PUID:$PGID" ]]; then chown -R "$PUID:$PGID" "$d/."; fi
+  done
+  # Written again below by the dsp user, whose id may differ from the last start's. The setup page's status is from
+  # the last start too (a restarted container keeps /tmp): without this, the health check would read it.
+  rm -f /tmp/dsp-mode /tmp/dsp-login/status.json
+  exec setpriv --reuid "$PUID" --regid "$PGID" --init-groups "$0" "$@"
+fi
+if [[ -d /appdata && ! -L /data ]]; then echo "A volume at /appdata needs the container to start as root (it then runs as PUID:PGID). Remove the user setting, or mount /steam, /game, /mods and /data one by one." >&2; exit 1; fi
+shift || true
+# For the health check above.
+printf '%s\n' "$mode" >/tmp/dsp-mode 2>/dev/null || true
+# shellcheck source=lib.sh
+source /usr/local/bin/lib.sh
+case "$mode" in
+  shell)       start_display; exec bash "$@" ;;
+  steam-login) exec /usr/local/bin/steam-login.sh "$@" ;;
+  # DSP_MODE is set here, never taken from outside: server.sh reads it.
+  server)      DSP_MODE=server exec /usr/local/bin/server.sh "$@" ;;
+  *)           DSP_MODE="$mode" exec "$modes_dir/$mode" "$@" ;;
+esac

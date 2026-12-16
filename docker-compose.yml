@@ -1,0 +1,28 @@
+# Dyson Sphere Program (DSP) + Nebula dedicated server. https://github.com/matthewariel/dsp-nebula-server
+#   docker compose up -d && docker compose logs -f
+# First start: open http://localhost:8479/ and sign in to Steam. The game and the mods then download by
+# themselves and the server starts. Later starts go straight to the server.
+
+services:
+  dsp-nebula:
+    image: ghcr.io/matthewariel/dsp-nebula-server:latest
+    container_name: dsp-nebula
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 150s        # the server saves on stop; do not shorten this
+    ports:
+      - "8469:8469/tcp"            # Nebula. Forward this port for players outside your network.
+      - "127.0.0.1:8479:6080/tcp"  # setup page, this machine only. Not encrypted; only answers during setup.
+    environment:
+      PUID: "1000"                 # owner of the files in ./dsp-nebula (Unraid: 99)
+      PGID: "1000"                 # (Unraid: 100)
+      LOGIN_URL: "http://localhost:8479/"   # only what the log prints; keep it in step with the port above
+      SAVE: ""                     # normally empty = newest save. A name here is loaded on EVERY start
+      UPS: ""                      # ticks per second. Empty = 60
+      NEBULA_VERSION: ""           # empty = the version this image was tested with; or a version, or "latest"
+      MODS: ""                     # more Thunderstore mods: "Author-Name Author-Name-1.2.3"
+      STEAM_OFFLINE: "1"           # 1 = offline mode, meant to leave your account free for your own PC
+    volumes:
+      - ./dsp-nebula:/appdata      # steam/, game/, mods/ and data/ are created in it
+    # 8 GB is the minimum. If you set a limit, do not go below it:
+    # mem_limit: 8g

@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSP server setup</title>
+<!-- Setup page: the one-time Steam sign-in, then the progress of the game and mod download. Served by websockify
+     inside the container; loads nothing from the internet. The viewer is noVNC (core/ and vendor/ are links to
+     /opt/novnc). status.json is written by the setup (firstrun.sh): a state and a short detail. -->
+<style>
+  :root {
+    --bg: #14161a; --panel: #1d2026; --line: #2e333c; --text: #e6e8ec; --muted: #a3a9b4;
+    --accent: #5aa9ff; --wait: #e0b040; --ok: #4cc38a; --bad: #ef6b6b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Liberation Sans", Arial, sans-serif;
+    display: grid; grid-template-columns: minmax(300px, 400px) 1fr;
+  }
+  aside { background: var(--panel); border-right: 1px solid var(--line); padding: 20px 22px; overflow-y: auto; }
+  h1 { font-size: 20px; line-height: 1.25; margin: 0 0 14px; }
+  h2 { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 20px 0 6px; }
+  p { margin: 0 0 8px; }
+  ol { margin: 0; padding-left: 20px; }
+  li { margin-bottom: 6px; }
+  b { font-weight: 600; }
+  .muted { color: var(--muted); }
+  .steps { margin-top: 18px; }
+  .note { margin-top: 16px; font-size: 14px; }
+  details { margin-top: 18px; font-size: 14px; color: var(--muted); }
+  summary { cursor: pointer; }
+  details p { margin-top: 8px; }
+
+  #status {
+    display: flex; gap: 10px; align-items: flex-start;
+    border: 1px solid var(--line); border-left: 4px solid var(--muted); border-radius: 6px;
+    padding: 10px 12px; background: var(--bg);
+  }
+  #status .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; margin-top: 6px; background: var(--muted); }
+  #status-title { font-weight: 600; }
+  #status-detail { color: var(--muted); font-size: 14px; }
+  #status.starting, #status.waiting { border-left-color: var(--wait); }
+  #status.starting .dot, #status.waiting .dot { background: var(--wait); animation: pulse 1.4s ease-in-out infinite; }
+  #status.signed-in { border-left-color: var(--ok); }
+  #status.signed-in .dot { background: var(--ok); }
+  #status.lost { border-left-color: var(--bad); }
+  #status.lost .dot { background: var(--bad); }
+  @keyframes pulse { 50% { opacity: .25; } }
+  @media (prefers-reduced-motion: reduce) { #status .dot { animation: none !important; } }
+
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  #viewer-bar { padding: 8px 14px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); }
+  #screen { flex: 1; min-height: 0; background: #000; }
+
+  @media (max-width: 860px) {
+    body { display: block; }
+    aside { border-right: 0; border-bottom: 1px solid var(--line); }
+    main { height: 70vh; }
+  }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Set up the server</h1>
+
+  <div id="status" class="starting" role="status" aria-live="polite">
+    <span class="dot"></span>
+    <div>
+      <div id="status-title">Waiting for Steam to start</div>
+      <div id="status-detail">Checking the container&hellip;</div>
+    </div>
+  </div>
+
+  <ol class="steps">
+    <li>In the Steam window, scan the QR code with the Steam app on your phone, or type your account name
+        and password. Leave <b>Remember me</b> ticked, or every start asks again.</li>
+    <li>Wait. The game and the mods download by themselves; the box above shows the progress.</li>
+    <li>When it says <b>Server is starting</b>, close this page.</li>
+  </ol>
+
+  <p class="muted note">This is the normal Steam sign-in, done once. Your account downloads the game, and the
+     game needs Steam running next to it. Steam runs in offline mode there, which is meant to leave the account
+     free for your own PC.</p>
+
+  <details>
+    <summary>More details</summary>
+    <p>The window is the official Steam client, downloaded from Valve and running inside your server
+       container. Your password goes only to Steam; the server does not read or store it.</p>
+    <p>This page is not encrypted, so use it on your home network only. The QR code avoids typing a
+       password at all.</p>
+    <p>Steam's saved sign-in runs out after some months, or when you change your password. The server
+       log then says the login has expired, and you sign in here once more.</p>
+  </details>
+</aside>
+
+<main style="position:relative">
+  <div id="viewer-bar">Steam window: <span id="vnc-state">connecting&hellip;</span></div>
+  <div id="screen"></div>
+  <div id="cover" hidden style="position:absolute;inset:0;display:none;align-items:center;justify-content:center;
+       text-align:center;padding:24px;background:#0a0c10;color:#e8eaed;font-size:1.15rem;line-height:1.5">
+    <div><b id="cover-title"></b><br><span id="cover-detail"></span></div>
+  </div>
+</main>
+
+<script type="module">
+  import RFB from './core/rfb.js';
+
+  const $ = (id) => document.getElementById(id);
+
+  // ---- Remote view of the Steam window (noVNC) ----
+  const vncState = $('vnc-state');
+  let rfb = null, retry = null, signedIn = false;
+
+  function connect() {
+    retry = null;
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+    const dir = location.pathname.replace(/[^/]*$/, '');
+    try {
+      rfb = new RFB($('screen'), `${scheme}://${location.host}${dir}websockify`);
+    } catch (err) {
+      vncState.textContent = 'could not open the remote view (' + err.message + ')';
+      return;
+    }
+    rfb.scaleViewport = true;
+    rfb.background = '#000';
+    rfb.addEventListener('connect', () => {
+      vncState.textContent = 'connected. Click inside it before you type.';
+    });
+    rfb.addEventListener('disconnect', () => {
+      rfb = null;
+      vncState.textContent = 'not connected, trying again…';
+      if (!retry) retry = setTimeout(connect, 3000);
+    });
+  }
+  connect();
+
+  // ---- Sign-in progress (status.json, written by the container) ----
+  const TEXT = {
+    'starting': ['Waiting for Steam to start',
+      'Steam is installing. This can take a few minutes.'],
+    'waiting-for-sign-in': ['Waiting for you to sign in',
+      'Scan the QR code or type your account name and password in the Steam window.'],
+    'saving': ['Signed in', 'Saving your sign-in so the server can start by itself from now on, also after restarts. About a minute.'],
+    'signed-in': ['Signed in', 'Saved. The server starts without signing in again, also after restarts. You can close this page.'],
+    'game-download': ['Downloading the game', ''],
+    'game-move': ['Downloading the game', 'Moving it into place.'],
+    'mods': ['Downloading the mods', ''],
+    'server-starting': ['Server is starting', 'Setup is done. You can close this page.'],
+    'failed': ['Setup stopped', 'Look at the container log, then start the container again.'],
+    'steam-stopped': ['Steam stopped before anyone signed in', 'Start this container again and reload this page. If it keeps happening, look at logs/steam-wine.log in the data folder.'],
+    'lost': ['No answer from the container',
+      'This container may have been stopped. If you had not finished, start it again and reload this page.'],
+  };
+  const CLASS = { 'starting': 'starting', 'waiting-for-sign-in': 'waiting', 'signed-in': 'signed-in', 'saving': 'waiting',
+    'game-download': 'waiting', 'game-move': 'waiting', 'mods': 'waiting', 'server-starting': 'signed-in',
+    'failed': 'lost', 'steam-stopped': 'lost', 'lost': 'lost' };
+  // States that end the page's job: a container that stops answering after one of these is expected.
+  const FINAL = ['signed-in', 'server-starting'];
+  // States with a Steam window to look at. In every other state the window is covered.
+  const WINDOW = ['starting', 'waiting-for-sign-in', 'steam-stopped', 'lost'];
+
+  function show(state, detail) {
+    const [title, text] = TEXT[state] || TEXT['starting'];
+    // The container's own short detail (a percentage, a reason) wins over the fixed text.
+    const line = detail || text;
+    $('status').className = CLASS[state] || 'starting';
+    $('status-title').textContent = title;
+    $('status-detail').textContent = line;
+    // After the sign-in nothing needs clicking any more: hide Steam's own window so it does not look stuck.
+    const covered = !WINDOW.includes(state);
+    $('cover').style.display = covered ? 'flex' : 'none';
+    $('cover').hidden = !covered;
+    $('viewer-bar').style.visibility = covered ? 'hidden' : 'visible';
+    if (covered) {
+      $('cover-title').textContent = state === 'saving' ? 'Signed in. Nothing more to do here.' : title;
+      $('cover-detail').textContent = line;
+    }
+  }
+
+  let misses = 0;
+  async function poll() {
+    try {
+      const res = await fetch('status.json?t=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) throw new Error(res.status);
+      const { state, detail } = await res.json();
+      misses = 0;
+      signedIn = FINAL.includes(state);
+      show(state, detail);
+    } catch (err) {
+      // After the last step a container that no longer answers is expected: keep the good news on screen.
+      if (++misses >= 3 && !signedIn) show('lost');
+    }
+    setTimeout(poll, 2000);
+  }
+  poll();
+</script>
+</body>
+</html>

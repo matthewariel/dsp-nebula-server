@@ -1,0 +1,7 @@
+# Only what the Dockerfile copies goes into the build.
+*
+!Dockerfile
+!bin/
+!web/
+!LICENSE
+!THIRD-PARTY-NOTICES.md

@@ -1,0 +1,187 @@
+# shellcheck shell=bash
+# First-run setup, sourced by server.sh and steam-login.sh (after lib.sh). In server mode it runs before the
+# server whenever something is missing, and does nothing at all when everything is there:
+#   1. Steam sign-in   no saved sign-in in /steam: the setup page shows the Steam window until somebody signs in
+#   2. Game            no game in /game: the signed-in Steam client downloads it, then it is moved to /game
+#   3. Mods            no mod profile in /mods: BepInEx, Nebula and its dependencies come from Thunderstore
+# The game is only ever downloaded when /game has none. To update it later, empty that folder and start again.
+# Environment: SETUP=off (never run this; missing parts are errors, as before), NEBULA_VERSION (a version or
+#   "latest"; default: the version this image was tested with), MODS (more Thunderstore packages, "Author-Name"
+#   or "Author-Name-1.2.3", separated by spaces or commas), GAME_STALL (seconds without any download progress
+#   before giving up, default 600), LOGIN_URL (address of the setup page, only for the log), NOVNC_PORT.
+
+# Left by the server when Steam asked for a sign-in again; the next first_run then opens the sign-in page.
+SIGN_IN_MARK=/steam/.sign-in-needed
+MODS_KEEP_NOTE=/mods/user/README.txt
+
+# The page itself (static files and the status) and, only while somebody has to sign in, the view of the
+# Steam window. x11vnc listens on localhost only; the page is the way in.
+setup_page_start() {
+  [[ -z "${SETUP_PAGE_PID:-}" ]] || return 0
+  websockify --web /opt/dsp-login "${NOVNC_PORT:-6080}" localhost:5900 >/tmp/novnc.log 2>&1 &
+  SETUP_PAGE_PID=$!
+}
+setup_page_stop() {
+  vnc_stop
+  [[ -n "${SETUP_PAGE_PID:-}" ]] || return 0
+  kill "$SETUP_PAGE_PID" 2>/dev/null || true
+  SETUP_PAGE_PID=""
+}
+vnc_start() { pgrep -x x11vnc >/dev/null || x11vnc -display "$DISPLAY" -localhost -forever -shared -nopw -quiet -bg -o /tmp/x11vnc.log >/dev/null; }
+vnc_stop() { pkill -x x11vnc 2>/dev/null || true; }
+setup_where() { echo "${LOGIN_URL:-the WebUI of this container (port ${NOVNC_PORT:-6080} inside the container)}"; }
+
+# steam_sign_in [STEAM ARGS]: shows Steam's own sign-in window on the page and waits until somebody has signed
+# in, then lets Steam save the session and closes it. Installs the Steam client first when it is missing.
+# shellcheck disable=SC2120  # steam-login.sh passes switches, the first-run setup passes none
+steam_sign_in() {
+  login_status starting
+  vnc_start
+  init_prefix
+  install_steam
+  steam_fonts
+  steam_set_offline 0
+  start_steam "$@"
+  local state=starting gone=0
+  until steam_logged_in && [[ -f "$STEAM_DIR/config/loginusers.vdf" ]]; do
+    if [[ "$state" == starting ]] && steam_window_up; then state=waiting-for-sign-in; login_status "$state"; fi
+    # Steam restarts itself while it updates, so only a longer absence counts as gone.
+    if steam_running; then gone=0; elif ((++gone >= 20)); then
+      # The page keeps this state (not "failed"): it shows the Steam window's last picture with its own text.
+      login_status steam-stopped
+      log "ERROR: Steam is no longer running and nobody signed in. Look at /data/logs/steam-wine.log, then start this container again." >&2
+      hold_then_exit 1
+    fi
+    sleep 3
+  done
+  # Nobody needs the window any more: close the view of it at once, before Steam saves (the page covers it).
+  vnc_stop
+  login_status saving
+  log "Steam is signed in. Saving the session, about a minute."
+  # In the background, so a stop request is handled at once (a trap waits for the command in the foreground).
+  sleep 30 &
+  wait $! || true
+  steam_shutdown
+  rm -f "$SIGN_IN_MARK"
+}
+
+# Lets the signed-in Steam client download the game into its own library, then moves it to /game and makes
+# Steam forget it, so Steam can never update the server's copy by itself.
+game_install() {
+  local lib used sig prev="" quiet=0 asking=0 again=0 text step shown=- phase stall="${GAME_STALL:-600}"
+  lib="$(steam_game_dir)"
+  [[ "$stall" =~ ^[0-9]+$ ]] || stall=600
+  if ! app_installed; then
+    log "Game: downloading with Steam (about 2 GB, 5 GB on disk)"
+    login_status game-download "Starting Steam"
+    # A record that is already there belongs to a download that was cut short: Steam picks it up again. One that
+    # says "installed" while Steam's folder has no game is left from a move that was cut short: start over.
+    if [[ ! -f "$(app_manifest)" ]] || [[ "$(app_state_flags)" == 4 ]]; then app_manifest_stub; fi
+    steam_set_offline 0
+    # Read by content_log_app in lib.sh.
+    CONTENT_MARK="$(log_mark "$STEAM_DIR/logs/content_log.txt")"; export CONTENT_MARK
+    start_steam -silent
+    until app_installed; do
+      if steam_needs_login; then
+        # Five checks in a row, so a state Steam only passes through does not count.
+        if ((++asking >= 5)); then
+          ((again == 0)) || setup_failed "Steam asks for a sign-in again right after one. Details: /data/logs/steam-wine.log"
+          again=1; asking=0
+          log "Setup: the saved Steam sign-in has expired. Open $(setup_where) and sign in again."
+          steam_shutdown
+          steam_sign_in
+          log "Game: downloading with Steam"
+          login_status game-download "Starting Steam"
+          steam_set_offline 0
+          start_steam -silent
+        fi
+      else
+        asking=0
+      fi
+      # Steam makes this folder only once a download begins; until then there is nothing to count.
+      used="$(du -sk "$STEAM_DIR/steamapps/downloading" 2>/dev/null | cut -f1 || true)"
+      phase="$(game_phase)"
+      text="$(game_progress "${used:-0}")"
+      case "$phase" in
+        ""|Downloading|Preallocating|Reconfiguring) ;;
+        Verifying*) text="Checking the files" ;;
+        Committing) text="Finishing" ;;
+        *) text="${text:-$phase}" ;;
+      esac
+      login_status game-download "${text:-Starting Steam}"
+      # One log line per 10 percent or new step, not one per check.
+      step="${text%%[0-9]%*}"
+      if [[ -n "$text" && "$step" != "$shown" ]]; then log "Game: $text"; shown="$step"; fi
+      sig="${used:-0}:$(content_log_app | wc -l):$(steam_login_state)"
+      if [[ "$sig" == "$prev" ]]; then quiet=$((quiet + 3)); else quiet=0; prev="$sig"; fi
+      ((quiet < stall)) || setup_failed "Steam is not downloading the game. Check the internet connection, and that this Steam account owns the game."
+      sleep 3
+    done
+    log "Game: download complete"
+    steam_shutdown
+  fi
+  login_status game-move "Moving the game into place"
+  game_adopt "$lib" /game || setup_failed "Could not move the game from Steam's folder to /game. Is there enough free disk space?"
+  rm -f "$(app_manifest)"
+  rmdir "$lib" 2>/dev/null || true
+  log "Game: version $(game_version /game) is in /game"
+}
+
+# What the mod profile should hold: Nebula (its dependencies, BepInEx among them, follow by themselves) plus MODS.
+mods_spec() {
+  local nebula="${NEBULA_VERSION:-${DSP_NEBULA_PIN:-latest}}" spec=nebula-NebulaMultiplayerMod extra
+  [[ "${nebula,,}" == latest ]] || spec+="-$nebula"
+  extra="${MODS:-}"; read -ra extra <<<"${extra//,/ }"
+  echo "$spec${extra[*]:+ ${extra[*]}}"
+}
+# Build when there is no profile, or when ours (managed.txt holds what it was built from, or "incomplete" while a
+# build is under way) no longer matches the settings. A profile somebody else put there (no managed.txt) is never
+# touched. "latest" is looked up only when the profile is built: to get a newer release later, delete
+# /mods/BepInEx while the server is stopped.
+mods_needed() {
+  [[ -d /mods/BepInEx/core ]] || return 0
+  [[ -f /mods/managed.txt && -w /mods && "$(<"/mods/managed.txt")" != "$(mods_spec)" ]]
+}
+mods_install() {
+  local spec; spec="$(mods_spec)"
+  login_status mods "Downloading the mods"
+  # shellcheck disable=SC2086  # the spec is a list of package names
+  if dsp-mods build /mods $spec; then
+    mkdir -p /mods/user
+    [[ -e "$MODS_KEEP_NOTE" ]] || printf '%s\n' "Your own mods go in this folder: Thunderstore zip files as downloaded, plugin folders, or single .dll files." \
+      "They are added at every server start. Players need the same mods." >"$MODS_KEEP_NOTE"
+  elif [[ -d /mods/BepInEx/core && "$(cat /mods/managed.txt 2>/dev/null)" != incomplete ]]; then
+    log "WARNING: could not rebuild the mods ($spec); keeping the ones that are there"
+  else
+    setup_failed "Could not download the mods from Thunderstore. Check the internet connection, then start again."
+  fi
+}
+
+first_run() {
+  local need_login=0 need_game=0 need_mods=0
+  [[ -n "$(steam_exe)" && -f "$STEAM_DIR/config/loginusers.vdf" && ! -e "$SIGN_IN_MARK" ]] || need_login=1
+  game_present || need_game=1
+  if mods_needed; then need_mods=1; fi
+  ((need_login + need_game + need_mods)) || return 0
+  if ((need_game)) && [[ ! -w /game ]]; then die "No game in /game, and the folder is read-only, so Steam cannot download it there. Mount /game writable."; fi
+  if ((need_mods)) && [[ ! -w /mods ]]; then die "No mods in /mods, and the folder is read-only, so they cannot be downloaded there. Mount /mods writable."; fi
+  trap 'log "Stop requested: closing Steam"; steam_shutdown; exit 0' TERM INT
+  if ((need_login + need_game)); then
+    setup_page_start
+    if ((need_login)); then
+      log "Setup: open $(setup_where) and sign in to Steam (QR code or password)."
+      steam_sign_in
+    else
+      log "Setup: progress is shown here and on $(setup_where)."
+    fi
+    if ((need_game)); then game_install; fi
+  fi
+  if ((need_mods)); then mods_install; fi
+  if [[ -n "${SETUP_PAGE_PID:-}" ]]; then
+    login_status server-starting
+    sleep 6  # let the page pick the state up
+    setup_page_stop
+  fi
+  trap - TERM INT
+  log "Setup: done"
+}

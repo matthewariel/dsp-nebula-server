@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Offline checks of the repository itself: the Unraid template and ca_profile.xml (fields Community Applications
+# needs, links to this repository, the icon), the compose file, the workflow (actions pinned by commit), the
+# Dockerfile's pinned base, the icon (made by scripts/make-icon.py, not animated), and the syntax of every script.
+# Usage: tests/test-repo.sh
+# shellcheck disable=SC2016  # check takes code to eval later, in single quotes on purpose
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+fails=0; checks=0
+ok() { checks=$((checks + 1)); }
+bad() { checks=$((checks + 1)); fails=$((fails + 1)); echo "FAIL $*"; }
+check() { if eval "$2"; then ok; else bad "$1"; fi; }
+
+repo_url=https://github.com/matthewariel/dsp-nebula-server
+raw=https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main
+image=ghcr.io/matthewariel/dsp-nebula-server
+
+# --- templates: one file per app, each checked
+python3 - "$repo_url" "$raw" "$image" templates/*.xml <<'PY' || fails=$((fails + 1))
+import re, sys, xml.etree.ElementTree as ET
+repo, raw, image, files = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+problems, names = [], set()
+for f in files:
+    r = ET.parse(f).getroot()
+    t = lambda tag: (r.findtext(tag) or "").strip()
+    def need(cond, what):
+        if not cond:
+            problems.append(f"{f}: {what}")
+    need(r.tag == "Container" and r.get("version") == "2", "not a version 2 Container template")
+    need(t("Name").startswith("Dyson-Sphere-Program-") and re.fullmatch(r"[A-Za-z0-9-]+", t("Name")),
+         "Name must start with Dyson-Sphere-Program- (letters, digits, dashes)")
+    need(t("Name") != "Dyson-Sphere-Program", "Name clashes with a plain Dyson-Sphere-Program template")
+    need(t("Name") not in names, "two templates with the same Name"); names.add(t("Name"))
+    need(t("Repository") == f"{image}:latest", f"Repository is not {image}:latest")
+    need(t("TemplateURL") == f"{raw}/{f}", "TemplateURL is not the raw URL of this file")
+    need(t("Support") == f"{repo}/issues", "Support is not this repository's issues")
+    need(t("Project") == repo, "Project is not this repository")
+    need(t("Icon") == f"{raw}/assets/icon.png", "Icon is not assets/icon.png of this repository")
+    need(t("Category") in ("GameServers:",), "Category is not GameServers:")
+    need(t("Overview").startswith("Dyson Sphere Program (DSP)"), "Overview does not open with Dyson Sphere Program (DSP)")
+    terms = t("ExtraSearchTerms").split()
+    need(all(w in terms for w in "dyson sphere program dsp nebula multiplayer dedicated server".split()),
+         "ExtraSearchTerms lacks some of: dyson sphere program dsp nebula multiplayer dedicated server")
+    for tag in ("Overview", "Requires"):
+        need("<" not in t(tag) and ">" not in t(tag) and "&lt;" not in t(tag), f"{tag} has something that reads as an HTML tag")
+    need(re.fullmatch(r"(--init|--stop-timeout=\d+)( (--init|--stop-timeout=\d+))*", t("ExtraParams")) is not None,
+         "ExtraParams holds more than --init and --stop-timeout")
+    for c in r.findall("Config"):
+        need("<" not in (c.get("Description") or ""), f"Config {c.get('Name')}: description reads as HTML")
+p = ET.parse("ca_profile.xml").getroot()
+if not (p.findtext("Profile") or "").strip():
+    problems.append("ca_profile.xml: empty Profile")
+if (p.findtext("Icon") or "").strip() != f"{raw}/assets/icon.png":
+    problems.append("ca_profile.xml: Icon is not assets/icon.png of this repository")
+if (p.findtext("WebPage") or "").strip() != repo:
+    problems.append("ca_profile.xml: WebPage is not this repository")
+for x in problems:
+    print("FAIL", x)
+sys.exit(1 if problems else 0)
+PY
+ok
+
+# --- names: the repository and the image under their one name everywhere
+check "compose uses the image" 'grep -q "image: $image:latest" docker-compose.yml'
+old="$(git ls-files -z --cached --others --exclude-standard 2>/dev/null | xargs -0 grep -l -E 'dsp-nebula-docker|matthewariel/dsp-server|ghcr\.io/[a-z]+/dsp-server' -- 2>/dev/null | grep -v '^tests/test-repo.sh$' || true)"
+check "no old repository or image names (${old//$'\n'/ })" '[[ -z "$old" ]]'
+
+# --- icon: the committed file is what the script draws, a PNG and not animated (no acTL chunk).
+# The pixels are compared, not the file bytes: zlib builds (zlib, zlib-ng) compress the same pixels differently.
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+python3 scripts/make-icon.py "$tmp/icon.png" >/dev/null
+same_pixels() {
+  python3 - "$1" "$2" <<'PIXELS'
+import struct, sys, zlib
+def pixels(path):
+    data, pos, idat, head = open(path, "rb").read(), 8, b"", None
+    while pos < len(data):
+        n, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        if kind == b"IHDR": head = data[pos + 8:pos + 8 + n]
+        if kind == b"IDAT": idat += data[pos + 8:pos + 8 + n]
+        pos += 12 + n
+    return head, zlib.decompress(idat)
+sys.exit(0 if pixels(sys.argv[1]) == pixels(sys.argv[2]) else 1)
+PIXELS
+}
+check "assets/icon.png has the pixels scripts/make-icon.py draws" 'same_pixels assets/icon.png "$tmp/icon.png"'
+check "icon is a PNG" '[[ "$(head -c 8 assets/icon.png | od -An -tx1 | tr -d " \n")" == 89504e470d0a1a0a ]]'
+check "icon is not animated" '! grep -q acTL assets/icon.png'
+
+# --- licence: one SPDX id for this project, the same in the image label, the templates, README and notices
+spdx="$(sed -n 's/.*org\.opencontainers\.image\.licenses="\([^"]*\)".*/\1/p' Dockerfile)"
+check "image licence label is GPL-3.0-only or GPL-3.0-or-later ($spdx)" '[[ "$spdx" == GPL-3.0-only || "$spdx" == GPL-3.0-or-later ]]'
+for f in templates/*.xml; do check "$f: <License> is $spdx" 'grep -q "<License>$spdx</License>" "$f"'; done
+check "README names $spdx" 'grep -q "^$spdx, see \[LICENSE\](LICENSE)" README.md'
+check "THIRD-PARTY-NOTICES names $spdx" 'grep -q "are under the $spdx, see" THIRD-PARTY-NOTICES.md'
+
+# --- build: base pinned by digest, packages from a dated snapshot
+check "base image pinned by digest" 'grep -qE "^FROM [a-z/]+:[a-z0-9.-]+@sha256:[0-9a-f]{64}$" Dockerfile'
+check "package snapshot pinned" 'grep -qE "^ARG ARCH_SNAPSHOT=[0-9]{4}/[0-9]{2}/[0-9]{2}$" Dockerfile'
+
+# --- workflows: every action pinned by a full commit id, no pull_request_target, write access only where it pushes
+for wf in .github/workflows/*.yml; do
+  unpinned="$(grep -E '^\s*(-\s*)?uses:' "$wf" | grep -vE 'uses:\s*[^@[:space:]]+@[0-9a-f]{40}(\s|$)' || true)"
+  check "$wf: actions pinned by commit (${unpinned})" '[[ -z "$unpinned" ]]'
+  check "$wf: no pull_request_target" '! grep -q pull_request_target "$wf"'
+  check "$wf: packages: write appears once" '[[ "$(grep -c "packages: write" "$wf")" -le 1 ]]'
+done
+
+# --- release tags: "latest" only goes to the newest <nebula>-r<N>, compared by number
+newest() { printf '%s\n' "$@" | scripts/newest-release.sh; }
+check "newest release: by number" '[[ "$(newest 0.9.27-r2 0.9.27-r10 0.9.9-r30 0.10.1-r1 v1 0.10.1-r1-test)" == 0.10.1-r1 ]]'
+check "newest release: a later fix for an older Nebula is not newest" '[[ "$(newest 0.9.28-r1 0.9.27-r3)" == 0.9.28-r1 ]]'
+check "newest release: revisions by number" '[[ "$(newest 0.9.27-r9 0.9.27-r10)" == 0.9.27-r10 ]]'
+
+# --- every script parses
+for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
+  check "bash -n $f" 'bash -n "$f"'
+done
+for f in bin/dsp-mods scripts/make-icon.py tests/test_mods.py; do
+  check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
+done
+
+if ((fails)); then echo "$fails of $checks checks failed"; exit 1; fi
+echo "All $checks checks passed"
