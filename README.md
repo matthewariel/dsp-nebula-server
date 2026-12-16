@@ -14,7 +14,8 @@ Nebula team.**
 ## What you need
 
 - A Steam account that owns Dyson Sphere Program. The game is not in the image; your account downloads it.
-- Memory: about 8 GB for a new game, up to 14 GB or more for a large late-game save. See [Memory](#memory).
+- Memory: plan for 12 GB for a new or small game and 18 GB or more for a large late-game save. The server
+  uses about 7-14 GB after loading and grows while it runs. See [Memory](#memory).
 - About 12 GB of disk space.
 - Every player needs the game and the same Nebula version as the server.
 
@@ -117,10 +118,13 @@ Give the server time to stop: see step 1 of the quick start.
 
 ## Memory
 
+Plan for 12 GB for a new or small game and 18 GB or more for a large late-game save: what the server uses
+after loading, plus 4 GB of room.
+
 What the whole container used on a test server (Steam, Wine and the game together), with nobody on the
 server. "GB" here is the unit of a Docker memory limit (`8g` = 8 GiB).
 
-| Save | Save file | After loading | Short peak at the start |
+| Save | Save file | After loading | Short peak |
 |---|---|---|---|
 | New game | - | 7.2 GB | 7.6 GB |
 | Mid game, several planets | 310 MB | 8.1 GB | 8.5 GB |
@@ -128,13 +132,22 @@ server. "GB" here is the unit of a Docker memory limit (`8g` = 8 GiB).
 | Late game, very large factory | 860 MB | 13.7 GB | 14.0 GB |
 
 - About 2.8 GB of this is the Steam client, whatever the save.
-- It grows while the server runs: about 0.35 GB in the first 3 hours on an idle new game, in steps. A server
-  with an 8 GB limit, started on a new game and left idle, reached that limit after 42 hours.
+- The short peak was measured about 2 minutes after the start, when Steam checks for a client update.
+  Steam repeats that check every few hours, and a short peak came back then too (0.2-0.35 GB, for a
+  second or two).
+- It grows while the server runs, in steps: on an idle new game about 0.4 GB in the first 2-3 hours, then
+  almost flat (under 0.03 GB over the next 5 hours). One test server with an 8 GB limit and an idle new
+  game was ended after about 2 days.
 - One player joining a new game added very little (about 0.02 GB). Joins on big saves were not measured.
 - The size of the save file is only a rough guide. Look at your own server once it has loaded your save.
+- Your Docker tab may show somewhat more than this table: file cache that the system can free.
+- This was measured over up to 7 hours on the current image. If the server runs for weeks with a limit,
+  check its memory now and then, or restart it now and then (it saves when it stops).
 
-**The template sets no memory limit, and that is the safest choice.** When a container reaches its limit, the
-system ends the game at once, without saving: everything since the last save is lost.
+**The template sets no memory limit, and that is the safest choice for the game.** When a container reaches
+its limit, the system ends the game at once, without saving: everything since the last save is lost. Without
+a limit, make sure the host has that much memory free. If the whole machine runs out, Linux ends the largest
+process, which may be a VM or another container.
 
 If you want a limit anyway, take what your server uses after loading and add at least 4 GB. That makes
 12 GB for a new or small game and about 18 GB for a save like the late-game one above. Check again as your
@@ -171,7 +184,7 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (a matching pair)
 | `WARNING: game ... does not match Nebula ...` | See [Updating](#updating). |
 | `No game in /game` or `No mods in /mods`, with `read-only` | The folder must be writable for the first start. |
 | The container stops while a save loads | Not enough memory. Raise or remove the memory limit; see [Memory](#memory). |
-| The container stopped by itself after hours or days, exit code 137 | It reached its memory limit. Raise or remove the limit; see [Memory](#memory). |
+| The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory). Exit code 137 right after you stopped it means the stop time-out was too short (step 1). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
 | Progress is missing after a restart | The stop was cut short: check both time-outs in step 1. Or `SAVE` is still set, see [Saves](#saves). |
 
