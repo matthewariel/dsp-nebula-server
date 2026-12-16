@@ -24,5 +24,6 @@ services:
       STEAM_OFFLINE: "1"           # 1 = offline mode, meant to leave your account free for your own PC
     volumes:
       - ./dsp-nebula:/appdata      # steam/, game/, mods/ and data/ are created in it
-    # 8 GB is the minimum. If you set a limit, do not go below it:
-    # mem_limit: 8g
+    # No memory limit is safest: at a limit the game is ended without saving. A new game uses about 8 GB,
+    # a large late-game save 14 GB or more (README, "Memory"). If you set one, leave 4 GB above that:
+    # mem_limit: 12g

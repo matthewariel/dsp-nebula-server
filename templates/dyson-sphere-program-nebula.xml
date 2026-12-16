@@ -20,12 +20,12 @@ You need a Steam account that owns the game. The game is not part of the image. 
 
 The WebUI only answers while that setup runs. It is not encrypted, so use it on your home network only.
 
-Memory: 8 GB minimum, more for large saves.
+Memory: about 8 GB for a new game, up to 14 GB or more for a large late-game save, and it grows slowly while the server runs. This template sets no memory limit. If you add one, leave at least 4 GB above what the server uses after loading: at the limit the game is ended without saving. Details: README, Memory.
 
 Stopping: the server saves when it stops and needs up to 150 seconds. Unraid's default is 10 seconds, so first set Settings, Docker, Docker Stop Timeout to 150, and Settings, Disk Settings, Shutdown time-out to at least 150 plus the VM shutdown time-out (240 is a good value with VMs). Both settings are global and apply to every container.
 
 Sign-in: leave Remember me ticked, so the sign-in is kept.</Overview>
-  <Requires>A Steam account that owns Dyson Sphere Program. 8 GB of free memory as a minimum. Docker Stop Timeout set to 150 (Settings, Docker), and Shutdown time-out set to at least 150 plus the VM shutdown time-out (Settings, Disk Settings).</Requires>
+  <Requires>A Steam account that owns Dyson Sphere Program. About 8 GB of free memory for a new game, 14 GB or more for a large late-game save. Docker Stop Timeout set to 150 (Settings, Docker), and Shutdown time-out set to at least 150 plus the VM shutdown time-out (Settings, Disk Settings).</Requires>
   <!-- The setup page (Steam sign-in, download progress). The server itself has no web page. -->
   <WebUI>http://[IP]:[PORT:6080]/</WebUI>
   <!-- init reaps Wine's child processes and passes the stop signal on. The 150 s stop timeout is what a plain

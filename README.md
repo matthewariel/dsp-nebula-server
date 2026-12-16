@@ -14,7 +14,7 @@ Nebula team.**
 ## What you need
 
 - A Steam account that owns Dyson Sphere Program. The game is not in the image; your account downloads it.
-- 8 GB of free memory as a minimum. Large late-game saves need more.
+- Memory: about 8 GB for a new game, up to 14 GB or more for a large late-game save. See [Memory](#memory).
 - About 12 GB of disk space.
 - Every player needs the game and the same Nebula version as the server.
 
@@ -115,6 +115,31 @@ Saves are in `data/docs/Dyson Sphere Program/Save/` inside your appdata folder.
 
 Give the server time to stop: see step 1 of the quick start.
 
+## Memory
+
+What the whole container used on a test server (Steam, Wine and the game together), with nobody on the
+server. "GB" here is the unit of a Docker memory limit (`8g` = 8 GiB).
+
+| Save | Save file | After loading | Short peak at the start |
+|---|---|---|---|
+| New game | - | 7.2 GB | 7.6 GB |
+| Mid game, several planets | 310 MB | 8.1 GB | 8.5 GB |
+| Mid game, Dark Fog battles | 660 MB | 9.6 GB | 9.9 GB |
+| Late game, very large factory | 860 MB | 13.7 GB | 14.0 GB |
+
+- About 2.8 GB of this is the Steam client, whatever the save.
+- It grows while the server runs: about 0.35 GB in the first 3 hours on an idle new game, in steps. A server
+  with an 8 GB limit, started on a new game and left idle, reached that limit after 42 hours.
+- One player joining a new game added very little (about 0.02 GB). Joins on big saves were not measured.
+- The size of the save file is only a rough guide. Look at your own server once it has loaded your save.
+
+**The template sets no memory limit, and that is the safest choice.** When a container reaches its limit, the
+system ends the game at once, without saving: everything since the last save is lost.
+
+If you want a limit anyway, take what your server uses after loading and add at least 4 GB. That makes
+12 GB for a new or small game and about 18 GB for a save like the late-game one above. Check again as your
+factory grows.
+
 ## Updating
 
 Each Nebula release works with exactly one game version. Every release of this image names the pair
@@ -145,7 +170,8 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (a matching pair)
 | `Could not download the mods from Thunderstore` | Check the internet connection and start again. |
 | `WARNING: game ... does not match Nebula ...` | See [Updating](#updating). |
 | `No game in /game` or `No mods in /mods`, with `read-only` | The folder must be writable for the first start. |
-| The container stops while a save loads | Not enough memory. 8 GB is the minimum; raise or remove a memory limit. |
+| The container stops while a save loads | Not enough memory. Raise or remove the memory limit; see [Memory](#memory). |
+| The container stopped by itself after hours or days, exit code 137 | It reached its memory limit. Raise or remove the limit; see [Memory](#memory). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
 | Progress is missing after a restart | The stop was cut short: check both time-outs in step 1. Or `SAVE` is still set, see [Saves](#saves). |
 
