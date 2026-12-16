@@ -1,6 +1,6 @@
 # Third-party notices
 
-This project's own files (scripts, setup page, templates, docs) are under the GPL-3.0-only, see [LICENSE](LICENSE).
+This project's own files (scripts, setup page, templates, docs) are under the GPL-3.0-or-later, see [LICENSE](LICENSE).
 The image also contains other people's software, unchanged, and it downloads more at the first start.
 This file lists both. A copy of it and of `LICENSE` is in the image at `/usr/share/doc/dsp-nebula-server/`.
 

@@ -11,7 +11,7 @@
   <ReadMe>https://github.com/matthewariel/dsp-nebula-server#readme</ReadMe>
   <TemplateURL>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/templates/dyson-sphere-program-nebula.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/assets/icon.png</Icon>
-  <License>GPL-3.0-only</License>
+  <License>GPL-3.0-or-later</License>
   <Category>GameServers:</Category>
   <ExtraSearchTerms>dyson sphere program dsp nebula multiplayer dedicated server</ExtraSearchTerms>
   <Overview>Dyson Sphere Program (DSP) dedicated multiplayer server, using the Nebula multiplayer mod. Unofficial community project; questions go to this project, not to the Nebula team.

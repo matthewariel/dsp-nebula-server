@@ -183,7 +183,7 @@ How the scripts work, and how to build an image on top of this one: [docs/how-it
 
 ## Licence
 
-GPL-3.0-only, see [LICENSE](LICENSE). What the image contains and what it downloads at the first start, with their
+GPL-3.0-or-later, see [LICENSE](LICENSE). What the image contains and what it downloads at the first start, with their
 licences: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The game and the Steam client are never in the
 image; your own Steam account downloads them.
 
