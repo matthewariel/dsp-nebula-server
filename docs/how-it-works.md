@@ -53,9 +53,9 @@ failed start.
 |---|---|
 | `state` | What happens now, see below. |
 | `detail` | An optional short text, such as `40% of 1.9 GB`. Never an account name. |
-| `since` | When the line was written (seconds since 1970). The health check reads it. |
+| `since` | When the line was written (seconds since 1970). |
 | `step` | The step of the page's list the state belongs to. For `failed` and `steam-stopped`: the step that was under way. |
-| `step_since` | When that step began. The page shows the time spent in it. |
+| `step_since` | When that step began. The page shows the time spent in it; the health check reads it. |
 | `last` | The last step of this run: `server-running`, or `save-sign-in` in the `steam-login` mode. |
 
 | Step | States |
@@ -72,6 +72,12 @@ failed start.
 
 `failed` (with the message as `detail`) and `steam-stopped` end the setup at the step that was under way. A page
 from an older image reads only `state` and `detail`; the states it knew keep their names and meaning.
+
+While the server loads after a setup, the page follows `BepInEx/LogOutput.log` (emptied before the game starts)
+until `==== Game load completed ====`. When Nebula has not begun to listen 30 min after the start, the `detail`
+says it is still loading, and the page keeps following until the game loads or ends. The page itself swaps the
+rough time for a calm "taking longer than usual" note after 10 min at the server start (3 min when saving the
+sign-in).
 
 | Variable | Meaning |
 |---|---|
@@ -129,7 +135,7 @@ once per start; a second failure ends with exit code 78. With `SETUP=off` it is 
 
 Every 60 s; failures in the first 30 min do not count. Healthy when the server listens on its port (the one
 it logged, else 8469), while the first-run setup is still busy (Wine, Steam, sign-in, download, mods), or for 30 min
-after the setup finished while the server starts. Other modes always report healthy. The check looks the socket up with `ss` and never
+after the setup finished while the server starts (counted from `step_since`). Other modes always report healthy. The check looks the socket up with `ss` and never
 connects: a bare TCP connect makes Nebula log an error with a stack trace.
 
 ## Building on this image

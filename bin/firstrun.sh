@@ -30,16 +30,23 @@ setup_page_stop() {
 # setup_page_follow GAME_PID LOG: run in the background by server.sh while the page is open. Shows the server as
 # running once the game has loaded (LOG is BepInEx's LogOutput.log, emptied before the game starts), then closes
 # the page. A game that ends before that is shown as a failed start. When the line never comes (another Nebula
-# version may word it differently), 30 minutes after Nebula began to listen count as loaded.
+# version may word it differently), 30 minutes after Nebula began to listen count as loaded. When Nebula has not
+# even begun to listen 30 minutes after the start, the page says so (DETAIL is what it showed so far) and keeps
+# following: the game may still load, and this ends with the game in any case.
+# FOLLOW_LONG (seconds, default 1800) is only there for the tests.
 setup_page_follow() {
-  local pid="$1" log="$2" listening=""
+  local pid="$1" log="$2" detail="${3:-}" listening="" begun=$SECONDS told=""
   until grep -q '==== Game load completed ====' "$log" 2>/dev/null; do
     if ! kill -0 "$pid" 2>/dev/null; then
       login_status failed "The server stopped while it was starting. The container log says why; often there is not enough memory."
       return 0
     fi
     if [[ -z "$listening" ]] && grep -q 'Listening server on port' "$log" 2>/dev/null; then listening=$SECONDS; fi
-    if [[ -n "$listening" ]] && ((SECONDS - listening >= 1800)); then break; fi
+    if [[ -n "$listening" ]] && ((SECONDS - listening >= ${FOLLOW_LONG:-1800})); then break; fi
+    if [[ -z "$listening$told" ]] && ((SECONDS - begun >= ${FOLLOW_LONG:-1800})); then
+      told=1
+      login_status server-loading "${detail:+$detail. }Still loading after $(( ${FOLLOW_LONG:-1800} / 60 )) minutes."
+    fi
     sleep 3
   done
   login_status server-running
@@ -54,9 +61,14 @@ setup_where() { echo "${LOGIN_URL:-the WebUI of this container (port ${NOVNC_POR
 # in, then lets Steam save the session and closes it. Installs the Steam client first when it is missing.
 # shellcheck disable=SC2120  # steam-login.sh passes switches, the first-run setup passes none
 steam_sign_in() {
-  vnc_start
+  # The step comes first, so the page has something to show during the Wine calls below (status.json may not
+  # exist yet, or still hold the server's last state after an expired sign-in).
   # The first start makes the Wine prefix and installs Steam; the page shows both as steps of their own.
-  if [[ ! -f "$WINEPREFIX/system.reg" ]]; then login_status wine-prefix; fi
+  if [[ ! -f "$WINEPREFIX/system.reg" ]]; then login_status wine-prefix
+  elif [[ -z "$(steam_exe)" ]]; then login_status steam-install
+  else login_status starting
+  fi
+  vnc_start
   init_prefix
   if [[ -z "$(steam_exe)" ]]; then login_status steam-install; fi
   install_steam

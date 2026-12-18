@@ -64,6 +64,16 @@ export const USUALLY = {
   'server-start': 'usually about a minute',
 };
 
+// Past this many seconds in the step the rough time is clearly wrong: a calm note takes its place.
+export const SLOW_AFTER = {
+  'save-sign-in': 180,
+  'server-start': 600,
+};
+export const SLOW = {
+  'save-sign-in': 'Taking longer than usual. The container log shows what is happening.',
+  'server-start': 'Taking longer than usual. Big saves take longer; the container log shows what the server is doing.',
+};
+
 // Shown under a finished step.
 export const DONE_NOTE = {
   'save-sign-in': 'Saved, so restarts need no new sign-in.',
@@ -88,7 +98,8 @@ export function duration(seconds) {
 // What the page shows for one status. `now` is the container's clock in seconds (the page takes it from the Date
 // header of the status reply), so a phone with another time does not change the times shown.
 //   rows: [{ id, label, mark: done|current|waiting|failed|stopped, note }], only up to the run's last step
-//   title, text, elapsed ('' when not counting), usually, percent (0-100 from a text like "40% of 1.9 GB", else
+//   title, text, elapsed ('' when not counting), usually, slow (a note once the step takes far longer than
+//   usually; then usually is ''), percent (0-100 from a text like "40% of 1.9 GB", else
 //   null), stepNo (1-based, 0 for none), total, tone, covered, final
 export function view(status, now) {
   const state = status && TEXT[status.state] ? status.state : 'starting';
@@ -107,6 +118,7 @@ export function view(status, now) {
   });
   const begun = status && Number.isFinite(status.step_since) ? status.step_since : NaN;
   const counting = here === 'current' && Number.isFinite(begun) && Number.isFinite(now) && now >= begun - 5;
+  const slow = counting && SLOW_AFTER[stepId] !== undefined && now - begun >= SLOW_AFTER[stepId];
   const [title, fallback] = TEXT[state];
   const pct = /^(\d{1,3})% /.exec(detail);
   return {
@@ -114,7 +126,8 @@ export function view(status, now) {
     title,
     text: detail || fallback,
     elapsed: counting ? duration(now - begun) : '',
-    usually: here === 'current' ? USUALLY[stepId] || '' : '',
+    usually: here === 'current' && !slow ? USUALLY[stepId] || '' : '',
+    slow: slow ? SLOW[stepId] : '',
     percent: here === 'current' && pct ? Math.min(100, Number(pct[1])) : null,
     stepNo: at < 0 ? 0 : at + 1,
     total: steps.length,

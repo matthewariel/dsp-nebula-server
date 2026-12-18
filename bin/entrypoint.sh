@@ -17,7 +17,9 @@ if [[ "${1:-}" == health ]]; then
   if [[ -n "$(ss -Hltn "sport = :$port" 2>/dev/null)" ]]; then echo "server listens on $port"; exit 0; fi
   status="$(cat /tmp/dsp-login/status.json 2>/dev/null || true)"
   state="$(sed -n 's/.*"state":"\([a-z-]*\)".*/\1/p' <<<"$status")"
-  since="$(sed -n 's/.*"since":\([0-9]*\).*/\1/p' <<<"$status")"
+  # When the step began, so a newer text during the same step does not extend the time it gets.
+  since="$(sed -n 's/.*"step_since":\([0-9]*\).*/\1/p' <<<"$status")"
+  [[ -n "$since" ]] || since="$(sed -n 's/.*"since":\([0-9]*\).*/\1/p' <<<"$status")"
   case "$state" in
     wine-prefix|steam-install|starting|waiting-for-sign-in|saving|game-download|game-move|mods) echo "first-run setup: $state"; exit 0 ;;
     # The setup has just finished and the server is loading; the start period is long gone after a long setup.

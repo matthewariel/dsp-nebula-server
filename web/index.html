@@ -216,6 +216,7 @@
           li.append(bar);
         }
         more('t-time', time);
+        if (row.mark === 'current') more('t-note', v.slow);
       }
       return li;
     }));
@@ -238,7 +239,7 @@
     if (v.covered) {
       $('cover-step').textContent = v.stepNo && !v.final ? `Step ${v.stepNo} of ${v.total}` : '';
       $('cover-title').textContent = status.state === 'saving' ? 'Signed in. Nothing more to do here.' : v.title;
-      $('cover-detail').textContent = v.text;
+      $('cover-detail').textContent = v.slow ? `${v.text} ${v.slow}` : v.text;
       $('cover-time').textContent = time;
     }
   }

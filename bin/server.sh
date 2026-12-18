@@ -158,20 +158,21 @@ read -ra extra <<<"${EXTRA_ARGS:-}"; args+=("${extra[@]}")
 cd "$game"
 export SteamAppId="$DSP_APP_ID_DEFAULT" SteamGameId="$DSP_APP_ID_DEFAULT"
 export WINEDLLOVERRIDES="winhttp=n,b;mscoree,mshtml="
+# The mod loader's log is emptied before the game starts (the mod loader writes it anew at every start anyway), so
+# neither the output nor the setup page sees the last start's lines, and nothing the game writes is cut.
+: >"$game/BepInEx/LogOutput.log"
 log "wine DSPGAME.exe ${args[*]}"
 wine DSPGAME.exe "${args[@]}" >>/data/logs/game-wine.log 2>&1 &
 game_pid=$!
 
-# Show the mod loader's log on the container's output. It is emptied first (the mod loader writes it anew at every
-# start anyway), so neither the output nor the setup page sees the last start's lines.
-: >"$game/BepInEx/LogOutput.log"
+# Show the mod loader's log on the container's output.
 tail -n +1 -F "$game/BepInEx/LogOutput.log" 2>/dev/null &
 tail_pid=$!
 # The setup page, when a setup ran at this start, follows the load and closes once the game is loaded.
 follow_pid=""
 if [[ -n "${SETUP_PAGE_PID:-}" ]] && declare -F setup_page_follow >/dev/null; then
   login_status server-loading "$loading"
-  setup_page_follow "$game_pid" "$game/BepInEx/LogOutput.log" &
+  setup_page_follow "$game_pid" "$game/BepInEx/LogOutput.log" "$loading" &
   follow_pid=$!
 fi
 # shellcheck disable=SC2329  # called from end_game and the stop trap

@@ -230,8 +230,11 @@ login_status steam-stopped
 eq "failure before any step" "steam-stopped|" "$(field state)|$(field step)"
 LOGIN_LAST=save-sign-in login_status saving
 eq "steam-login mode: last step" save-sign-in "$(field last)"
-# The health check's sed still finds the write time, not the step's.
-eq "health check reads since" "$(field since)" "$(sed -n 's/.*"since":\([0-9]*\).*/\1/p' "$LOGIN_STATUS_FILE")"
+# The health check's seds find the step's start and the write time, each its own.
+printf '{"state":"server-loading","detail":"","since":222,"step":"server-start","step_since":111,"last":"server-running"}\n' >"$tmp/hs.json"
+eq "health check reads step_since" 111 "$(sed -n 's/.*"step_since":\([0-9]*\).*/\1/p' "$tmp/hs.json")"
+eq "health check reads since" 222 "$(sed -n 's/.*"since":\([0-9]*\).*/\1/p' "$tmp/hs.json")"
+eq "health check's seds match entrypoint.sh" 2 "$(grep -cF -e "sed -n 's/.*\"step_since\":\\([0-9]*\\).*/\\1/p'" -e "sed -n 's/.*\"since\":\\([0-9]*\\).*/\\1/p'" "$here/../bin/entrypoint.sh")"
 
 # --- the page follows the server's load: running once the game has loaded, then it closes; a game that ends first
 # is a failed start. Stand-ins for the page and the game.
@@ -257,6 +260,18 @@ sleep 30 & gpid=$!
 command sleep 0.3; kill "$gpid"; wait "$gpid" 2>/dev/null || true; wait "$fpid"
 eq "follow: game ended while loading" "failed server-start" "$(field state) $(field step)"
 eq "follow: page left open for the message" "" "$(cat "$tmp/page" 2>/dev/null)"
+# No "Listening" for a long time: the page says so once and keeps following.
+: >"$glog"; rm -f "$tmp/page"; login_status server-loading "Loading the save x"
+sleep 30 & gpid=$!
+( source "$here/../bin/firstrun.sh"; setup_page_stop() { echo stopped >"$tmp/page"; }; sleep() { command sleep 0.1; }
+  FOLLOW_LONG=1 setup_page_follow "$gpid" "$glog" "Loading the save x" ) & fpid=$!
+command sleep 2.5
+eq "follow: long load is said" "server-loading|Loading the save x. Still loading after 0 minutes." "$(field state)|$(field detail)"
+eq "follow: page still open" "" "$(cat "$tmp/page" 2>/dev/null)"
+echo '[Info   :NebulaMultiplayerMod] ==== Game load completed ====' >>"$glog"
+wait "$fpid"
+eq "follow: long load then running" "server-running stopped" "$(field state) $(cat "$tmp/page" 2>/dev/null)"
+kill "$gpid" 2>/dev/null; wait "$gpid" 2>/dev/null || true
 
 # --- game version, from a list in the game's format (BOM, CRLF, not in order)
 g="$tmp/game"; mkdir -p "$g/Updates"
