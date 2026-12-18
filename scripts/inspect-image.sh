@@ -33,7 +33,7 @@ sed -n 's|^usr/local/bin/\(.\)|\1|p' "$tmp/files" \
   | grep -v -x -E 'entrypoint\.sh|lib\.sh|firstrun\.sh|server\.sh|steam-login\.sh|dsp-mods|websockify' >>"$tmp/extra" || true
 if [[ -s "$tmp/extra" ]]; then bad "files this image does not put there:"; head -n 20 "$tmp/extra"; fi
 # What must be there.
-for f in usr/local/bin/entrypoint.sh usr/local/bin/server.sh usr/local/bin/dsp-mods opt/dsp-login/index.html \
+for f in usr/local/bin/entrypoint.sh usr/local/bin/server.sh usr/local/bin/dsp-mods opt/dsp-login/index.html opt/dsp-login/tracker.js \
          usr/share/doc/dsp-nebula-server/LICENSE usr/share/doc/dsp-nebula-server/THIRD-PARTY-NOTICES.md \
          usr/share/doc/dsp-nebula-server/packages.txt; do
   grep -qx "$f" "$tmp/files" || bad "missing /$f"

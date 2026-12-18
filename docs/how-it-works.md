@@ -42,8 +42,36 @@ does nothing: no Steam start, no network.
    by hand) is never touched. During a rebuild `managed.txt` says `incomplete`, so a build that was cut short
    is simply done again at the next start. The 8 tested packages are checked by sha256.
 
-Progress goes to the log and to `status.json` on the setup page, as short texts. The page closes when the
-setup is done.
+Progress goes to the log and to `status.json` on the setup page, as short texts. The page shows it as a list
+of steps (`web/tracker.js`). When a setup ran, the page stays open while the server starts and closes once the
+game has loaded (`==== Game load completed ====` in BepInEx's log); a game that ends before that is shown as a
+failed start.
+
+`status.json` (written by `login_status` in `bin/lib.sh`):
+
+| Field | Meaning |
+|---|---|
+| `state` | What happens now, see below. |
+| `detail` | An optional short text, such as `40% of 1.9 GB`. Never an account name. |
+| `since` | When the line was written (seconds since 1970). The health check reads it. |
+| `step` | The step of the page's list the state belongs to. For `failed` and `steam-stopped`: the step that was under way. |
+| `step_since` | When that step began. The page shows the time spent in it. |
+| `last` | The last step of this run: `server-running`, or `save-sign-in` in the `steam-login` mode. |
+
+| Step | States |
+|---|---|
+| `wine` | `wine-prefix` (first start only) |
+| `steam-install` | `steam-install` (first start only) |
+| `steam-start` | `starting` |
+| `sign-in` | `waiting-for-sign-in` |
+| `save-sign-in` | `saving`, `signed-in` (end of the `steam-login` mode) |
+| `game` | `game-download`, `game-move` |
+| `mods` | `mods` |
+| `server-start` | `server-starting`, `server-loading` |
+| `server-running` | `server-running` |
+
+`failed` (with the message as `detail`) and `steam-stopped` end the setup at the step that was under way. A page
+from an older image reads only `state` and `detail`; the states it knew keep their names and meaning.
 
 | Variable | Meaning |
 |---|---|
@@ -100,8 +128,8 @@ once per start; a second failure ends with exit code 78. With `SETUP=off` it is 
 ## Health check
 
 Every 60 s; failures in the first 30 min do not count. Healthy when the server listens on its port (the one
-it logged, else 8469), while the first-run setup is still busy (sign-in, download, mods), or for 30 min after
-the setup finished. Other modes always report healthy. The check looks the socket up with `ss` and never
+it logged, else 8469), while the first-run setup is still busy (Wine, Steam, sign-in, download, mods), or for 30 min
+after the setup finished while the server starts. Other modes always report healthy. The check looks the socket up with `ss` and never
 connects: a bare TCP connect makes Nebula log an error with a stack trace.
 
 ## Building on this image
@@ -122,6 +150,7 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
 - `tests/test-lib.sh`: shell helpers and first-run failure paths, offline.
 - `python3 tests/test_mods.py`: the mod tool against a made-up Thunderstore, offline.
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
+- `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.
 - `scripts/inspect-image.sh IMAGE`: a built image, without starting it.
 
 Not covered by tests: a real start (it needs a Steam account that owns the game).

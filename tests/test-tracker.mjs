@@ -1,0 +1,120 @@
+// Offline checks of the setup page's list of steps (web/tracker.js): which step each state belongs to, what is
+// marked done, current, waiting or failed, the later-start path, failures, the steam-login mode, and statuses
+// from an older container (no step field). Needs node only.
+// Usage: node tests/test-tracker.mjs
+import { readFileSync } from 'node:fs';
+// Loaded as a module whatever node makes of a .js file without a package.json next to it.
+const src = readFileSync(new URL('../web/tracker.js', import.meta.url), 'utf8');
+const { STEPS, STEP_OF, TEXT, view, duration } = await import('data:text/javascript,' + encodeURIComponent(src));
+
+let checks = 0, fails = 0;
+function eq(name, want, got) {
+  checks++;
+  const w = JSON.stringify(want), g = JSON.stringify(got);
+  if (w !== g) { fails++; console.log(`FAIL ${name}: want ${w}, got ${g}`); }
+}
+const marks = (v) => v.rows.map((r) => r.mark[0]).join('');  // d c w f s, one letter per step
+const now = 1_800_000_000;
+const st = (state, extra = {}) => ({ state, detail: '', since: now, step: STEP_OF[state] || '', step_since: now - 75, last: 'server-running', ...extra });
+
+// --- every state the container writes has a step, and every step has a state
+const ids = STEPS.map((s) => s.id);
+for (const [state, step] of Object.entries(STEP_OF)) {
+  eq(`step of ${state} is a step`, true, ids.includes(step));
+  eq(`text for ${state}`, true, Array.isArray(TEXT[state]) && TEXT[state].every((t) => typeof t === 'string' && t.length > 0));
+}
+for (const id of ids) eq(`step ${id} has a state`, true, Object.values(STEP_OF).includes(id));
+eq('nine steps', 9, STEPS.length);
+
+// --- a first start, in order: one current step, everything before it done, everything after waiting
+const order = [
+  ['wine-prefix', 'cwwwwwwww'], ['steam-install', 'dcwwwwwww'], ['starting', 'ddcwwwwww'],
+  ['waiting-for-sign-in', 'dddcwwwww'], ['saving', 'ddddcwwww'], ['game-download', 'dddddcwww'],
+  ['game-move', 'dddddcwww'], ['mods', 'ddddddcww'], ['server-starting', 'dddddddcw'], ['server-loading', 'dddddddcw'],
+];
+for (const [state, want] of order) {
+  const v = view(st(state), now);
+  eq(`first start: ${state}`, want, marks(v));
+  eq(`first start: ${state} step number`, want.indexOf('c') + 1, v.stepNo);
+  eq(`first start: ${state} is not final`, false, v.final);
+}
+eq('server running: all done', 'ddddddddd', marks(view(st('server-running'), now)));
+eq('server running: final', true, view(st('server-running'), now).final);
+
+// --- what the current step shows
+let v = view(st('game-download', { detail: '40% of 1.9 GB' }), now);
+eq('download: detail wins', '40% of 1.9 GB', v.text);
+eq('download: elapsed', '1 min 15 s', v.elapsed);
+eq('download: no rough time', '', v.usually);
+eq('download: percent', 40, v.percent);
+eq('download: no percent without one', null, view(st('game-download', { detail: 'Checking the files' }), now).percent);
+eq('failed: no percent', null, view({ state: 'failed', detail: '40% of 1.9 GB', step: 'game' }, now).percent);
+eq('download: Steam window covered', true, v.covered);
+v = view(st('game-download'), now);
+eq('download: text without detail', 'About 2 GB.', v.text);
+v = view(st('saving'), now);
+eq('saving: says the sign-in is kept', true, /also after restarts/.test(v.text));
+eq('saving: about a minute', 'about a minute', v.usually);
+v = view(st('server-loading', { detail: 'Loading the save Big Factory' }), now);
+eq('loading: the save', 'Loading the save Big Factory', v.text);
+eq('loading: rough time', 'usually about a minute', v.usually);
+v = view(st('waiting-for-sign-in'), now);
+eq('sign-in: window shown', false, v.covered);
+eq('wine: window shown', false, view(st('wine-prefix'), now).covered);
+v = view(st('server-running'), now);
+eq('done: no clock', '', v.elapsed);
+eq('done: the saved sign-in is named', 'Saved, so restarts need no new sign-in.', v.rows.find((r) => r.id === 'save-sign-in').note);
+eq('done: no other notes', 1, v.rows.filter((r) => r.note).length);
+eq('elapsed: clock behind the start', '', view(st('mods', { step_since: now + 60 }), now).elapsed);
+eq('elapsed: no clock given', '', view(st('mods'), NaN).elapsed);
+
+// --- a later start (sign-in saved, game missing): the skipped steps show as done
+eq('later start: download', 'dddddcwww', marks(view(st('game-download'), now)));
+eq('later start: sign-in again in the middle of a download', 'dddcwwwww', marks(view(st('waiting-for-sign-in'), now)));
+
+// --- failures: the step that was under way, with the container's message
+v = view({ state: 'failed', detail: 'Could not download the mods from Thunderstore.', step: 'mods', step_since: now - 30, last: 'server-running' }, now);
+eq('failed: marks', 'ddddddfww', marks(v));
+eq('failed: message', 'Could not download the mods from Thunderstore.', v.text);
+eq('failed: tone', 'bad', v.tone);
+eq('failed: no clock', '', v.elapsed);
+v = view({ state: 'failed', detail: 'Steam did not install.', step: 'steam-install' }, now);
+eq('failed: install', 'dfwwwwwww', marks(v));
+v = view({ state: 'failed', detail: 'x' }, now);
+eq('failed before any step', 'wwwwwwwww', marks(v));
+eq('failed before any step: no number', 0, v.stepNo);
+v = view({ state: 'steam-stopped', step: 'sign-in' }, now);
+eq('steam stopped: at the sign-in', 'dddfwwwww', marks(v));
+eq('steam stopped: its own text', TEXT['steam-stopped'][1], v.text);
+eq('steam stopped: window shown', false, v.covered);
+eq('steam stopped: older container', 'dddfwwwww', marks(view({ state: 'steam-stopped' }, now)));
+v = view({ state: 'lost', step: 'game', last: 'server-running' }, now);
+eq('lost: at the last step', 'dddddswww', marks(v));
+eq('lost: tone', 'lost', v.tone);
+eq('lost before any reply', 'wwwwwwwww', marks(view({ state: 'lost' }, now)));
+
+// --- steam-login mode: only the steps up to the saved sign-in
+v = view(st('waiting-for-sign-in', { last: 'save-sign-in' }), now);
+eq('steam-login: five steps', 5, v.rows.length);
+eq('steam-login: sign-in', 'dddcw', marks(v));
+v = view(st('signed-in', { last: 'save-sign-in' }), now);
+eq('steam-login: done', 'ddddd', marks(v));
+eq('steam-login: final', true, v.final);
+
+// --- an older container: state, detail and since only
+eq('older: download', 'dddddcwww', marks(view({ state: 'game-download', detail: '10% of 1.9 GB', since: now }, now)));
+eq('older: starting', 'ddcwwwwww', marks(view({ state: 'starting', detail: '', since: now }, now)));
+eq('older: no clock', '', view({ state: 'mods', since: now }, now).elapsed);
+eq('unknown state', 'ddcwwwwww', marks(view({ state: 'something-new' }, now)));
+eq('nothing at all', 'ddcwwwwww', marks(view(null, now)));
+eq('step from elsewhere ignored', 'dddddcwww', marks(view(st('game-download', { step: 'nonsense' }), now)));
+eq('page: checking', 'wwwwwwwww', marks(view({ state: 'checking' }, now)));
+
+// --- times
+eq('duration s', '45 s', duration(45));
+eq('duration min', '3 min 05 s', duration(185));
+eq('duration h', '1 h 02 min', duration(3720));
+eq('duration negative', '0 s', duration(-3));
+
+if (fails) { console.log(`${fails} of ${checks} checks failed`); process.exit(1); }
+console.log(`All ${checks} checks passed`);

@@ -25,6 +25,8 @@ set -euo pipefail
 # shellcheck source=lib.sh
 source /usr/local/bin/lib.sh
 mode="${DSP_MODE:-server}"
+# Only this script's own restart (below) hands the open setup page on.
+[[ -n "${DSP_SIGNED_IN_AGAIN:-}" ]] || SETUP_PAGE_PID=""
 setup="${SETUP:-auto}"
 WORKERS_DEFAULT=auto
 hooks="/usr/local/lib/dsp-nebula-server/hooks/$mode.sh"
@@ -130,7 +132,8 @@ if ! steam_ready; then
       log "The saved Steam sign-in has expired."
       steam_shutdown
       : >"$SIGN_IN_MARK"
-      DSP_SIGNED_IN_AGAIN=1 exec /usr/local/bin/server.sh "$@"
+      # The setup page, when it is open, stays open across the restart of this script (same process).
+      DSP_SIGNED_IN_AGAIN=1 SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" exec /usr/local/bin/server.sh "$@"
     fi
     steam_login_needed "The saved Steam sign-in has expired. Start this container again with SETUP left on (the default) and sign in on its setup page."
   fi
@@ -139,10 +142,15 @@ fi
 sleep 5  # the login state flips slightly before Steam answers games
 
 args=(-batchmode -nographics -nebula-server -logFile 'Z:\data\logs\player.log')
-if [[ -n "${SAVE:-}" ]]; then args+=(-load "$SAVE")
-elif [[ "${NEW_GAME:-0}" == 1 ]] && { [[ "${NEW_GAME_FORCE:-0}" == 1 ]] || ! compgen -G "$saves/*.dsv" >/dev/null; }; then args+=(-newgame-cfg)
-elif compgen -G "$saves/*.dsv" >/dev/null; then args+=(-load-latest)
-else log "No save yet: creating a new game from nebulaGameDescSettings.cfg"; args+=(-newgame-cfg)
+if [[ -n "${SAVE:-}" ]]; then args+=(-load "$SAVE"); loading="Loading the save $SAVE"
+elif [[ "${NEW_GAME:-0}" == 1 ]] && { [[ "${NEW_GAME_FORCE:-0}" == 1 ]] || ! compgen -G "$saves/*.dsv" >/dev/null; }; then
+  args+=(-newgame-cfg); loading="Creating a new game"
+elif compgen -G "$saves/*.dsv" >/dev/null; then
+  args+=(-load-latest)
+  newest=""
+  for f in "$saves"/*.dsv; do if [[ -z "$newest" || "$f" -nt "$newest" ]]; then newest="$f"; fi; done
+  newest="${newest##*/}"; loading="Loading the save ${newest%.dsv}"
+else log "No save yet: creating a new game from nebulaGameDescSettings.cfg"; args+=(-newgame-cfg); loading="Creating a new game"
 fi
 [[ -n "${UPS:-}" ]] && args+=(-ups "$UPS")
 read -ra extra <<<"${EXTRA_ARGS:-}"; args+=("${extra[@]}")
@@ -154,10 +162,23 @@ log "wine DSPGAME.exe ${args[*]}"
 wine DSPGAME.exe "${args[@]}" >>/data/logs/game-wine.log 2>&1 &
 game_pid=$!
 
-# Show the mod loader's log on the container's output.
-touch "$game/BepInEx/LogOutput.log"
+# Show the mod loader's log on the container's output. It is emptied first (the mod loader writes it anew at every
+# start anyway), so neither the output nor the setup page sees the last start's lines.
+: >"$game/BepInEx/LogOutput.log"
 tail -n +1 -F "$game/BepInEx/LogOutput.log" 2>/dev/null &
 tail_pid=$!
+# The setup page, when a setup ran at this start, follows the load and closes once the game is loaded.
+follow_pid=""
+if [[ -n "${SETUP_PAGE_PID:-}" ]] && declare -F setup_page_follow >/dev/null; then
+  login_status server-loading "$loading"
+  setup_page_follow "$game_pid" "$game/BepInEx/LogOutput.log" &
+  follow_pid=$!
+fi
+# shellcheck disable=SC2329  # called from end_game and the stop trap
+follow_end() {
+  if [[ -n "$follow_pid" ]] && kill -0 "$follow_pid" 2>/dev/null; then kill "$follow_pid" 2>/dev/null || true; setup_page_stop; fi
+  follow_pid=""
+}
 
 # Stop: Nebula saves to _lastexit_ on Ctrl+C, which Wine delivers for SIGINT. Wine can then hang in its
 # console handler, so wait until both save files are newer than the stop request and no longer changing.
@@ -183,6 +204,7 @@ save_and_stop() {
 # Ends the game, then closes Steam properly (its saved sign-in), then ends whatever Wine still runs. With STOP_WAIT
 # at 90 the whole stop stays under 150 s: 90 (save) + 10 (game) + 15 (ask Steam) + 20 (Steam closing).
 end_game() {
+  follow_end
   kill -TERM "$game_pid" 2>/dev/null || true
   for _ in $(seq 10); do kill -0 "$game_pid" 2>/dev/null || break; sleep 1; done
   steam_shutdown 20 15
@@ -193,7 +215,7 @@ end_game() {
 if declare -F hook_run >/dev/null; then hook_run; fi
 
 # shellcheck disable=SC2329  # called from the trap
-stop() { save_and_stop || true; exit 0; }
+stop() { follow_end; save_and_stop || true; exit 0; }
 trap stop TERM INT
 
 rc=0; wait "$game_pid" || rc=$?

@@ -19,9 +19,9 @@ if [[ "${1:-}" == health ]]; then
   state="$(sed -n 's/.*"state":"\([a-z-]*\)".*/\1/p' <<<"$status")"
   since="$(sed -n 's/.*"since":\([0-9]*\).*/\1/p' <<<"$status")"
   case "$state" in
-    starting|waiting-for-sign-in|saving|game-download|game-move|mods) echo "first-run setup: $state"; exit 0 ;;
+    wine-prefix|steam-install|starting|waiting-for-sign-in|saving|game-download|game-move|mods) echo "first-run setup: $state"; exit 0 ;;
     # The setup has just finished and the server is loading; the start period is long gone after a long setup.
-    server-starting) if (($(date +%s) - ${since:-0} < 1800)); then echo "server starting after setup"; exit 0; fi ;;
+    server-starting|server-loading) if (($(date +%s) - ${since:-0} < 1800)); then echo "server starting after setup"; exit 0; fi ;;
   esac
   echo "server does not listen on $port"
   exit 1

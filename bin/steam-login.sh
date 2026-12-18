@@ -7,9 +7,11 @@ set -euo pipefail
 source /usr/local/bin/lib.sh
 source /usr/local/bin/firstrun.sh
 mkdir -p /data/logs
+# The page lists the steps up to the saved sign-in only; this mode ends there.
+LOGIN_LAST=save-sign-in
 login_status starting
 start_display
-# The page is up before Steam is, so a first run shows "waiting for Steam to start" during the install.
+# The page is up before Steam is, so a first run shows each step of the install (Wine, Steam) as it happens.
 setup_page_start
 log "Open $(setup_where) and sign in to Steam (QR code or password)."
 # Steam closes itself (steam_shutdown), so the saved session is written out properly.

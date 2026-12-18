@@ -120,6 +120,13 @@ done
 for f in bin/dsp-mods scripts/make-icon.py tests/test_mods.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
+# The setup page: its script and the list of steps parse as JavaScript modules (when node is there).
+if command -v node >/dev/null; then
+  sed -n '/<script type="module">/,/<\/script>/{/<\/\?script/d;p}' web/index.html >"$tmp/page.mjs"
+  cp web/tracker.js "$tmp/tracker.mjs"
+  for f in "$tmp/page.mjs" "$tmp/tracker.mjs" tests/test-tracker.mjs; do check "node --check ${f##*/}" 'node --check "$f"'; done
+  check "the page loads tracker.js" 'grep -q "from '"'"'./tracker.js'"'"'" web/index.html'
+fi
 
 if ((fails)); then echo "$fails of $checks checks failed"; exit 1; fi
 echo "All $checks checks passed"

@@ -31,6 +31,8 @@ jobs:
         run: tests/test-lib.sh
       - name: Mod tool
         run: python3 tests/test_mods.py
+      - name: Setup page steps
+        run: node tests/test-tracker.mjs
 
   build:
     if: github.ref_type != 'tag'

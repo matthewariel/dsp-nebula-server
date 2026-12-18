@@ -121,14 +121,41 @@ steam_fonts() {
   wine reg add 'HKCU\Software\Wine\Fonts\Replacements' /v Arial /t REG_SZ /d 'Liberation Sans' /f >/dev/null 2>&1 || true
 }
 
-# Progress of the setup (sign-in, game download, mods), polled by the setup page: a state and an optional short
-# detail such as "40% of 1.8 GB". Never an account name or id.
+# Progress of the setup, polled by the setup page (web/tracker.js draws it as a list of steps). One JSON line:
+#   state       what happens now (see status_step); "failed" and "steam-stopped" when the setup stopped
+#   detail      an optional short text such as "40% of 1.8 GB". Never an account name or id.
+#   since       when this was written (seconds since 1970); the health check reads it
+#   step        the step of the list the state belongs to; for "failed" and "steam-stopped" the step that was under way
+#   step_since  when that step began, so the page can show how long it has taken so far
+#   last        the last step this run goes through (LOGIN_LAST): save-sign-in for the steam-login mode
+# Older pages read only state and detail; every state they knew keeps its name and meaning.
 LOGIN_STATUS_FILE=/tmp/dsp-login/status.json
+# status_step STATE: the step of the page's list for a state. Returns 1 for a state that is not a step of its own.
+status_step() {
+  case "$1" in
+    wine-prefix) echo wine ;;
+    steam-install) echo steam-install ;;
+    starting) echo steam-start ;;
+    waiting-for-sign-in) echo sign-in ;;
+    saving|signed-in) echo save-sign-in ;;
+    game-download|game-move) echo game ;;
+    mods) echo mods ;;
+    server-starting|server-loading) echo server-start ;;
+    server-running) echo server-running ;;
+    *) return 1 ;;
+  esac
+}
 login_status() {
-  local detail="${2:-}"
+  local state="$1" detail="${2:-}" now step="" begun="" old=""
   detail="${detail//[\"\\]/}"
+  now="$(date +%s)"
   mkdir -p "${LOGIN_STATUS_FILE%/*}"
-  printf '{"state":"%s","detail":"%s","since":%s}\n' "$1" "$detail" "$(date +%s)" >"$LOGIN_STATUS_FILE.tmp"
+  if [[ -f "$LOGIN_STATUS_FILE" ]]; then old="$(<"$LOGIN_STATUS_FILE")"; fi
+  # A failure belongs to the step that was under way.
+  step="$(status_step "$state")" || step="$(sed -n 's/.*"step":"\([a-z-]*\)".*/\1/p' <<<"$old")"
+  if [[ -n "$step" && "$old" == *"\"step\":\"$step\""* ]]; then begun="$(sed -n 's/.*"step_since":\([0-9]*\).*/\1/p' <<<"$old")"; fi
+  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s"}\n' \
+    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" >"$LOGIN_STATUS_FILE.tmp"
   mv -f "$LOGIN_STATUS_FILE.tmp" "$LOGIN_STATUS_FILE"
 }
 # Steam's sign-in window is on screen (its title depends on the language, its window class does not).
@@ -175,6 +202,8 @@ hold_then_exit() {
 # hold_then_exit), then exit 78.
 steam_login_needed() {
   log "ERROR: $*" >&2
+  # Only when the setup page is open (a setup ran at this start): it shows the message too.
+  if [[ -n "${SETUP_PAGE_PID:-}" ]]; then login_status failed "$*"; fi
   steam_shutdown
   hold_then_exit 78
 }

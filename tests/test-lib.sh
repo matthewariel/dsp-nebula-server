@@ -185,6 +185,79 @@ eq "status json" 'game-download|40% of 1.9 GB' "$(python -c 'import json, sys; d
 login_status starting
 eq "status without detail" 'starting|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"])' "$LOGIN_STATUS_FILE")"
 
+# --- the page's list of steps: the step of each state, when a step began, a failure at the step under way
+field() { python -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$LOGIN_STATUS_FILE" "$1"; }
+for pair in wine-prefix:wine steam-install:steam-install starting:steam-start waiting-for-sign-in:sign-in \
+  saving:save-sign-in signed-in:save-sign-in game-download:game game-move:game mods:mods \
+  server-starting:server-start server-loading:server-start server-running:server-running; do
+  eq "step of ${pair%%:*}" "${pair#*:}" "$(status_step "${pair%%:*}")"
+done
+for s in failed steam-stopped lost ""; do
+  if status_step "$s" >/dev/null; then eq "no step of its own: '$s'" refused accepted; else eq "no step of its own: '$s'" refused refused; fi
+done
+# The page's own table (web/tracker.js, STEP_OF) says the same.
+page_map="$(sed -n "/^export const STEP_OF = {/,/^};/s/^ *'\([a-z-]*\)': '\([a-z-]*\)',\$/\1 \2/p" "$here/../web/tracker.js")"
+eq "page table: every state" 12 "$(wc -l <<<"$page_map")"
+while read -r s step; do eq "page table: $s" "$(status_step "$s")" "$step"; done <<<"$page_map"
+rm -f "$LOGIN_STATUS_FILE"
+login_status wine-prefix
+eq "step" wine "$(field step)"
+eq "step began now" yes "$( (( $(field step_since) == $(field since) )) && echo yes || echo no)"
+eq "last step: the server" server-running "$(field last)"
+python - "$LOGIN_STATUS_FILE" <<'PY2'
+import json, sys
+d = json.load(open(sys.argv[1])); d["step_since"] -= 100; d["since"] -= 100
+open(sys.argv[1], "w").write(json.dumps(d, separators=(",", ":")))
+PY2
+begun="$(field step_since)"
+login_status game-download "10% of 1.9 GB"
+eq "new step: begins now" game:later "$(field step):$( (( $(field step_since) > begun )) && echo later)"
+python - "$LOGIN_STATUS_FILE" <<'PY2'
+import json, sys
+d = json.load(open(sys.argv[1])); d["step_since"] -= 100
+open(sys.argv[1], "w").write(json.dumps(d, separators=(",", ":")))
+PY2
+begun="$(field step_since)"
+login_status game-download "20% of 1.9 GB"
+eq "same step: keeps its start" "$begun" "$(field step_since)"
+login_status game-move "Moving the game into place"
+eq "same step, other state: keeps its start" "$begun game-move" "$(field step_since) $(field state)"
+login_status failed "Could not move the game"
+eq "failure: at the step under way" "failed game $begun" "$(field state) $(field step) $(field step_since)"
+eq "failure: message" "Could not move the game" "$(field detail)"
+rm -f "$LOGIN_STATUS_FILE"
+login_status steam-stopped
+eq "failure before any step" "steam-stopped|" "$(field state)|$(field step)"
+LOGIN_LAST=save-sign-in login_status saving
+eq "steam-login mode: last step" save-sign-in "$(field last)"
+# The health check's sed still finds the write time, not the step's.
+eq "health check reads since" "$(field since)" "$(sed -n 's/.*"since":\([0-9]*\).*/\1/p' "$LOGIN_STATUS_FILE")"
+
+# --- the page follows the server's load: running once the game has loaded, then it closes; a game that ends first
+# is a failed start. Stand-ins for the page and the game.
+glog="$tmp/LogOutput.log"; : >"$glog"
+rm -f "$LOGIN_STATUS_FILE"; login_status server-loading "Loading the save x"
+sleep 30 & gpid=$!
+( source "$here/../bin/firstrun.sh"; setup_page_stop() { echo stopped >"$tmp/page"; }; sleep() { command sleep 0.1; }
+  setup_page_follow "$gpid" "$glog" ) & fpid=$!
+command sleep 0.5
+eq "follow: still loading" server-loading "$(field state)"
+echo '[Info   :NebulaMultiplayerMod] Listening server on port 8469' >>"$glog"
+command sleep 0.5
+eq "follow: listening is not loaded yet" server-loading "$(field state)"
+echo '[Info   :NebulaMultiplayerMod] ==== Game load completed ====' >>"$glog"
+wait "$fpid"
+eq "follow: running" "server-running server-running" "$(field state) $(field step)"
+eq "follow: page closed" stopped "$(cat "$tmp/page" 2>/dev/null)"
+kill "$gpid" 2>/dev/null; wait "$gpid" 2>/dev/null || true
+: >"$glog"; rm -f "$tmp/page"; login_status server-loading
+sleep 30 & gpid=$!
+( source "$here/../bin/firstrun.sh"; setup_page_stop() { echo stopped >"$tmp/page"; }; sleep() { command sleep 0.1; }
+  setup_page_follow "$gpid" "$glog" ) & fpid=$!
+command sleep 0.3; kill "$gpid"; wait "$gpid" 2>/dev/null || true; wait "$fpid"
+eq "follow: game ended while loading" "failed server-start" "$(field state) $(field step)"
+eq "follow: page left open for the message" "" "$(cat "$tmp/page" 2>/dev/null)"
+
 # --- game version, from a list in the game's format (BOM, CRLF, not in order)
 g="$tmp/game"; mkdir -p "$g/Updates"
 printf '\xef\xbb\xbf0.4.11.4516,True,2018-10-12\r\n0.10.35.29659,False,2026-12-07\r\n0.10.35.29642,True,2026-12-04\r\n0.9.27.1,True,2023-01-01\r\n\r\n' >"$g/Updates/Versions.txt"

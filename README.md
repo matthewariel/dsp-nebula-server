@@ -33,17 +33,18 @@ Nebula team.**
 
 3. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
    your phone, or type your account name and password. Leave *Remember me* ticked, so the sign-in is
-   kept. The first start installs Steam, which takes a few minutes before the window appears.
+   kept. The first start prepares Wine and installs Steam before the window appears. The page lists
+   every step and marks the one under way.
 
 4. **Wait.** Steam downloads the game (about 2 GB) and the mods are fetched. The page and the
-   container log show the progress. Then the server starts and the page closes.
+   container log show the progress. Then the server starts, and the page closes once it has loaded.
 
 5. **Join.** The log says `Listening server on port 8469` when the server is ready. In the game:
    *Multiplayer* > *Join Game*, then your server's address and port `8469`.
    For friends outside your home, forward TCP port 8469 on your router.
 
 Later starts skip all of this and go straight to the server. The WebUI only answers while a setup step
-is running.
+is running, and after one until the server has loaded.
 
 The server runs Steam in offline mode, which is meant to leave your account free for your own PC.
 
@@ -193,7 +194,8 @@ before it stops (with Compose it then tries again).
 
 Logs are in `data/logs/`, and the server's own log is `data/game/BepInEx/LogOutput.log`.
 
-The setup page is not encrypted and has no password. It only answers while a setup step runs. Use it
+The setup page is not encrypted and has no password. It only answers while a setup step runs, and until the
+server has loaded after it. Use it
 on your home network only, and prefer the QR code.
 
 ## Support
@@ -205,7 +207,7 @@ this container.
 ## Building it yourself
 
 `scripts/build.sh` builds the image (tag `dsp-nebula-server:local`). `tests/test-lib.sh`,
-`python3 tests/test_mods.py` and `tests/test-repo.sh` run offline. `scripts/inspect-image.sh IMAGE` checks
+`python3 tests/test_mods.py`, `tests/test-repo.sh` and `node tests/test-tracker.mjs` run offline. `scripts/inspect-image.sh IMAGE` checks
 a built image without starting it. Releases are built by the workflow in `.github/workflows/` from a tag
 like `0.9.27-r1`; the Wine version of each release is in its workflow summary and in
 `/usr/share/doc/dsp-nebula-server/packages.txt` inside the image.

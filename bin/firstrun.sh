@@ -27,6 +27,25 @@ setup_page_stop() {
   kill "$SETUP_PAGE_PID" 2>/dev/null || true
   SETUP_PAGE_PID=""
 }
+# setup_page_follow GAME_PID LOG: run in the background by server.sh while the page is open. Shows the server as
+# running once the game has loaded (LOG is BepInEx's LogOutput.log, emptied before the game starts), then closes
+# the page. A game that ends before that is shown as a failed start. When the line never comes (another Nebula
+# version may word it differently), 30 minutes after Nebula began to listen count as loaded.
+setup_page_follow() {
+  local pid="$1" log="$2" listening=""
+  until grep -q '==== Game load completed ====' "$log" 2>/dev/null; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      login_status failed "The server stopped while it was starting. The container log says why; often there is not enough memory."
+      return 0
+    fi
+    if [[ -z "$listening" ]] && grep -q 'Listening server on port' "$log" 2>/dev/null; then listening=$SECONDS; fi
+    if [[ -n "$listening" ]] && ((SECONDS - listening >= 1800)); then break; fi
+    sleep 3
+  done
+  login_status server-running
+  sleep 10  # let the page pick the state up
+  setup_page_stop
+}
 vnc_start() { pgrep -x x11vnc >/dev/null || x11vnc -display "$DISPLAY" -localhost -forever -shared -nopw -quiet -bg -o /tmp/x11vnc.log >/dev/null; }
 vnc_stop() { pkill -x x11vnc 2>/dev/null || true; }
 setup_where() { echo "${LOGIN_URL:-the WebUI of this container (port ${NOVNC_PORT:-6080} inside the container)}"; }
@@ -35,12 +54,15 @@ setup_where() { echo "${LOGIN_URL:-the WebUI of this container (port ${NOVNC_POR
 # in, then lets Steam save the session and closes it. Installs the Steam client first when it is missing.
 # shellcheck disable=SC2120  # steam-login.sh passes switches, the first-run setup passes none
 steam_sign_in() {
-  login_status starting
   vnc_start
+  # The first start makes the Wine prefix and installs Steam; the page shows both as steps of their own.
+  if [[ ! -f "$WINEPREFIX/system.reg" ]]; then login_status wine-prefix; fi
   init_prefix
+  if [[ -z "$(steam_exe)" ]]; then login_status steam-install; fi
   install_steam
   steam_fonts
   steam_set_offline 0
+  login_status starting
   start_steam "$@"
   local state=starting gone=0
   until steam_logged_in && [[ -f "$STEAM_DIR/config/loginusers.vdf" ]]; do
@@ -144,7 +166,7 @@ mods_needed() {
 }
 mods_install() {
   local spec; spec="$(mods_spec)"
-  login_status mods "Downloading the mods"
+  login_status mods
   # shellcheck disable=SC2086  # the spec is a list of package names
   if dsp-mods build /mods $spec; then
     mkdir -p /mods/user
@@ -177,11 +199,8 @@ first_run() {
     if ((need_game)); then game_install; fi
   fi
   if ((need_mods)); then mods_install; fi
-  if [[ -n "${SETUP_PAGE_PID:-}" ]]; then
-    login_status server-starting
-    sleep 6  # let the page pick the state up
-    setup_page_stop
-  fi
+  # The page stays open while the server starts and loads; server.sh closes it once the game is loaded.
+  if [[ -n "${SETUP_PAGE_PID:-}" ]]; then login_status server-starting; fi
   trap - TERM INT
   log "Setup: done"
 }
