@@ -190,6 +190,7 @@ class Retention(Base):
 
 
 class Disk(Base):
+    @needs_zstd
     def test_warning(self):
         cfg = self.cfg(BACKUP_KEEP=12)
         self.assertEqual(bk.space_warning(cfg, 860_000_000, free=50 * bk.GB), "")
@@ -609,6 +610,7 @@ class KeeperSteps(Base):
 
 
 class Commands(Base):
+    @needs_zstd
     def test_status_and_list(self):
         r, err = quiet(bk.main, ["status"])
         self.assertEqual(r, 0)

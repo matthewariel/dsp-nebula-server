@@ -57,7 +57,8 @@ if [[ "$setup" != off && "$update" != off ]] && updates_on; then
   trap 'log "Stop requested: closing Steam"; steam_shutdown; exit 0' TERM INT
   update_on_start
   trap - TERM INT
-  if [[ -n "${SETUP_PAGE_PID:-}" ]]; then login_status server-starting; fi
+  # Also without the page: the health check then counts the 30 minutes of a start from here, not "updating" for good.
+  login_status server-starting
 else
   rm -f "$UPDATE_PENDING"
 fi
