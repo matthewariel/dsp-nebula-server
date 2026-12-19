@@ -31,13 +31,17 @@ UPDATE_WAIT_S="${UPDATE_WAIT_S:-3600}"
 updates_on() { [[ "${AUTO_UPDATE:-on}" != off && "${AUTO_UPDATE:-on}" != 0 && "${AUTO_UPDATE:-on}" != false ]]; }
 
 # update_record EVENT ...: adds to /data/.updates.json.
-#   bad GAME NEBULA   this pair did not load (never tried again)
-#   good GAME NEBULA  this pair loaded
-#   steam WANTED HAD  Steam delivered another build than the one wanted (not downloaded again for 24 hours)
+#   bad GAME NEBULA [crash]  this pair did not load: never tried again when Nebula said so; "crash" (the game ended
+#                            before it had loaded, which can also be a one-off) is tried again after 24 hours
+#   good GAME NEBULA         this pair loaded
+#   steam WANTED HAD [WHY]   the game update to WANTED did not happen: Steam delivered build HAD, or WHY (no room,
+#                            a sign-in needed, no download); not tried again for 24 hours on its own
+#   clear-steam              forget the last steam try (a start of the container tries again at once)
 update_record() {
   python - "$UPDATE_RECORD" "$@" <<'PY'
 import json, os, sys, time
-path, event, a, b = sys.argv[1:5]
+args = sys.argv[1:] + ["", "", ""]
+path, event, a, b, why = args[:5]
 try:
     data = json.load(open(path))
     if not isinstance(data, dict):
@@ -46,11 +50,18 @@ except Exception:
     data = {}
 if event in ("bad", "good"):
     pairs = [p for p in data.get(event) or [] if isinstance(p, dict) and (p.get("game"), p.get("nebula")) != (a, b)]
-    data[event] = (pairs + [{"game": a, "nebula": b, "at": int(time.time())}])[-20:]
+    entry = {"game": a, "nebula": b, "at": int(time.time())}
+    if why:
+        entry["why"] = why
+    data[event] = (pairs + [entry])[-20:]
     other = "good" if event == "bad" else "bad"
     data[other] = [p for p in data.get(other) or [] if isinstance(p, dict) and (p.get("game"), p.get("nebula")) != (a, b)]
 elif event == "steam":
     data["steam"] = {"wanted": a, "had": b, "at": int(time.time())}
+    if why:
+        data["steam"]["why"] = why
+elif event == "clear-steam":
+    data.pop("steam", None)
 open(path + ".tmp", "w").write(json.dumps(data) + "\n")
 os.replace(path + ".tmp", path)
 PY
@@ -108,11 +119,15 @@ game_swap_recover() {
     swap-2)
       if game_present "$new"; then
         log "Updates: finishing the game update that was cut short"
-        game_adopt "$new" "$dst" && rm -f "$(app_manifest)"
-      elif ! game_present "$dst" && game_present "$dst/.previous"; then
-        log "Updates: the game update was cut short and its files are gone; going back to the previous game"
+        if game_adopt "$new" "$dst"; then rm -f "$(app_manifest)"; fi
+      fi
+      # The new game's files are gone, or moving them failed (a full disk): back to the previous game, and the
+      # half-moved download is dropped (Steam downloads it again at the next update).
+      if ! game_present "$dst" && game_present "$dst/.previous"; then
+        log "Updates: the new game could not be put in place; going back to the previous game"
         journal_write "$dst" back-1; mkdir -p "$dst/.failed"; move_entries "$dst" "$dst/.failed"
         journal_write "$dst" back-2; game_adopt "$dst/.previous" "$dst"; rm -rf "$dst/.failed" "$dst/.previous"
+        rm -rf "$new"; rm -f "$(app_manifest)"
       fi ;;
     back-2)
       if game_present "$dst/.previous"; then game_adopt "$dst/.previous" "$dst"; fi
@@ -125,38 +140,75 @@ game_swap_recover() {
 
 # update_backup: a backup of the newest save before the game or the mods change (dsp-backup; nothing when off).
 update_backup() {
+  [[ "${backups:-on}" != off ]] || return 0
   login_status backup "Backing up the save before the update"
   dsp-backup now update || log "Updates: the backup before the update did not complete; going on (the save itself is untouched)"
 }
 
-# update_game WANTED: Steam downloads the newest game; it is swapped into /game only when it is exactly WANTED.
+# pair_bad GAME NEBULA: that pair is in the record as one that did not load.
+pair_bad() {
+  python - "$UPDATE_RECORD" "$1" "$2" <<'PY'
+import json, sys
+try:
+    bad = json.load(open(sys.argv[1])).get("bad") or []
+except Exception:
+    bad = []
+sys.exit(0 if any(isinstance(p, dict) and (p.get("game"), p.get("nebula")) == (sys.argv[2], sys.argv[3]) for p in bad) else 1)
+PY
+}
+# version_newer A B: build A is newer than build B.
+version_newer() { [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]; }
+
+# update_game WANTED NEBULA: Steam downloads the newest game; it is swapped into /game when it is exactly WANTED, the
+# build NEBULA is made for. Steam only offers its newest build: when that is newer than WANTED (a game hotfix Nebula
+# has not caught up with yet), it is tried too, since players' own games have it already; the first load is watched
+# and rolled back like any update, and a pair that did not load is not tried again.
 # Returns 1 (nothing changed) when it is not, when Steam needs a sign-in on an unattended restart, or when there is no room.
 update_game() {
-  local want="$1" from lib got free
+  local want="$1" nebula="${2:-}" from lib got free why need
   from="$(game_version "$GAME_DIR")"; lib="$(steam_game_dir)"
   if [[ ! -w "$GAME_DIR" ]]; then log "Updates: the game folder is read-only, so the game cannot be updated; staying on game $from."; return 1; fi
   mkdir -p "$STEAM_DIR/steamapps"
   free="$(df -Pk "$STEAM_DIR/steamapps" 2>/dev/null | awk 'NR == 2 { print $4 }')"
   if [[ "${free:-0}" =~ ^[0-9]+$ ]] && ((free < GAME_UPDATE_FREE_KB)); then
     log "Updates: not enough free disk space to update the game (needs about 10 GB, has $(awk -v k="$free" 'BEGIN { printf "%.1f", k / 1e6 }') GB); staying on game $from."
+    update_record steam "$want" "" "not enough free disk space"
     return 1
   fi
   setup_page_start
   log "Game: downloading the update with Steam (about 2 GB)"
   # Steam's folder must be empty, or Steam takes what is there as installed.
   if ! app_installed; then rm -rf "$lib"; fi
-  DETAIL_PREFIX="Update $from → $want: " game_download update || return 1
+  if ! DETAIL_PREFIX="Update $from → $want: " game_download update; then
+    if [[ " ${DSP_NOTICES:-} " == *" steam-sign-in "* ]]; then why="Steam needs a new sign-in"; else why="Steam did not download it"; fi
+    update_record steam "$want" "" "$why"
+    return 1
+  fi
   got="$(game_version "$lib")"
-  if [[ "$got" != "$want" ]]; then
+  if [[ "$got" != "$want" && -n "$got" && -n "$nebula" ]] && version_newer "$got" "$want" && ! pair_bad "$got" "$nebula"; then
+    log "Updates: Steam has game $got, newer than $want that Nebula $nebula is made for (players' games have it too). Trying it; if Nebula does not load with it, the server goes back to game $from by itself."
+  elif [[ "$got" != "$want" ]]; then
     log "Updates: Nebula needs game $want, but Steam offers ${got:-an unknown build}. Staying on game $from; checking again later."
     update_record steam "$want" "${got:-unknown}"
     rm -rf "$lib"; rm -f "$(app_manifest)"
     return 1
   fi
+  # Steam's folder and /game on two mounts: the move is a copy, which needs the new game's size free there.
+  if [[ "$(stat -L -c %m "$lib" 2>/dev/null)" != "$(stat -L -c %m "$GAME_DIR" 2>/dev/null)" ]]; then
+    need="$(du -sk "$lib" 2>/dev/null | cut -f1)"; need=$(( ${need:-0} + 500000 ))
+    free="$(df -Pk "$GAME_DIR" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+    if [[ "${free:-0}" =~ ^[0-9]+$ ]] && ((free < need)); then
+      log "Updates: not enough free disk space in the game folder to move the update in (needs about $(awk -v k="$need" 'BEGIN { printf "%.1f", k / 1e6 }') GB, has $(awk -v k="$free" 'BEGIN { printf "%.1f", k / 1e6 }') GB); staying on game $from."
+      update_record steam "$want" "" "not enough free disk space"
+      rm -rf "$lib"; rm -f "$(app_manifest)"
+      return 1
+    fi
+  fi
   login_status game-move "Moving the update into place"
   if ! game_swap "$lib" "$GAME_DIR"; then
     log "Updates: could not move the new game into place; going back to game $from."
     game_swap_recover "$GAME_DIR" "$lib"
+    update_record steam "$want" "" "the new game could not be moved into place"
     return 1
   fi
   rm -f "$(app_manifest)"; rmdir "$lib" 2>/dev/null || true
@@ -185,6 +237,9 @@ update_on_start() {
     log "Updates: the mods were not put there by this server (no managed.txt), so nothing is updated."
     return 0
   fi
+  # A start of the container (not the server's own restart) tries a game update that did not work again at once:
+  # somebody may have just made room or wants to sign in again.
+  if [[ -z "${DSP_UNATTENDED:-}" && -f "$UPDATE_RECORD" ]]; then update_record clear-steam || true; fi
   while :; do
     game="$(game_version "$GAME_DIR")"
     login_status update-check
@@ -213,9 +268,9 @@ update_on_start() {
       if update_mods; then mods_changed=true; fi ;;
     game)
       update_backup
-      if update_game "$want"; then
+      if update_game "$want" "$nebula"; then
         game_changed=true
-        game="$want"
+        game="$(game_version "$GAME_DIR")"
         if update_mods; then mods_changed=true; fi
       else
         nebula="$from_nebula"
@@ -236,11 +291,12 @@ update_on_start() {
 update_watch() {
   local pid="$1" log="$2" server="$3"
   while kill -0 "$pid" 2>/dev/null; do
-    if grep -q '==== Game load completed ====' "$log" 2>/dev/null; then update_loaded; return 0; fi
+    # Nebula's failure first: the game goes on loading without Nebula, so both can be in the log by the next look.
     if grep -qE 'Nebula Multiplayer Mod is incompatible with game version|Unhandled exception occurred while patching the game' "$log" 2>/dev/null; then
       kill -USR2 "$server" 2>/dev/null || true
       return 0
     fi
+    if grep -q '==== Game load completed ====' "$log" 2>/dev/null; then update_loaded; return 0; fi
     sleep 3
   done
 }
@@ -256,13 +312,14 @@ update_loaded() {
   rm -f "$UPDATE_PENDING"
 }
 
-# update_rollback: the watched pair did not load. It is remembered as bad; what changed goes back to the previous
+# update_rollback [crash]: the watched pair did not load. It is remembered as bad ("crash": the game ended before
+# it had loaded, without Nebula's own words; tried again after 24 hours); what changed goes back to the previous
 # game and mods. Prints the message (also for the page).
 update_rollback() {
   [[ -f "$UPDATE_PENDING" ]] || return 1
   local p game nebula; p="$(<"$UPDATE_PENDING")"
   game="$(json_get game <<<"$p")"; nebula="$(json_get nebula <<<"$p")"
-  update_record bad "$game" "$nebula"
+  update_record bad "$game" "$nebula" "${1:-}"
   if [[ "$(json_get mods_changed <<<"$p")" == true ]]; then dsp-mods rollback "$MODS_DIR" >&2 || true; fi
   if [[ "$(json_get game_changed <<<"$p")" == true ]]; then game_swap_back "$GAME_DIR" >&2 || true; fi
   rm -f "$UPDATE_PENDING"

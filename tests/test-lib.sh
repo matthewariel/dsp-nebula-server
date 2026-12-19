@@ -552,8 +552,22 @@ eq "cut in back-1: back" "1.0.0.1 no no" "$(game_version "$G") $([[ -e "$G/.fail
 reset_swap; game_swap "$N" "$G"; journal_write "$G" back-2; mkdir -p "$G/.failed"; move_entries "$G" "$G/.failed"; mv "$G/.previous/Updates" "$G/"
 game_swap_recover "$G" "$N" >/dev/null
 eq "cut in back-2: back" "1.0.0.1 DSPGAME.exe DSPGAME_Data/data Updates/Versions.txt old-only " "$(game_version "$G") $(listing "$G")"
+# The move into place fails halfway (a full disk), at once and again at the next start: the previous game comes
+# back, and the half-moved download is dropped, so /game never stays without a game.
+reset_swap
+rc=0; ( game_adopt() { [[ "$1" != "$N" ]] || { mv "$1/DSPGAME_Data" "$2/"; return 1; }; command_adopt "$@"; }
+  command_adopt() { local e; for e in "$1"/*; do rm -rf "${2:?}/${e##*/}"; mv "$e" "$2/"; done; }
+  game_swap "$N" "$G" ) || rc=$?
+eq "move fails: swap says so, journal left" "1 swap-2" "$rc $(journal_state "$G")"
+( game_adopt() { [[ "$1" != "$N" ]] || { return 1; }; command_adopt "$@"; }
+  command_adopt() { local e; shopt -s dotglob; for e in "$1"/*; do rm -rf "${2:?}/${e##*/}"; mv "$e" "$2/"; done; }
+  game_swap_recover "$G" "$N" >/dev/null )
+eq "move fails: previous game back, download dropped" "1.0.0.1 no no no" "$(game_version "$G") $([[ -e "$G/.previous" ]] && echo yes || echo no) $([[ -e "$N" ]] && echo yes || echo no) $([[ -e "$G/$SWAP_JOURNAL" ]] && echo yes || echo no)"
+eq "move fails: the old files" "DSPGAME.exe DSPGAME_Data/data Updates/Versions.txt old-only " "$(listing "$G")"
 reset_swap
 eq "no journal: nothing done" "1.0.0.1" "$(game_swap_recover "$G" "$N"; game_version "$G")"
+eq "server.sh: a cut-short swap is seen to before the first run" 1 "$(awk '/game_swap_recover/ { r = NR } /^  first_run$/ { f = NR } END { print (r && f && r < f) ? 1 : 0 }' "$here/../bin/server.sh")"
+eq "server.sh: the kept mod profile is not staged" 1 "$(grep -c -- '--exclude /.previous/' "$here/../bin/server.sh")"
 # The staged instance never sees the kept folders: server.sh links /game/* without dot files.
 eq "server.sh stages without dot files" 1 "$(grep -c '^for entry in /game/\*; do$' "$here/../bin/server.sh")"
 
@@ -563,6 +577,10 @@ update_record bad 1.0.0.2 0.9.28; update_record good 1.0.0.1 0.9.27; update_reco
 eq "record" "1.0.0.2/0.9.28 1.0.0.1/0.9.27 1.0.0.3/1.0.0.4" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["bad"][0]["game"] + "/" + d["bad"][0]["nebula"], d["good"][0]["game"] + "/" + d["good"][0]["nebula"], d["steam"]["wanted"] + "/" + d["steam"]["had"])' "$UPDATE_RECORD")"
 update_record good 1.0.0.2 0.9.28
 eq "record: a pair that loads later is no longer bad" 0 "$(python -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["bad"]))' "$UPDATE_RECORD")"
+update_record bad 1.0.0.5 0.9.30 crash; update_record steam 1.0.0.6 "" "no room"
+eq "record: why" "crash no room" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["bad"][-1]["why"], d["steam"]["why"])' "$UPDATE_RECORD")"
+update_record clear-steam
+eq "record: clear-steam" "no 1" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print("yes" if "steam" in d else "no", len(d["bad"]))' "$UPDATE_RECORD")"
 
 # --- update_on_start, with stand-ins for dsp-mods, dsp-backup, Steam and the page. Each case runs in a bash of
 # its own under set -euo pipefail, as in server.sh; it prints the log and the calls, one per line.
@@ -608,11 +626,38 @@ out="$(STEAM_HAS=1.0.0.2 update_case "$(plan_json game "Updating the game 1.0.0.
 eq "update: game" "yes 1.0.0.2 1.0.0.1" "$(grep -q '^DOWNLOAD update (Update 1.0.0.1 → 1.0.0.2: )$' <<<"$out" && echo yes) $(game_version "$U/game") $(game_version "$U/game/.previous")"
 eq "update: game: order" "PAGE|CALL dsp-mods check|CALL dsp-backup now update|CALL dsp-mods build" "$(grep -E '^(PAGE|CALL)' <<<"$out" | paste -sd'|')"
 eq "update: game: both changed, watched" "true true 1.0.0.2" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(str(d["game_changed"]).lower(), str(d["mods_changed"]).lower(), d["game"])' "$U/pending")"
+# Steam's newest build is newer than the one Nebula names (a hotfix): tried, watched, with the build it really is.
 out="$(STEAM_HAS=1.0.0.3 update_case "$(plan_json game "Updating the game 1.0.0.1 → 1.0.0.2" 1.0.0.2 0.9.28 0.9.27 true)")"
+eq "update: Steam has a newer build: tried" "yes 1.0.0.3 true 1.0.0.3" "$(grep -q '^Updates: Steam has game 1.0.0.3, newer than 1.0.0.2 that Nebula 0.9.28 is made for' <<<"$out" && echo yes) $(game_version "$U/game") $(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(str(d["game_changed"]).lower(), d["game"])' "$U/pending")"
+# ... but not once that pair did not load; nor an older or unknown build.
+out="$(STEAM_HAS=1.0.0.3 update_case "$(plan_json game "Updating the game 1.0.0.1 → 1.0.0.2" 1.0.0.2 0.9.28 0.9.27 true)" 'update_record bad 1.0.0.3 0.9.28; update_on_start')"
+eq "update: Steam has a newer build that did not load before" "yes 1.0.0.1" "$(grep -q '^Updates: Nebula needs game 1.0.0.2, but Steam offers 1.0.0.3. Staying on game 1.0.0.1; checking again later.$' <<<"$out" && echo yes) $(game_version "$U/game")"
+out="$(STEAM_HAS=1.0.0.3 update_case "$(plan_json game "Updating the game 1.0.0.1 → 1.0.0.4" 1.0.0.4 0.9.28 0.9.27 true)")"
+eq "update: Steam has an older build" yes "$(grep -q '^Updates: Nebula needs game 1.0.0.4, but Steam offers 1.0.0.3. Staying on game 1.0.0.1; checking again later.$' <<<"$out" && echo yes)"
+out="$(STEAM_HAS=1.0.0.3 update_case "$(plan_json game "Updating the game 1.0.0.1 → 1.0.0.2" 1.0.0.2 0.9.28 0.9.27 true)" 'update_record bad 1.0.0.3 0.9.28; update_on_start')"
 eq "update: Steam has another build" yes "$(grep -q '^Updates: Nebula needs game 1.0.0.2, but Steam offers 1.0.0.3. Staying on game 1.0.0.1; checking again later.$' <<<"$out" && echo yes)"
 eq "update: Steam has another build: nothing changed" "1.0.0.1 no no 1.0.0.3" "$(game_version "$U/game") $([[ -e "$U/steam/steamapps/common/Dyson Sphere Program" ]] && echo yes || echo no) $(grep -c 'dsp-mods build' <<<"$out" | sed 's/0/no/') $(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["steam"]["had"])' "$U/record.json")"
 out="$(FREE_KB=4000000 update_case "$(plan_json game "Updating the game" 1.0.0.2 0.9.28 0.9.27 true)")"
 eq "update: no room for the game" yes "$(grep -q '^Updates: not enough free disk space to update the game (needs about 10 GB, has 4.0 GB); staying on game 1.0.0.1.$' <<<"$out" && ! grep -q DOWNLOAD <<<"$out" && echo yes)"
+eq "update: no room: not tried again by the running server" "not enough free disk space" "$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["steam"]["why"])' "$U/record.json")"
+# Steam needs a sign-in on the server's own restart: dropped, and remembered so the running server does not
+# restart for it again every hour.
+out="$(update_case "$(plan_json game "Updating the game" 1.0.0.2 0.9.28 0.9.27 true)" 'game_download() { notice_add steam-sign-in; return 1; }; DSP_UNATTENDED=1 update_on_start')"
+eq "update: sign-in needed: remembered" "1.0.0.1 Steam needs a new sign-in no" "$(game_version "$U/game") $(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["steam"]["why"])' "$U/record.json") $(grep -c 'dsp-mods build' <<<"$out" | sed 's/0/no/')"
+# A start of the container forgets it (somebody may have just made room, or wants to sign in).
+out="$(update_case "$(plan_json none x 1.0.0.1 0.9.27 0.9.27 false)" 'update_record steam 1.0.0.2 "" "no room"; update_on_start')"
+eq "update: a container start tries again" no "$(python -c 'import json, sys; print("yes" if "steam" in json.load(open(sys.argv[1])) else "no")' "$U/record.json")"
+out="$(update_case "$(plan_json none x 1.0.0.1 0.9.27 0.9.27 false)" 'update_record steam 1.0.0.2 "" "no room"; DSP_UNATTENDED=1 update_on_start')"
+eq "update: the server's own restart does not" yes "$(python -c 'import json, sys; print("yes" if "steam" in json.load(open(sys.argv[1])) else "no")' "$U/record.json")"
+# Steam's folder on another mount than /game: the move is a copy and needs room there.
+out="$(STEAM_HAS=1.0.0.2 update_case "$(plan_json game "Updating the game" 1.0.0.2 0.9.28 0.9.27 true)" '
+  stat() { case "${4:-}" in *steam*) echo /steam ;; *) echo /game ;; esac; }
+  df() { case "$2" in *steam*) printf "x\n/dev/x 1 1 99999999 1%% /\n" ;; *) printf "x\n/dev/x 1 1 100000 1%% /\n" ;; esac; }
+  update_on_start')"
+eq "update: no room in the game folder for the move" "yes 1.0.0.1 no" "$(grep -q '^Updates: not enough free disk space in the game folder to move the update in' <<<"$out" && echo yes) $(game_version "$U/game") $([[ -e "$U/steam/steamapps/common/Dyson Sphere Program" ]] && echo yes || echo no)"
+# backups=off (a hook): no backup before an update.
+out="$(update_case "$(plan_json mods "x" 1.0.0.1 0.9.28 0.9.27 true)" 'backups=off; update_on_start')"
+eq "update: backups off, none before the update" 0 "$(grep -c 'dsp-backup' <<<"$out")"
 out="$(update_case "$(plan_json wait "The game was updated to 1.0.0.1, and Nebula does not support it yet." 1.0.0.0 0.9.27 0.9.27 false)" "DSP_WAIT_ONCE=1; rc=0; update_on_start || rc=\$?; echo rc=\$rc")"
 eq "update: wait" "PAGE|The game was updated to 1.0.0.1, and Nebula does not support it yet.|rc=2|CALL dsp-mods check" "$(paste -sd'|' <<<"$out")"
 eq "update: wait: the page" "waiting-for-nebula update" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"], d["step"])' "$U/status.json")"
@@ -642,6 +687,15 @@ echo '[Error  :NebulaMultiplayerMod] Nebula Multiplayer Mod is incompatible with
 wait "$wpid"; wait "$spid" 2>/dev/null || true
 eq "watch: incompatible -> SIGUSR2" got-usr2 "$(cat "$tmp/usr2" 2>/dev/null)"
 kill "$gpid" 2>/dev/null; wait "$gpid" 2>/dev/null || true
+# Nebula failed and the game loaded on without it before the next look: still a failure, not "good".
+rm -f "$tmp/usr2"; printf '%s\n' '[Error  :NebulaMultiplayerMod] Nebula Multiplayer Mod is incompatible with game version' '==== Game load completed ====' >"$wl"
+sleep 30 & gpid=$!
+( trap 'echo got-usr2 >"$tmp/usr2"; exit 0' USR2; sleep 20 & wait ) & spid=$!
+command sleep 0.2
+( sleep() { command sleep 0.1; }; update_loaded() { echo LOADED >"$tmp/usr2"; }; update_watch "$gpid" "$wl" "$spid" ) & wpid=$!
+wait "$wpid"; wait "$spid" 2>/dev/null || true
+eq "watch: failure and load in one look -> SIGUSR2" got-usr2 "$(cat "$tmp/usr2" 2>/dev/null)"
+kill "$gpid" "$spid" 2>/dev/null; wait "$gpid" 2>/dev/null || true
 unset DSP_GAME_DIR DSP_MODS_DIR DSP_UPDATE_RECORD DSP_UPDATE_PENDING
 
 # --- a game update while nobody is there to sign in: dropped, with a note for the page

@@ -247,8 +247,11 @@ game or Nebula is updated.
   players whose game or Nebula has already updated cannot join the old server anyway, so it empties by itself.
 - **How:** each Nebula release is made for exactly one game version. The server takes the newest Nebula and
   moves the game only to the version that Nebula is made for: Steam downloads it (signed in with the saved
-  sign-in, online for a few minutes), and it replaces the old game only when it is exactly that version. A Nebula
-  update alone takes about a minute; a game update a few minutes more. The save is backed up first.
+  sign-in, online for a few minutes), and it replaces the old game when it is that version. Steam only offers its
+  newest version: when that is a newer hotfix than the one Nebula names, the server tries it (players' games have
+  it already) and goes back by itself if Nebula does not load. A Nebula update alone takes about a minute; a game
+  update a few minutes more. The save is backed up first. A game update that cannot happen (no room, Steam needs a
+  new sign-in) is tried again after 24 hours, or at once when you restart the container.
 - **When Nebula is not ready yet:** after a game update, Nebula often needs a few days. Until then the server stays
   on the game version it has. On a new install that already gets the newer game from Steam, the server tries
   the newest Nebula; if Nebula does not load, the server waits and says so (on the setup page too):
@@ -256,7 +259,8 @@ game or Nebula is updated.
   Nebula release for ... is out.`
 - **When an update does not load:** the previous game and mods come back by themselves (`game/.previous`,
   `mods/.previous`), the log says `Nebula ... did not load with game ...; went back to ...`, and that pair is not
-  tried again. The next Nebula release is.
+  tried again (when the game just stopped while loading, without Nebula's own error, it is tried again after 24
+  hours: that can be a one-off). The next Nebula release is tried by itself.
 - **Pinning:** set `NEBULA_VERSION` to a version to stay on it; the game then stays on the version that Nebula
   is made for. `AUTO_UPDATE=off` turns all of this off (the server then never looks, as in older releases).
 - **The image itself** (the server's own scripts): on Unraid use the Docker tab and *apply update*. With Compose:

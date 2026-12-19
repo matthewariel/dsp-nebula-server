@@ -46,13 +46,16 @@ start_display
 # One log line, and a note on the setup page, when the folders are on an Unraid user share (slow first start).
 # Once per start: this script's own restart after a new sign-in keeps DSP_STORAGE.
 [[ -n "${DSP_SIGNED_IN_AGAIN:-}" ]] || storage_check
+# shellcheck source=update.sh
+source /usr/local/bin/update.sh
 if [[ "$setup" != off ]]; then
+  # A game update cut short (a stop, a full disk) is finished or undone first, whatever AUTO_UPDATE says now:
+  # otherwise the first run would take a half-moved game for a missing one.
+  if [[ -w "$GAME_DIR" ]]; then game_swap_recover "$GAME_DIR" "$(steam_game_dir)"; fi
   # shellcheck source=firstrun.sh
   source /usr/local/bin/firstrun.sh
   first_run
 fi
-# shellcheck source=update.sh
-source /usr/local/bin/update.sh
 if [[ "$setup" != off && "$update" != off ]] && updates_on; then
   trap 'log "Stop requested: closing Steam"; steam_shutdown; exit 0' TERM INT
   update_on_start
@@ -94,7 +97,8 @@ done
 # config files are only added, never overwritten, so settings edited on the server survive.
 rsync -a --exclude profile.lock --exclude '/BepInEx/config/' --exclude '/BepInEx/plugins/' \
       --exclude '/BepInEx/patchers/' --exclude '/BepInEx/core/' \
-      --exclude /cache/ --exclude /user/ --exclude /managed.txt --exclude /.build/ /mods/ "$game/"
+      --exclude /cache/ --exclude /user/ --exclude /managed.txt --exclude /.build/ --exclude /.previous/ \
+      --exclude /state.json /mods/ "$game/"
 for d in plugins patchers core; do
   if [[ -d "/mods/BepInEx/$d" ]]; then rsync -a --delete "/mods/BepInEx/$d/" "$game/BepInEx/$d/"; fi
 done
@@ -290,7 +294,7 @@ trap stop TERM INT
 # shellcheck disable=SC2329  # called below
 rollback_restart() {
   local msg
-  msg="$(update_rollback)" || return 0
+  msg="$(update_rollback "${rollback_why:-}")" || return 0
   log "$msg"
   # The page, when it was open for the update, shows what happened while the previous pair starts.
   if [[ -n "$page_was_open" ]] && declare -F setup_page_start >/dev/null; then setup_page_start; login_status rolled-back "$msg"; fi
@@ -319,6 +323,7 @@ case "$restart_for" in
 esac
 log "Game process ended (exit $rc)"
 end_game
-# Ended before it had loaded, on the first start after an update: roll back.
-if [[ -f "$UPDATE_PENDING" ]]; then rollback_restart "$@"; fi
+# Ended before it had loaded, on the first start after an update: roll back. Without Nebula's own words this may
+# also be a one-off (memory), so the pair is tried again after 24 hours.
+if [[ -f "$UPDATE_PENDING" ]]; then rollback_why=crash rollback_restart "$@"; fi
 exit "$rc"

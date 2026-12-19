@@ -455,6 +455,25 @@ class Plan(unittest.TestCase):
         # A newer Nebula is tried at once.
         self.assertEqual(self.p(nebula="0.9.29", needs=B, record=rec)["action"], "game")
 
+    def test_crash_is_tried_again_after_a_day(self):
+        # The game ended before it had loaded, without Nebula's own words (memory, a one-off): 24 hours, not for good.
+        rec = {"bad": [{"game": B, "nebula": "0.9.28", "why": "crash", "at": 1e9 - 3600}]}
+        self.assertEqual(self.p(nebula="0.9.28", needs=B, record=rec)["action"], "keep")
+        self.assertEqual(self.p(nebula="0.9.28", needs=B, record=rec, now=1e9 + 24 * 3600)["action"], "game")
+        # Nebula's own words: never again.
+        rec = {"bad": [{"game": B, "nebula": "0.9.28", "at": 1e9 - 3600}]}
+        self.assertEqual(self.p(nebula="0.9.28", needs=B, record=rec, now=1e9 + 30 * 24 * 3600)["action"], "keep")
+
+    def test_failed_game_update_waits_a_day(self):
+        # No room, a sign-in needed, no download: not tried again at every check (each one is a restart).
+        rec = {"steam": {"wanted": B, "had": "", "why": "Steam needs a new sign-in", "at": 1e9 - 3600}}
+        r = self.p(nebula="0.9.28", needs=B, record=rec)
+        self.assertEqual(r["action"], "keep")
+        self.assertEqual(r["text"], f"Nebula 0.9.28 needs game {B}; the last try to update the game did not work "
+                                    f"(Steam needs a new sign-in). Staying on game {A} with Nebula 0.9.27; trying "
+                                    f"again in 24 hours, or at the next start of the container.")
+        self.assertEqual(self.p(nebula="0.9.28", needs=B, record=rec, now=1e9 + 24 * 3600)["action"], "game")
+
     def test_no_game_version(self):
         self.assertEqual(self.p(game="")["action"], "none")
         self.assertEqual(self.p(game="", nebula="0.9.28")["action"], "mods")

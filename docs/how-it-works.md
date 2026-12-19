@@ -178,6 +178,7 @@ that sets `update=off`):
    | B = A, N or another mod newer | `mods` | `Updating Nebula P → N (made for game A)` |
    | B newer than A | `game` | `Updating the game A → B and Nebula P → N` |
    | B newer than A, but Steam had another build in the last 24 h | `keep` | `Nebula N needs game B, but Steam offered L. Staying on game A with Nebula P; checking again later.` |
+   | B newer than A, but the last game update failed in the last 24 h (no room, sign-in, no download, the move) | `keep` | `Nebula N needs game B; the last try to update the game did not work (...). ...` |
    | B older than A, P made for A (N pinned) | `keep` | `Nebula N is made for game B, older than this server's game A. Staying on Nebula P.` |
    | B older than A, nothing better (a new install after a game patch) | `mods`/`none`, watched | `Nebula N is made for game B; this server has game A. Trying it.` |
    | the same, after N did not load with A | `wait` | `The game was updated to A, and Nebula does not support it yet (newest: N, made for B). ...` |
@@ -187,9 +188,15 @@ that sets `update=off`):
 
 3. `mods`: a backup (`dsp-backup now update`), then `dsp-mods build`. `game`: a backup; Steam downloads the newest
    game into its own folder exactly as at the first start (`game_download update`, state `game-update`), after a
-   check for 10 GB free; only when its version is B is it swapped into `/game` (the old one to `/game/.previous`),
-   then the mods. Another build is deleted and recorded (`steam` in `/data/.updates.json`), not downloaded again for
-   24 h. When Steam asks for a sign-in: at a start by the user, the sign-in page opens as at the first start; at the
+   check for 10 GB free; when its version is B, or newer than B and that pair is not recorded as `bad` (Steam only
+   offers its newest build, and a hotfix Nebula has not caught up with often still loads), it is swapped into
+   `/game` (the old one to `/game/.previous`), then the mods; the first load is watched as below. When Steam's folder
+   and `/game` are on different mounts the move is a copy, so the new game's size must be free in `/game` too. A move
+   that fails halfway is undone (the previous game back, the download dropped). Another build is deleted and
+   recorded (`steam` in `/data/.updates.json`), not downloaded again for 24 h; so is a game update that failed for
+   want of room, a sign-in or a download (with `why`), so the running server does not restart for it every hour. A
+   start of the container (not `DSP_UNATTENDED`) clears that record and tries at once.
+   When Steam asks for a sign-in: at a start by the user, the sign-in page opens as at the first start; at the
    server's own restart (`DSP_UNATTENDED`), the update is dropped and the note `steam-sign-in` is set.
    `wait`: the setup page shows `waiting-for-nebula`, the game is not started, and the check runs again every hour.
 4. When the pair that starts changed, or is not known to load, `/data/.update-pending` is written and the first load
@@ -197,7 +204,8 @@ that sets `update=off`):
    patching the game` in BepInEx's log (SIGUSR2 to `server.sh`), or the game ending before `==== Game load completed
    ====`, roll back (`dsp-mods rollback`, the game from `/game/.previous` when it changed), record the pair as `bad`,
    and run `server.sh` once more (`DSP_ROLLED_BACK=1`; a second failure ends as usual). A load that completes records
-   the pair as `good`.
+   the pair as `good`. A game that ended before the load without Nebula's words is recorded with `why: crash` and
+   counts as bad for 24 h only (it may have been memory or another one-off).
 
 While the server runs, the keeper (`dsp-backup keeper`) runs the same check every `UPDATE_CHECK_HOURS` (the first one
 hour after the start; `UPDATE_CHECK_SECONDS` overrides it for tests). When it would update, it downloads the new mods
@@ -238,7 +246,9 @@ every stop (and by Nebula's save command).
   Only names of that form are deleted. At start the log has one line about the folder and, when `BACKUP_KEEP` times
   the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the
   page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
-  disk the game saves to, or less than 1 GB on the backups disk.
+  disk the game saves to, or less than a tenth of the backups disk's size (at least 1 GB, at most 10 GB) free there:
+  on Unraid that disk is often a pool other containers write to as well. A Backups folder that does not exist yet is
+  made; one that cannot be written gives one log line, not a traceback.
 - **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`), checks
   the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
   `restored-<YYYY-MM-DD_HHMM>.<ext>` (never over a file); `server.sh` loads it with `-load` and writes the name to
