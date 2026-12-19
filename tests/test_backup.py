@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""Offline checks for bin/dsp-backup: save headers, when an autosave counts as finished, the save set, writing,
+reading and restoring backups, keeping the newest N, the disk checks, the worker's stop, and the keeper's backup
+and update steps (with stand-ins for the clock, the players and dsp-mods).
+Compression needs Python 3.14 (compression.zstd, as in the image); with an older Python those checks are skipped.
+Usage: python3 tests/test_backup.py"""
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import signal
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+PATH = str(Path(__file__).resolve().parent.parent / "bin" / "dsp-backup")
+_loader = importlib.machinery.SourceFileLoader("dsp_backup", PATH)
+bk = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_backup", _loader))
+_loader.exec_module(bk)
+HAVE_ZSTD = bk.zstd is not None
+needs_zstd = unittest.skipUnless(HAVE_ZSTD, "no compression.zstd in this Python (3.14 has it; the image does)")
+
+
+def dsv(path, size=4096, tick=1000, utc=638000000000000000, hv=7, complete=True, version=(0, 10, 35, 29659)):
+    """A save file with the game's header (GameSave.SaveCurrentGame): VFSAVE, length, header version, flags,
+    game version, tick, save time; then filler that compresses well."""
+    flags = b"\0" * (2 if hv >= 7 else 0) + b"\0" * (1 if hv >= 8 else 0)
+    head = b"VFSAVE" + struct.pack("<qi", size if complete else 0, hv) + flags + struct.pack("<4i", *version) \
+        + struct.pack("<qq", tick, utc)
+    body = (b"factory" * (size // 7 + 1))[: size - len(head)]
+    Path(path).write_bytes(head + body)
+    old = time.time() - 60
+    os.utime(path, (old, old))
+    return Path(path)
+
+
+def quiet(fn, *a, **k):
+    err = io.StringIO()
+    with redirect_stderr(err):
+        r = fn(*a, **k)
+    return r, err.getvalue()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.saves, self.backups = base / "Save", base / "backups"
+        self.saves.mkdir()
+        self.backups.mkdir()
+        self.env = {"DSP_SAVES": str(self.saves), "DSP_BACKUPS": str(self.backups),
+                    "DSP_BACKUP_STATE": str(base / "state.json"), "BACKUP_COMPRESSION": "2", "BACKUP_KEEP": "12"}
+        self.old_env = dict(os.environ)
+        os.environ.update(self.env)
+        # Plenty of room unless a test says otherwise.
+        self.real_free = bk.free_bytes
+        bk.free_bytes = lambda path: 500 * bk.GB
+
+    def tearDown(self):
+        bk.free_bytes = self.real_free
+        os.environ.clear()
+        os.environ.update(self.old_env)
+        self.tmp.cleanup()
+
+    def cfg(self, **env):
+        os.environ.update({k: str(v) for k, v in env.items()})
+        return bk.Config()
+
+    def save(self, stem="_autosave_0", sidecars=(".server", ".moddsv"), **kw):
+        dsv(self.saves / f"{stem}.dsv", **kw)
+        for ext in sidecars:
+            (self.saves / f"{stem}{ext}").write_bytes(b"side" + ext.encode())
+            old = time.time() - 60
+            os.utime(self.saves / f"{stem}{ext}", (old, old))
+        return stem
+
+
+class Header(Base):
+    def test_fields(self):
+        h = bk.read_header(dsv(self.saves / "a.dsv", size=5000, tick=42, utc=99))
+        self.assertEqual(h, {"complete": True, "version": "0.10.35.29659", "tick": 42, "utc": 99, "size": 5000})
+
+    def test_header_version_8_has_one_more_flag(self):
+        h = bk.read_header(dsv(self.saves / "a.dsv", hv=8, tick=7, utc=8))
+        self.assertEqual((h["version"], h["tick"], h["utc"]), ("0.10.35.29659", 7, 8))
+
+    def test_incomplete_and_not_a_save(self):
+        self.assertFalse(bk.read_header(dsv(self.saves / "a.dsv", complete=False))["complete"])
+        p = dsv(self.saves / "b.dsv")
+        with open(p, "ab") as f:
+            f.write(b"more")  # longer than its header says: still being written over
+        self.assertFalse(bk.read_header(p)["complete"])
+        (self.saves / "c.dsv").write_bytes(b"PK\x03\x04 not a save at all, but long enough to read")
+        self.assertIsNone(bk.read_header(self.saves / "c.dsv"))
+        self.assertIsNone(bk.read_header(self.saves / "missing.dsv"))
+
+    def test_real_save_layout(self):
+        """The header of a real save: VFSAVE, length = size, header version 7 (checked on weaver16, 2026-12-19)."""
+        p = dsv(self.saves / "w.dsv", size=10000, tick=90748945, utc=638889537520000000, version=(0, 10, 32, 25783))
+        h = bk.read_header(p)
+        self.assertEqual((h["version"], h["tick"]), ("0.10.32.25783", 90748945))
+
+
+class SaveSet(Base):
+    def test_set_and_links(self):
+        self.save("x", sidecars=(".server", ".moddsv", ".dsv.frugalframefactory"))
+        self.save("x.y", sidecars=(".server",))  # a longer save name is another save
+        (self.saves / "x.txt").mkdir()
+        os.symlink(self.saves / "x.dsv", self.saves / "seed.dsv")
+        names = [p.name for p in bk.save_set(self.saves, "x")]
+        self.assertEqual(names, ["x.dsv", "x.dsv.frugalframefactory", "x.moddsv", "x.server"])
+        self.assertEqual(bk.save_set(self.saves, "seed"), [])  # a link: the lab's seed saves
+        self.assertEqual([p.name for p in bk.save_set(self.saves, "x.y")], ["x.y.dsv", "x.y.server"])
+
+    def test_newest(self):
+        self.save("old")
+        dsv(self.saves / "new.dsv")
+        os.utime(self.saves / "new.dsv")
+        os.symlink(self.saves / "old.dsv", self.saves / "linked.dsv")
+        dsv(self.saves / "_autosave_tmp.dsv")
+        os.utime(self.saves / "_autosave_tmp.dsv", (time.time() + 9, time.time() + 9))
+        self.assertEqual(bk.newest_save(self.saves), "new")
+        self.assertEqual(bk.newest_save(self.saves / "none"), "")
+
+
+class Settled(Base):
+    def test_rules(self):
+        s = bk.Settle(self.saves)
+        now = time.time()
+        self.assertIsNone(s.poll(now))  # nothing there
+        self.save()
+        self.assertIsNone(s.poll(now))  # first look: not yet known to be unchanged
+        got = s.poll(now)
+        self.assertIsNotNone(got)
+        self.assertEqual([p.name for p in got[0]], ["_autosave_0.dsv", "_autosave_0.moddsv", "_autosave_0.server"])
+        # 1. an autosave under way (its temporary files exist)
+        (self.saves / "_autosave_tmp.server").write_bytes(b"x")
+        self.assertIsNone(s.poll(now))
+        self.assertIsNone(s.poll(now))
+        (self.saves / "_autosave_tmp.server").unlink()
+        s.poll(now)
+        self.assertIsNotNone(s.poll(now))
+        # 3. a file changed between two looks, or changed less than 10 s ago
+        os.utime(self.saves / "_autosave_0.moddsv")
+        self.assertIsNone(s.poll(now))
+        self.assertIsNone(s.poll(now))
+        self.assertIsNotNone(s.poll(now + 11))
+        # 2. the header says it is not complete
+        self.save(complete=False)
+        s.poll(now)
+        self.assertIsNone(s.poll(now))
+
+
+class Retention(Base):
+    def make(self, name, kind="file"):
+        p = self.backups / (name + (".tar.zst" if kind == "file" else ""))
+        p.write_bytes(b"x") if kind == "file" else p.mkdir()
+        return p
+
+    def test_keep_newest_and_one_update(self):
+        names = [f"2026-12-{d:02d}_10-00-00_hourly__autosave_0" for d in range(1, 9)]
+        for n in names:
+            self.make(n)
+        self.make("2026-12-01_09-00-00_update__lastexit_")
+        self.make("2026-12-02_09-00-00_update__lastexit_")
+        self.make("2026-12-03_09-00-00_start_mysave", kind="dir")
+        self.make("2026-12-09_09-00-00_restore_x")
+        foreign = [self.backups / "my-own-copy.tar.zst", self.backups / "notes.txt", self.backups / "2026-12-01_old"]
+        for f in foreign:
+            f.write_text("mine")
+        gone = bk.prune(self.cfg(BACKUP_KEEP=3))
+        left = sorted(e[0] for e in bk.entries(self.backups))
+        self.assertEqual(left, ["2026-12-02_09-00-00_update__lastexit_", "2026-12-07_10-00-00_hourly__autosave_0",
+                                "2026-12-08_10-00-00_hourly__autosave_0", "2026-12-09_09-00-00_restore_x"])
+        self.assertEqual(len(gone), 8)
+        self.assertTrue(all(f.exists() for f in foreign))
+
+    def test_entries_match_kind(self):
+        self.make("2026-12-01_10-00-00_hourly_x", kind="dir")
+        (self.backups / "2026-12-01_10-00-01_hourly_y.tar.zst").mkdir()  # a folder named like an archive
+        self.assertEqual([e[0] for e in bk.entries(self.backups)], ["2026-12-01_10-00-00_hourly_x"])
+
+
+class Disk(Base):
+    def test_warning(self):
+        cfg = self.cfg(BACKUP_KEEP=12)
+        self.assertEqual(bk.space_warning(cfg, 860_000_000, free=50 * bk.GB), "")
+        w = bk.space_warning(cfg, 860_000_000, free=12 * bk.GB)
+        self.assertEqual(w, "Backups: 12 backups of about 559 MB need about 6.7 GB; the backups disk has 12.0 GB "
+                            "free. Keep fewer, or point Backups at a bigger disk.")
+        # Matthew's 12.5 GB save with 12 kept: about 98 GB before the first backup tells better.
+        self.assertIn("need about 97.9 GB", bk.space_warning(cfg, 12_553_308_761, free=60 * bk.GB))
+        # Plain copies (0) count the whole save.
+        self.assertIn("about 860 MB", bk.space_warning(self.cfg(BACKUP_COMPRESSION=0), 860_000_000, free=1 * bk.GB))
+        self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=0), 860_000_000, free=0), "")
+        # Once a backup exists, its size is the estimate, and what our backups use counts as free.
+        (self.backups / "2026-12-01_10-00-00_hourly_x.tar.zst").write_bytes(b"x" * 1000)
+        self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=12), 860_000_000, free=10 * bk.GB + 12000), "")
+
+    def test_hard_stop(self):
+        cfg = self.cfg()
+        self.assertEqual(bk.room_for(cfg, 500_000_000, 860_000_000, free_saves=20 * bk.GB, free_backups=20 * bk.GB), "")
+        self.assertEqual(bk.room_for(cfg, 500_000_000, 860_000_000, free_saves=5.2 * bk.GB, free_backups=100 * bk.GB),
+                         "it would leave less than 5.0 GB free on the disk the game saves to")
+        # A big save needs twice its size free on its disk.
+        self.assertIn("less than 25.1 GB", bk.room_for(cfg, 1, 12_553_308_761, free_saves=20 * bk.GB, free_backups=1e12))
+        self.assertEqual(bk.room_for(cfg, 500_000_000, 1, free_saves=1e12, free_backups=1.2 * bk.GB),
+                         "the backups disk has only 1.2 GB free")
+
+    def test_skipped_backup_writes_nothing(self):
+        stem = self.save()
+        bk.free_bytes = lambda path: 2 * bk.GB
+        name, err = quiet(bk.backup_set, self.cfg(), "hourly", stem)
+        self.assertEqual(name, "")
+        self.assertIn("Backups: skipped a backup of _autosave_0: it would leave less than 5.0 GB free", err)
+        self.assertEqual(list(self.backups.iterdir()), [])
+
+
+@needs_zstd
+class RoundTrip(Base):
+    def test_archive(self):
+        stem = self.save("mysave", size=300_000)
+        name, err = quiet(bk.backup_set, self.cfg(), "start", stem)
+        self.assertRegex(name, r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_start_mysave\.tar\.zst$")
+        self.assertRegex(err, r"Backups: .*_start_mysave\.tar\.zst \(\d+ kB, \d+% smaller, \d+ s\)")
+        path = self.backups / name
+        self.assertLess(path.stat().st_size, 30_000)
+        with bk.zstd.ZstdFile(path) as z, tarfile.open(fileobj=z, mode="r|") as tar:
+            names = [m.name for m in tar]
+        self.assertEqual(names, ["mysave.dsv", "mysave.moddsv", "mysave.server", "backup.json"])
+        out = Path(self.tmp.name) / "out"
+        out.mkdir()
+        meta = bk.unpack(bk.Config(), path, out)
+        self.assertEqual((meta["stem"], meta["reason"], meta["game_version"], meta["zstd_level"]),
+                         ("mysave", "start", "0.10.35.29659", 3))
+        for n in ("mysave.dsv", "mysave.server", "mysave.moddsv"):
+            self.assertEqual((out / n).read_bytes(), (self.saves / n).read_bytes())
+        self.assertEqual(json.loads(Path(self.tmp.name, "state.json").read_text())["last_name"], name)
+
+    def test_plain_folder_at_0(self):
+        stem = self.save("mysave")
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "hourly", stem)
+        folder = self.backups / name
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         ["backup.json", "mysave.dsv", "mysave.moddsv", "mysave.server"])
+        self.assertEqual((folder / "mysave.dsv").read_bytes(), (self.saves / "mysave.dsv").read_bytes())
+        out = Path(self.tmp.name) / "out"
+        out.mkdir()
+        bk.unpack(bk.Config(), folder, out)
+
+    def test_each_step(self):
+        for step, level in bk.LEVELS.items():
+            self.assertEqual(self.cfg(BACKUP_COMPRESSION=step).level, level)
+        cfg, err = quiet(self.cfg, BACKUP_COMPRESSION=19)
+        self.assertEqual(cfg.step, 2)
+        self.assertIn("BACKUP_COMPRESSION is 0 to 4, not 19", err)
+        self.assertEqual(quiet(self.cfg, BACKUP_COMPRESSION="max")[0].step, 2)
+
+    def test_restore_once_under_a_new_name(self):
+        stem = self.save("mysave")
+        name, _ = quiet(bk.backup_set, self.cfg(), "hourly", stem)
+        original = (self.saves / "mysave.dsv").read_bytes()
+        dsv(self.saves / "_lastexit_.dsv", tick=5000)
+        os.utime(self.saves / "_lastexit_.dsv")
+        new, err = quiet(bk.restore, bk.Config(), name[: -len(".tar.zst")])
+        self.assertRegex(new, r"^restored-\d{4}-\d\d-\d\d_\d{4}$")
+        self.assertEqual((self.saves / f"{new}.dsv").read_bytes(), original)
+        self.assertEqual((self.saves / f"{new}.server").read_bytes(), b"side.server")
+        self.assertTrue((self.saves / f"{new}.moddsv").exists())
+        # The newest save was backed up first, and nothing else in the Save folder changed.
+        self.assertTrue([e for e in bk.entries(self.backups) if e[2] == "restore" and e[0].endswith("__lastexit_")])
+        self.assertEqual((self.saves / "mysave.dsv").read_bytes(), original)
+        self.assertFalse([p for p in self.saves.iterdir() if p.name.startswith(".restore")])
+        # The same backup again, the same minute: another new name, never over the first one.
+        again, _ = quiet(bk.restore, bk.Config(), name)
+        self.assertEqual(again, f"{new}-2")
+        with self.assertRaises(SystemExit) as ctx:
+            quiet(bk.restore, bk.Config(), "2026-01-01_00-00-00_hourly_nothing")
+        self.assertIn("no backup named", str(ctx.exception))
+
+    def test_changed_while_read_leaves_nothing(self):
+        stem = self.save("_lastexit_", size=200_000)
+        real = bk.Source.read
+        calls = []
+
+        def touch(self_, n=-1):
+            if not calls:
+                with open(self_.f.name, "r+b") as f:  # the game writes the file over, in place
+                    f.seek(100)
+                    f.write(b"zz")
+            calls.append(1)
+            return real(self_, n)
+        bk.Source.read = touch
+        try:
+            with self.assertRaises(bk.Stop):
+                quiet(bk.backup_set, self.cfg(), "start", stem)
+        finally:
+            bk.Source.read = real
+        self.assertEqual(list(self.backups.iterdir()), [])
+
+    def test_rotation_while_read_is_harmless(self):
+        """The game renames _autosave_0 to _autosave_1 and writes a new _autosave_0: the open files are read."""
+        stem = self.save(size=100_000, tick=1)
+        before = (self.saves / "_autosave_0.dsv").read_bytes()
+        real = bk.Source.read
+        done = []
+
+        def rotate(self_, n=-1):
+            if not done:
+                for ext in (".dsv", ".server", ".moddsv"):
+                    os.replace(self.saves / f"_autosave_0{ext}", self.saves / f"_autosave_1{ext}")
+                self.save(size=100_000, tick=2)
+                done.append(1)
+            return real(self_, n)
+        bk.Source.read = rotate
+        try:
+            name, _ = quiet(bk.backup_set, self.cfg(), "hourly", stem)
+        finally:
+            bk.Source.read = real
+        out = Path(self.tmp.name) / "out"
+        out.mkdir()
+        bk.unpack(bk.Config(), self.backups / name, out)
+        self.assertEqual((out / "_autosave_0.dsv").read_bytes(), before)
+
+    def test_expected_identity(self):
+        stem = self.save()
+        with self.assertRaises(bk.Stop):
+            quiet(bk.backup_set, self.cfg(), "hourly", stem, expect=[1, 2, 3])
+        self.assertEqual(list(self.backups.iterdir()), [])
+
+    def test_link_and_incomplete_are_not_backed_up(self):
+        self.save("real")
+        os.symlink(self.saves / "real.dsv", self.saves / "seed.dsv")
+        name, err = quiet(bk.backup_set, self.cfg(), "start", "seed")
+        self.assertEqual((name, err.strip()[11:]), ("", "Backups: seed is a link (a seed save); not backed up"))
+        dsv(self.saves / "half.dsv", complete=False)
+        self.assertEqual(quiet(bk.backup_set, self.cfg(), "start", "half")[0], "")
+
+    def test_prune_after_each(self):
+        cfg = self.cfg(BACKUP_KEEP=2)
+        for i in range(4):
+            (self.backups / f"2026-01-0{i + 1}_00-00-00_hourly_x.tar.zst").write_bytes(b"x")
+        stem = self.save()
+        quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertEqual(len(bk.entries(self.backups)), 2)
+
+
+@needs_zstd
+class Damaged(Base):
+    def archive(self, members, meta=None):
+        path = self.backups / "2026-12-01_10-00-00_hourly_x.tar.zst"
+        with bk.zstd.ZstdFile(path, "w") as z, tarfile.open(fileobj=z, mode="w|") as tar:
+            for info, data in members:
+                tar.addfile(info, io.BytesIO(data) if data is not None else None)
+            if meta is not None:
+                raw = json.dumps(meta).encode()
+                info = tarfile.TarInfo("backup.json")
+                info.size = len(raw)
+                tar.addfile(info, io.BytesIO(raw))
+        return path
+
+    def file(self, name, data=b"abc"):
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        return info, data
+
+    def refused(self, path, words):
+        out = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        with self.assertRaises(SystemExit) as ctx:
+            bk.unpack(bk.Config(), path, out)
+        self.assertIn(words, str(ctx.exception))
+        self.assertFalse((Path(self.tmp.name) / "x.dsv").exists())
+
+    def test_unsafe_members(self):
+        good = {"stem": "x", "files": {"x.dsv": {"size": 3, "sha256": __import__("hashlib").sha256(b"abc").hexdigest()}}}
+        self.refused(self.archive([self.file("../x.dsv")], good), "not a plain file")
+        self.refused(self.archive([self.file("/etc/x.dsv")], good), "not a plain file")
+        link = tarfile.TarInfo("x.dsv")
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        self.refused(self.archive([(link, None)], good), "not a plain file")
+        self.refused(self.archive([self.file("x.dsv", b"abd")], good), "does not match")
+        self.refused(self.archive([self.file("x.dsv"), self.file("y.server")], dict(good, files=dict(
+            good["files"], **{"y.server": {"size": 3, "sha256": good["files"]["x.dsv"]["sha256"]}}))), "not one save set")
+        self.refused(self.archive([self.file("x.dsv")]), "no readable backup.json")
+        path = self.archive([self.file("x.dsv")], good)
+        data = bytearray(path.read_bytes())
+        data[len(data) // 2] ^= 0xFF
+        path.write_bytes(bytes(data))
+        self.refused(path, "damaged")
+
+
+class Worker(Base):
+    @needs_zstd
+    def test_stop_removes_the_partial_file(self):
+        """A stop while the worker waits for the game's save to end: it exits at once and leaves nothing."""
+        stem = self.save(size=3_000_000)
+        (self.saves / "_autosave_tmp.dsv").write_bytes(b"the game is saving")
+        job = Path(self.tmp.name) / "job.json"
+        job.write_text(json.dumps({"reason": "hourly", "stem": stem}))
+        env = dict(os.environ, **self.env)
+        p = subprocess.Popen([sys.executable, "-I", PATH, "worker", str(job)], env=env,
+                             stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 20
+        while time.time() < deadline and not list(self.backups.glob(".*.partial")):
+            time.sleep(0.1)
+        self.assertTrue(list(self.backups.glob(".*.partial")), "the worker did not start writing")
+        self.assertFalse(job.exists())
+        # It is paused: nothing more arrives while the game saves.
+        size = list(self.backups.glob(".*.partial"))[0].stat().st_size
+        time.sleep(1.5)
+        self.assertEqual(list(self.backups.glob(".*.partial"))[0].stat().st_size, size)
+        t0 = time.time()
+        p.send_signal(signal.SIGTERM)
+        rc = p.wait(10)
+        self.assertLess(time.time() - t0, 3)
+        self.assertEqual(rc, 1)
+        self.assertEqual(list(self.backups.iterdir()), [])
+        p.stderr.close()
+
+    @needs_zstd
+    def test_runs_at_idle_priority(self):
+        stem = self.save()
+        job = Path(self.tmp.name) / "job.json"
+        job.write_text(json.dumps({"reason": "hourly", "stem": stem}))
+        seen = {}
+        real = bk.backup_set
+
+        def probe(*a, **k):
+            seen["nice"] = os.nice(0)
+            seen["policy"] = os.sched_getscheduler(0)
+            return "x"
+        code = ("import importlib.machinery as m, importlib.util as u, os, json, sys\n"
+                f"l = m.SourceFileLoader('b', {PATH!r}); b = u.module_from_spec(u.spec_from_loader('b', l)); l.exec_module(b)\n"
+                "b.backup_set = lambda *a, **k: print(json.dumps([os.nice(0), os.sched_getscheduler(0) == os.SCHED_IDLE]))\n"
+                f"b.worker(b.Config(), {str(job)!r})\n")
+        out = subprocess.run([sys.executable, "-I", "-c", code], env=dict(os.environ, **self.env), capture_output=True,
+                             text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout), [19, True], out.stderr)
+        del real, probe, seen
+
+    def test_source_pauses_and_throttles(self):
+        data = b"x" * (3 * bk.CHUNK)
+        sleeps = []
+        real_sleep = bk.time.sleep
+        bk.time.sleep = lambda s: sleeps.append(s)
+        try:
+            states = iter([True, True, False] + [False] * 10)
+            src = bk.Source(io.BytesIO(data), len(data), rate=0, pause=lambda: next(states))
+            src.f.fileno = lambda: -1
+            got = b"".join(iter(lambda: src.read(bk.CHUNK), b""))
+            self.assertEqual(got, data)
+            self.assertEqual(sleeps, [1, 1])
+            sleeps.clear()
+            src = bk.Source(io.BytesIO(data), len(data), rate=1e9)
+            src.f.fileno = lambda: -1
+            src.read(bk.CHUNK)
+            self.assertTrue(sleeps and 0 < sleeps[0] <= 4.2e-3)
+        finally:
+            bk.time.sleep = real_sleep
+
+
+class FakeProc:
+    def __init__(self):
+        self.done = False
+
+    def poll(self):
+        return 0 if self.done else None
+
+
+class KeeperSteps(Base):
+    def keeper(self, **env):
+        self.now = [1_000_000.0]
+        log = Path(self.tmp.name) / "LogOutput.log"
+        log.write_text("[Info   :NebulaMultiplayerMod] Listening server on port 8470\n")
+        e = dict(os.environ, DSP_GAME_LOG=str(log), DSP_SERVER_PID="0", DSP_UPDATE_SPEC="nebula-NebulaMultiplayerMod",
+                 DSP_GAME_DIR=str(Path(self.tmp.name) / "game"), **{k: str(v) for k, v in env.items()})
+        k = bk.Keeper(bk.Config(), env=e, clock=lambda: self.now[0])
+        self.spawned = []
+
+        def spawn(reason, stem, ident):
+            self.spawned.append((reason, stem))
+            k.worker = FakeProc()
+            k.last_at = self.now[0]
+        k.spawn = spawn
+        self.log = log
+        return k
+
+    def test_start_then_hourly(self):
+        self.save("mysave")
+        k = self.keeper(DSP_LOADED_SAVE="mysave", BACKUP_EVERY=60)
+        k.step_backup()
+        self.assertEqual(self.spawned, [])  # not loaded yet
+        with open(self.log, "a") as f:
+            f.write("[Info   :NebulaMultiplayerMod] ==== Game load completed ====\n")
+        k.step_backup()
+        self.assertEqual(self.spawned, [("start", "mysave")])
+        self.save()  # an autosave
+        k.worker.done = True
+        for _ in range(3):
+            k.step_backup()
+        self.assertEqual(len(self.spawned), 1)  # less than 60 minutes since the last
+        self.now[0] += 3600
+        k.step_backup()
+        k.step_backup()
+        self.assertEqual(self.spawned[-1], ("hourly", "_autosave_0"))
+        # One at a time: a new autosave while the worker writes waits.
+        self.now[0] += 7200
+        self.save(tick=9)
+        k.step_backup(), k.step_backup()
+        self.assertEqual(len(self.spawned), 2)
+
+    def test_same_save_not_twice(self):
+        self.save("mysave")
+        bk.state_write(bk.Config(), last_identity=bk.identity(bk.read_header(self.saves / "mysave.dsv")))
+        k = self.keeper(DSP_LOADED_SAVE="mysave")
+        self.log.write_text("==== Game load completed ====\n")
+        k.step_backup()
+        self.assertEqual(self.spawned, [])
+
+    def test_off(self):
+        self.save("mysave")
+        k = self.keeper(DSP_LOADED_SAVE="mysave")
+        k.cfg = self.cfg(BACKUP_KEEP=0)
+        self.log.write_text("==== Game load completed ====\n")
+        k.step_backup()
+        self.assertEqual(self.spawned, [])
+
+    def test_update_waits_for_nobody(self):
+        k = self.keeper(UPDATE_CHECK_HOURS=6)
+        calls, kills, count = [], [], [1]
+        plan = {"action": "mods", "text": "Updating Nebula 0.9.27 → 0.9.28 (made for game 0.10.35.29659)"}
+
+        class Done:
+            stdout = json.dumps(plan)
+        real_run, real_players, real_kill = bk.subprocess.run, bk.players, bk.os.kill
+        bk.subprocess.run = lambda cmd, **kw: calls.append(cmd) or Done()
+        bk.players = lambda port: (calls.append(("port", port)), count[0])[1]
+        bk.os.kill = lambda pid, sig: kills.append(sig)
+        k.server_pid = 4242
+        try:
+            _, err = quiet(k.step_update)
+            self.assertEqual(calls, [])  # the first check is an hour after the start
+            self.now[0] += 3600
+            done, err = quiet(k.step_update)
+            self.assertFalse(done)
+            self.assertEqual(calls[0][:2], ["dsp-mods", "check"])
+            self.assertEqual(calls[1][:4], ["nice", "-n", "19", "dsp-mods"])  # the new mods downloaded ahead
+            self.assertIn(("port", 8470), calls)
+            self.assertIn("Update ready: Updating Nebula 0.9.27 → 0.9.28 (made for game 0.10.35.29659). The "
+                          "server saves and restarts to apply it once nobody has been connected for 5 minutes.", err)
+            for _ in range(30):  # a player stays on: nothing happens, however long
+                self.now[0] += 60
+                self.assertFalse(quiet(k.step_update)[0])
+            count[0] = 0
+            self.assertFalse(quiet(k.step_update)[0])
+            self.now[0] += 299
+            self.assertFalse(quiet(k.step_update)[0])
+            count[0] = 1  # somebody joins: the 5 minutes start again
+            self.assertFalse(quiet(k.step_update)[0])
+            count[0] = 0
+            self.now[0] += 1
+            self.assertFalse(quiet(k.step_update)[0])
+            self.now[0] += 300
+            done, err = quiet(k.step_update)
+            self.assertTrue(done)
+            self.assertEqual(kills, [signal.SIGUSR1])
+            self.assertIn("Nobody has been connected for 5 minutes: saving and restarting to apply the update.", err)
+        finally:
+            bk.subprocess.run, bk.players, bk.os.kill = real_run, real_players, real_kill
+
+    def test_no_update_means_no_restart(self):
+        k = self.keeper(UPDATE_CHECK_HOURS=6)
+
+        class Done:
+            stdout = json.dumps({"action": "keep", "text": "held"})
+        real_run = bk.subprocess.run
+        bk.subprocess.run = lambda cmd, **kw: Done()
+        try:
+            self.now[0] += 3600
+            self.assertFalse(quiet(k.step_update)[0])
+            self.assertIsNone(k.ready)
+            self.assertEqual(k.next_check, self.now[0] + 6 * 3600)
+        finally:
+            bk.subprocess.run = real_run
+        self.assertFalse(quiet(self.keeper(AUTO_UPDATE="off").step_update)[0])
+        self.assertIsNone(self.keeper(UPDATE_CHECK_HOURS=0).next_check)
+
+    def test_players_and_port(self):
+        self.assertEqual(bk.count_players(""), 0)
+        self.assertEqual(bk.count_players("0 0 172.17.0.2:8469 10.0.1.243:51234\n0 0 172.17.0.2:8469 10.0.1.5:4000\n"), 2)
+        self.assertEqual(bk.listen_port(Path(self.tmp.name) / "none.log"), 8469)
+
+    def test_game_version(self):
+        g = Path(self.tmp.name) / "game" / "Updates"
+        g.mkdir(parents=True)
+        (g / "Versions.txt").write_bytes(b"\xef\xbb\xbf0.4.11.4516,True,2018\r\n0.10.35.29659,False,2026\r\n0.10.35.29642,True,x\r\n")
+        self.assertEqual(bk.game_version(g.parent), "0.10.35.29659")
+
+
+class Commands(Base):
+    def test_status_and_list(self):
+        r, err = quiet(bk.main, ["status"])
+        self.assertEqual(r, 0)
+        self.assertIn(f"Backups: none yet in {self.backups}; keeping 12, every 60 min while the server runs, "
+                      "compression 2 (zstd 3)", err)
+        self.save("big", size=8000)
+        bk.free_bytes = lambda path: 1000
+        r, err = quiet(bk.main, ["status"])
+        self.assertEqual(r, 3)
+        self.assertIn("Keep fewer, or point Backups at a bigger disk.", err)
+        out = io.StringIO()
+        from contextlib import redirect_stdout
+        with redirect_stdout(out):
+            bk.main(["list"])
+        self.assertEqual(out.getvalue(), f"No backups in {self.backups}.\n")
+        os.environ["BACKUP_KEEP"] = "0"
+        self.assertIn("Backups: off (BACKUP_KEEP=0)", quiet(bk.main, ["status"])[1])
+        self.assertEqual(quiet(bk.main, ["now", "update"])[0], 0)
+        self.assertEqual(list(self.backups.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
