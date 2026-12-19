@@ -143,7 +143,7 @@ Saves are in `data/docs/Dyson Sphere Program/Save/` inside your appdata folder.
 
 Give the server time to stop: see step 1 of the quick start.
 
-## Memory
+## Memory (RAM)
 
 Plan for 12 GB for a new or small game and 18 GB or more for a large late-game save: what the server uses
 after loading, plus 4 GB of room.
