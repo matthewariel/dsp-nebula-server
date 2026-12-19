@@ -169,7 +169,8 @@ the newest one made before an update.
   for the players, and any file a mod keeps next to the save.
 - **The game does not wait for it.** A backup only starts after the game has finished an autosave, reads files
   the game no longer writes, and runs on one CPU core at the lowest priority, with its disk reads limited and
-  paused while the game saves. An idle server does not autosave, so it makes no new backups either.
+  paused while the game saves. An idle server does not autosave, so it makes no new backups either. After the
+  game has shown an error it names its autosaves `_autosave_errored`; those are backed up too.
 - **Size:** how much smaller a backup is depends far more on the save than on the setting. Measured on five
   saves of 0.3-0.86 GB, one core of a recent desktop CPU (older or low-power CPUs take 2-3 times longer):
 

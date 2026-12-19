@@ -224,11 +224,14 @@ which cannot happen next to the running game's offline Steam, so it is downloade
 `bin/dsp-backup`. A save set is every regular file `Save/<name>.*` (`.dsv`, Nebula's `.server`, `.moddsv`, other mod
 files); links are skipped (the lab links its seed saves in). The game writes an autosave to `_autosave_tmp` and then
 renames it (`_autosave_0` to `_3`); a renamed file is never written again. `_lastexit_` is rewritten in place at
-every stop (and by Nebula's save command).
+every stop (and by Nebula's save command). Once the game has shown an error (`GameMain.errored`: any exception it
+reports, such as the UI minimap's on some saves on a headless server), it writes every autosave over
+`_autosave_errored` in place instead (`GameSave.AutoSaveAfterErrored`: no `_autosave_tmp`, no rename).
 
 - **Triggers.** The keeper, started by `server.sh` once the game process runs: after `==== Game load completed ====`
   the save that was loaded (when its header identity, the save time and game tick, is not backed up yet); then,
-  once `BACKUP_EVERY` minutes have passed, the next settled `_autosave_0`: no `_autosave_tmp.*` exists, the header's
+  once `BACKUP_EVERY` minutes have passed, the next settled autosave, the newer of `_autosave_0` and
+  `_autosave_errored`: no `_autosave_tmp.*` exists, `_autosave_errored` is not being written over, the header's
   length (offset 6, written last by the game) equals the file size, the set's sizes and times are unchanged over two
   polls 15 s apart and at least 10 s old. One backup at a time; while one is written, none is started.
   `server.sh` also runs `dsp-backup now update` before an update and `restore` before a restore. Nothing at a stop:
@@ -237,8 +240,12 @@ every stop (and by Nebula's save command).
   delete does not change what it reads (no copy, no hard link). Size and time of each file are compared before and
   after; a change discards the backup. It runs with nice 19, `SCHED_IDLE`, `ionice -c3`, one thread
   (`compression.zstd`, in-process), reads at most 100 MB/s in 4 MB chunks dropped from the page cache, writes with
-  `fdatasync` and a cache drop every 64 MB, and pauses while `_autosave_tmp.*` exists. The keeper ends it first at
-  every stop; its `.partial` file is removed. A finished backup is renamed into place.
+  `fdatasync` and a cache drop every 64 MB, and pauses while `_autosave_tmp.*` exists or `_autosave_errored` is
+  being written over (changed in the last minute, header incomplete). A file that changes stops the read at the
+  next chunk. `_autosave_errored` at compression 1-4 is first copied the same way into `.stage-<name>.partial` in
+  the backups folder (room for the copy and the backup is checked) and compressed from that copy, so the game's next
+  autosave over it cannot spoil a long compression. The keeper ends it first at every stop; its `.partial` files
+  are removed. A finished backup is renamed into place.
 - **Format.** `<YYYY-MM-DD_HH-MM-SS>_<reason>_<name>.tar.zst` (zstd content checksum on) with `backup.json` last
   (sha256 and size per file, the game version, tick and save time from the header, the compression); at
   `BACKUP_COMPRESSION=0` a plain folder of the same name. `BACKUP_COMPRESSION` 1-4 are zstd levels 1, 3, 9, 19.

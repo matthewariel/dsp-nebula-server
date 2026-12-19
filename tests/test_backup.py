@@ -160,6 +160,36 @@ class Settled(Base):
         s.poll(now)
         self.assertIsNone(s.poll(now))
 
+    def test_errored_autosave(self):
+        """After an error the game writes every autosave over _autosave_errored in place (no _autosave_tmp, no
+        rename): the newer of _autosave_0 and _autosave_errored is the one backed up."""
+        s = bk.Settle(self.saves)
+        now = time.time()
+        self.save()
+        self.save("_autosave_errored", tick=5)
+        os.utime(self.saves / "_autosave_errored.dsv", (now - 30, now - 30))
+        s.poll(now)
+        got = s.poll(now)
+        self.assertEqual(s.stem, "_autosave_errored")
+        self.assertEqual([p.name for p in got[0]],
+                         ["_autosave_errored.dsv", "_autosave_errored.moddsv", "_autosave_errored.server"])
+        # Written over again: its header is incomplete while the game writes, which counts as a save under way.
+        dsv(self.saves / "_autosave_errored.dsv", complete=False)
+        os.utime(self.saves / "_autosave_errored.dsv", (now - 2, now - 2))
+        self.assertTrue(bk.saving_now(self.saves, now))
+        self.assertIsNone(s.poll(now))
+        self.assertIsNone(s.poll(now))
+        # An incomplete one older than a minute (a crash mid-write) does not hold backups back forever.
+        self.assertFalse(bk.saving_now(self.saves, now + 120))
+        # A newer _autosave_0 (the game restarted without the error) is chosen again.
+        self.save("_autosave_errored", tick=6)
+        os.utime(self.saves / "_autosave_errored.dsv", (now - 30, now - 30))
+        self.save(tick=9)
+        os.utime(self.saves / "_autosave_0.dsv", (now - 15, now - 15))
+        s.poll(now)
+        self.assertEqual(s.stem, "_autosave_0")
+        self.assertIsNotNone(s.poll(now))
+
 
 class Retention(Base):
     def make(self, name, kind="file"):
@@ -357,6 +387,57 @@ class RoundTrip(Base):
         bk.unpack(bk.Config(), self.backups / name, out)
         self.assertEqual((out / "_autosave_0.dsv").read_bytes(), before)
 
+    @needs_zstd
+    def test_in_place_save_is_copied_first(self):
+        """_autosave_errored is written over in place by the next autosave: the worker copies it into the backups
+        folder first, so a rewrite after that copy does not spoil the backup; the copy is removed after."""
+        stem = self.save("_autosave_errored", size=300_000, tick=3)
+        before = (self.saves / f"{stem}.dsv").read_bytes()
+        real = bk.write_backup
+        seen = []
+
+        def rewrite_then_write(cfg, reason, stem_, files, *a, **k):
+            seen.append([str(p.parent) for p in files])
+            self.save("_autosave_errored", size=310_000, tick=4)  # the game's next autosave, in place
+            return real(cfg, reason, stem_, files, *a, **k)
+        bk.write_backup = rewrite_then_write
+        try:
+            name, err = quiet(bk.backup_set, self.cfg(), "hourly", stem, stage=True)
+        finally:
+            bk.write_backup = real
+        self.assertTrue(name, err)
+        self.assertEqual(seen[0], [str(self.backups / ".stage-_autosave_errored.partial")] * 3)
+        self.assertEqual(sorted(p.name for p in self.backups.iterdir()), [name])
+        out = Path(self.tmp.name) / "out"
+        out.mkdir()
+        meta = bk.unpack(bk.Config(), self.backups / name, out)
+        self.assertEqual((out / f"{stem}.dsv").read_bytes(), before)
+        self.assertEqual(meta["game_tick"], 3)
+
+    @needs_zstd
+    def test_in_place_save_needs_room_for_the_copy(self):
+        stem = self.save("_autosave_errored", size=300_000)
+        bk.disk_bytes = lambda path: 10 * bk.GB
+        files = sum(p.stat().st_size for p in bk.save_set(self.saves, stem))
+        est = bk.estimate_one(self.cfg(), 300_000)
+        bk.free_bytes = lambda path: int(bk.SAVE_DISK_MIN + est + files // 2)  # room for the backup, not the copy
+        name, err = quiet(bk.backup_set, self.cfg(), "hourly", stem, stage=True)
+        self.assertEqual(name, "")
+        self.assertIn("skipped a backup of _autosave_errored", err)
+        name, err = quiet(bk.backup_set, self.cfg(), "hourly", stem)
+        self.assertTrue(name, err)
+
+    def test_change_stops_at_the_next_chunk(self):
+        """A file written over while it is read stops the read at the next chunk, not after the whole file."""
+        p = dsv(self.saves / "_autosave_errored.dsv", size=3 * bk.CHUNK)
+        with open(p, "rb") as f:
+            src = bk.Source(f, 3 * bk.CHUNK, st=os.fstat(f.fileno()))
+            src.read(bk.CHUNK)
+            os.utime(p)
+            with self.assertRaises(bk.Stop):
+                src.read(bk.CHUNK)
+            self.assertEqual(src.done, bk.CHUNK)
+
     def test_expected_identity(self):
         stem = self.save()
         with self.assertRaises(bk.Stop):
@@ -543,6 +624,19 @@ class KeeperSteps(Base):
         self.save(tick=9)
         k.step_backup(), k.step_backup()
         self.assertEqual(len(self.spawned), 2)
+
+    def test_hourly_errored_autosave(self):
+        self.save("mysave")
+        k = self.keeper(DSP_LOADED_SAVE="mysave")
+        self.log.write_text("==== Game load completed ====\n")
+        k.step_backup()
+        k.worker.done = True
+        self.save()
+        self.save("_autosave_errored", tick=7)
+        os.utime(self.saves / "_autosave_errored.dsv", (time.time() - 20, time.time() - 20))
+        self.now[0] += 3601
+        k.step_backup(), k.step_backup()
+        self.assertEqual(self.spawned[-1], ("hourly", "_autosave_errored"))
 
     def test_same_save_not_twice(self):
         self.save("mysave")

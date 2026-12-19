@@ -21,6 +21,11 @@ BACKUP_EVERY minutes), update (before an update), restore (before a restore). On
 deleted from the backups folder; the newest BACKUP_KEEP of start/hourly/restore are kept, plus the newest update one.
 
 The game writes an autosave to _autosave_tmp and then renames it; a renamed _autosave_N file is never written again.
+Once the game has shown an error (GameMain.errored: any exception it reports, such as one in its UI on a headless
+server), it writes every autosave over _autosave_errored in place instead (GameSave.AutoSaveAfterErrored), with no
+_autosave_tmp and no rename. The keeper backs up whichever of _autosave_0 and _autosave_errored is newer; a backup of
+_autosave_errored at compression 1 and above first copies the set into the backups folder (as fast as a plain
+backup), so the game writing it over again later cannot spoil a long compression.
 A backup opens all files of a set at once and reads them through those open files, so a rename or delete by the
 game does not change what it reads. Before and after reading, the size and time of each file are compared; a file
 that changed (_lastexit_ is rewritten in place at a stop, or by a save command) discards that backup.
@@ -71,6 +76,10 @@ WARN_FREE = 10 * GB
 WORST_RATIO = 0.65
 IDLE_PLAYERS_S = 300
 POLL_S = 15
+# The game's autosaves, the hourly backup's candidates (the newer one is backed up). _autosave_errored is written
+# over in place (see the top), so it is copied before it is compressed.
+AUTOSAVES = ("_autosave_0", "_autosave_errored")
+IN_PLACE = ("_autosave_errored",)
 
 
 def log(msg):
@@ -181,12 +190,19 @@ def newest_save(saves):
     return best[1] if best else ""
 
 
-def saving_now(saves):
-    """The game (or Nebula, or a mod) is in the middle of an autosave: its temporary files exist."""
+def saving_now(saves, now=None):
+    """The game (or Nebula, or a mod) is in the middle of an autosave: its temporary files exist, or it is writing
+    _autosave_errored over in place (changed in the last minute and its header not complete yet)."""
     try:
-        return any(Path(saves).glob("_autosave_tmp.*"))
+        if any(Path(saves).glob("_autosave_tmp.*")):
+            return True
+        m = (Path(saves) / "_autosave_errored.dsv").stat().st_mtime
     except OSError:
         return False
+    if (time.time() if now is None else now) - m > 60:
+        return False
+    header = read_header(Path(saves) / "_autosave_errored.dsv")
+    return not (header and header["complete"])
 
 
 def signature(files):
@@ -201,16 +217,34 @@ def signature(files):
 
 
 class Settle:
-    """When the newest autosave (_autosave_0) is finished: no autosave under way, its header complete, its files
-    unchanged over two polls and the newest of them at least 10 s old."""
+    """When the newest autosave (the newer of _autosave_0 and _autosave_errored, see AUTOSAVES) is finished: no
+    autosave under way, its header complete, its files unchanged over two polls and the newest of them at least
+    10 s old. STEM is the one chosen at the last poll."""
 
-    def __init__(self, saves, stem="_autosave_0"):
-        self.saves, self.stem, self.prev = Path(saves), stem, None
+    def __init__(self, saves, stems=AUTOSAVES):
+        self.saves, self.stems, self.stem, self.prev = Path(saves), tuple(stems), stems[0], None
+
+    def newest(self):
+        best = None
+        for stem in self.stems:
+            p = self.saves / f"{stem}.dsv"
+            try:
+                if p.is_symlink() or not p.is_file():
+                    continue
+                m = p.stat().st_mtime
+            except OSError:
+                continue
+            if best is None or m > best[0]:
+                best = (m, stem)
+        return best[1] if best else self.stems[0]
 
     def poll(self, now=None):
         """Returns (files, header) once settled, else None."""
         now = time.time() if now is None else now
-        if saving_now(self.saves):
+        stem = self.newest()
+        if stem != self.stem:
+            self.stem, self.prev = stem, None
+        if saving_now(self.saves, now):
             self.prev = None
             return None
         files = save_set(self.saves, self.stem)
@@ -346,10 +380,11 @@ def drop_cache(fd, start, length):
 
 class Source:
     """One open save file, read in chunks with a running sha256. Throttled reads (rate in bytes/s, 0 = none),
-    dropped from the page cache, and a pause while PAUSE() is true."""
+    dropped from the page cache, and a pause while PAUSE() is true. With ST (its stat when opened), a file the game
+    writes over while it is read stops the read at the next chunk (Stop), not only at the end."""
 
-    def __init__(self, f, size, rate=0, pause=None):
-        self.f, self.size, self.rate, self.pause = f, size, rate, pause
+    def __init__(self, f, size, rate=0, pause=None, st=None):
+        self.f, self.size, self.rate, self.pause, self.st = f, size, rate, pause, st
         self.done, self.sha, self.t0, self.paused = 0, hashlib.sha256(), time.monotonic(), 0.0
 
     def read(self, n=-1):
@@ -361,6 +396,10 @@ class Source:
         while self.pause and self.pause():
             time.sleep(1)
             self.paused += 1
+        if self.st is not None:
+            now = os.fstat(self.f.fileno())
+            if (now.st_size, now.st_mtime_ns) != (self.st.st_size, self.st.st_mtime_ns):
+                raise Stop(f"{Path(self.f.name).name} changed while it was read")
         data = self.f.read(n)
         if not data:
             raise Stop("the file got shorter while it was read")
@@ -447,7 +486,7 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
             shutil.rmtree(partial, ignore_errors=True)
             partial.mkdir()
             for n, f, st in opened:
-                src = Source(f, st.st_size, rate, pause)
+                src = Source(f, st.st_size, rate, pause, st)
                 with open(partial / n, "wb") as out:
                     sink = Sink(out)
                     while chunk := src.read(CHUNK):
@@ -467,7 +506,7 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
                         for n, f, st in opened:
                             info = tarfile.TarInfo(n)
                             info.size, info.mtime, info.mode = st.st_size, int(st.st_mtime), 0o644
-                            src = Source(f, st.st_size, rate, pause)
+                            src = Source(f, st.st_size, rate, pause, st)
                             tar.addfile(info, src)
                             meta["files"][n] = {"size": st.st_size, "sha256": src.sha.hexdigest()}
                         changed = unchanged(opened)
@@ -497,6 +536,32 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
             f.close()
 
 
+def stage_copy(files, folder, rate=0, pause=None):
+    """Copies a save set the game writes over in place (_autosave_errored) into FOLDER, read like a backup (throttled,
+    paused while the game saves, stopped when a file changes), with the files' times kept. Returns the copies."""
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir()
+    opened = open_set(files)
+    try:
+        out = []
+        for n, f, st in opened:
+            src = Source(f, st.st_size, rate, pause, st)
+            with open(folder / n, "wb") as o:
+                sink = Sink(o)
+                while chunk := src.read(CHUNK):
+                    sink.write(chunk)
+                sink.sync()
+            os.utime(folder / n, ns=(st.st_atime_ns, st.st_mtime_ns))
+            out.append(folder / n)
+        changed = unchanged(opened)
+        if changed:
+            raise Stop(f"{changed} changed while it was read")
+        return out
+    finally:
+        for _, f, _ in opened:
+            f.close()
+
+
 def state_read(cfg):
     try:
         data = json.loads(cfg.state.read_text())
@@ -516,8 +581,10 @@ def state_write(cfg, **fields):
         pass
 
 
-def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None):
+def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False):
     """One backup of save STEM with every check: room on the disks, the archive, the record, the prune.
+    STAGE (the keeper's worker, for a save the game writes over in place): at compression 1 and above the set is
+    copied into the backups folder first and compressed from that copy (room for both is checked).
     Returns the backup's name, or "" when it was skipped."""
     files = save_set(cfg.saves, stem)
     dsv = cfg.saves / f"{stem}.dsv"
@@ -530,10 +597,12 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None):
         log(f"Backups: {stem}.dsv is not a complete save; not backed up")
         return ""
     dsv_size = header["size"]
+    staged = stage and cfg.level is not None
     try:
         # A Backups folder that is not there yet (no /backups or /appdata mount: /data/backups) is made here.
         cfg.backups.mkdir(parents=True, exist_ok=True)
-        why = room_for(cfg, estimate_one(cfg, dsv_size), dsv_size)
+        extra_room = sum(p.stat().st_size for p in files) if staged else 0
+        why = room_for(cfg, estimate_one(cfg, dsv_size) + extra_room, dsv_size)
     except OSError as err:
         log(f"Backups: cannot use the backups folder {cfg.backups} ({err.strerror or err}); no backup of {stem}.")
         return ""
@@ -541,8 +610,10 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None):
         log(f"Backups: skipped a backup of {stem}: {why}.")
         return ""
     t0 = time.monotonic()
+    folder = cfg.backups / f".stage-{stem}.partial" if staged else None
     try:
-        name, size = write_backup(cfg, reason, stem, files, rate, pause,
+        src = stage_copy(files, folder, rate, pause) if staged else files
+        name, size = write_backup(cfg, reason, stem, src, rate, pause,
                                   expect=identity(header) if expect is None else expect,
                                   extra={"image": os.environ.get("DSP_IMAGE_VERSION", "")})
     except Stop as err:
@@ -553,6 +624,9 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None):
         # A full or read-only disk, a folder with the wrong owner: one line, not a traceback; nothing is left.
         log(f"Backups: no backup of {stem} this time: {err.strerror or err} ({cfg.backups}).")
         return ""
+    finally:
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
     state_write(cfg, last_identity=identity(header), last_name=name, last_at=time.time())
     gone = prune(cfg)
     saved = f", {100 - 100 * size / max(1, sum(p.stat().st_size for p in files)):.0f}% smaller" if cfg.level is not None else ""
@@ -725,7 +799,7 @@ def worker(cfg, job_path):
     signal.signal(signal.SIGTERM, term)
     try:
         backup_set(cfg, job["reason"], job["stem"], rate=READ_MB_S * 1e6, pause=lambda: saving_now(cfg.saves),
-                   expect=job.get("identity"))
+                   expect=job.get("identity"), stage=job["stem"] in IN_PLACE)
     except Stop:
         return 1
     return 0
@@ -767,7 +841,7 @@ class Keeper:
     """Runs next to the game (server.sh starts it once the game process runs, and ends it first at a stop).
       1. Waits for the load ("==== Game load completed ===="), then backs up the save that was loaded.
       2. Every POLL_S seconds: once BACKUP_EVERY minutes have passed since the last backup, the next finished
-         autosave (_autosave_0, see Settle) is backed up. Never two at once: while one is written, none is started.
+         autosave (_autosave_0, or _autosave_errored when that is newer: see Settle) is backed up. Never two at once: while one is written, none is started.
       3. Every UPDATE_CHECK_HOURS (the first one hour after the start): `dsp-mods check`. When it would update,
          the new mods are downloaded ahead, one line says so, and once nobody has been connected for 5 minutes
          the server is asked to save and restart (SIGUSR1 to server.sh). Players are never kicked."""
