@@ -126,7 +126,7 @@ for f in templates/*.xml; do
   target="$(appdata_field "$f" Target)"; default="$(appdata_field "$f" Default)"; desc="$(appdata_field "$f" Description)"
   over="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().findtext("Overview"))' "$f")"
   check "$f: Appdata default stays /mnt/user/appdata/... ($default)" '[[ "$default" == /mnt/user/appdata/* ]]'
-  for what in "$pool_path" "Permit exclusive shares" "23 min"; do
+  for what in "$pool_path" "23 min"; do
     check "$f: Appdata description names '$what'" '[[ "$desc" == *"$what"* ]]'
     check "$f: Overview names '$what'" '[[ "$over" == *"$what"* ]]'
   done
@@ -138,14 +138,15 @@ for f in templates/*.xml; do
   check "$f: Appdata on a pool is not" '[[ -z "$(WINEPREFIX=/x DSP_MOUNTINFO="$mi" bash -c "source bin/lib.sh; storage_shfs")" ]]'
 done
 for f in README.md docs/how-it-works.md; do
-  for what in "$pool_path" "Permit exclusive shares" "23 min" "1 min" "47 s" "not like-for-like" "## Storage on Unraid"; do
+  for what in "$pool_path" "23 min" "1 min" "47 s" "not like-for-like" "## Storage on Unraid"; do
     check "$f names '$what'" 'grep -qF -- "$what" "$f"'
   done
 done
+check "no exclusive-shares advice anywhere" '! grep -rniE "exclusive share|Permit exclusive|stop the array" --exclude-dir=.git --exclude-dir=tests --exclude=LICENSE .'
 check "README: install step points to the storage advice" 'grep -qF "See [Storage on Unraid](#storage-on-unraid)." README.md'
 check "README: troubleshooting row for the Storage: line" 'grep -qE "^\| The first start takes a long time .*Storage:" README.md'
 # The log line and the page say the same thing.
-for what in "$pool_path" "Settings > Global Share Settings > Permit exclusive shares" "That works, but"; do
+for what in "$pool_path" "when the appdata share is kept on that pool only" "That works, but"; do
   check "log line names '$what'" 'grep "^STORAGE_NOTE=" bin/lib.sh | grep -qF -- "$what"'
   check "page note names '$what'" 'grep -qF -- "$what" web/tracker.js'
 done

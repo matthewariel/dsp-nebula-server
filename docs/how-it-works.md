@@ -94,10 +94,9 @@ staged game at every start. Their dependencies are not downloaded; a missing one
 
 ## Storage on Unraid
 
-On Unraid, `/mnt/user/...` goes through the user share layer, a FUSE file system (`shfs`), unless the share is
-exclusive. The first start writes tens of thousands of small files (the Wine prefix and the Steam client; the
+On Unraid, `/mnt/user/...` goes through the user share layer, a FUSE file system (`shfs`). The first start writes tens of thousands of small files (the Wine prefix and the Steam client; the
 `steam` folder ends at about 2.6 GB, the game at 4.6 GB), which is much slower through it. On one server with
-the template's default path (appdata on the cache pool, not exclusive) the first start took about 23 min before
+the template's default path (appdata on the cache pool) the first start took about 23 min before
 the Steam window appeared; our test server, writing to `/mnt/cache` directly, does a whole first start in about
 1 min (other hardware). After that server switched to `/mnt/cache/...`, a restart took 47 s from container start
 to `Game load completed`, with the game and Steam already in place, so not like-for-like either.
@@ -110,10 +109,10 @@ called `cache`), and its descriptions, the README and the container give the adv
   `/game`, `/mods` or `/data` (or a folder below them) is mounted with type `fuse.shfs`, it logs one line starting
   with `Storage:` and sets `DSP_STORAGE=shfs`, which `login_status` writes as `storage` into `status.json`.
 - The setup page then shows a note (`NOTICE` in `web/tracker.js`): the first start is much slower; set the
-  Appdata path to `/mnt/cache/appdata/dyson-sphere-program-nebula` (the pool's name in place of `cache`), or turn
-  on *Settings > Global Share Settings > Permit exclusive shares* so that appdata becomes exclusive.
+  Appdata path to `/mnt/cache/appdata/dyson-sphere-program-nebula` (the pool's name in place of `cache`), when the
+  appdata share is kept on that pool only.
 
-A pool path or an exclusive share shows up in `mountinfo` as the pool's own file system (`btrfs`, `xfs`,
+A pool path shows up in `mountinfo` as the pool's own file system (`btrfs`, `xfs`,
 `zfs`), and then nothing is said.
 
 ## Server settings

@@ -160,8 +160,7 @@ login_status() {
   mv -f "$LOGIN_STATUS_FILE.tmp" "$LOGIN_STATUS_FILE"
 }
 # --- Storage ---
-# On Unraid a path under /mnt/user goes through its user share layer, a FUSE file system (shfs), unless the share
-# is exclusive. The first start writes tens of thousands of small files (the Wine prefix and the Steam client),
+# On Unraid a path under /mnt/user goes through its user share layer, a FUSE file system (shfs). The first start writes tens of thousands of small files (the Wine prefix and the Steam client),
 # which is much slower through it: on one server about 23 minutes before the Steam window appeared, against about
 # 1 minute on a test server writing to the pool directly (/mnt/cache/...).
 # storage_shfs: the folders of this image (/appdata, /steam, /game, /mods, /data) that are mounted through shfs,
@@ -174,7 +173,7 @@ storage_shfs() {
            if ($(i + 1) == "fuse.shfs" && $5 ~ /^\/(appdata|steam|game|mods|data)(\/|$)/) print $5
            break } }' "$f" 2>/dev/null || true
 }
-STORAGE_NOTE="That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache), or turn on Settings > Global Share Settings > Permit exclusive shares so that appdata becomes an exclusive share."
+STORAGE_NOTE="That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache), when the appdata share is kept on that pool only."
 # storage_check: once per start. Sets DSP_STORAGE (shfs or empty; login_status passes it on to the setup page) and,
 # for shfs, logs one line. It is a note, not an error: everything works, only slower.
 storage_check() {

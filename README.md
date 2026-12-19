@@ -32,7 +32,7 @@ Nebula team.**
    It starts by itself.
 
    For a much faster first start, change *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`
-   (your pool's name in place of `cache`) before you click *Apply*, or make appdata an exclusive share.
+   (your pool's name in place of `cache`) before you click *Apply*.
    The default `/mnt/user/...` path works too, only slower. See [Storage on Unraid](#storage-on-unraid).
 
 3. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
@@ -79,26 +79,21 @@ Compose; mounted at `/appdata`):
 ### Storage on Unraid
 
 The template's default, `/mnt/user/appdata/dyson-sphere-program-nebula`, is the usual Unraid path and works.
-But unless the appdata share is *exclusive*, everything under `/mnt/user` goes through Unraid's share layer (a
+But everything under `/mnt/user` goes through Unraid's share layer (a
 FUSE file system called shfs), and the first start writes tens of thousands of small files (Wine and the Steam
 client; the `steam` folder ends up at about 2.6 GB). That is much slower there. Measured:
 
-- One Unraid server, default path, appdata on the cache pool but not exclusive: about 23 minutes before the
+- One Unraid server, default path, appdata on the cache pool: about 23 minutes before the
   Steam window appeared.
 - Our test server, writing to the pool directly (`/mnt/cache/...`): the whole first start takes about 1 minute.
   Different hardware, so not a strict comparison.
 - The first server after switching to `/mnt/cache/...`: a restart took 47 s from container start to
   `Game load completed`. The game and Steam were already in place then, so that is not like-for-like either.
 
-Two ways to avoid it:
-
-- Set *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`, with your pool's name in place of
-  `cache`. Do this only when the appdata share stays on that pool (*Shares > appdata*: *Secondary storage* is
-  *None*; on older Unraid, *Use cache pool* is *Only*), or the mover can move files away from that path. When
-  appdata is on that pool only, it is the same folder, so nothing needs to be moved.
-- Or turn on *Settings > Global Share Settings > Permit exclusive shares* (Unraid may ask you to stop the
-  array first). A share kept on one pool only, as appdata usually is, then becomes exclusive, and
-  `/mnt/user/appdata` no longer goes through the share layer. Restart the container afterwards.
+To avoid it, set *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`, with your pool's name in place
+of `cache`. Do this when the appdata share is kept on that pool only (*Shares > appdata*: *Secondary
+storage* is *None*; on older Unraid, *Use cache pool* is *Only*), or the mover can move files away from that path.
+When appdata is on that pool only, it is the same folder, so nothing needs to be moved.
 
 When the container finds its folders on the share layer, the log says so in one line starting with
 `Storage:`, and the setup page shows a short note. It is not an error; the server works either way.

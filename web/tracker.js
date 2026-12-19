@@ -81,8 +81,7 @@ export const NOTICE = {
     'The appdata folder is on /mnt/user, which goes through Unraid\'s share layer. That works, but the first start '
     + 'writes many small files and is much slower there: about 23 minutes on one server, against about 1 minute on a '
     + 'pool path. To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your '
-    + 'pool\'s name in place of cache), or turn on Settings > Global Share Settings > Permit exclusive shares so '
-    + 'that appdata becomes an exclusive share.'],
+    + 'pool\'s name in place of cache), when the appdata share is kept on that pool only.'],
 };
 // Added to the "taking longer" note when the folders are on a user share.
 export const SLOW_STORAGE = {
