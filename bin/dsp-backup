@@ -277,6 +277,11 @@ def free_bytes(path):
     return st.f_bavail * st.f_frsize
 
 
+def disk_bytes(path):
+    st = os.statvfs(path)
+    return st.f_blocks * st.f_frsize
+
+
 def same_disk(a, b):
     try:
         return os.stat(a).st_dev == os.stat(b).st_dev
@@ -307,11 +312,16 @@ def space_warning(cfg, dsv_size, free=None):
             f"{human(free)} free. Keep fewer, or point Backups at a bigger disk.")
 
 
-def room_for(cfg, size, dsv_size, free_saves=None, free_backups=None):
+def room_for(cfg, size, dsv_size, free_saves=None, free_backups=None, disk_backups=None):
     """'' when a backup of SIZE bytes may be written, else why not. The disk the game saves to always keeps
-    max(5 GB, twice the save) free: a full disk would make the game's own save fail."""
-    free_b = free_bytes(cfg.backups) if free_backups is None else free_backups
-    if free_b - size < BACKUP_DISK_MIN:
+    max(5 GB, twice the save) free: a full disk would make the game's own save fail. The backups disk always keeps
+    a tenth of its size free (at least 1 GB, at most 10 GB): on Unraid it is often a pool other containers use too."""
+    if free_backups is None:
+        free_b, disk_backups = free_bytes(cfg.backups), disk_bytes(cfg.backups)
+    else:
+        free_b = free_backups
+    floor = min(WARN_FREE, max(BACKUP_DISK_MIN, (disk_backups or 0) / 10))
+    if free_b - size < floor:
         return f"the backups disk has only {human(free_b)} free"
     if free_saves is not None or same_disk(cfg.backups, cfg.saves):
         free_s = free_b if free_saves is None else free_saves
@@ -520,7 +530,13 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None):
         log(f"Backups: {stem}.dsv is not a complete save; not backed up")
         return ""
     dsv_size = header["size"]
-    why = room_for(cfg, estimate_one(cfg, dsv_size), dsv_size)
+    try:
+        # A Backups folder that is not there yet (no /backups or /appdata mount: /data/backups) is made here.
+        cfg.backups.mkdir(parents=True, exist_ok=True)
+        why = room_for(cfg, estimate_one(cfg, dsv_size), dsv_size)
+    except OSError as err:
+        log(f"Backups: cannot use the backups folder {cfg.backups} ({err.strerror or err}); no backup of {stem}.")
+        return ""
     if why:
         log(f"Backups: skipped a backup of {stem}: {why}.")
         return ""
@@ -533,6 +549,10 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None):
         if str(err):
             log(f"Backups: no backup of {stem} this time: {err}.")
         raise
+    except OSError as err:
+        # A full or read-only disk, a folder with the wrong owner: one line, not a traceback; nothing is left.
+        log(f"Backups: no backup of {stem} this time: {err.strerror or err} ({cfg.backups}).")
+        return ""
     state_write(cfg, last_identity=identity(header), last_name=name, last_at=time.time())
     gone = prune(cfg)
     saved = f", {100 - 100 * size / max(1, sum(p.stat().st_size for p in files)):.0f}% smaller" if cfg.level is not None else ""

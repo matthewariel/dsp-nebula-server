@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import signal
 import struct
 import subprocess
@@ -61,11 +62,12 @@ class Base(unittest.TestCase):
         self.old_env = dict(os.environ)
         os.environ.update(self.env)
         # Plenty of room unless a test says otherwise.
-        self.real_free = bk.free_bytes
+        self.real_free, self.real_disk = bk.free_bytes, bk.disk_bytes
         bk.free_bytes = lambda path: 500 * bk.GB
+        bk.disk_bytes = lambda path: 1000 * bk.GB
 
     def tearDown(self):
-        bk.free_bytes = self.real_free
+        bk.free_bytes, bk.disk_bytes = self.real_free, self.real_disk
         os.environ.clear()
         os.environ.update(self.old_env)
         self.tmp.cleanup()
@@ -217,10 +219,31 @@ class Disk(Base):
         self.assertIn("less than 25.1 GB", bk.room_for(cfg, 1, 12_553_308_761, free_saves=20 * bk.GB, free_backups=1e12))
         self.assertEqual(bk.room_for(cfg, 500_000_000, 1, free_saves=1e12, free_backups=1.2 * bk.GB),
                          "the backups disk has only 1.2 GB free")
+        # The backups disk keeps a tenth of its size free, at most 10 GB (a pool other containers use too).
+        self.assertEqual(bk.room_for(cfg, 1 * bk.GB, 1, free_saves=1e12, free_backups=10.5 * bk.GB,
+                                     disk_backups=1000 * bk.GB), "the backups disk has only 10.5 GB free")
+        self.assertEqual(bk.room_for(cfg, 1 * bk.GB, 1, free_saves=1e12, free_backups=4 * bk.GB,
+                                     disk_backups=20 * bk.GB), "")
+        self.assertEqual(bk.room_for(cfg, 1 * bk.GB, 1, free_saves=1e12, free_backups=2.5 * bk.GB,
+                                     disk_backups=20 * bk.GB), "the backups disk has only 2.5 GB free")
+
+    def test_backups_folder_made_or_named(self):
+        stem = self.save()
+        shutil.rmtree(self.backups)
+        name, err = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "update", stem)
+        self.assertTrue(name and (self.backups / name).is_dir(), err)
+        # A folder that cannot be written: one line, no traceback, nothing left.
+        blocked = self.backups.parent / "blocked"
+        blocked.write_text("a file where the folder should be")
+        os.environ["DSP_BACKUPS"] = str(blocked / "sub")
+        name, err = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "update", stem)
+        self.assertEqual(name, "")
+        self.assertIn("Backups: cannot use the backups folder", err)
 
     def test_skipped_backup_writes_nothing(self):
         stem = self.save()
         bk.free_bytes = lambda path: 2 * bk.GB
+        bk.disk_bytes = lambda path: 10 * bk.GB
         name, err = quiet(bk.backup_set, self.cfg(), "hourly", stem)
         self.assertEqual(name, "")
         self.assertIn("Backups: skipped a backup of _autosave_0: it would leave less than 5.0 GB free", err)
