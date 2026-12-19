@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DSP server setup</title>
-<!-- Setup page: the one-time Steam sign-in, then the progress of the game and mod download. Served by websockify
+<!-- Setup page: the one-time Steam sign-in, then the progress of the game and mod download, and of updates at a
+     later start (a game update, or the wait for a Nebula release). Served by websockify
      inside the container; loads nothing from the internet. The viewer is noVNC (core/ and vendor/ are links to
      /opt/novnc). status.json is written by the setup (login_status in lib.sh); tracker.js turns it into the list
      of steps. -->
@@ -74,10 +75,10 @@
   .t-detail { color: var(--text); }
   .t-time { font-variant-numeric: tabular-nums; }
   .t-note { font-size: 12.5px; }
-  /* A note from the container (storage on an Unraid user share): calm, not an error. */
-  #notice { margin: 14px 0 0; padding: 8px 10px; font-size: 13px; line-height: 1.45; color: var(--muted);
+  /* Notes from the container (storage on an Unraid user share, backups, updates): calm, not errors. */
+  .notice { margin: 14px 0 0; padding: 8px 10px; font-size: 13px; line-height: 1.45; color: var(--muted);
             border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; }
-  #notice b { display: block; color: var(--text); }
+  .notice b { display: block; color: var(--text); }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   @keyframes pulse { 50% { opacity: .25; } }
   @media (prefers-reduced-motion: reduce) { .current .mark::after { animation: none !important; } }
@@ -106,7 +107,7 @@
 
   <ol id="track" aria-label="Setup steps"></ol>
   <p id="status" class="sr-only" role="status" aria-live="polite"></p>
-  <p id="notice" hidden><b id="notice-title"></b><span id="notice-text"></span></p>
+  <div id="notices"></div>
 
   <ol class="steps">
     <li>In the Steam window, scan the QR code with the Steam app on your phone, or type your account name
@@ -234,9 +235,14 @@
       li.querySelector('.t-detail').textContent = v.text;
       track.prepend(li);
     }
-    $('notice').hidden = !v.notice;
-    $('notice-title').textContent = v.notice ? v.notice.title : '';
-    $('notice-text').textContent = v.notice ? v.notice.text : '';
+    $('notices').replaceChildren(...v.notices.map((n) => {
+      const p = document.createElement('p');
+      p.className = 'notice';
+      const b = document.createElement('b');
+      b.textContent = n.title;
+      p.append(b, document.createTextNode(n.text));
+      return p;
+    }));
     // Screen readers hear the step and its text when they change, not every second of the clock.
     const say = `${v.stepNo ? `Step ${v.stepNo} of ${v.total}: ` : ''}${v.title}. ${v.text}`;
     if (say !== spoken) { spoken = say; $('status').textContent = say; }
@@ -267,7 +273,8 @@
       // A container that no longer answers: keep a finished or failed state on screen, else say so at the step
       // it was on.
       if (++misses >= 3 && !(last && STICKY.includes(last.state))) {
-        render({ state: 'lost', step: last ? last.step || STEP_OF[last.state] : '', last: last && last.last, storage: last && last.storage });
+        render({ state: 'lost', step: last ? last.step || STEP_OF[last.state] : '', last: last && last.last,
+                 storage: last && last.storage, notices: last && last.notices });
       }
     }
     setTimeout(poll, 2000);
