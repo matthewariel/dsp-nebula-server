@@ -201,6 +201,8 @@ class Disk(Base):
         # Plain copies (0) count the whole save.
         self.assertIn("about 860 MB", bk.space_warning(self.cfg(BACKUP_COMPRESSION=0), 860_000_000, free=1 * bk.GB))
         self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=0), 860_000_000, free=0), "")
+        # A small disk with small saves: no warning just because the disk has less than 10 GB.
+        self.assertEqual(bk.space_warning(cfg, 200_000, free=6.9 * bk.GB), "")
         # Once a backup exists, its size is the estimate, and what our backups use counts as free.
         (self.backups / "2026-12-01_10-00-00_hourly_x.tar.zst").write_bytes(b"x" * 1000)
         self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=12), 860_000_000, free=10 * bk.GB + 12000), "")

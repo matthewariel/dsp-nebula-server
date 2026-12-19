@@ -189,9 +189,12 @@ update_on_start() {
     game="$(game_version "$GAME_DIR")"
     login_status update-check
     # shellcheck disable=SC2046  # the spec is a list of package names
-    plan="$(dsp-mods check "$MODS_DIR" "$game" "$UPDATE_RECORD" $(mods_spec) 2>&1)" || true
+    plan="$(dsp-mods check "$MODS_DIR" "$game" "$UPDATE_RECORD" $(mods_spec) 2>/tmp/dsp-update-check.err)" || true
     action="$(json_get action <<<"$plan")"; text="$(json_get text <<<"$plan")"
-    if [[ -z "$action" ]]; then log "Updates: could not check (${plan:0:200}); starting with what is installed."; return 0; fi
+    if [[ -z "$action" ]]; then
+      log "Updates: could not check ($(tail -n 1 /tmp/dsp-update-check.err 2>/dev/null | cut -c1-200)); starting with what is installed."
+      return 0
+    fi
     [[ "$action" == wait ]] || break
     setup_page_start
     login_status waiting-for-nebula "$text"

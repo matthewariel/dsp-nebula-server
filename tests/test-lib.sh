@@ -575,7 +575,7 @@ update_case() {  # update_case PLAN_JSON [CODE]
 #!/usr/bin/env bash
 echo "CALL dsp-mods $1" >>"$U/calls"
 case "$1" in
-  check) cat "$U/plan.json" ;;
+  check) if grep -q '^ERR:' "$U/plan.json"; then sed 's/^ERR://' "$U/plan.json" >&2; exit 1; fi; cat "$U/plan.json" ;;
   build) echo nebula-NebulaMultiplayerMod-0.9.28 >"$U/mods/profile.lock" ;;
   rollback) echo nebula-NebulaMultiplayerMod-0.9.27 >"$U/mods/profile.lock" ;;
 esac
@@ -616,7 +616,7 @@ eq "update: no room for the game" yes "$(grep -q '^Updates: not enough free disk
 out="$(update_case "$(plan_json wait "The game was updated to 1.0.0.1, and Nebula does not support it yet." 1.0.0.0 0.9.27 0.9.27 false)" "DSP_WAIT_ONCE=1; rc=0; update_on_start || rc=\$?; echo rc=\$rc")"
 eq "update: wait" "PAGE|The game was updated to 1.0.0.1, and Nebula does not support it yet.|rc=2|CALL dsp-mods check" "$(paste -sd'|' <<<"$out")"
 eq "update: wait: the page" "waiting-for-nebula update" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"], d["step"])' "$U/status.json")"
-out="$(update_case 'Mods: URLError: no network')"
+out="$(update_case 'ERR:Mods: URLError: no network')"
 eq "update: dsp-mods failed" "Updates: could not check (Mods: URLError: no network); starting with what is installed." "$(head -n 1 <<<"$out")"
 out="$(update_case "$(plan_json none x 1.0.0.1 0.9.27 0.9.27 false)" 'rm "$DSP_MODS_DIR/managed.txt"; update_on_start')"
 eq "update: a profile not ours" "Updates: the mods were not put there by this server (no managed.txt), so nothing is updated." "$out"

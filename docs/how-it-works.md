@@ -174,7 +174,7 @@ that sets `update=off`):
 
    | Situation | Action | Log line |
    |---|---|---|
-   | B = A, N = P, no other mod newer | `none` | `Versions: game A, Nebula N (made for game A): up to date` |
+   | B = A, N = P, no other mod newer | `none` | `Updates: up to date (game A, Nebula N)` |
    | B = A, N or another mod newer | `mods` | `Updating Nebula P → N (made for game A)` |
    | B newer than A | `game` | `Updating the game A → B and Nebula P → N` |
    | B newer than A, but Steam had another build in the last 24 h | `keep` | `Nebula N needs game B, but Steam offered L. Staying on game A with Nebula P; checking again later.` |
@@ -236,7 +236,7 @@ every stop (and by Nebula's save command).
   `BACKUP_COMPRESSION=0` a plain folder of the same name. `BACKUP_COMPRESSION` 1-4 are zstd levels 1, 3, 9, 19.
 - **Keeping.** After each backup: the newest `BACKUP_KEEP` of `start`/`hourly`/`restore`, plus the newest `update`.
   Only names of that form are deleted. At start the log has one line about the folder and, when `BACKUP_KEEP` times
-  the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free, a warning (and the
+  the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the
   page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
   disk the game saves to, or less than 1 GB on the backups disk.
 - **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`), checks

@@ -293,14 +293,15 @@ def estimate_one(cfg, dsv_size):
 
 
 def space_warning(cfg, dsv_size, free=None):
-    """A warning line when BACKUP_KEEP backups would leave less than 10 GB free on the backups disk; else ""."""
+    """A warning line when BACKUP_KEEP backups would leave less than 10 GB free on the backups disk (on a small disk:
+    less than half of what is free there now, counting our own backups as free); else ""."""
     if not cfg.on or not dsv_size:
         return ""
     one = estimate_one(cfg, dsv_size)
     total = cfg.keep * one
     ours = sum(size_of(e[1]) for e in entries(cfg.backups))
     free = free_bytes(cfg.backups) if free is None else free
-    if free + ours - total >= WARN_FREE:
+    if free + ours - total >= min(WARN_FREE, (free + ours) / 2):
         return ""
     return (f"Backups: {cfg.keep} backups of about {human(one)} need about {human(total)}; the backups disk has "
             f"{human(free)} free. Keep fewer, or point Backups at a bigger disk.")
@@ -763,6 +764,10 @@ class Keeper:
         except ValueError:
             self.check_s = 6 * 3600
         self.spec = (e.get("DSP_UPDATE_SPEC") or "").split()
+        try:  # only for tests: how long nobody must be connected before the restart
+            self.idle_s = float(e.get("UPDATE_IDLE_SECONDS") or IDLE_PLAYERS_S)
+        except ValueError:
+            self.idle_s = IDLE_PLAYERS_S
         self.record = e.get("DSP_UPDATE_RECORD", "/data/.updates.json")
         self.game_dir = e.get("DSP_GAME_DIR", "/game")
         self.mods_dir = e.get("DSP_MODS_DIR", "/mods")
@@ -857,7 +862,7 @@ class Keeper:
             return False
         if self.idle_since is None:
             self.idle_since = now
-        if now - self.idle_since < IDLE_PLAYERS_S:
+        if now - self.idle_since < self.idle_s:
             return False
         # A backup under way finishes first (it is the newest restore point), for at most 30 minutes.
         if self.busy() and now - self.last_at < 1800:
@@ -885,7 +890,7 @@ class Keeper:
             self.step_backup()
             if self.step_update():
                 return
-            time.sleep(POLL_S)
+            time.sleep(min(POLL_S, max(1.0, self.idle_s / 5)))
 
 
 def main(argv):

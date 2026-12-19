@@ -386,7 +386,7 @@ class Plan(unittest.TestCase):
     def test_up_to_date(self):
         r = self.p()
         self.assertEqual((r["action"], r["watch"]), ("none", False))
-        self.assertEqual(r["text"], f"Versions: game {A}, Nebula 0.9.27 (made for game {A}): up to date")
+        self.assertEqual(r["text"], f"Updates: up to date (game {A}, Nebula 0.9.27)")
 
     def test_new_nebula_same_game(self):
         r = self.p(nebula="0.9.28", cur="0.9.27")
