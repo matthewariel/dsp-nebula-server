@@ -128,6 +128,7 @@ steam_fonts() {
 #   step        the step of the list the state belongs to; for "failed" and "steam-stopped" the step that was under way
 #   step_since  when that step began, so the page can show how long it has taken so far
 #   last        the last step this run goes through (LOGIN_LAST): save-sign-in for the steam-login mode
+#   storage     "shfs" when this container's folders go through Unraid's user share layer (storage_check), else ""
 # Older pages read only state and detail; every state they knew keeps its name and meaning.
 LOGIN_STATUS_FILE=/tmp/dsp-login/status.json
 # status_step STATE: the step of the page's list for a state. Returns 1 for a state that is not a step of its own.
@@ -154,10 +155,39 @@ login_status() {
   # A failure belongs to the step that was under way.
   step="$(status_step "$state")" || step="$(sed -n 's/.*"step":"\([a-z-]*\)".*/\1/p' <<<"$old")"
   if [[ -n "$step" && "$old" == *"\"step\":\"$step\""* ]]; then begun="$(sed -n 's/.*"step_since":\([0-9]*\).*/\1/p' <<<"$old")"; fi
-  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s"}\n' \
-    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" >"$LOGIN_STATUS_FILE.tmp"
+  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s","storage":"%s"}\n' \
+    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" "${DSP_STORAGE:-}" >"$LOGIN_STATUS_FILE.tmp"
   mv -f "$LOGIN_STATUS_FILE.tmp" "$LOGIN_STATUS_FILE"
 }
+# --- Storage ---
+# On Unraid a path under /mnt/user goes through its user share layer, a FUSE file system (shfs), unless the share
+# is exclusive. The first start writes tens of thousands of small files (the Wine prefix and the Steam client),
+# which is much slower through it: on one server about 23 minutes before the Steam window appeared, against about
+# 1 minute on a test server writing to the pool directly (/mnt/cache/...).
+# storage_shfs: the folders of this image (/appdata, /steam, /game, /mods, /data) that are mounted through shfs,
+# one per line; nothing when none is. DSP_MOUNTINFO (default /proc/self/mountinfo) is only there for the tests.
+storage_shfs() {
+  local f="${DSP_MOUNTINFO:-/proc/self/mountinfo}"
+  [[ -r "$f" ]] || return 0
+  # mountinfo: field 5 is the mount point; after the lone "-" come the file system type and the source.
+  awk '{ for (i = 7; i < NF; i++) if ($i == "-") {
+           if ($(i + 1) == "fuse.shfs" && $5 ~ /^\/(appdata|steam|game|mods|data)(\/|$)/) print $5
+           break } }' "$f" 2>/dev/null || true
+}
+STORAGE_NOTE="That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache), or turn on Settings > Global Share Settings > Permit exclusive shares so that appdata becomes an exclusive share."
+# storage_check: once per start. Sets DSP_STORAGE (shfs or empty; login_status passes it on to the setup page) and,
+# for shfs, logs one line. It is a note, not an error: everything works, only slower.
+storage_check() {
+  local paths
+  paths="$(storage_shfs | tr '\n' ' ')"; paths="${paths% }"
+  DSP_STORAGE=""
+  if [[ -n "$paths" ]]; then
+    DSP_STORAGE=shfs
+    log "Storage: ${paths// /, } is on an Unraid user share (/mnt/user, through shfs). $STORAGE_NOTE"
+  fi
+  export DSP_STORAGE
+}
+
 # Steam's sign-in window is on screen (its title depends on the language, its window class does not).
 steam_window_up() { xdotool search --onlyvisible --classname steamwebhelper >/dev/null 2>&1; }
 

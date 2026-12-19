@@ -57,6 +57,7 @@ failed start.
 | `step` | The step of the page's list the state belongs to. For `failed` and `steam-stopped`: the step that was under way. |
 | `step_since` | When that step began. The page shows the time spent in it; the health check reads it. |
 | `last` | The last step of this run: `server-running`, or `save-sign-in` in the `steam-login` mode. |
+| `storage` | `shfs` when the folders go through Unraid's user share layer (see [Storage on Unraid](#storage-on-unraid)), else empty. The page then shows a note. |
 
 | Step | States |
 |---|---|
@@ -77,7 +78,7 @@ While the server loads after a setup, the page follows `BepInEx/LogOutput.log` (
 until `==== Game load completed ====`. When Nebula has not begun to listen 30 min after the start, the `detail`
 says it is still loading, and the page keeps following until the game loads or ends. The page itself swaps the
 rough time for a calm "taking longer than usual" note after 10 min at the server start (3 min when saving the
-sign-in).
+sign-in). With `storage` set to `shfs`, that note also says the `/mnt/user` path makes it slower.
 
 | Variable | Meaning |
 |---|---|
@@ -90,6 +91,30 @@ sign-in).
 
 Own mods: Thunderstore zips, plugin folders or single `.dll` files in `/mods/user`. They are added to the
 staged game at every start. Their dependencies are not downloaded; a missing one is named in the log.
+
+## Storage on Unraid
+
+On Unraid, `/mnt/user/...` goes through the user share layer, a FUSE file system (`shfs`), unless the share is
+exclusive. The first start writes tens of thousands of small files (the Wine prefix and the Steam client; the
+`steam` folder ends at about 2.6 GB, the game at 4.6 GB), which is much slower through it. On one server with
+the template's default path (appdata on the cache pool, not exclusive) the first start took about 23 min before
+the Steam window appeared; our test server, writing to `/mnt/cache` directly, does a whole first start in about
+1 min (other hardware). After that server switched to `/mnt/cache/...`, a restart took 47 s from container start
+to `Game load completed`, with the game and Steam already in place, so not like-for-like either.
+
+The template keeps `/mnt/user/appdata/...` as its default (the Unraid convention; not every server has a pool
+called `cache`), and its descriptions, the README and the container give the advice instead:
+
+- `storage_check` (`bin/lib.sh`), run once per start by `server.sh` (before the setup) and `steam-login.sh`,
+  reads `/proc/self/mountinfo` (`DSP_MOUNTINFO` overrides it, for the tests). When `/appdata`, `/steam`,
+  `/game`, `/mods` or `/data` (or a folder below them) is mounted with type `fuse.shfs`, it logs one line starting
+  with `Storage:` and sets `DSP_STORAGE=shfs`, which `login_status` writes as `storage` into `status.json`.
+- The setup page then shows a note (`NOTICE` in `web/tracker.js`): the first start is much slower; set the
+  Appdata path to `/mnt/cache/appdata/dyson-sphere-program-nebula` (the pool's name in place of `cache`), or turn
+  on *Settings > Global Share Settings > Permit exclusive shares* so that appdata becomes exclusive.
+
+A pool path or an exclusive share shows up in `mountinfo` as the pool's own file system (`btrfs`, `xfs`,
+`zfs`), and then nothing is said.
 
 ## Server settings
 

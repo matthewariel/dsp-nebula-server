@@ -39,6 +39,9 @@ saves="$docs/Save"
 mkdir -p /data/logs "$game" "$saves"
 
 start_display
+# One log line, and a note on the setup page, when the folders are on an Unraid user share (slow first start).
+# Once per start: this script's own restart after a new sign-in keeps DSP_STORAGE.
+[[ -n "${DSP_SIGNED_IN_AGAIN:-}" ]] || storage_check
 if [[ "$setup" != off ]]; then
   # shellcheck source=firstrun.sh
   source /usr/local/bin/firstrun.sh

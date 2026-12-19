@@ -1,6 +1,6 @@
 // The setup page's list of steps: which step a state belongs to, and what each row shows. No page code in here, so
 // tests/test-tracker.mjs can run it under node. The container writes status.json (bin/lib.sh, login_status):
-//   { state, detail, since, step, step_since, last }
+//   { state, detail, since, step, step_since, last, storage }
 // Older containers write only state, detail and since; the step then comes from STEP_OF.
 
 // Every step of a first start, in order. Later starts skip what is already there; skipped steps show as done.
@@ -74,6 +74,21 @@ export const SLOW = {
   'server-start': 'Taking longer than usual. Big saves take longer; the container log shows what the server is doing.',
 };
 
+// A note above the list, from the container's storage field ("shfs": its folders are on an Unraid user share,
+// storage_check in bin/lib.sh). Not an error: everything works, the first start is only much slower.
+export const NOTICE = {
+  shfs: ['Slower on /mnt/user',
+    'The appdata folder is on /mnt/user, which goes through Unraid\'s share layer. That works, but the first start '
+    + 'writes many small files and is much slower there: about 23 minutes on one server, against about 1 minute on a '
+    + 'pool path. To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your '
+    + 'pool\'s name in place of cache), or turn on Settings > Global Share Settings > Permit exclusive shares so '
+    + 'that appdata becomes an exclusive share.'],
+};
+// Added to the "taking longer" note when the folders are on a user share.
+export const SLOW_STORAGE = {
+  shfs: 'The appdata folder on /mnt/user makes it slower too; see the note about it on this page.',
+};
+
 // Shown under a finished step.
 export const DONE_NOTE = {
   'save-sign-in': 'Saved, so restarts need no new sign-in.',
@@ -100,7 +115,7 @@ export function duration(seconds) {
 //   rows: [{ id, label, mark: done|current|waiting|failed|stopped, note }], only up to the run's last step
 //   title, text, elapsed ('' when not counting), usually, slow (a note once the step takes far longer than
 //   usually; then usually is ''), percent (0-100 from a text like "40% of 1.9 GB", else
-//   null), stepNo (1-based, 0 for none), total, tone, covered, final
+//   null), stepNo (1-based, 0 for none), total, tone, covered, final, notice ({ title, text } or null)
 export function view(status, now) {
   const state = status && TEXT[status.state] ? status.state : 'starting';
   const detail = (status && typeof status.detail === 'string' && status.detail) || '';
@@ -121,18 +136,21 @@ export function view(status, now) {
   const slow = counting && SLOW_AFTER[stepId] !== undefined && now - begun >= SLOW_AFTER[stepId];
   const [title, fallback] = TEXT[state];
   const pct = /^(\d{1,3})% /.exec(detail);
+  const storage = status && typeof status.storage === 'string'
+    && Object.prototype.hasOwnProperty.call(NOTICE, status.storage) ? status.storage : '';
   return {
     rows,
     title,
     text: detail || fallback,
     elapsed: counting ? duration(now - begun) : '',
     usually: here === 'current' && !slow ? USUALLY[stepId] || '' : '',
-    slow: slow ? SLOW[stepId] : '',
+    slow: slow ? [SLOW[stepId], SLOW_STORAGE[storage]].filter(Boolean).join(' ') : '',
     percent: here === 'current' && pct ? Math.min(100, Number(pct[1])) : null,
     stepNo: at < 0 ? 0 : at + 1,
     total: steps.length,
     tone: final ? 'ok' : broken ? 'bad' : state === 'lost' ? 'lost' : 'busy',
     covered: !WINDOW.includes(state),
     final,
+    notice: storage ? { title: NOTICE[storage][0], text: NOTICE[storage][1] } : null,
   };
 }

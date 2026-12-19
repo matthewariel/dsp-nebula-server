@@ -31,6 +31,10 @@ Nebula team.**
 2. **Install.** In *Apps*, search for `Dyson Sphere Program` and install *Dyson-Sphere-Program-Nebula*.
    It starts by itself.
 
+   For a much faster first start, change *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`
+   (your pool's name in place of `cache`) before you click *Apply*, or make appdata an exclusive share.
+   The default `/mnt/user/...` path works too, only slower. See [Storage on Unraid](#storage-on-unraid).
+
 3. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
    your phone, or type your account name and password. Leave *Remember me* ticked, so the sign-in is
    kept. The first start prepares Wine and installs Steam before the window appears. The page lists
@@ -71,6 +75,33 @@ Compose; mounted at `/appdata`):
 | `game/` | The game, as downloaded by Steam. |
 | `mods/` | BepInEx, Nebula and the other mods. Your own mods go in `mods/user/`. |
 | `data/` | Saves, settings and logs. |
+
+### Storage on Unraid
+
+The template's default, `/mnt/user/appdata/dyson-sphere-program-nebula`, is the usual Unraid path and works.
+But unless the appdata share is *exclusive*, everything under `/mnt/user` goes through Unraid's share layer (a
+FUSE file system called shfs), and the first start writes tens of thousands of small files (Wine and the Steam
+client; the `steam` folder ends up at about 2.6 GB). That is much slower there. Measured:
+
+- One Unraid server, default path, appdata on the cache pool but not exclusive: about 23 minutes before the
+  Steam window appeared.
+- Our test server, writing to the pool directly (`/mnt/cache/...`): the whole first start takes about 1 minute.
+  Different hardware, so not a strict comparison.
+- The first server after switching to `/mnt/cache/...`: a restart took 47 s from container start to
+  `Game load completed`. The game and Steam were already in place then, so that is not like-for-like either.
+
+Two ways to avoid it:
+
+- Set *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`, with your pool's name in place of
+  `cache`. Do this only when the appdata share stays on that pool (*Shares > appdata*: *Secondary storage* is
+  *None*; on older Unraid, *Use cache pool* is *Only*), or the mover can move files away from that path. When
+  appdata is on that pool only, it is the same folder, so nothing needs to be moved.
+- Or turn on *Settings > Global Share Settings > Permit exclusive shares* (Unraid may ask you to stop the
+  array first). A share kept on one pool only, as appdata usually is, then becomes exclusive, and
+  `/mnt/user/appdata` no longer goes through the share layer. Restart the container afterwards.
+
+When the container finds its folders on the share layer, the log says so in one line starting with
+`Storage:`, and the setup page shows a short note. It is not an error; the server works either way.
 
 ## Settings
 
@@ -179,6 +210,7 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (a matching pair)
 | What you see | What to do |
 |---|---|
 | `Setup: open ... and sign in to Steam` | Open the WebUI and sign in. This is the first start, or the saved sign-in has run out (after some months, or after a password change). |
+| The first start takes a long time before the Steam window appears, and the log has a line starting with `Storage:` | The appdata folder is on `/mnt/user` and goes through Unraid's share layer: about 23 min instead of about 1 min on our servers. It works; to make it faster, see [Storage on Unraid](#storage-on-unraid). |
 | `Steam is not downloading the game` | Check the internet connection, and that the account you signed in with owns the game. Then start the container again. |
 | Signed in with the wrong Steam account | Stop the container, delete the `steam` folder, start it again and sign in. |
 | `Could not download the mods from Thunderstore` | Check the internet connection and start again. |

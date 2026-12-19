@@ -185,6 +185,61 @@ eq "status json" 'game-download|40% of 1.9 GB' "$(python -c 'import json, sys; d
 login_status starting
 eq "status without detail" 'starting|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"])' "$LOGIN_STATUS_FILE")"
 
+# --- storage on an Unraid user share (shfs): found from a made-up mountinfo in the kernel's format
+mi="$tmp/mountinfo"
+# What a container sees: its own root, /proc, and the volumes. Unraid's /mnt/user is fuse.shfs; /mnt/cache is the
+# pool's own file system (btrfs, xfs or zfs).
+mi_line() {  # mi_line MOUNTPOINT FSTYPE SOURCE [OPTIONAL FIELDS]
+  echo "$((RANDOM % 900 + 100)) 600 0:52 /appdata/dyson-sphere-program-nebula $1 rw,noatime ${4:+$4 }- $2 $3 rw"
+}
+mi_base() {
+  echo "600 500 0:61 / / rw,relatime - overlay overlay rw,lowerdir=/x,upperdir=/y,workdir=/z"
+  echo "601 600 0:64 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw"
+  echo "602 600 0:52 /docker/containers/abc/hostname /etc/hostname rw,noatime - btrfs /dev/loop2 rw"
+}
+{ mi_base; mi_line /appdata fuse.shfs shfs; } >"$mi"
+eq "shfs: /appdata found" /appdata "$(DSP_MOUNTINFO="$mi" storage_shfs)"
+{ mi_base; mi_line /appdata fuse.shfs shfs "shared:12 master:3"; } >"$mi"
+eq "shfs: with optional fields" /appdata "$(DSP_MOUNTINFO="$mi" storage_shfs)"
+{ mi_base; mi_line /steam fuse.shfs shfs; mi_line /game xfs /dev/md1p1; mi_line /data fuse.shfs shfs; mi_line /mods btrfs /dev/nvme0n1p1; } >"$mi"
+eq "shfs: four volumes, two on shfs" "/steam /data" "$(DSP_MOUNTINFO="$mi" storage_shfs | tr '\n' ' ' | sed 's/ $//')"
+{ mi_base; mi_line /appdata btrfs /dev/nvme0n1p1; } >"$mi"
+eq "pool path (/mnt/cache): nothing" "" "$(DSP_MOUNTINFO="$mi" storage_shfs)"
+{ mi_base; mi_line /appdata zfs cache/appdata; } >"$mi"
+eq "exclusive share on zfs: nothing" "" "$(DSP_MOUNTINFO="$mi" storage_shfs)"
+{ mi_base; mi_line /appdata xfs /dev/sdb1; mi_line /seed fuse.shfs shfs; mi_line /appdata-old fuse.shfs shfs; mi_line /mnt/data fuse.shfs shfs; } >"$mi"
+eq "shfs elsewhere: nothing" "" "$(DSP_MOUNTINFO="$mi" storage_shfs)"
+{ mi_base; echo "700 600 0:80 / /data rw fuse.shfs shfs rw"; echo "701 600 0:80 / /game rw -"; mi_line /data/extra fuse.shfs shfs; } >"$mi"
+eq "broken lines skipped, sub-folder found" /data/extra "$(DSP_MOUNTINFO="$mi" storage_shfs)"
+eq "no mountinfo: nothing, no failure" "" "$(set -euo pipefail; DSP_MOUNTINFO="$tmp/none" storage_shfs)"
+# The check: one log line and DSP_STORAGE for shfs, nothing at all otherwise.
+{ mi_base; mi_line /appdata fuse.shfs shfs; } >"$mi"
+out="$(DSP_MOUNTINFO="$mi"; storage_check; echo "storage=$DSP_STORAGE")"
+eq "check on: one line" 2 "$(wc -l <<<"$out")"
+eq "check on: storage" storage=shfs "$(tail -n 1 <<<"$out")"
+eq "check on: the line" "Storage: /appdata is on an Unraid user share (/mnt/user, through shfs). That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache), or turn on Settings > Global Share Settings > Permit exclusive shares so that appdata becomes an exclusive share." "$(head -n 1 <<<"$out" | cut -d' ' -f2-)"
+eq "check on: not an error" no "$(grep -qiE 'error|warning' <<<"$out" && echo yes || echo no)"
+{ mi_base; mi_line /steam fuse.shfs shfs; mi_line /data fuse.shfs shfs; } >"$mi"
+eq "check on: both folders named" yes "$(DSP_MOUNTINFO="$mi"; storage_check | grep -q '^\[[0-9:]*\] Storage: /steam, /data is on' && echo yes || echo no)"
+{ mi_base; mi_line /appdata btrfs /dev/nvme0n1p1; } >"$mi"
+out="$(DSP_MOUNTINFO="$mi"; DSP_STORAGE=stale; storage_check; echo "storage=$DSP_STORAGE")"
+eq "check off: no log, storage empty" storage= "$out"
+# The page gets it in status.json.
+LOGIN_STATUS_FILE="$tmp/status/status.json"
+{ mi_base; mi_line /appdata fuse.shfs shfs; } >"$mi"
+( DSP_MOUNTINFO="$mi"; storage_check >/dev/null; login_status starting )
+eq "status: storage shfs" shfs "$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["storage"])' "$LOGIN_STATUS_FILE")"
+{ mi_base; mi_line /appdata btrfs /dev/nvme0n1p1; } >"$mi"
+( DSP_MOUNTINFO="$mi"; storage_check >/dev/null; login_status starting )
+eq "status: storage empty" "" "$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["storage"])' "$LOGIN_STATUS_FILE")"
+( unset DSP_STORAGE; login_status starting )
+eq "status: no check run, storage empty" "" "$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["storage"])' "$LOGIN_STATUS_FILE")"
+# server.sh runs the check before the setup, once per start (not again after its own restart for a new sign-in);
+# steam-login.sh before its first status.
+eq "server.sh runs the check" 1 "$(grep -c '^\[\[ -n "\${DSP_SIGNED_IN_AGAIN:-}" \]\] || storage_check$' "$here/../bin/server.sh")"
+eq "server.sh: check before the setup" yes "$(awk '/storage_check$/ { c = NR } /^  first_run$/ { f = NR } END { print (c && f && c < f) ? "yes" : "no" }' "$here/../bin/server.sh")"
+eq "steam-login.sh: check before the first status" yes "$(awk '/^storage_check$/ { c = NR } /^login_status starting$/ { f = NR } END { print (c && f && c < f) ? "yes" : "no" }' "$here/../bin/steam-login.sh")"
+
 # --- the page's list of steps: the step of each state, when a step began, a failure at the step under way
 field() { python -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$LOGIN_STATUS_FILE" "$1"; }
 for pair in wine-prefix:wine steam-install:steam-install starting:steam-start waiting-for-sign-in:sign-in \

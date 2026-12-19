@@ -2,6 +2,8 @@
 # Offline checks of the repository itself: the Unraid template and ca_profile.xml (fields Community Applications
 # needs, links to this repository, the icon), the compose file, the workflow (actions pinned by commit), the
 # Dockerfile's pinned base, the icon (made by scripts/make-icon.py, not animated), and the syntax of every script.
+# Also: the advice for an appdata folder on an Unraid user share (shfs) is in the template, README, docs, log line and
+# page, and the template's Appdata volume is what the container's check looks at (on and off, with a made-up mountinfo).
 # Usage: tests/test-repo.sh
 # shellcheck disable=SC2016  # check takes code to eval later, in single quotes on purpose
 set -euo pipefail
@@ -112,6 +114,41 @@ newest() { printf '%s\n' "$@" | scripts/newest-release.sh; }
 check "newest release: by number" '[[ "$(newest 0.9.27-r2 0.9.27-r10 0.9.9-r30 0.10.1-r1 v1 0.10.1-r1-test)" == 0.10.1-r1 ]]'
 check "newest release: a later fix for an older Nebula is not newest" '[[ "$(newest 0.9.28-r1 0.9.27-r3)" == 0.9.28-r1 ]]'
 check "newest release: revisions by number" '[[ "$(newest 0.9.27-r9 0.9.27-r10)" == 0.9.27-r10 ]]'
+
+# --- storage on an Unraid user share: the default stays /mnt/user, the advice is everywhere it should be
+pool_path=/mnt/cache/appdata/dyson-sphere-program-nebula
+appdata_field() {  # appdata_field TEMPLATE ATTRIBUTE: an attribute of the template's Appdata config
+  python3 -c 'import sys, xml.etree.ElementTree as E
+c = [c for c in E.parse(sys.argv[1]).getroot().findall("Config") if c.get("Name") == "Appdata"]
+print(c[0].get(sys.argv[2]) if c else "")' "$1" "$2"
+}
+for f in templates/*.xml; do
+  target="$(appdata_field "$f" Target)"; default="$(appdata_field "$f" Default)"; desc="$(appdata_field "$f" Description)"
+  over="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().findtext("Overview"))' "$f")"
+  check "$f: Appdata default stays /mnt/user/appdata/... ($default)" '[[ "$default" == /mnt/user/appdata/* ]]'
+  for what in "$pool_path" "Permit exclusive shares" "23 min"; do
+    check "$f: Appdata description names '$what'" '[[ "$desc" == *"$what"* ]]'
+    check "$f: Overview names '$what'" '[[ "$over" == *"$what"* ]]'
+  done
+  # The container's check looks at the folder the template mounts: on through shfs, off on the pool's own file system.
+  mi="$tmp/mountinfo"
+  printf '%s\n' "600 500 0:61 / / rw - overlay overlay rw" "700 600 0:52 /appdata/x $target rw,noatime - fuse.shfs shfs rw" >"$mi"
+  check "$f: Appdata ($target) on shfs is noticed" '[[ -n "$target" && "$(WINEPREFIX=/x DSP_MOUNTINFO="$mi" bash -c "source bin/lib.sh; storage_shfs")" == "$target" ]]'
+  printf '%s\n' "600 500 0:61 / / rw - overlay overlay rw" "700 600 0:52 /appdata/x $target rw,noatime - btrfs /dev/nvme0n1p1 rw" >"$mi"
+  check "$f: Appdata on a pool is not" '[[ -z "$(WINEPREFIX=/x DSP_MOUNTINFO="$mi" bash -c "source bin/lib.sh; storage_shfs")" ]]'
+done
+for f in README.md docs/how-it-works.md; do
+  for what in "$pool_path" "Permit exclusive shares" "23 min" "1 min" "47 s" "not like-for-like" "## Storage on Unraid"; do
+    check "$f names '$what'" 'grep -qF -- "$what" "$f"'
+  done
+done
+check "README: install step points to the storage advice" 'grep -qF "See [Storage on Unraid](#storage-on-unraid)." README.md'
+check "README: troubleshooting row for the Storage: line" 'grep -qE "^\| The first start takes a long time .*Storage:" README.md'
+# The log line and the page say the same thing.
+for what in "$pool_path" "Settings > Global Share Settings > Permit exclusive shares" "That works, but"; do
+  check "log line names '$what'" 'grep "^STORAGE_NOTE=" bin/lib.sh | grep -qF -- "$what"'
+  check "page note names '$what'" 'grep -qF -- "$what" web/tracker.js'
+done
 
 # --- every script parses
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do

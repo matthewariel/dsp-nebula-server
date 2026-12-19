@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs';
 // Loaded as a module whatever node makes of a .js file without a package.json next to it.
 const src = readFileSync(new URL('../web/tracker.js', import.meta.url), 'utf8');
-const { STEPS, STEP_OF, TEXT, view, duration } = await import('data:text/javascript,' + encodeURIComponent(src));
+const { STEPS, STEP_OF, TEXT, NOTICE, view, duration } = await import('data:text/javascript,' + encodeURIComponent(src));
 
 let checks = 0, fails = 0;
 function eq(name, want, got) {
@@ -117,6 +117,34 @@ eq('unknown state', 'ddcwwwwww', marks(view({ state: 'something-new' }, now)));
 eq('nothing at all', 'ddcwwwwww', marks(view(null, now)));
 eq('step from elsewhere ignored', 'dddddcwww', marks(view(st('game-download', { step: 'nonsense' }), now)));
 eq('page: checking', 'wwwwwwwww', marks(view({ state: 'checking' }, now)));
+
+// --- storage on an Unraid user share (status.storage "shfs"): a calm note, and a word in the "taking longer" note
+v = view(st('starting', { storage: 'shfs' }), now);
+eq('shfs: notice title', 'Slower on /mnt/user', v.notice && v.notice.title);
+eq('shfs: notice names the pool path', true, v.notice.text.includes('/mnt/cache/appdata/dyson-sphere-program-nebula'));
+eq('shfs: notice names exclusive shares', true, v.notice.text.includes('Settings > Global Share Settings > Permit exclusive shares'));
+eq('shfs: notice says it works', true, v.notice.text.includes('That works, but'));
+eq('shfs: notice is calm', false, /error|warning|fail/i.test(v.notice.title + v.notice.text));
+eq('shfs: step marks unchanged', 'ddcwwwwww', marks(v));
+eq('shfs: tone unchanged', 'busy', v.tone);
+eq('shfs: notice on every step', true, ['wine-prefix', 'game-download', 'mods', 'server-running']
+  .every((s) => view(st(s, { storage: 'shfs' }), now).notice !== null));
+eq('shfs: notice after a failure', true, view({ state: 'failed', detail: 'x', step: 'game', storage: 'shfs' }, now).notice !== null);
+eq('no storage field: no notice', null, view(st('starting'), now).notice);
+eq('storage empty: no notice', null, view(st('starting', { storage: '' }), now).notice);
+eq('storage unknown: no notice', null, view(st('starting', { storage: 'nfs' }), now).notice);
+eq('storage not own: no notice', null, view(st('starting', { storage: '__proto__' }), now).notice);
+eq('storage not text: no notice', null, view(st('starting', { storage: 1 }), now).notice);
+eq('older container: no notice', null, view({ state: 'game-download', detail: '', since: now }, now).notice);
+eq('lost keeps the notice', true, view({ state: 'lost', step: 'wine', storage: 'shfs' }, now).notice !== null);
+v = view(st('server-loading', { step_since: now - 601, storage: 'shfs' }), now);
+eq('shfs long load: the usual note first', true, /^Taking longer than usual\. Big saves take longer/.test(v.slow));
+eq('shfs long load: names the user share', true, / The appdata folder on \/mnt\/user makes it slower too; see the note about it on this page\.$/.test(v.slow));
+eq('shfs long saving: names the user share', true, /\/mnt\/user/.test(view(st('saving', { step_since: now - 181, storage: 'shfs' }), now).slow));
+eq('shfs not slow yet: no note', '', view(st('server-loading', { step_since: now - 599, storage: 'shfs' }), now).slow);
+eq('shfs not slow yet: rough time', 'usually about a minute', view(st('server-loading', { storage: 'shfs' }), now).usually);
+eq('long load without shfs: no storage words', false, /mnt\/user/.test(view(st('server-loading', { step_since: now - 601 }), now).slow));
+eq('one notice kind', ['shfs'], Object.keys(NOTICE));
 
 // --- times
 eq('duration s', '45 s', duration(45));

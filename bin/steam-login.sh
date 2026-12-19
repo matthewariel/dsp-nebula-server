@@ -9,6 +9,7 @@ source /usr/local/bin/firstrun.sh
 mkdir -p /data/logs
 # The page lists the steps up to the saved sign-in only; this mode ends there.
 LOGIN_LAST=save-sign-in
+storage_check
 login_status starting
 start_display
 # The page is up before Steam is, so a first run shows each step of the install (Wine, Steam) as it happens.

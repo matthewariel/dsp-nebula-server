@@ -74,6 +74,10 @@
   .t-detail { color: var(--text); }
   .t-time { font-variant-numeric: tabular-nums; }
   .t-note { font-size: 12.5px; }
+  /* A note from the container (storage on an Unraid user share): calm, not an error. */
+  #notice { margin: 14px 0 0; padding: 8px 10px; font-size: 13px; line-height: 1.45; color: var(--muted);
+            border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; }
+  #notice b { display: block; color: var(--text); }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   @keyframes pulse { 50% { opacity: .25; } }
   @media (prefers-reduced-motion: reduce) { .current .mark::after { animation: none !important; } }
@@ -102,6 +106,7 @@
 
   <ol id="track" aria-label="Setup steps"></ol>
   <p id="status" class="sr-only" role="status" aria-live="polite"></p>
+  <p id="notice" hidden><b id="notice-title"></b><span id="notice-text"></span></p>
 
   <ol class="steps">
     <li>In the Steam window, scan the QR code with the Steam app on your phone, or type your account name
@@ -229,6 +234,9 @@
       li.querySelector('.t-detail').textContent = v.text;
       track.prepend(li);
     }
+    $('notice').hidden = !v.notice;
+    $('notice-title').textContent = v.notice ? v.notice.title : '';
+    $('notice-text').textContent = v.notice ? v.notice.text : '';
     // Screen readers hear the step and its text when they change, not every second of the clock.
     const say = `${v.stepNo ? `Step ${v.stepNo} of ${v.total}: ` : ''}${v.title}. ${v.text}`;
     if (say !== spoken) { spoken = say; $('status').textContent = say; }
@@ -259,7 +267,7 @@
       // A container that no longer answers: keep a finished or failed state on screen, else say so at the step
       // it was on.
       if (++misses >= 3 && !(last && STICKY.includes(last.state))) {
-        render({ state: 'lost', step: last ? last.step || STEP_OF[last.state] : '', last: last && last.last });
+        render({ state: 'lost', step: last ? last.step || STEP_OF[last.state] : '', last: last && last.last, storage: last && last.storage });
       }
     }
     setTimeout(poll, 2000);
