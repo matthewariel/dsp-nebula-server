@@ -129,6 +129,7 @@ steam_fonts() {
 #   step_since  when that step began, so the page can show how long it has taken so far
 #   last        the last step this run goes through (LOGIN_LAST): save-sign-in for the steam-login mode
 #   storage     "shfs" when this container's folders go through Unraid's user share layer (storage_check), else ""
+#   notices     a list of short ids (DSP_NOTICES, see notice_add); the page has the text for each. No free text.
 # Older pages read only state and detail; every state they knew keeps its name and meaning.
 LOGIN_STATUS_FILE=/tmp/dsp-login/status.json
 # status_step STATE: the step of the page's list for a state. Returns 1 for a state that is not a step of its own.
@@ -139,25 +140,39 @@ status_step() {
     starting) echo steam-start ;;
     waiting-for-sign-in) echo sign-in ;;
     saving|signed-in) echo save-sign-in ;;
-    game-download|game-move) echo game ;;
+    update-check|backup|waiting-for-nebula) echo update ;;
+    game-download|game-move|game-update) echo game ;;
     mods) echo mods ;;
-    server-starting|server-loading) echo server-start ;;
+    server-starting|server-loading|rolled-back) echo server-start ;;
     server-running) echo server-running ;;
     *) return 1 ;;
   esac
 }
 login_status() {
-  local state="$1" detail="${2:-}" now step="" begun="" old=""
+  local state="$1" detail="${2:-}" now step="" begun="" old="" notices="" id
   detail="${detail//[\"\\]/}"
+  for id in ${DSP_NOTICES:-}; do [[ "$id" =~ ^[a-z-]+$ ]] && notices+="${notices:+,}\"$id\""; done
   now="$(date +%s)"
   mkdir -p "${LOGIN_STATUS_FILE%/*}"
   if [[ -f "$LOGIN_STATUS_FILE" ]]; then old="$(<"$LOGIN_STATUS_FILE")"; fi
   # A failure belongs to the step that was under way.
   step="$(status_step "$state")" || step="$(sed -n 's/.*"step":"\([a-z-]*\)".*/\1/p' <<<"$old")"
   if [[ -n "$step" && "$old" == *"\"step\":\"$step\""* ]]; then begun="$(sed -n 's/.*"step_since":\([0-9]*\).*/\1/p' <<<"$old")"; fi
-  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s","storage":"%s"}\n' \
-    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" "${DSP_STORAGE:-}" >"$LOGIN_STATUS_FILE.tmp"
+  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s","storage":"%s","notices":[%s]}\n' \
+    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" "${DSP_STORAGE:-}" "$notices" >"$LOGIN_STATUS_FILE.tmp"
   mv -f "$LOGIN_STATUS_FILE.tmp" "$LOGIN_STATUS_FILE"
+}
+# notice_add ID: a note for the page (backup-space, steam-sign-in); its text lives in web/tracker.js.
+notice_add() {
+  [[ " ${DSP_NOTICES:-} " == *" $1 "* ]] || DSP_NOTICES="${DSP_NOTICES:+$DSP_NOTICES }$1"
+  export DSP_NOTICES
+}
+# json_get KEY < JSON: one top-level field of a JSON object as text ("" when missing); for dsp-mods check.
+json_get() {
+  python -c 'import json, sys
+try: v = json.load(sys.stdin).get(sys.argv[1], "")
+except Exception: v = ""
+print(str(v).lower() if isinstance(v, bool) else ("" if v is None else v))' "$1"
 }
 # --- Storage ---
 # On Unraid a path under /mnt/user goes through its user share layer, a FUSE file system (shfs). The first start writes tens of thousands of small files (the Wine prefix and the Steam client),
@@ -292,17 +307,34 @@ game_version() {
   tr -d '\r' <"$1/Updates/Versions.txt" | sed -n 's/^[^0-9]*\([0-9]\+\(\.[0-9]\+\)\{3\}\),.*/\1/p' | sort -V | tail -n 1
 }
 # nebula_version LOCKFILE: the Nebula version of a mod profile, from its profile.lock.
-nebula_version() { sed -n 's/^nebula-NebulaMultiplayerMod-\([0-9][0-9.]*\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
-# version_line GAME NEBULA: one line for the log. Each Nebula release works with exactly one game build; the
-# image knows one pair (DSP_NEBULA_PIN + DSP_GAME_PIN). Returns 1 when the pair on disk is known to be wrong.
+nebula_version() { { sed -n 's/^nebula-NebulaMultiplayerMod-\([0-9][0-9.]*\)$/\1/p' "$1" 2>/dev/null || true; } | head -n 1; }
+# made_for STATEFILE NEBULA: the game build that Nebula version was made for, from the mod profile's state.json
+# (written by dsp-mods build); empty when it is not known.
+made_for() {
+  python -c 'import json, sys
+try: d = json.load(open(sys.argv[1]))
+except Exception: d = {}
+print(d.get("needs_game") or "" if d.get("nebula") == sys.argv[2] else "")' "$1" "$2" 2>/dev/null || true
+}
+# version_line GAME NEBULA [MADE_FOR]: one line for the log. Each Nebula release is made for exactly one game build
+# (MADE_FOR, from the profile's state.json). Without it, the image's own tested pair (DSP_NEBULA_PIN + DSP_GAME_PIN)
+# is the only guide. Returns 1 when the pair on disk is known not to match.
 version_line() {
-  local game="${1:-unknown}" nebula="${2:-unknown}" npin="${DSP_NEBULA_PIN:-}" gpin="${DSP_GAME_PIN:-}"
-  if [[ -z "$npin" || -z "$gpin" || "$nebula" != "$npin" ]]; then
+  local game="${1:-unknown}" nebula="${2:-unknown}" made="${3:-}" npin="${DSP_NEBULA_PIN:-}" gpin="${DSP_GAME_PIN:-}" tested=""
+  [[ "$nebula" == "$npin" && "$game" == "$gpin" ]] && tested="; this image was tested with the same pair"
+  if [[ -n "$made" ]]; then
+    if [[ "$made" == "$game" ]]; then
+      echo "Versions: game $game, Nebula $nebula (made for game $made: a matching pair$tested)"
+    else
+      echo "WARNING: game $game does not match Nebula $nebula, which is made for game $made. Nebula's own check follows in the log; see Updating in the README."
+      return 1
+    fi
+  elif [[ -z "$npin" || -z "$gpin" || "$nebula" != "$npin" ]]; then
     echo "Versions: game $game, Nebula $nebula (not the pair this image was tested with; Nebula's own check follows in the log)"
   elif [[ "$game" == "$gpin" ]]; then
-    echo "Versions: game $game, Nebula $nebula (a matching pair)"
+    echo "Versions: game $game, Nebula $nebula (made for game $gpin: a matching pair$tested)"
   else
-    echo "WARNING: game $game does not match Nebula $nebula, which needs game $gpin. The server may not load; see Updating in the README."
+    echo "WARNING: game $game does not match Nebula $nebula, which is made for game $gpin. Nebula's own check follows in the log; see Updating in the README."
     return 1
   fi
 }

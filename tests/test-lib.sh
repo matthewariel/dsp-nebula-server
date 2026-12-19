@@ -243,8 +243,9 @@ eq "steam-login.sh: check before the first status" yes "$(awk '/^storage_check$/
 # --- the page's list of steps: the step of each state, when a step began, a failure at the step under way
 field() { python -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$LOGIN_STATUS_FILE" "$1"; }
 for pair in wine-prefix:wine steam-install:steam-install starting:steam-start waiting-for-sign-in:sign-in \
-  saving:save-sign-in signed-in:save-sign-in game-download:game game-move:game mods:mods \
-  server-starting:server-start server-loading:server-start server-running:server-running; do
+  saving:save-sign-in signed-in:save-sign-in update-check:update backup:update waiting-for-nebula:update \
+  game-download:game game-move:game game-update:game mods:mods \
+  server-starting:server-start server-loading:server-start rolled-back:server-start server-running:server-running; do
   eq "step of ${pair%%:*}" "${pair#*:}" "$(status_step "${pair%%:*}")"
 done
 for s in failed steam-stopped lost ""; do
@@ -252,7 +253,7 @@ for s in failed steam-stopped lost ""; do
 done
 # The page's own table (web/tracker.js, STEP_OF) says the same.
 page_map="$(sed -n "/^export const STEP_OF = {/,/^};/s/^ *'\([a-z-]*\)': '\([a-z-]*\)',\$/\1 \2/p" "$here/../web/tracker.js")"
-eq "page table: every state" 12 "$(wc -l <<<"$page_map")"
+eq "page table: every state" 17 "$(wc -l <<<"$page_map")"
 while read -r s step; do eq "page table: $s" "$(status_step "$s")" "$step"; done <<<"$page_map"
 rm -f "$LOGIN_STATUS_FILE"
 login_status wine-prefix
@@ -342,18 +343,27 @@ eq "nebula version: no file" "" "$(nebula_version "$tmp/none.lock")"
 # --- the version line: one line, and it warns only for a pair known to be wrong
 export DSP_NEBULA_PIN=0.9.27 DSP_GAME_PIN=0.10.35.29659
 rc=0; out="$(version_line 0.10.35.29659 0.9.27)" || rc=$?
-eq "pair ok" "0 Versions: game 0.10.35.29659, Nebula 0.9.27 (a matching pair)" "$rc $out"
+eq "pair ok" "0 Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matching pair; this image was tested with the same pair)" "$rc $out"
 rc=0; out="$(version_line 0.10.36.30000 0.9.27)" || rc=$?
 eq "pair wrong: code" 1 "$rc"
 eq "pair wrong: one line" 1 "$(wc -l <<<"$out")"
-eq "pair wrong: text" "WARNING: game 0.10.36.30000 does not match Nebula 0.9.27, which needs game 0.10.35.29659. The server may not load; see Updating in the README." "$out"
+eq "pair wrong: text" "WARNING: game 0.10.36.30000 does not match Nebula 0.9.27, which is made for game 0.10.35.29659. Nebula's own check follows in the log; see Updating in the README." "$out"
+# With the build the profile's Nebula is made for (state.json), the image's pin does not matter.
+rc=0; out="$(version_line 0.10.36.30100 0.9.28 0.10.36.30100)" || rc=$?
+eq "made-for pair ok" "0 Versions: game 0.10.36.30100, Nebula 0.9.28 (made for game 0.10.36.30100: a matching pair)" "$rc $out"
+rc=0; out="$(version_line 0.10.36.30200 0.9.28 0.10.36.30100)" || rc=$?
+eq "made-for pair wrong" "1 WARNING: game 0.10.36.30200 does not match Nebula 0.9.28, which is made for game 0.10.36.30100. Nebula's own check follows in the log; see Updating in the README." "$rc $out"
+printf '{"nebula": "0.9.28", "needs_game": "0.10.36.30100", "spec": []}\n' >"$tmp/state.json"
+eq "made for: from state.json" 0.10.36.30100 "$(made_for "$tmp/state.json" 0.9.28)"
+eq "made for: another Nebula" "" "$(made_for "$tmp/state.json" 0.9.27)"
+eq "made for: no file" "" "$(made_for "$tmp/none.json" 0.9.28)"
 rc=0; out="$(version_line 0.10.36.30000 0.9.28)" || rc=$?
 eq "other nebula: no verdict" "0 yes" "$rc $([[ "$out" == "Versions: game 0.10.36.30000, Nebula 0.9.28 (not the pair"* ]] && echo yes || echo no)"
 rc=0; out="$(version_line "" "")" || rc=$?
 eq "nothing known" "0 yes" "$rc $([[ "$out" == "Versions: game unknown, Nebula unknown"* ]] && echo yes || echo no)"
 # The image's pair (Dockerfile) is the one the README names, and the pinned Nebula has a checksum in dsp-mods.
 dfile="$here/../Dockerfile"; pin_nebula="$(sed -n 's/^ARG NEBULA_VERSION=//p' "$dfile")"; pin_game="$(sed -n 's/^ARG DSP_GAME_VERSION=//p' "$dfile")"
-eq "README names the image's pair" 1 "$(grep -c "^Versions: game $pin_game, Nebula $pin_nebula (a matching pair)\$" "$here/../README.md")"
+eq "README names the image's pair" 1 "$(grep -c "^Versions: game $pin_game, Nebula $pin_nebula (made for game $pin_game: a matching pair; this image was tested with the same pair)\$" "$here/../README.md")"
 eq "dsp-mods has the pinned Nebula's checksum" 1 "$(grep -c "\"nebula-NebulaMultiplayerMod-$pin_nebula\": \"[0-9a-f]\{64\}\"" "$here/../bin/dsp-mods")"
 
 # --- Steam's app record
@@ -406,11 +416,34 @@ if game_present "$dst"; then eq "adopt: game kept" yes yes; else eq "adopt: game
 # --- which mods the setup asks for
 # shellcheck source=../bin/firstrun.sh
 source "$here/../bin/firstrun.sh"
-eq "mods: the image's Nebula" "nebula-NebulaMultiplayerMod-0.9.27" "$(mods_spec)"
+eq "mods: empty is the newest Nebula" "nebula-NebulaMultiplayerMod" "$(mods_spec)"
 eq "mods: latest" "nebula-NebulaMultiplayerMod" "$(NEBULA_VERSION=Latest mods_spec)"
 eq "mods: chosen version" "nebula-NebulaMultiplayerMod-0.9.20" "$(NEBULA_VERSION=0.9.20 mods_spec)"
-eq "mods: extra packages" "nebula-NebulaMultiplayerMod-0.9.27 a-B c-D-1.0.0" "$(MODS=' a-B,  c-D-1.0.0 ' mods_spec)"
-eq "mods: no pin in the image" "nebula-NebulaMultiplayerMod" "$(DSP_NEBULA_PIN='' mods_spec)"
+eq "mods: extra packages" "nebula-NebulaMultiplayerMod a-B c-D-1.0.0" "$(MODS=' a-B,  c-D-1.0.0 ' mods_spec)"
+eq "mods: the image's pin is not used" "nebula-NebulaMultiplayerMod" "$(DSP_NEBULA_PIN=0.9.27 mods_spec)"
+eq "spec names" "a-B c-D nebula-NebulaMultiplayerMod" "$(spec_names nebula-NebulaMultiplayerMod-0.9.27 c-D-1.0.0 a-B)"
+# When a profile is rebuilt at start: another list of packages, or a pinned version it does not have. Not for a
+# package named without a version (moving that to the newest is the update's part), so an old profile built from
+# the image's pin is kept as it is (migration).
+mp="$tmp/mods"; mkdir -p "$mp/BepInEx/core"
+printf '%s\n' nebula-NebulaMultiplayerMod-0.9.27 xiaoye97-BepInEx-5.4.17 a-B-2.0.0 >"$mp/profile.lock"
+needed() { if DSP_MODS_DIR="$mp" mods_needed; then echo build; else echo keep; fi; }
+echo "nebula-NebulaMultiplayerMod-0.9.27" >"$mp/managed.txt"
+eq "mods needed: an old profile from the image's pin, Nebula now unpinned" keep "$(needed)"
+eq "mods needed: pinned to what it has" keep "$(NEBULA_VERSION=0.9.27 needed)"
+eq "mods needed: pinned to another version" build "$(NEBULA_VERSION=0.9.28 needed)"
+eq "mods needed: a mod added" build "$(MODS=a-B needed)"
+echo "nebula-NebulaMultiplayerMod a-B" >"$mp/managed.txt"
+eq "mods needed: same packages" keep "$(MODS=a-B needed)"
+eq "mods needed: same packages, pinned as it has" keep "$(MODS=a-B-2.0.0 needed)"
+eq "mods needed: a mod pinned to another version" build "$(MODS=a-B-2.1.0 needed)"
+eq "mods needed: a mod removed" build "$(needed)"
+echo incomplete >"$mp/managed.txt"
+eq "mods needed: a build cut short" build "$(MODS=a-B needed)"
+rm "$mp/managed.txt"
+eq "mods needed: somebody else's profile" keep "$(NEBULA_VERSION=0.9.28 needed)"
+rm -r "$mp/BepInEx"
+eq "mods needed: no profile" build "$(needed)"
 
 # --- a setup failure: one message, on the page too, exit 1
 rc=0; out="$( (steam_running() { return 1; }; STEAM_FAIL_HOLD=0 setup_failed "no download") 2>&1)" || rc=$?
@@ -468,6 +501,161 @@ out="$(isolated '
   steam_logged_in() { return 0; }; steam_shutdown() { echo steam-shutdown; }
   steam_sign_in 2>/dev/null | grep -E "^(vnc-|wait|steam-)" | tr "\n" " "' 2>&1)" || true
 eq "signed in: view closed before the save wait" "vnc-start vnc-stop wait 30 steam-shutdown " "$out"
+
+# --- notes for the page: ids only, valid JSON, no duplicates
+LOGIN_STATUS_FILE="$tmp/status/status.json"
+( DSP_NOTICES=""; notice_add backup-space; notice_add steam-sign-in; notice_add backup-space; notice_add 'Bad"id'; login_status starting )
+eq "notices: a list of ids" '["backup-space", "steam-sign-in"]' "$(python -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))["notices"]))' "$LOGIN_STATUS_FILE")"
+( unset DSP_NOTICES; login_status starting )
+eq "notices: none" '[]' "$(python -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))["notices"]))' "$LOGIN_STATUS_FILE")"
+eq "json_get" "mods|true|" "$(json_get action <<<'{"action":"mods"}')|$(json_get watch <<<'{"watch":true}')|$(json_get x <<<'not json')"
+
+# --- the health check knows the update states (entrypoint.sh)
+for s in update-check backup game-update waiting-for-nebula rolled-back; do
+  eq "health check: $s" 1 "$(grep -cE "^ *[a-z|-]*\b$s\b[a-z|-]*\)" "$here/../bin/entrypoint.sh")"
+done
+
+# --- the game swap (update.sh): cut short at every step, then finished or undone at the next start
+# shellcheck source=../bin/update.sh
+source "$here/../bin/update.sh"
+mkgame() {  # mkgame DIR BUILD: a stand-in game folder of that build
+  mkdir -p "$1/DSPGAME_Data" "$1/Updates"; echo "$2" >"$1/DSPGAME.exe"; echo "$2" >"$1/DSPGAME_Data/data"
+  echo "$2,False,2026-12-19" >"$1/Updates/Versions.txt"
+}
+listing() { (cd "$1" && find . -path './.*' -prune -o -type f -print | sed 's|^\./||' | LC_ALL=C sort | tr '\n' ' '); }
+G="$tmp/swap/game"; N="$tmp/swap/new"
+reset_swap() { rm -rf "$tmp/swap"; mkdir -p "$G" "$N"; mkgame "$G" 1.0.0.1; echo stale >"$G/old-only"; mkgame "$N" 1.0.0.2; }
+reset_swap
+game_swap "$N" "$G"
+eq "swap: new game in place" 1.0.0.2 "$(game_version "$G")"
+eq "swap: previous kept" "1.0.0.1 yes" "$(game_version "$G/.previous") $([[ -f "$G/.previous/old-only" ]] && echo yes)"
+eq "swap: no journal left, nothing stale" "no no" "$([[ -e "$G/$SWAP_JOURNAL" ]] && echo yes || echo no) $([[ -e "$G/old-only" ]] && echo yes || echo no)"
+game_swap_back "$G"
+eq "swap back: old game again" "1.0.0.1 no no" "$(game_version "$G") $([[ -e "$G/.previous" ]] && echo yes || echo no) $([[ -e "$G/.failed" ]] && echo yes || echo no)"
+eq "swap back: its files" "DSPGAME.exe DSPGAME_Data/data Updates/Versions.txt old-only " "$(listing "$G")"
+# Cut short in swap-1, after the exe went to .previous and before the rest did.
+reset_swap; journal_write "$G" swap-1; mkdir -p "$G/.previous"; mv "$G/DSPGAME.exe" "$G/.previous/"
+game_swap_recover "$G" "$N" >/dev/null
+eq "cut in swap-1: finished" "1.0.0.2 1.0.0.1 no" "$(game_version "$G") $(game_version "$G/.previous") $([[ -e "$G/old-only" ]] && echo yes || echo no)"
+# Cut short in swap-2, half of the new game moved in.
+reset_swap; journal_write "$G" swap-2; mkdir -p "$G/.previous"; move_entries "$G" "$G/.previous"; mv "$N/DSPGAME_Data" "$G/"
+game_swap_recover "$G" "$N" >/dev/null
+eq "cut in swap-2: finished" "1.0.0.2 DSPGAME.exe DSPGAME_Data/data Updates/Versions.txt " "$(game_version "$G") $(listing "$G")"
+# Cut short in swap-2 and Steam's folder is gone: back to the previous game.
+reset_swap; journal_write "$G" swap-2; mkdir -p "$G/.previous"; move_entries "$G" "$G/.previous"; mv "$N/DSPGAME_Data" "$G/"; rm -rf "$N"
+game_swap_recover "$G" "$N" >/dev/null
+eq "cut in swap-2, no new game: previous back" "1.0.0.1 DSPGAME.exe DSPGAME_Data/data Updates/Versions.txt old-only " "$(game_version "$G") $(listing "$G")"
+# Cut short while going back (back-1, back-2).
+reset_swap; game_swap "$N" "$G"; journal_write "$G" back-1; mkdir -p "$G/.failed"; mv "$G/DSPGAME.exe" "$G/.failed/"
+game_swap_recover "$G" "$N" >/dev/null
+eq "cut in back-1: back" "1.0.0.1 no no" "$(game_version "$G") $([[ -e "$G/.failed" ]] && echo yes || echo no) $([[ -e "$G/$SWAP_JOURNAL" ]] && echo yes || echo no)"
+reset_swap; game_swap "$N" "$G"; journal_write "$G" back-2; mkdir -p "$G/.failed"; move_entries "$G" "$G/.failed"; mv "$G/.previous/Updates" "$G/"
+game_swap_recover "$G" "$N" >/dev/null
+eq "cut in back-2: back" "1.0.0.1 DSPGAME.exe DSPGAME_Data/data Updates/Versions.txt old-only " "$(game_version "$G") $(listing "$G")"
+reset_swap
+eq "no journal: nothing done" "1.0.0.1" "$(game_swap_recover "$G" "$N"; game_version "$G")"
+# The staged instance never sees the kept folders: server.sh links /game/* without dot files.
+eq "server.sh stages without dot files" 1 "$(grep -c '^for entry in /game/\*; do$' "$here/../bin/server.sh")"
+
+# --- the record of tried pairs
+UPDATE_RECORD="$tmp/updates.json"
+update_record bad 1.0.0.2 0.9.28; update_record good 1.0.0.1 0.9.27; update_record steam 1.0.0.3 1.0.0.4
+eq "record" "1.0.0.2/0.9.28 1.0.0.1/0.9.27 1.0.0.3/1.0.0.4" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["bad"][0]["game"] + "/" + d["bad"][0]["nebula"], d["good"][0]["game"] + "/" + d["good"][0]["nebula"], d["steam"]["wanted"] + "/" + d["steam"]["had"])' "$UPDATE_RECORD")"
+update_record good 1.0.0.2 0.9.28
+eq "record: a pair that loads later is no longer bad" 0 "$(python -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["bad"]))' "$UPDATE_RECORD")"
+
+# --- update_on_start, with stand-ins for dsp-mods, dsp-backup, Steam and the page. Each case runs in a bash of
+# its own under set -euo pipefail, as in server.sh; it prints the log and the calls, one per line.
+U="$tmp/upd"; ubin="$U/bin"
+update_case() {  # update_case PLAN_JSON [CODE]
+  rm -rf "$U"; mkdir -p "$ubin" "$U/game" "$U/mods/BepInEx/core" "$U/steam"; mkgame "$U/game" 1.0.0.1
+  echo nebula-NebulaMultiplayerMod >"$U/mods/managed.txt"; echo nebula-NebulaMultiplayerMod-0.9.27 >"$U/mods/profile.lock"
+  printf '%s\n' "$1" >"$U/plan.json"
+  cat >"$ubin/dsp-mods" <<'SH'
+#!/usr/bin/env bash
+echo "CALL dsp-mods $1" >>"$U/calls"
+case "$1" in
+  check) cat "$U/plan.json" ;;
+  build) echo nebula-NebulaMultiplayerMod-0.9.28 >"$U/mods/profile.lock" ;;
+  rollback) echo nebula-NebulaMultiplayerMod-0.9.27 >"$U/mods/profile.lock" ;;
+esac
+SH
+  printf '#!/usr/bin/env bash\necho "CALL dsp-backup $*" >>"$U/calls"\n' >"$ubin/dsp-backup"
+  chmod +x "$ubin/dsp-mods" "$ubin/dsp-backup"
+  : >"$U/calls"
+  U="$U" PATH="$ubin:$PATH" bash -c '
+    set -euo pipefail; source "$1"; source "$2"; source "$3"
+    LOGIN_STATUS_FILE="$U/status.json"; STEAM_DIR="$U/steam"
+    setup_page_start() { echo PAGE; }; sleep() { :; }
+    game_download() { echo "DOWNLOAD $1 ($DETAIL_PREFIX)"; [[ -z "${STEAM_HAS:-}" ]] || mkgame "$(steam_game_dir)" "$STEAM_HAS"; }
+    mkgame() { mkdir -p "$1/DSPGAME_Data" "$1/Updates"; echo "$2" >"$1/DSPGAME.exe"; echo "$2,False,x" >"$1/Updates/Versions.txt"; }
+    df() { printf "x\n/dev/x 1 1 %s 1%% /\n" "${FREE_KB:-99999999}"; }
+    eval "${4:-update_on_start}"' _ "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" "${2:-}" \
+    2>&1 | sed 's/^\[[0-9:]*\] //' || true
+  cat "$U/calls"
+}
+upd_env() { export DSP_GAME_DIR="$U/game" DSP_MODS_DIR="$U/mods" DSP_UPDATE_RECORD="$U/record.json" DSP_UPDATE_PENDING="$U/pending"; }
+upd_env
+plan_json() {  # ACTION TEXT NEEDS NEBULA FROM WATCH
+  printf '{"action":"%s","text":"%s","needs_game":"%s","nebula":"%s","from_nebula":"%s","watch":%s}' "$@"
+}
+out="$(update_case "$(plan_json none "Versions: up to date" 1.0.0.1 0.9.27 0.9.27 false)")"
+eq "update: nothing to do" "Versions: up to date|CALL dsp-mods check|no" "$(paste -sd'|' <<<"$out")|$([[ -e "$U/pending" ]] && echo yes || echo no)"
+out="$(update_case "$(plan_json mods "Updating Nebula 0.9.27 → 0.9.28 (made for game 1.0.0.1)" 1.0.0.1 0.9.28 0.9.27 true)")"
+eq "update: mods" "Updating Nebula 0.9.27 → 0.9.28 (made for game 1.0.0.1)|CALL dsp-mods check|CALL dsp-backup now update|CALL dsp-mods build" "$(paste -sd'|' <<<"$out")"
+eq "update: mods: first load watched" "false true 1.0.0.1 0.9.28 0.9.27" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(str(d["game_changed"]).lower(), str(d["mods_changed"]).lower(), d["game"], d["nebula"], d["from_nebula"])' "$U/pending")"
+out="$(STEAM_HAS=1.0.0.2 update_case "$(plan_json game "Updating the game 1.0.0.1 → 1.0.0.2 and Nebula 0.9.27 → 0.9.28" 1.0.0.2 0.9.28 0.9.27 true)")"
+eq "update: game" "yes 1.0.0.2 1.0.0.1" "$(grep -q '^DOWNLOAD update (Update 1.0.0.1 → 1.0.0.2: )$' <<<"$out" && echo yes) $(game_version "$U/game") $(game_version "$U/game/.previous")"
+eq "update: game: order" "PAGE|CALL dsp-mods check|CALL dsp-backup now update|CALL dsp-mods build" "$(grep -E '^(PAGE|CALL)' <<<"$out" | paste -sd'|')"
+eq "update: game: both changed, watched" "true true 1.0.0.2" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(str(d["game_changed"]).lower(), str(d["mods_changed"]).lower(), d["game"])' "$U/pending")"
+out="$(STEAM_HAS=1.0.0.3 update_case "$(plan_json game "Updating the game 1.0.0.1 → 1.0.0.2" 1.0.0.2 0.9.28 0.9.27 true)")"
+eq "update: Steam has another build" yes "$(grep -q '^Updates: Nebula needs game 1.0.0.2, but Steam offers 1.0.0.3. Staying on game 1.0.0.1; checking again later.$' <<<"$out" && echo yes)"
+eq "update: Steam has another build: nothing changed" "1.0.0.1 no no 1.0.0.3" "$(game_version "$U/game") $([[ -e "$U/steam/steamapps/common/Dyson Sphere Program" ]] && echo yes || echo no) $(grep -c 'dsp-mods build' <<<"$out" | sed 's/0/no/') $(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["steam"]["had"])' "$U/record.json")"
+out="$(FREE_KB=4000000 update_case "$(plan_json game "Updating the game" 1.0.0.2 0.9.28 0.9.27 true)")"
+eq "update: no room for the game" yes "$(grep -q '^Updates: not enough free disk space to update the game (needs about 10 GB, has 4.0 GB); staying on game 1.0.0.1.$' <<<"$out" && ! grep -q DOWNLOAD <<<"$out" && echo yes)"
+out="$(update_case "$(plan_json wait "The game was updated to 1.0.0.1, and Nebula does not support it yet." 1.0.0.0 0.9.27 0.9.27 false)" "DSP_WAIT_ONCE=1; rc=0; update_on_start || rc=\$?; echo rc=\$rc")"
+eq "update: wait" "PAGE|The game was updated to 1.0.0.1, and Nebula does not support it yet.|rc=2|CALL dsp-mods check" "$(paste -sd'|' <<<"$out")"
+eq "update: wait: the page" "waiting-for-nebula update" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"], d["step"])' "$U/status.json")"
+out="$(update_case 'Mods: URLError: no network')"
+eq "update: dsp-mods failed" "Updates: could not check (Mods: URLError: no network); starting with what is installed." "$(head -n 1 <<<"$out")"
+out="$(update_case "$(plan_json none x 1.0.0.1 0.9.27 0.9.27 false)" 'rm "$DSP_MODS_DIR/managed.txt"; update_on_start')"
+eq "update: a profile not ours" "Updates: the mods were not put there by this server (no managed.txt), so nothing is updated." "$out"
+
+# --- after the first load: success remembered, failure rolled back
+update_case "$(plan_json mods "x" 1.0.0.1 0.9.28 0.9.27 true)" >/dev/null
+out="$(update_case "$(plan_json mods "x" 1.0.0.1 0.9.28 0.9.27 true)" 'update_on_start >/dev/null; update_rollback')"
+eq "rollback: message" "Nebula 0.9.28 did not load with game 1.0.0.1; went back to game 1.0.0.1 with Nebula 0.9.27. The next Nebula release is tried by itself." "$(grep -v '^CALL' <<<"$out")"
+eq "rollback: mods back, pair remembered" "CALL dsp-mods rollback 1.0.0.1/0.9.28 no" "$(grep 'rollback' <<<"$out" | head -n 1) $(python -c 'import json, sys; d = json.load(open(sys.argv[1]))["bad"][0]; print(d["game"] + "/" + d["nebula"])' "$U/record.json") $([[ -e "$U/pending" ]] && echo yes || echo no)"
+out="$(STEAM_HAS=1.0.0.2 update_case "$(plan_json game "x" 1.0.0.2 0.9.28 0.9.27 true)" 'update_on_start >/dev/null; update_rollback')"
+eq "rollback: the game too" "1.0.0.1 no" "$(game_version "$U/game") $([[ -e "$U/game/.previous" ]] && echo yes || echo no)"
+out="$(update_case "$(plan_json none "x" 1.0.0.0 0.9.27 0.9.27 true)" 'update_on_start >/dev/null; update_rollback')"
+eq "rollback: nothing changed, so it waits" "Nebula 0.9.27 did not load with game 1.0.0.1. The server waits for a Nebula release that supports it." "$(grep -v '^CALL' <<<"$out")"
+out="$(update_case "$(plan_json mods "x" 1.0.0.1 0.9.28 0.9.27 true)" 'update_on_start >/dev/null; update_loaded; [[ -e "$DSP_UPDATE_PENDING" ]] || echo gone')"
+eq "loaded: remembered as good" "Update done: game 1.0.0.1, Nebula 0.9.28|gone|1.0.0.1/0.9.28" "$(grep -v '^CALL' <<<"$out" | paste -sd'|')|$(python -c 'import json, sys; d = json.load(open(sys.argv[1]))["good"][0]; print(d["game"] + "/" + d["nebula"])' "$U/record.json")"
+# The watch: Nebula's words for a failed patch send SIGUSR2 to the server script.
+wl="$tmp/watch.log"; : >"$wl"
+sleep 30 & gpid=$!
+( trap 'echo got-usr2 >"$tmp/usr2"; exit 0' USR2; sleep 20 & wait ) & spid=$!
+command sleep 0.2
+( sleep() { command sleep 0.1; }; update_watch "$gpid" "$wl" "$spid" ) & wpid=$!
+echo '[Error  :NebulaMultiplayerMod] Nebula Multiplayer Mod is incompatible with game version, expected version 0.10.35.29659' >>"$wl"
+wait "$wpid"; wait "$spid" 2>/dev/null || true
+eq "watch: incompatible -> SIGUSR2" got-usr2 "$(cat "$tmp/usr2" 2>/dev/null)"
+kill "$gpid" 2>/dev/null; wait "$gpid" 2>/dev/null || true
+unset DSP_GAME_DIR DSP_MODS_DIR DSP_UPDATE_RECORD DSP_UPDATE_PENDING
+
+# --- a game update while nobody is there to sign in: dropped, with a note for the page
+rc=0; out="$(isolated '
+  STEAM_DIR="$FRESH/upd"; mkdir -p "$STEAM_DIR"; DSP_UNATTENDED=1
+  start_steam() { STEAM_LOG_MARK=0:0; }; steam_set_offline() { :; }; steam_running() { return 1; }; sleep() { :; }
+  steam_needs_login() { return 0; }; steam_sign_in() { echo SIGN-IN-PAGE; }
+  r=0; game_download update || r=$?; echo "rc=$r notices=$DSP_NOTICES"' 2>&1)" || rc=$?
+eq "unattended sign-in: update dropped" "yes no rc=1 notices=steam-sign-in" "$(grep -q 'Steam needs a new sign-in before the game can be updated' <<<"$out" && echo yes) $(grep -q SIGN-IN-PAGE <<<"$out" && echo yes || echo no) $(tail -n 1 <<<"$out")"
+rc=0; out="$(isolated '
+  STEAM_DIR="$FRESH/upd2"; mkdir -p "$STEAM_DIR"
+  start_steam() { STEAM_LOG_MARK=0:0; }; steam_set_offline() { :; }; steam_running() { return 1; }; sleep() { :; }
+  r=0; GAME_STALL=30 game_download update || r=$?; echo "rc=$r"' 2>&1)" || rc=$?
+eq "update download stalls: dropped, not a setup failure" "0 yes rc=1" "$rc $(grep -q 'Steam is not downloading the game update; staying on the game that is installed' <<<"$out" && echo yes) $(tail -n 1 <<<"$out")"
 
 if ((fails)); then echo "$fails of $checks checks failed"; exit 1; fi
 echo "All $checks checks passed"

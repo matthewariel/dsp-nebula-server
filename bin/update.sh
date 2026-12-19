@@ -1,0 +1,271 @@
+# shellcheck shell=bash
+# Automatic updates, sourced by server.sh after firstrun.sh (and lib.sh). At every start, before the game starts:
+#   1. A game swap that was cut short is finished or undone (game_swap_recover).
+#   2. `dsp-mods check` looks up the newest Nebula (or NEBULA_VERSION) and the game build it was made for, and the
+#      newest versions of the MODS named without a version, and says what to do (the decision table in
+#      bin/dsp-mods, plan(); docs/how-it-works.md, Updates):
+#        none, keep  start what is installed; one line says why when something newer is held back
+#        mods        back up the save, rebuild the mods (the replaced profile is kept in /mods/.previous)
+#        game        back up the save, let Steam download the game into its own folder; when it is exactly the build
+#                    Nebula is made for, swap it into /game (the old one stays in /game/.previous), then as mods
+#        wait        no Nebula works with this game yet: the game is not started; checked again every hour
+#        offline     Thunderstore could not be reached: start what is installed
+#   3. When the pair that starts is new or not known to load, its first load is watched (update_watch). When Nebula
+#      says it is incompatible, or the game ends before it has loaded, the old game and mods come back by themselves
+#      (update_rollback), the pair is remembered as bad (not tried again), and server.sh starts once more.
+# While the server runs, dsp-backup's keeper checks every UPDATE_CHECK_HOURS and restarts the server for an update
+# once nobody has been connected for 5 minutes (server.sh, SIGUSR1).
+# Environment: AUTO_UPDATE (on; off = never look), UPDATE_CHECK_HOURS (6; 0 = only at container start),
+#   DSP_UNATTENDED (set by server.sh's own restart: a Steam sign-in then drops a game update instead of waiting for
+#   one), DSP_ROLLED_BACK (set after a rollback: no second one).
+UPDATE_RECORD="${DSP_UPDATE_RECORD:-/data/.updates.json}"
+UPDATE_PENDING="${DSP_UPDATE_PENDING:-/data/.update-pending}"
+# The folders (other values only for the tests).
+GAME_DIR="${DSP_GAME_DIR:-/game}"
+MODS_DIR="${DSP_MODS_DIR:-/mods}"
+SWAP_JOURNAL=.swap.json
+# A game update needs room for the download next to the game and the kept previous game.
+GAME_UPDATE_FREE_KB=$((10 * 1000 * 1000))
+UPDATE_WAIT_S="${UPDATE_WAIT_S:-3600}"
+
+updates_on() { [[ "${AUTO_UPDATE:-on}" != off && "${AUTO_UPDATE:-on}" != 0 && "${AUTO_UPDATE:-on}" != false ]]; }
+
+# update_record EVENT ...: adds to /data/.updates.json.
+#   bad GAME NEBULA   this pair did not load (never tried again)
+#   good GAME NEBULA  this pair loaded
+#   steam WANTED HAD  Steam delivered another build than the one wanted (not downloaded again for 24 hours)
+update_record() {
+  python - "$UPDATE_RECORD" "$@" <<'PY'
+import json, os, sys, time
+path, event, a, b = sys.argv[1:5]
+try:
+    data = json.load(open(path))
+    if not isinstance(data, dict):
+        data = {}
+except Exception:
+    data = {}
+if event in ("bad", "good"):
+    pairs = [p for p in data.get(event) or [] if isinstance(p, dict) and (p.get("game"), p.get("nebula")) != (a, b)]
+    data[event] = (pairs + [{"game": a, "nebula": b, "at": int(time.time())}])[-20:]
+    other = "good" if event == "bad" else "bad"
+    data[other] = [p for p in data.get(other) or [] if isinstance(p, dict) and (p.get("game"), p.get("nebula")) != (a, b)]
+elif event == "steam":
+    data["steam"] = {"wanted": a, "had": b, "at": int(time.time())}
+open(path + ".tmp", "w").write(json.dumps(data) + "\n")
+os.replace(path + ".tmp", path)
+PY
+}
+
+# --- The game swap, with a journal (/game/.swap.json) so a stop at any point is finished or undone at the next start.
+# States: swap-1 (moving the old game into .previous), swap-2 (moving the new one in), back-1 (moving the new game
+# into .failed), back-2 (moving .previous back). The exe moves first out and last in, so /game only counts as a game
+# (game_present) when it is complete.
+journal_state() { sed -n 's/.*"state":"\([a-z0-9-]*\)".*/\1/p' "$1/$SWAP_JOURNAL" 2>/dev/null || true; }
+journal_write() { printf '{"state":"%s","at":%s}\n' "$2" "$(date +%s)" >"$1/$SWAP_JOURNAL.tmp" && mv -f "$1/$SWAP_JOURNAL.tmp" "$1/$SWAP_JOURNAL"; }
+# move_entries SRC DST: every entry of SRC without a dot in front into DST (the exe first).
+move_entries() {
+  local e
+  [[ ! -e "$1/DSPGAME.exe" ]] || mv -f "$1/DSPGAME.exe" "$2/"
+  for e in "$1"/*; do [[ -e "$e" ]] || continue; rm -rf "${2:?}/${e##*/}"; mv "$e" "$2/"; done
+}
+# game_swap NEW DST: puts the complete game folder NEW in place of DST's game; DST's game goes to DST/.previous.
+game_swap() {
+  local new="$1" dst="$2"
+  game_present "$new" || return 1
+  rm -rf "$dst/.previous" "$dst/.failed"
+  journal_write "$dst" swap-1
+  mkdir -p "$dst/.previous"
+  move_entries "$dst" "$dst/.previous"
+  journal_write "$dst" swap-2
+  game_adopt "$new" "$dst" || return 1
+  rm -f "$dst/$SWAP_JOURNAL"
+}
+# game_swap_back DST: the game in DST/.previous back in place; the current one is deleted.
+game_swap_back() {
+  local dst="$1"
+  game_present "$dst/.previous" || return 1
+  rm -rf "$dst/.failed"
+  journal_write "$dst" back-1
+  mkdir -p "$dst/.failed"
+  move_entries "$dst" "$dst/.failed"
+  journal_write "$dst" back-2
+  game_adopt "$dst/.previous" "$dst" || return 1
+  rm -rf "$dst/.failed" "$dst/.previous"
+  rm -f "$dst/$SWAP_JOURNAL"
+}
+# game_swap_recover DST NEW: at start, finishes or undoes a swap that was cut short. NEW is Steam's folder.
+game_swap_recover() {
+  local dst="$1" new="$2" state
+  state="$(journal_state "$dst")"
+  [[ -n "$state" ]] || return 0
+  case "$state" in
+    swap-1)
+      mkdir -p "$dst/.previous"; move_entries "$dst" "$dst/.previous"; journal_write "$dst" swap-2; state=swap-2 ;;
+    back-1)
+      mkdir -p "$dst/.failed"; move_entries "$dst" "$dst/.failed"; journal_write "$dst" back-2; state=back-2 ;;
+  esac
+  case "$state" in
+    swap-2)
+      if game_present "$new"; then
+        log "Updates: finishing the game update that was cut short"
+        game_adopt "$new" "$dst" && rm -f "$(app_manifest)"
+      elif ! game_present "$dst" && game_present "$dst/.previous"; then
+        log "Updates: the game update was cut short and its files are gone; going back to the previous game"
+        journal_write "$dst" back-1; mkdir -p "$dst/.failed"; move_entries "$dst" "$dst/.failed"
+        journal_write "$dst" back-2; game_adopt "$dst/.previous" "$dst"; rm -rf "$dst/.failed" "$dst/.previous"
+      fi ;;
+    back-2)
+      if game_present "$dst/.previous"; then game_adopt "$dst/.previous" "$dst"; fi
+      rm -rf "$dst/.failed" "$dst/.previous" ;;
+  esac
+  rm -f "$dst/$SWAP_JOURNAL"
+}
+
+# --- The steps
+
+# update_backup: a backup of the newest save before the game or the mods change (dsp-backup; nothing when off).
+update_backup() {
+  login_status backup "Backing up the save before the update"
+  dsp-backup now update || log "Updates: the backup before the update did not complete; going on (the save itself is untouched)"
+}
+
+# update_game WANTED: Steam downloads the newest game; it is swapped into /game only when it is exactly WANTED.
+# Returns 1 (nothing changed) when it is not, when Steam needs a sign-in on an unattended restart, or when there is no room.
+update_game() {
+  local want="$1" from lib got free
+  from="$(game_version "$GAME_DIR")"; lib="$(steam_game_dir)"
+  if [[ ! -w "$GAME_DIR" ]]; then log "Updates: the game folder is read-only, so the game cannot be updated; staying on game $from."; return 1; fi
+  mkdir -p "$STEAM_DIR/steamapps"
+  free="$(df -Pk "$STEAM_DIR/steamapps" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  if [[ "${free:-0}" =~ ^[0-9]+$ ]] && ((free < GAME_UPDATE_FREE_KB)); then
+    log "Updates: not enough free disk space to update the game (needs about 10 GB, has $(awk -v k="$free" 'BEGIN { printf "%.1f", k / 1e6 }') GB); staying on game $from."
+    return 1
+  fi
+  setup_page_start
+  log "Game: downloading the update with Steam (about 2 GB)"
+  # Steam's folder must be empty, or Steam takes what is there as installed.
+  if ! app_installed; then rm -rf "$lib"; fi
+  DETAIL_PREFIX="Update $from → $want: " game_download update || return 1
+  got="$(game_version "$lib")"
+  if [[ "$got" != "$want" ]]; then
+    log "Updates: Nebula needs game $want, but Steam offers ${got:-an unknown build}. Staying on game $from; checking again later."
+    update_record steam "$want" "${got:-unknown}"
+    rm -rf "$lib"; rm -f "$(app_manifest)"
+    return 1
+  fi
+  login_status game-move "Moving the update into place"
+  if ! game_swap "$lib" "$GAME_DIR"; then
+    log "Updates: could not move the new game into place; going back to game $from."
+    game_swap_recover "$GAME_DIR" "$lib"
+    return 1
+  fi
+  rm -f "$(app_manifest)"; rmdir "$lib" 2>/dev/null || true
+  log "Game: version $(game_version "$GAME_DIR") is in place (the previous one is kept in game/.previous)"
+}
+
+# update_mods: rebuilds the mod profile from the settings (the old one is kept in /mods/.previous).
+update_mods() {
+  local spec; spec="$(mods_spec)"
+  login_status mods "Nebula and the other mods, from Thunderstore"
+  # shellcheck disable=SC2086  # the spec is a list of package names
+  dsp-mods build "$MODS_DIR" $spec || { log "Updates: could not download the new mods; keeping the ones that are there."; return 1; }
+}
+
+# update_pending GAME_CHANGED MODS_CHANGED GAME NEBULA: the first load of this pair is watched (server.sh).
+update_pending() {
+  printf '{"game_changed":%s,"mods_changed":%s,"game":"%s","nebula":"%s","from_game":"%s","from_nebula":"%s"}\n' \
+    "$1" "$2" "$3" "$4" "${5:-}" "${6:-}" >"$UPDATE_PENDING"
+}
+
+# update_on_start: the whole start-time step. Never stops the start on a network problem.
+update_on_start() {
+  local plan action text want game nebula from_game from_nebula game_changed mods_changed
+  game_swap_recover "$GAME_DIR" "$(steam_game_dir)"
+  if [[ ! -f "$MODS_DIR/managed.txt" ]]; then
+    log "Updates: the mods were not put there by this server (no managed.txt), so nothing is updated."
+    return 0
+  fi
+  while :; do
+    game="$(game_version "$GAME_DIR")"
+    login_status update-check
+    # shellcheck disable=SC2046  # the spec is a list of package names
+    plan="$(dsp-mods check "$MODS_DIR" "$game" "$UPDATE_RECORD" $(mods_spec) 2>&1)" || true
+    action="$(json_get action <<<"$plan")"; text="$(json_get text <<<"$plan")"
+    if [[ -z "$action" ]]; then log "Updates: could not check (${plan:0:200}); starting with what is installed."; return 0; fi
+    [[ "$action" == wait ]] || break
+    setup_page_start
+    login_status waiting-for-nebula "$text"
+    log "$text"
+    if [[ -n "${DSP_WAIT_ONCE:-}" ]]; then return 2; fi
+    sleep "$UPDATE_WAIT_S" &
+    wait $! || true
+  done
+  want="$(json_get needs_game <<<"$plan")"; nebula="$(json_get nebula <<<"$plan")"
+  from_nebula="$(json_get from_nebula <<<"$plan")"; from_game="$game"
+  game_changed=false; mods_changed=false
+  log "$text"
+  case "$action" in
+    mods)
+      update_backup
+      if update_mods; then mods_changed=true; fi ;;
+    game)
+      update_backup
+      if update_game "$want"; then
+        game_changed=true
+        game="$want"
+        if update_mods; then mods_changed=true; fi
+      else
+        nebula="$from_nebula"
+      fi ;;
+  esac
+  rm -f "$UPDATE_PENDING"
+  if [[ "$game_changed" == true || "$mods_changed" == true ]]; then
+    update_pending "$game_changed" "$mods_changed" "$game" "$(nebula_version "$MODS_DIR/profile.lock")" "$from_game" "$from_nebula"
+  elif [[ "$(json_get watch <<<"$plan")" == true || "$action" == game ]]; then
+    update_pending false false "$game" "$(nebula_version "$MODS_DIR/profile.lock")" "$game" "$from_nebula"
+  fi
+  return 0
+}
+
+# update_watch GAME_PID LOG SERVER_PID: run in the background by server.sh while an update's first load is pending.
+# Nebula's own words for a failed patch end the watch with SIGUSR2 to the server script (which then rolls back);
+# the load completing ends it as a success (update_loaded). A game that ends before either is server.sh's to see.
+update_watch() {
+  local pid="$1" log="$2" server="$3"
+  while kill -0 "$pid" 2>/dev/null; do
+    if grep -q '==== Game load completed ====' "$log" 2>/dev/null; then update_loaded; return 0; fi
+    if grep -qE 'Nebula Multiplayer Mod is incompatible with game version|Unhandled exception occurred while patching the game' "$log" 2>/dev/null; then
+      kill -USR2 "$server" 2>/dev/null || true
+      return 0
+    fi
+    sleep 3
+  done
+}
+
+# update_loaded: the watched pair loaded; it is remembered as good.
+update_loaded() {
+  [[ -f "$UPDATE_PENDING" ]] || return 0
+  local p; p="$(<"$UPDATE_PENDING")"
+  update_record good "$(json_get game <<<"$p")" "$(json_get nebula <<<"$p")"
+  if [[ "$(json_get game_changed <<<"$p")" == true || "$(json_get mods_changed <<<"$p")" == true ]]; then
+    log "Update done: game $(json_get game <<<"$p"), Nebula $(json_get nebula <<<"$p")"
+  fi
+  rm -f "$UPDATE_PENDING"
+}
+
+# update_rollback: the watched pair did not load. It is remembered as bad; what changed goes back to the previous
+# game and mods. Prints the message (also for the page).
+update_rollback() {
+  [[ -f "$UPDATE_PENDING" ]] || return 1
+  local p game nebula; p="$(<"$UPDATE_PENDING")"
+  game="$(json_get game <<<"$p")"; nebula="$(json_get nebula <<<"$p")"
+  update_record bad "$game" "$nebula"
+  if [[ "$(json_get mods_changed <<<"$p")" == true ]]; then dsp-mods rollback "$MODS_DIR" >&2 || true; fi
+  if [[ "$(json_get game_changed <<<"$p")" == true ]]; then game_swap_back "$GAME_DIR" >&2 || true; fi
+  rm -f "$UPDATE_PENDING"
+  if [[ "$(json_get mods_changed <<<"$p")" == true || "$(json_get game_changed <<<"$p")" == true ]]; then
+    echo "Nebula $nebula did not load with game $game; went back to game $(game_version "$GAME_DIR") with Nebula $(nebula_version "$MODS_DIR/profile.lock"). The next Nebula release is tried by itself."
+  else
+    echo "Nebula $nebula did not load with game $game. The server waits for a Nebula release that supports it."
+  fi
+}
