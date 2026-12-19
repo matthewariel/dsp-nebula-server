@@ -20,30 +20,42 @@ _loader.exec_module(mods)
 REAL_GET = mods.get  # Build swaps in a made-up Thunderstore
 
 
-def package(files, deps=(), manifest=True):
+def package(files, deps=(), manifest=True, key="x-x-0"):
+    """A package zip as Thunderstore serves it; KEY (Author-Name-Version) names it in its manifest (with a BOM)."""
+    name, ver = key.split("-")[1], key.split("-")[-1]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         if manifest:
-            z.writestr("manifest.json", "﻿" + json.dumps({"name": "x", "dependencies": list(deps)}))
+            z.writestr("manifest.json", "\ufeff" + json.dumps({"name": name, "version_number": ver,
+                                                                "dependencies": list(deps)}))
         for name, text in files.items():
             z.writestr(name, text)
     return buf.getvalue()
 
 
-STORE = {
-    "nebula-NebulaMultiplayerMod-0.9.27": package(
+STORE_FILES = {
+    "nebula-NebulaMultiplayerMod-0.9.27": (
         {"NebulaPatcher.dll": "n", "icon.png": "i"},
         ["xiaoye97-BepInEx-5.4.17", "nebula-NebulaMultiplayerModApi-2.1.0"]),
-    "nebula-NebulaMultiplayerMod-0.9.28": package({"NebulaPatcher.dll": "n28"}, ["xiaoye97-BepInEx-5.4.17"]),
-    "nebula-NebulaMultiplayerModApi-2.1.0": package({"plugins/NebulaAPI.dll": "a"}, ["xiaoye97-BepInEx-5.4.17"]),
-    "xiaoye97-BepInEx-5.4.17": package({
+    "nebula-NebulaMultiplayerMod-0.9.28": ({"NebulaPatcher.dll": "n28"}, ["xiaoye97-BepInEx-5.4.17"]),
+    "nebula-NebulaMultiplayerModApi-2.1.0": ({"plugins/NebulaAPI.dll": "a"}, ["xiaoye97-BepInEx-5.4.17"]),
+    "xiaoye97-BepInEx-5.4.17": ({
         "BepInExPack/winhttp.dll": "w", "BepInExPack/doorstop_config.ini": "d",
-        "BepInExPack/BepInEx/core/BepInEx.dll": "b", "BepInExPack/BepInEx/config/BepInEx.cfg": "c"}),
-    "some-Extra-1.0.0": package({"BepInEx/plugins/Extra.dll": "e", "config/extra.cfg": "cfg", "patchers/p.dll": "p"}),
-    "evil-Mod-1.0.0": package({"../../outside.txt": "x"}),
-    "no-Loader-1.0.0": package({"a.dll": "a"}),
+        "BepInExPack/BepInEx/core/BepInEx.dll": "b", "BepInExPack/BepInEx/config/BepInEx.cfg": "c"}, []),
+    "some-Extra-1.0.0": ({"BepInEx/plugins/Extra.dll": "e", "config/extra.cfg": "cfg", "patchers/p.dll": "p"}, []),
+    "some-Extra-1.1.0": ({"BepInEx/plugins/Extra.dll": "e11"}, []),
+    "evil-Mod-1.0.0": ({"../../outside.txt": "x"}, []),
+    "no-Loader-1.0.0": ({"a.dll": "a"}, []),
 }
-LATEST = {"nebula-NebulaMultiplayerMod": "0.9.28"}
+STORE = {k: package(files, deps, key=k) for k, (files, deps) in STORE_FILES.items()}
+LATEST = {"nebula-NebulaMultiplayerMod": "0.9.28", "some-Extra": "1.1.0"}
+# Thunderstore's changelog endpoint, per version (markdown as Thunderstore returns it, CRLF).
+CHANGELOGS = {
+    "nebula-NebulaMultiplayerMod-0.9.27": "## Changelog\r\n\r\n0.9.27:\r\n- Compatible with game version 0.10.35.29659\r\n"
+                                          "- Keep things\r\n\r\n0.9.26:\r\n- Compatible with game version 0.10.35.29642\r\n",
+    "nebula-NebulaMultiplayerMod-0.9.28": "## Changelog\r\n\r\n0.9.28:\r\n- Compatible with game version 0.10.36.30100\r\n"
+                                          "\r\n0.9.27:\r\n- Compatible with game version 0.10.35.29659\r\n",
+}
 
 
 class FakeStore:
@@ -56,6 +68,11 @@ class FakeStore:
         if self.down:
             raise OSError("network is down")
         parts = url.rstrip("/").split("/")
+        if url.endswith("/changelog/"):
+            key = "-".join(parts[-4:-1])
+            if key not in CHANGELOGS:
+                raise mods.urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+            return json.dumps({"markdown": CHANGELOGS[key]}).encode()
         if "/api/experimental/package/" in url:
             return json.dumps({"latest": {"version_number": LATEST["-".join(parts[-2:])]}}).encode()
         key = "-".join(parts[-3:])
@@ -100,14 +117,18 @@ class Build(unittest.TestCase):
             "BepInEx/plugins/xiaoye97-BepInEx/manifest.json",
             "cache/nebula-NebulaMultiplayerMod-0.9.27.zip", "cache/nebula-NebulaMultiplayerModApi-2.1.0.zip",
             "cache/xiaoye97-BepInEx-5.4.17.zip",
-            "doorstop_config.ini", "managed.txt", "profile.lock", "winhttp.dll"])
+            "doorstop_config.ini", "managed.txt", "profile.lock", "state.json", "winhttp.dll"])
+        state = json.loads((self.root / "state.json").read_text())
+        self.assertEqual((state["nebula"], state["spec"]), ("0.9.27", ["nebula-NebulaMultiplayerMod-0.9.27"]))
         self.assertEqual((self.root / "profile.lock").read_text().split(), [
             "nebula-NebulaMultiplayerMod-0.9.27", "xiaoye97-BepInEx-5.4.17", "nebula-NebulaMultiplayerModApi-2.1.0"])
         self.assertEqual((self.root / "managed.txt").read_text(), "nebula-NebulaMultiplayerMod-0.9.27\n")
         self.assertEqual(out.count("\n"), 1)
         self.assertIn("Nebula 0.9.27, BepInEx 5.4.17 and 1 more", out)
-        # A pinned build never asks which version is the newest.
-        self.assertFalse([u for u in self.store.calls if "/api/" in u])
+        # A pinned build never asks which version is the newest; it asks which game build that Nebula is made for.
+        self.assertEqual([u.split("/package/")[1] for u in self.store.calls if "/api/" in u],
+                         ["nebula/NebulaMultiplayerMod/0.9.27/changelog/"])
+        self.assertEqual(state["needs_game"], "0.10.35.29659")
 
     def test_latest_and_extra_routing(self):
         self.build("nebula-NebulaMultiplayerMod", "some-Extra-1.0.0")
@@ -124,10 +145,16 @@ class Build(unittest.TestCase):
         (self.root / "user" / "mine.dll").write_text("m")
         (self.root / "BepInEx" / "plugins" / "stray.dll").write_text("s")
         self.build("nebula-NebulaMultiplayerMod-0.9.28")
-        files = tree(self.root)
+        files = [f for f in tree(self.root) if not f.startswith(".previous/")]
         self.assertIn("user/mine.dll", files)
         self.assertNotIn("BepInEx/plugins/stray.dll", files)
-        self.assertFalse([f for f in files if "some-Extra" in f or "Api" in f or "0.9.27" in f], files)
+        self.assertFalse([f for f in files if ("some-Extra" in f or "Api" in f or "0.9.27" in f)
+                          and not f.startswith("cache/")], files)
+        # The replaced profile is kept whole for a rollback, and the zips it uses stay in the cache.
+        self.assertIn(".previous/BepInEx/plugins/stray.dll", tree(self.root))
+        self.assertEqual((self.root / ".previous" / "managed.txt").read_text(),
+                         "nebula-NebulaMultiplayerMod-0.9.27 some-Extra-1.0.0\n")
+        self.assertIn("cache/some-Extra-1.0.0.zip", files)
         self.assertEqual((self.root / "BepInEx/plugins/nebula-NebulaMultiplayerMod/NebulaPatcher.dll").read_text(), "n28")
 
     def test_network_error_leaves_old_profile(self):
@@ -199,6 +226,312 @@ class Build(unittest.TestCase):
             mods.main(["build", str(self.root), "nebula-NebulaMultiplayerMod-0.9.27"])
         self.assertTrue(str(ctx.exception).startswith("Mods: "), ctx.exception)
         self.assertNotIn("\n", str(ctx.exception))
+
+    def test_rollback_restores_exactly(self):
+        self.build("nebula-NebulaMultiplayerMod-0.9.27", "some-Extra-1.0.0")
+        (self.root / "BepInEx" / "config" / "edited.cfg").write_text("mine")
+        before = [f for f in tree(self.root) if not f.startswith("cache/")]
+        self.build("nebula-NebulaMultiplayerMod-0.9.28")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            mods.rollback(self.root)
+        self.assertIn("went back to Nebula 0.9.27", out.getvalue())
+        self.assertEqual([f for f in tree(self.root) if not f.startswith("cache/")], before)
+        self.assertEqual((self.root / "managed.txt").read_text(), "nebula-NebulaMultiplayerMod-0.9.27 some-Extra-1.0.0\n")
+        # Only once: nothing older is kept.
+        with self.assertRaises(mods.Problem):
+            mods.rollback(self.root)
+        # The next build prunes the zips that only the 0.9.28 profile used.
+        self.build("nebula-NebulaMultiplayerMod-0.9.27", "some-Extra-1.0.0")
+        self.assertNotIn("cache/nebula-NebulaMultiplayerMod-0.9.28.zip", tree(self.root))
+
+    def test_rollback_without_previous(self):
+        with self.assertRaises(mods.Problem):
+            mods.rollback(self.root)
+        self.build("nebula-NebulaMultiplayerMod-0.9.27")
+        with self.assertRaises(mods.Problem):
+            mods.rollback(self.root)
+        self.assertEqual((self.root / "managed.txt").read_text(), "nebula-NebulaMultiplayerMod-0.9.27\n")
+
+    def test_cut_short_build_keeps_the_last_complete_previous(self):
+        self.build("nebula-NebulaMultiplayerMod-0.9.27")
+        real = Path.rename
+        calls = []
+        def cut(self_, target):
+            calls.append(target)
+            if ".previous" not in str(target):
+                raise OSError("power cut")
+            return real(self_, target)
+        Path.rename = cut
+        try:
+            with self.assertRaises(OSError):
+                self.build("nebula-NebulaMultiplayerMod-0.9.28")
+        finally:
+            Path.rename = real
+        self.assertEqual((self.root / "managed.txt").read_text(), mods.INCOMPLETE)
+        self.build("nebula-NebulaMultiplayerMod-0.9.28")
+        # .previous is still the complete 0.9.27 profile, not the half-swapped folder.
+        self.assertEqual((self.root / ".previous" / "managed.txt").read_text(), "nebula-NebulaMultiplayerMod-0.9.27\n")
+        with redirect_stdout(io.StringIO()):
+            mods.rollback(self.root)
+        self.assertEqual(mods.lock_versions(self.root / "profile.lock")["nebula-NebulaMultiplayerMod"], "0.9.27")
+
+    def test_first_download_checksum_is_kept(self):
+        self.build("some-Extra-1.0.0", "xiaoye97-BepInEx-5.4.17")
+        sums = (self.root / "cache" / "SHA256SUMS").read_text()
+        self.assertIn(f"{hashlib.sha256(STORE['some-Extra-1.0.0']).hexdigest()}  some-Extra-1.0.0.zip", sums)
+        self.assertNotIn("xiaoye97", sums)  # the tested set has its own checksums
+        (self.root / "cache" / "some-Extra-1.0.0.zip").unlink()
+        good = STORE["some-Extra-1.0.0"]
+        STORE["some-Extra-1.0.0"] = package({"BepInEx/plugins/Extra.dll": "changed"}, key="some-Extra-1.0.0")
+        try:
+            with self.assertRaises(mods.Problem) as ctx:
+                self.build("some-Extra-1.0.0", "xiaoye97-BepInEx-5.4.17")
+            self.assertIn("changed on Thunderstore since it was first downloaded", str(ctx.exception))
+            self.assertFalse((self.root / "cache" / "some-Extra-1.0.0.zip").exists())
+        finally:
+            STORE["some-Extra-1.0.0"] = good
+        self.build("some-Extra-1.0.0", "xiaoye97-BepInEx-5.4.17")
+        self.assertEqual((self.root / "cache" / "SHA256SUMS").read_text(), sums)
+
+    def test_manifest_must_name_the_package(self):
+        STORE["some-Swap-1.0.0"] = package({"a.dll": "a"}, key="some-Other-1.0.0")
+        STORE["some-Ver-1.0.0"] = package({"a.dll": "a"}, key="some-Ver-2.0.0")
+        STORE["some-Bare-1.0.0"] = package({"a.dll": "a"}, manifest=False)
+        STORE["some-Empty-1.0.0"] = b""
+        try:
+            for spec, words in (("some-Swap-1.0.0", "holds Other 1.0.0"), ("some-Ver-1.0.0", "holds Ver 2.0.0"),
+                                ("some-Bare-1.0.0", "no readable manifest"), ("some-Empty-1.0.0", "empty download")):
+                with self.assertRaises(mods.Problem, msg=spec) as ctx:
+                    self.build("xiaoye97-BepInEx-5.4.17", spec)
+                self.assertIn(words, str(ctx.exception))
+                self.assertFalse((self.root / "cache" / f"{spec}.zip").exists())
+        finally:
+            for k in ("some-Swap-1.0.0", "some-Ver-1.0.0", "some-Bare-1.0.0", "some-Empty-1.0.0"):
+                del STORE[k]
+
+    def test_latest_and_fetch(self):
+        self.assertEqual(mods.latest("nebula", "NebulaMultiplayerMod"), "0.9.28")
+        mods.main(["fetch", str(self.root), "nebula-NebulaMultiplayerMod"])
+        self.assertEqual(tree(self.root), ["cache/SHA256SUMS", "cache/nebula-NebulaMultiplayerMod-0.9.28.zip",
+                                           "cache/xiaoye97-BepInEx-5.4.17.zip"])
+        # A build afterwards downloads nothing again.
+        self.store.calls.clear()
+        self.build("nebula-NebulaMultiplayerMod-0.9.28")
+        self.assertFalse([u for u in self.store.calls if "/download/" in u])
+
+
+class NeedsGame(unittest.TestCase):
+    def setUp(self):
+        self.store = mods.get = FakeStore()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_changelog_endpoint(self):
+        self.assertEqual(mods.needs_game("nebula", "NebulaMultiplayerMod", "0.9.27"), "0.10.35.29659")
+        self.assertEqual(mods.needs_game("nebula", "NebulaMultiplayerMod", "0.9.28"), "0.10.36.30100")
+        # No changelog for that version on Thunderstore (404): unknown, not an error.
+        self.assertEqual(mods.needs_game("nebula", "NebulaMultiplayerMod", "0.9.1"), "")
+        self.store.down = True
+        with self.assertRaises(OSError):
+            mods.needs_game("nebula", "NebulaMultiplayerMod", "0.9.27")
+
+    def test_changelog_sections(self):
+        text = "## Changelog\r\n\r\n0.9.28:\r\n- Fix\r\n\r\n0.9.27:\r\n- Compatible with game version 0.10.35.29659\r\n"
+        self.assertEqual(mods.build_from_changelog(text, "0.9.28"), "")  # no line in its own section
+        self.assertEqual(mods.build_from_changelog(text, "0.9.27"), "0.10.35.29659")
+        self.assertEqual(mods.build_from_changelog(text, "0.9.2"), "")
+        self.assertEqual(mods.build_from_changelog("0.9.27:\n- Compatible with game version 0.10.35.1\n"
+                                                   "- Compatible with game version 0.10.35.2\n", "0.9.27"), "")
+        self.assertEqual(mods.build_from_changelog("v1.2.3:\n- Compatible with game version 1.2.3.4", "1.2.3"), "1.2.3.4")
+
+    def test_from_the_cached_zip(self):
+        (self.cache / "nebula-NebulaMultiplayerMod-0.9.30.zip").write_bytes(package(
+            {"CHANGELOG.md": "## Changelog\r\n\r\n0.9.30:\r\n- Compatible with game version 0.10.37.31000\r\n"},
+            key="nebula-NebulaMultiplayerMod-0.9.30"))
+        self.assertEqual(mods.needs_game("nebula", "NebulaMultiplayerMod", "0.9.30", self.cache), "0.10.37.31000")
+        self.assertFalse(self.store.calls)  # no network when the zip says it
+
+    def test_from_the_dll(self):
+        dll = b"MZ\x90junk" + "0.10.35.29659".encode("utf-16-le") + b"\x00\x00more" + "1.2.3".encode("utf-16-le")
+        (self.cache / "nebula-NebulaMultiplayerMod-0.9.31.zip").write_bytes(package(
+            {"NebulaPatcher.dll": dll}, key="nebula-NebulaMultiplayerMod-0.9.31"))
+        self.assertEqual(mods.needs_game("nebula", "NebulaMultiplayerMod", "0.9.31", self.cache, online=False),
+                         "0.10.35.29659")
+        two = dll + "0.10.36.30000".encode("utf-16-le")
+        self.assertEqual(mods.build_from_dll(two), "")
+        self.assertEqual(mods.build_from_dll(b"0.10.35.29659"), "")  # plain bytes are not the stored string
+
+    def test_main_prints(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            mods.main(["needs-game", "nebula-NebulaMultiplayerMod-0.9.27"])
+            mods.main(["needs-game", "nebula-NebulaMultiplayerMod-0.9.1"])
+            mods.main(["latest", "nebula-NebulaMultiplayerMod"])
+        self.assertEqual(out.getvalue(), "0.10.35.29659\n\n0.9.28\n")
+
+
+A, B = "0.10.35.29659", "0.10.36.30100"
+
+
+class Plan(unittest.TestCase):
+    """The decision table (docs/how-it-works.md, Updates), one row at a time."""
+
+    def p(self, game=A, nebula="0.9.27", needs=A, cur="0.9.27", cur_needs=A, others=(), record=None, now=1e9):
+        return mods.plan(game, nebula, needs, cur, cur_needs, list(others), record or {}, now)
+
+    def test_up_to_date(self):
+        r = self.p()
+        self.assertEqual((r["action"], r["watch"]), ("none", False))
+        self.assertEqual(r["text"], f"Versions: game {A}, Nebula 0.9.27 (made for game {A}): up to date")
+
+    def test_new_nebula_same_game(self):
+        r = self.p(nebula="0.9.28", cur="0.9.27")
+        self.assertEqual((r["action"], r["watch"]), ("mods", True))
+        self.assertEqual(r["text"], f"Updating Nebula 0.9.27 \u2192 0.9.28 (made for game {A})")
+
+    def test_other_mods_only(self):
+        r = self.p(others=["some-Extra 1.0.0 \u2192 1.1.0"])
+        self.assertEqual(r["action"], "mods")
+        self.assertIn("some-Extra 1.0.0 \u2192 1.1.0", r["text"])
+
+    def test_nebula_moved_on(self):
+        r = self.p(nebula="0.9.28", needs=B)
+        self.assertEqual((r["action"], r["watch"]), ("game", True))
+        self.assertEqual(r["text"], f"Updating the game {A} \u2192 {B} and Nebula 0.9.27 \u2192 0.9.28")
+
+    def test_steam_had_another_build_recently(self):
+        rec = {"steam": {"wanted": B, "had": "0.10.36.30200", "at": 1e9 - 3600}}
+        r = self.p(nebula="0.9.28", needs=B, record=rec)
+        self.assertEqual(r["action"], "keep")
+        self.assertEqual(r["text"], f"Nebula 0.9.28 needs game {B}, but Steam offered 0.10.36.30200. Staying on game "
+                                    f"{A} with Nebula 0.9.27; checking again later.")
+        # After 24 hours, or for another build, it is tried again.
+        self.assertEqual(self.p(nebula="0.9.28", needs=B, record=rec, now=1e9 + 24 * 3600)["action"], "game")
+        self.assertEqual(self.p(nebula="0.9.29", needs="0.10.36.30300", record=rec)["action"], "game")
+
+    def test_pinned_older_nebula(self):
+        r = self.p(game=B, nebula="0.9.27", needs=A, cur="0.9.28", cur_needs=B)
+        self.assertEqual(r["action"], "keep")
+        self.assertEqual(r["text"], f"Nebula 0.9.27 is made for game {A}, older than this server's game {B}. "
+                                    f"Staying on Nebula 0.9.28.")
+        self.assertFalse(r["watch"])
+
+    def test_game_ahead_of_nebula_is_tried_then_waits(self):
+        # A fresh install after a game patch: the newest Nebula is made for the build before. Tried and watched.
+        r = self.p(game=B, nebula="0.9.27", needs=A, cur="0.9.27", cur_needs=A)
+        self.assertEqual((r["action"], r["watch"]), ("none", True))
+        r = self.p(game=B, nebula="0.9.27", needs=A, cur="0.9.26", cur_needs="0.10.35.29642")
+        self.assertEqual((r["action"], r["watch"]), ("mods", True))
+        self.assertTrue(r["text"].startswith(f"Nebula 0.9.27 is made for game {A}; this server has game {B}. Trying it."))
+        # Once it did not load: wait, with the plain text.
+        rec = {"bad": [{"game": B, "nebula": "0.9.27"}]}
+        r = self.p(game=B, nebula="0.9.27", needs=A, cur="0.9.27", cur_needs=A, record=rec)
+        self.assertEqual((r["action"], r["watch"]), ("wait", False))
+        self.assertEqual(r["text"], f"The game was updated to {B}, and Nebula does not support it yet (newest: 0.9.27, "
+                                    f"made for {A}). The server starts by itself once a Nebula release for {B} is out. "
+                                    f"Players who have not updated their game yet cannot join a server either way.")
+        # A pair that loaded before is not watched again.
+        r = self.p(game=B, nebula="0.9.27", needs=A, cur="0.9.27", cur_needs=A, record={"good": [{"game": B, "nebula": "0.9.27"}]})
+        self.assertEqual((r["action"], r["watch"]), ("none", False))
+
+    def test_unknown_build(self):
+        r = self.p(nebula="0.9.28", needs="")
+        self.assertEqual((r["action"], r["watch"]), ("mods", True))
+        self.assertTrue(r["text"].startswith("Could not tell which game build Nebula 0.9.28 needs; trying it."))
+        r = self.p(needs="", cur_needs="")
+        self.assertEqual((r["action"], r["watch"]), ("none", True))
+
+    def test_bad_pair_is_not_tried_again(self):
+        rec = {"bad": [{"game": A, "nebula": "0.9.28"}]}
+        r = self.p(nebula="0.9.28", record=rec)
+        self.assertEqual(r["action"], "keep")
+        self.assertIn("did not load with game", r["text"])
+        rec = {"bad": [{"game": B, "nebula": "0.9.28"}]}
+        self.assertEqual(self.p(nebula="0.9.28", needs=B, record=rec)["action"], "keep")
+        # A newer Nebula is tried at once.
+        self.assertEqual(self.p(nebula="0.9.29", needs=B, record=rec)["action"], "game")
+
+    def test_no_game_version(self):
+        self.assertEqual(self.p(game="")["action"], "none")
+        self.assertEqual(self.p(game="", nebula="0.9.28")["action"], "mods")
+
+    def test_versions_compare_by_number(self):
+        self.assertEqual(self.p(game="0.10.35.29659", nebula="0.9.28", needs="0.10.36.100")["action"], "game")
+        self.assertEqual(self.p(game="0.10.36.100", nebula="0.9.28", needs="0.10.35.29659", cur="0.9.28",
+                                cur_needs="0.10.35.29659")["action"], "none")
+
+
+class Check(unittest.TestCase):
+    """dsp-mods check: the look-ups behind the plan, against the made-up Thunderstore."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "mods"
+        self.root.mkdir()
+        self.record = Path(self.tmp.name) / "updates.json"
+        self.store = mods.get = FakeStore()
+        self.real_sha = mods.SHA256
+        mods.SHA256 = {}
+
+    def tearDown(self):
+        mods.SHA256 = self.real_sha
+        self.tmp.cleanup()
+
+    def check(self, game, *specs):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            mods.main(["check", str(self.root), game, str(self.record), *specs])
+        return json.loads(out.getvalue())
+
+    def test_from_an_old_profile(self):
+        with redirect_stdout(io.StringIO()):
+            mods.build(self.root, ["nebula-NebulaMultiplayerMod-0.9.27"])
+        r = self.check(A, "nebula-NebulaMultiplayerMod-0.9.27")
+        self.assertEqual((r["action"], r["from_needs_game"]), ("none", A))
+        # Unpinned: the newest (0.9.28) is made for a newer game.
+        r = self.check(A, "nebula-NebulaMultiplayerMod")
+        self.assertEqual((r["action"], r["nebula"], r["needs_game"]), ("game", "0.9.28", B))
+        self.assertEqual(self.check(B, "nebula-NebulaMultiplayerMod")["action"], "mods")
+
+    def test_other_mods(self):
+        with redirect_stdout(io.StringIO()):
+            mods.build(self.root, ["nebula-NebulaMultiplayerMod-0.9.27", "some-Extra"])
+        self.assertEqual(self.check(A, "nebula-NebulaMultiplayerMod-0.9.27", "some-Extra")["action"], "none")
+        LATEST["some-Extra"] = "1.2.0"
+        try:
+            r = self.check(A, "nebula-NebulaMultiplayerMod-0.9.27", "some-Extra")
+        finally:
+            LATEST["some-Extra"] = "1.1.0"
+        self.assertEqual(r["action"], "mods")
+        self.assertIn("some-Extra 1.1.0 \u2192 1.2.0", r["text"])
+
+    def test_state_json_missing_reads_the_cached_zip(self):
+        with redirect_stdout(io.StringIO()):
+            mods.build(self.root, ["nebula-NebulaMultiplayerMod-0.9.27"])
+        (self.root / "state.json").unlink()
+        self.store.calls.clear()
+        r = self.check(A, "nebula-NebulaMultiplayerMod-0.9.27")
+        self.assertEqual(r["action"], "none")
+
+    def test_offline(self):
+        with redirect_stdout(io.StringIO()):
+            mods.build(self.root, ["nebula-NebulaMultiplayerMod-0.9.27"])
+        self.store.down = True
+        r = self.check(A, "nebula-NebulaMultiplayerMod")
+        self.assertEqual(r["action"], "offline")
+        self.assertTrue(r["text"].startswith("Updates: could not reach Thunderstore (network is down); starting with"))
+
+    def test_record_is_read(self):
+        with redirect_stdout(io.StringIO()):
+            mods.build(self.root, ["nebula-NebulaMultiplayerMod-0.9.27"])
+        self.record.write_text(json.dumps({"bad": [{"game": B, "nebula": "0.9.28"}]}))
+        self.assertEqual(self.check(A, "nebula-NebulaMultiplayerMod")["action"], "keep")
+        self.record.write_text("not json")
+        self.assertEqual(self.check(A, "nebula-NebulaMultiplayerMod")["action"], "game")
 
 
 class User(unittest.TestCase):
