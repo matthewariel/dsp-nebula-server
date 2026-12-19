@@ -1,13 +1,14 @@
 # Push and pull request: run the tests, build the image, look inside it. Nothing is pushed.
-# Tag like 0.9.27-r1 (Nebula version, then the image's own revision): the same, then push the image to
-# ghcr.io/<owner>/dsp-nebula-server with that tag, and with "latest" when it is the newest release.
+# Tag like 2026.12.20 (a date; .2 for a second release that day) or, the older scheme, 0.9.27-r1 (Nebula version,
+# then the image's own revision): the same, then push the image to ghcr.io/<owner>/dsp-nebula-server with that tag,
+# and with "latest" when it is the newest release.
 # A released tag is never pushed twice.
 name: build
 
 on:
   push:
     branches: [main]
-    tags: ['[0-9]+.[0-9]+.[0-9]+-r[0-9]+']
+    tags: ['[0-9]+.[0-9]+.[0-9]+-r[0-9]+', '[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]', '[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]+']
   pull_request:
 
 permissions:
@@ -31,6 +32,8 @@ jobs:
         run: tests/test-lib.sh
       - name: Mod tool
         run: python3 tests/test_mods.py
+      - name: Backups (compression is checked in the image, below)
+        run: python3 tests/test_backup.py
       - name: Setup page steps
         run: node tests/test-tracker.mjs
 
@@ -47,6 +50,8 @@ jobs:
         run: scripts/build.sh dsp-nebula-server:ci
       - name: Look inside
         run: scripts/inspect-image.sh dsp-nebula-server:ci | tee inspect.txt
+      - name: Backups with the image's own Python and zstd
+        run: docker run --rm --entrypoint python3 -v "$PWD:/src:ro" -w /src dsp-nebula-server:ci tests/test_backup.py
       - name: Summary
         run: |
           { echo '### Image (not pushed)'; echo '```'; cat inspect.txt; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
@@ -66,9 +71,12 @@ jobs:
           fetch-depth: 0  # all tags, to find the newest release
       - name: Check the tag
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-r[1-9][0-9]*$ ]] || { echo "::error::tag $GITHUB_REF_NAME is not <nebula>-r<N>"; exit 1; }
-          pin="$(sed -n 's/^ARG NEBULA_VERSION=//p' Dockerfile)"
-          [[ "${BASH_REMATCH[1]}" == "$pin" ]] || { echo "::error::tag $GITHUB_REF_NAME does not match the Dockerfile's Nebula version $pin"; exit 1; }
+          if [[ "$GITHUB_REF_NAME" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-r[1-9][0-9]*$ ]]; then
+            pin="$(sed -n 's/^ARG NEBULA_VERSION=//p' Dockerfile)"
+            [[ "${BASH_REMATCH[1]}" == "$pin" ]] || { echo "::error::tag $GITHUB_REF_NAME does not match the Dockerfile's Nebula version $pin"; exit 1; }
+          elif ! [[ "$GITHUB_REF_NAME" =~ ^20[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])(\.[2-9]|\.[1-9][0-9]+)?$ ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is neither a date (2026.12.20, 2026.12.20.2) nor <nebula>-r<N>"; exit 1
+          fi
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >>"$GITHUB_ENV"
           # "latest" moves only to the newest release, so a fix for an older Nebula never takes it back.
           newest="$( { git tag -l; echo "$GITHUB_REF_NAME"; } | scripts/newest-release.sh)"

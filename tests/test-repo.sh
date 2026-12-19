@@ -114,6 +114,46 @@ newest() { printf '%s\n' "$@" | scripts/newest-release.sh; }
 check "newest release: by number" '[[ "$(newest 0.9.27-r2 0.9.27-r10 0.9.9-r30 0.10.1-r1 v1 0.10.1-r1-test)" == 0.10.1-r1 ]]'
 check "newest release: a later fix for an older Nebula is not newest" '[[ "$(newest 0.9.28-r1 0.9.27-r3)" == 0.9.28-r1 ]]'
 check "newest release: revisions by number" '[[ "$(newest 0.9.27-r9 0.9.27-r10)" == 0.9.27-r10 ]]'
+check "newest release: a date ranks above every <nebula>-r<N>" '[[ "$(newest 0.9.27-r2 2026.12.20 0.10.99-r9)" == 2026.12.20 ]]'
+check "newest release: dates by number, a second release that day" '[[ "$(newest 2026.12.20 2026.12.20.2 2026.12.9 2027.1.1)" == 2026.12.20.2 ]]'
+check "workflow accepts both tag forms" 'grep -qF "neither a date (2026.12.20, 2026.12.20.2) nor <nebula>-r<N>" .github/workflows/build.yml'
+check "workflow runs the backup tests in the image" 'grep -qF "dsp-nebula-server:ci tests/test_backup.py" .github/workflows/build.yml'
+
+# --- the update and backup settings: one default, the same in the code, the template, the compose file and the README
+tpl=templates/dyson-sphere-program-nebula.xml
+tpl_attr() {  # tpl_attr TARGET ATTRIBUTE
+  python3 -c 'import sys, xml.etree.ElementTree as E
+c = [c for c in E.parse(sys.argv[1]).getroot().findall("Config") if c.get("Target") == sys.argv[2]]
+print(c[0].get(sys.argv[3]) if c else "MISSING")' "$tpl" "$1" "$2"
+}
+for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 RESTORE:; do
+  var="${pair%%:*}"; def="${pair#*:}"
+  check "template has $var with default '$def'" '[[ "$(tpl_attr "$var" Default | cut -d"|" -f1)" == "$def" ]]'
+  check "compose has $var: \"$def\"" 'grep -qE "^      $var: \"$def\" " docker-compose.yml'
+  check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'
+done
+check "code default AUTO_UPDATE on" 'grep -qF "updates_on() { [[ \"\${AUTO_UPDATE:-on}\" != off" bin/update.sh'
+check "code default UPDATE_CHECK_HOURS 6" 'grep -qF "float(e.get(\"UPDATE_CHECK_HOURS\") or 6)" bin/dsp-backup'
+check "code default BACKUP_KEEP 12" 'grep -qF "env_int(\"BACKUP_KEEP\", 12," bin/dsp-backup && grep -qF "\${BACKUP_KEEP:-12}" bin/server.sh'
+check "code default BACKUP_EVERY 60" 'grep -qF "env_int(\"BACKUP_EVERY\", 60," bin/dsp-backup'
+check "code default BACKUP_COMPRESSION 2" 'grep -qF "DEFAULT_STEP = 2" bin/dsp-backup'
+check "template: compression is a 0-4 dropdown, 2 first" '[[ "$(tpl_attr BACKUP_COMPRESSION Default)" == "2|0|1|3|4" ]]'
+check "template: automatic updates is on|off" '[[ "$(tpl_attr AUTO_UPDATE Default)" == "on|off" ]]'
+check "template: a Backups path at /backups" '[[ "$(tpl_attr /backups Type)" == Path && "$(tpl_attr /backups Default)" == /mnt/user/appdata/dyson-sphere-program-nebula/backups ]]'
+check "template: Backups says the same disk is not a real backup" '[[ "$(tpl_attr /backups Description)" == *"not against a failed disk"* ]]'
+for what in "0 = off" "35-75%" "40-80%" "45-82%" "about 5 s per GB" "3-8 minutes per GB" "lowest priority" "2-3x longer"; do
+  check "template: compression help names '$what'" '[[ "$(tpl_attr BACKUP_COMPRESSION Description)" == *"$what"* ]]'
+done
+check "template: Nebula empty means the newest" '[[ "$(tpl_attr NEBULA_VERSION Description)" == "Normally empty: the newest Nebula"* ]]'
+check "README: compression table has every step" '[[ "$(grep -cE "^ *\| \`[0-4]\` (off|fast|balanced|strong|max)" README.md)" == 5 ]]'
+for what in "## Backups" "### Restore" "dsp-backup list" "not against a failed disk" "5 minutes" "Waiting for Nebula" "did not load with game"; do
+  check "README names '$what'" 'grep -qF -- "$what" README.md'
+done
+for what in "## Updates" "## Backups" "swap-1" "update=off" "SCHED_IDLE"; do
+  check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
+done
+check "Dockerfile copies the new scripts" 'grep -qE "^COPY .*bin/update\.sh.*bin/dsp-backup /usr/local/bin/$" Dockerfile'
+check "inspect-image knows the new scripts" 'grep -qF "update\.sh" scripts/inspect-image.sh && grep -qF "dsp-backup" scripts/inspect-image.sh'
 
 # --- storage on an Unraid user share: the default stays /mnt/user, the advice is everywhere it should be
 pool_path=/mnt/cache/appdata/dyson-sphere-program-nebula
@@ -152,10 +192,10 @@ for what in "$pool_path" "when the appdata share is kept on that pool only" "Tha
 done
 
 # --- every script parses
-for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
+for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods scripts/make-icon.py tests/test_mods.py; do
+for f in bin/dsp-mods bin/dsp-backup scripts/make-icon.py tests/test_mods.py tests/test_backup.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The setup page: its script and the list of steps parse as JavaScript modules (when node is there).

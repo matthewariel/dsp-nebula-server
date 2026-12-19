@@ -13,8 +13,9 @@ The container's command picks a mode: `server` (default), `steam-login` (only th
 |---|---|
 | `/steam` | Wine prefix, Steam client, saved sign-in |
 | `/game` | game files (read-only is fine once they are there) |
-| `/mods` | mod profile; `user/` for your own mods |
+| `/mods` | mod profile; `user/` for your own mods; `.previous/` the profile before the last update |
 | `/data` | staged game, saves, settings, logs |
+| `/backups` | save backups (optional volume; else `backups/` next to the others under `/appdata`, else `/data/backups`) |
 
 Two ways to mount them:
 
@@ -34,13 +35,18 @@ does nothing: no Steam start, no network.
 2. **Game.** No `DSPGAME.exe` in `/game`: an app record with `StateFlags 2` ("update required") is written to
    Steam's `steamapps` folder and Steam is started online with `-silent`. It downloads the game by itself, no
    window and no click. When Steam reports it installed, the files are moved to `/game` and the app record is
-   deleted, so Steam no longer knows the game and cannot update it. A download that was cut short goes on at
-   the next start.
+   deleted, so Steam no longer knows the game and cannot update it by itself (only `bin/update.sh` does, see
+   [Updates](#updates)). A download that was cut short goes on at the next start.
 3. **Mods.** No `BepInEx/core` in `/mods`: `dsp-mods build` downloads Nebula and its dependencies (BepInEx
    among them) from Thunderstore. `managed.txt` records what the profile was built from; when
    `NEBULA_VERSION` or `MODS` changes, the profile is rebuilt. A profile without `managed.txt` (one put there
    by hand) is never touched. During a rebuild `managed.txt` says `incomplete`, so a build that was cut short
-   is simply done again at the next start. The 8 tested packages are checked by sha256.
+   is simply done again at the next start. The 8 tested packages are checked by sha256; every other zip's sha256
+   is recorded at its first download (`cache/SHA256SUMS`) and a later download of the same version must match.
+   Each zip's `manifest.json` must name the package and version asked for. A build keeps the profile it replaces
+   in `.previous/` and writes `state.json` (the Nebula version and the game build it is made for).
+   A package named without a version (Nebula when `NEBULA_VERSION` is empty, `MODS` entries without one) does
+   not make the first-run step rebuild: moving it to the newest is the update's part.
 
 Progress goes to the log and to `status.json` on the setup page, as short texts. The page shows it as a list
 of steps (`web/tracker.js`). When a setup ran, the page stays open while the server starts and closes once the
@@ -58,6 +64,7 @@ failed start.
 | `step_since` | When that step began. The page shows the time spent in it; the health check reads it. |
 | `last` | The last step of this run: `server-running`, or `save-sign-in` in the `steam-login` mode. |
 | `storage` | `shfs` when the folders go through Unraid's user share layer (see [Storage on Unraid](#storage-on-unraid)), else empty. The page then shows a note. |
+| `notices` | A list of ids (`backup-space`, `steam-sign-in`); the page has a note for each (`NOTICE` in `web/tracker.js`). No free text. |
 
 | Step | States |
 |---|---|
@@ -66,9 +73,10 @@ failed start.
 | `steam-start` | `starting` |
 | `sign-in` | `waiting-for-sign-in` |
 | `save-sign-in` | `saving`, `signed-in` (end of the `steam-login` mode) |
-| `game` | `game-download`, `game-move` |
+| `update` | `update-check`, `backup` (before an update), `waiting-for-nebula` |
+| `game` | `game-download`, `game-move`, `game-update` |
 | `mods` | `mods` |
-| `server-start` | `server-starting`, `server-loading` |
+| `server-start` | `server-starting`, `server-loading`, `rolled-back` |
 | `server-running` | `server-running` |
 
 `failed` (with the message as `detail`) and `steam-stopped` end the setup at the step that was under way. A page
@@ -83,8 +91,8 @@ sign-in). With `storage` set to `shfs`, that note also says the `/mnt/user` path
 | Variable | Meaning |
 |---|---|
 | `SETUP` | `auto` (default) or `off`: never set anything up, a missing part is an error. |
-| `NEBULA_VERSION` | Nebula version to download, or `latest`. Default: the image's pin (`Dockerfile`). `latest` is looked up once, when the profile is built; to update, stop and delete `mods/BepInEx`. |
-| `MODS` | More Thunderstore packages, `Author-Name` or `Author-Name-1.2.3`, separated by spaces or commas. |
+| `NEBULA_VERSION` | A Nebula version pins it. Empty or `latest`: the newest (kept up to date by the updates). |
+| `MODS` | More Thunderstore packages, `Author-Name` (the newest, kept up to date) or `Author-Name-1.2.3`, separated by spaces or commas. |
 | `GAME_STALL` | Seconds without any download progress before giving up. Default 600. |
 | `LOGIN_URL` | Address of the setup page, only for the log line. |
 | `STEAM_FAIL_HOLD` | Seconds to wait before the container exits after a failed setup or a needed sign-in. Default 300. |
@@ -140,14 +148,109 @@ and a shutdown is also capped by its *Shutdown time-out*, so the README asks for
 
 ## Versions
 
-Each Nebula release works with one game build. The image carries one pair (`NEBULA_VERSION` and
-`DSP_GAME_VERSION` in the `Dockerfile`, as `DSP_NEBULA_PIN` and `DSP_GAME_PIN`; `tests/test-lib.sh` checks that
-the README names the same pair and that `bin/dsp-mods` has the checksums). Steam can only deliver the newest
-public build. At start the server reads the game's version from `Updates/Versions.txt` and Nebula's from
-`profile.lock` and prints one line: a matching pair, a pair it does not know, or a warning that they do not
-match.
+Each Nebula release is made for one game build. Three sources say which: Thunderstore's changelog endpoint for that
+version (`api/experimental/package/nebula/NebulaMultiplayerMod/<version>/changelog/`, the line `Compatible with game
+version X` in that version's section; every release since 0.9.20 has it), the `CHANGELOG.md` in the zip, and the one
+build string in `NebulaPatcher.dll`. `dsp-mods needs-game` reads them in that order (the zip first when it is in the
+cache). A player is checked against the game's major.minor.release only, not the build, and the exact versions of
+mods that use the Nebula API; the exact build matters for Nebula's patches on the server.
 
-Updating the game is on request only: stop the container, empty the game folder, start it again.
+The image still carries the pair it was tested with (`NEBULA_VERSION` and `DSP_GAME_VERSION` in the `Dockerfile`, as
+`DSP_NEBULA_PIN` and `DSP_GAME_PIN`; `tests/test-lib.sh` checks that the README names it and that `bin/dsp-mods` has
+the checksums), now only as "tested with" information. The `Versions:` line at start takes the build Nebula is made
+for from `/mods/state.json`.
+
+## Updates
+
+`bin/update.sh`, sourced by `server.sh` after the first-run step (skipped with `SETUP=off`, `AUTO_UPDATE=off`, or a hook
+that sets `update=off`):
+
+1. A game swap cut short is finished or undone (journal `/game/.swap.json`; states `swap-1`, `swap-2`, `back-1`,
+   `back-2`; the exe moves first out and last in).
+2. `dsp-mods check /mods GAME /data/.updates.json SPEC...` prints one JSON line: `action`, `text` (the log line and
+   the page's detail), `watch`, the versions. The decision (`plan()` in `bin/dsp-mods`, tested row by row in
+   `tests/test_mods.py`), with A = the installed game, N = the wanted Nebula (newest or pinned), B = the build N is
+   made for, P = the Nebula in the profile:
+
+   | Situation | Action | Log line |
+   |---|---|---|
+   | B = A, N = P, no other mod newer | `none` | `Versions: game A, Nebula N (made for game A): up to date` |
+   | B = A, N or another mod newer | `mods` | `Updating Nebula P → N (made for game A)` |
+   | B newer than A | `game` | `Updating the game A → B and Nebula P → N` |
+   | B newer than A, but Steam had another build in the last 24 h | `keep` | `Nebula N needs game B, but Steam offered L. Staying on game A with Nebula P; checking again later.` |
+   | B older than A, P made for A (N pinned) | `keep` | `Nebula N is made for game B, older than this server's game A. Staying on Nebula P.` |
+   | B older than A, nothing better (a new install after a game patch) | `mods`/`none`, watched | `Nebula N is made for game B; this server has game A. Trying it.` |
+   | the same, after N did not load with A | `wait` | `The game was updated to A, and Nebula does not support it yet (newest: N, made for B). ...` |
+   | B unknown | `mods`, watched | `Could not tell which game build Nebula N needs; trying it.` |
+   | a pair that did not load before | `keep` | `Nebula N did not load with game A before; staying on Nebula P ...` |
+   | Thunderstore not reachable | `offline` | `Updates: could not reach Thunderstore (...); starting with what is installed.` |
+
+3. `mods`: a backup (`dsp-backup now update`), then `dsp-mods build`. `game`: a backup; Steam downloads the newest
+   game into its own folder exactly as at the first start (`game_download update`, state `game-update`), after a
+   check for 10 GB free; only when its version is B is it swapped into `/game` (the old one to `/game/.previous`),
+   then the mods. Another build is deleted and recorded (`steam` in `/data/.updates.json`), not downloaded again for
+   24 h. When Steam asks for a sign-in: at a start by the user, the sign-in page opens as at the first start; at the
+   server's own restart (`DSP_UNATTENDED`), the update is dropped and the note `steam-sign-in` is set.
+   `wait`: the setup page shows `waiting-for-nebula`, the game is not started, and the check runs again every hour.
+4. When the pair that starts changed, or is not known to load, `/data/.update-pending` is written and the first load
+   is watched: `Nebula Multiplayer Mod is incompatible with game version` or `Unhandled exception occurred while
+   patching the game` in BepInEx's log (SIGUSR2 to `server.sh`), or the game ending before `==== Game load completed
+   ====`, roll back (`dsp-mods rollback`, the game from `/game/.previous` when it changed), record the pair as `bad`,
+   and run `server.sh` once more (`DSP_ROLLED_BACK=1`; a second failure ends as usual). A load that completes records
+   the pair as `good`.
+
+While the server runs, the keeper (`dsp-backup keeper`) runs the same check every `UPDATE_CHECK_HOURS` (the first one
+hour after the start; `UPDATE_CHECK_SECONDS` overrides it for tests). When it would update, it downloads the new mods
+ahead (`dsp-mods fetch`), logs `Update ready: ...`, and counts players as established TCP connections on the port
+Nebula listens on (`ss`). After 5 minutes with none it sends SIGUSR1 to `server.sh`, which saves (`save_and_stop`) and
+runs itself again (`DSP_RESTART=update`, `DSP_UNATTENDED=1`) in the same container. A game update needs Steam online,
+which cannot happen next to the running game's offline Steam, so it is downloaded during that restart.
+
+| Variable | Meaning |
+|---|---|
+| `AUTO_UPDATE` | `on` (default) or `off`. |
+| `UPDATE_CHECK_HOURS` | While running, default 6; `0` = only at container start. |
+
+## Backups
+
+`bin/dsp-backup`. A save set is every regular file `Save/<name>.*` (`.dsv`, Nebula's `.server`, `.moddsv`, other mod
+files); links are skipped (the lab links its seed saves in). The game writes an autosave to `_autosave_tmp` and then
+renames it (`_autosave_0` to `_3`); a renamed file is never written again. `_lastexit_` is rewritten in place at
+every stop (and by Nebula's save command).
+
+- **Triggers.** The keeper, started by `server.sh` once the game process runs: after `==== Game load completed ====`
+  the save that was loaded (when its header identity, the save time and game tick, is not backed up yet); then,
+  once `BACKUP_EVERY` minutes have passed, the next settled `_autosave_0`: no `_autosave_tmp.*` exists, the header's
+  length (offset 6, written last by the game) equals the file size, the set's sizes and times are unchanged over two
+  polls 15 s apart and at least 10 s old. One backup at a time; while one is written, none is started.
+  `server.sh` also runs `dsp-backup now update` before an update and `restore` before a restore. Nothing at a stop:
+  its time is the game's.
+- **Not slowing the game.** The worker opens all files of the set at once and reads through them, so a rename or
+  delete does not change what it reads (no copy, no hard link). Size and time of each file are compared before and
+  after; a change discards the backup. It runs with nice 19, `SCHED_IDLE`, `ionice -c3`, one thread
+  (`compression.zstd`, in-process), reads at most 100 MB/s in 4 MB chunks dropped from the page cache, writes with
+  `fdatasync` and a cache drop every 64 MB, and pauses while `_autosave_tmp.*` exists. The keeper ends it first at
+  every stop; its `.partial` file is removed. A finished backup is renamed into place.
+- **Format.** `<YYYY-MM-DD_HH-MM-SS>_<reason>_<name>.tar.zst` (zstd content checksum on) with `backup.json` last
+  (sha256 and size per file, the game version, tick and save time from the header, the compression); at
+  `BACKUP_COMPRESSION=0` a plain folder of the same name. `BACKUP_COMPRESSION` 1-4 are zstd levels 1, 3, 9, 19.
+- **Keeping.** After each backup: the newest `BACKUP_KEEP` of `start`/`hourly`/`restore`, plus the newest `update`.
+  Only names of that form are deleted. At start the log has one line about the folder and, when `BACKUP_KEEP` times
+  the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free, a warning (and the
+  page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
+  disk the game saves to, or less than 1 GB on the backups disk.
+- **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`), checks
+  the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
+  `restored-<YYYY-MM-DD_HHMM>.<ext>` (never over a file); `server.sh` loads it with `-load` and writes the name to
+  `/data/.restored`, so the same `RESTORE` is not applied again. `dsp-backup list`, `verify NAME`, `extract NAME DIR`
+  work in the container's console.
+
+| Variable | Meaning |
+|---|---|
+| `BACKUP_KEEP` | Default 12; `0` = no backups. |
+| `BACKUP_EVERY` | Minutes, default 60; `0` = only at start and before updates. |
+| `BACKUP_COMPRESSION` | 0-4, default 2. |
+| `RESTORE` | A backup's name, restored once. |
 
 ## When the saved sign-in has expired
 
@@ -158,8 +261,10 @@ once per start; a second failure ends with exit code 78. With `SETUP=off` it is 
 ## Health check
 
 Every 60 s; failures in the first 30 min do not count. Healthy when the server listens on its port (the one
-it logged, else 8469), while the first-run setup is still busy (Wine, Steam, sign-in, download, mods), or for 30 min
-after the setup finished while the server starts (counted from `step_since`). Other modes always report healthy. The check looks the socket up with `ss` and never
+it logged, else 8469), while the first-run setup or an update is still busy (Wine, Steam, sign-in, download, mods,
+the update check, the backup before an update), while it waits for a Nebula release (`waiting-for-nebula`: on purpose,
+nothing a restart would fix), or for 30 min after the setup finished while the server starts (counted from
+`step_since`). Other modes always report healthy. The check looks the socket up with `ss` and never
 connects: a bare TCP connect makes Nebula log an error with a stack trace.
 
 ## Building on this image
@@ -169,7 +274,8 @@ An image `FROM` this one can add modes and hooks without copying any script:
 - An executable `/usr/local/lib/dsp-nebula-server/modes/<name>` makes `<name>` a mode. The entrypoint runs it
   after the switch to `PUID:PGID`, with `DSP_MODE=<name>` and the container's arguments.
 - `/usr/local/lib/dsp-nebula-server/hooks/<mode>.sh` is sourced by `bin/server.sh` when it runs in that mode
-  (a mode file can `exec /usr/local/bin/server.sh`). It may set `setup` and `WORKERS_DEFAULT`, and define
+  (a mode file can `exec /usr/local/bin/server.sh`). It may set `setup`, `update` and `backups` (`on` or `off`;
+  both are on in mode `server` only, so a new mode starts without updates and backups), and `WORKERS_DEFAULT`, and define
   `hook_prepare` (after the instance is staged, before Steam starts) and `hook_run` (once the game runs).
   The comment at the top of `bin/server.sh` is the full contract.
 
@@ -177,10 +283,16 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
 
 ## Tests
 
-- `tests/test-lib.sh`: shell helpers and first-run failure paths, offline.
-- `python3 tests/test_mods.py`: the mod tool against a made-up Thunderstore, offline.
+- `tests/test-lib.sh`: shell helpers, first-run failure paths, the game swap cut short at every step, and the
+  update steps with stand-ins for Steam and `dsp-mods`; offline.
+- `python3 tests/test_mods.py`: the mod tool against a made-up Thunderstore, offline, with the update decision
+  table row by row.
+- `python3 tests/test_backup.py`: save headers, settling, backups, restore, keeping, disk checks, the worker's stop,
+  the keeper's steps; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
 - `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.
 - `scripts/inspect-image.sh IMAGE`: a built image, without starting it.
 
-Not covered by tests: a real start (it needs a Steam account that owns the game).
+Not covered by tests: a real start (it needs a Steam account that owns the game), a real game update through
+Steam, `server.sh`'s restart and rollback paths end to end, and whether a backup costs the running game anything
+(to be measured on a lab server).
