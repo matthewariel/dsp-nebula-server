@@ -245,7 +245,10 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
   next chunk. `_autosave_errored` at compression 1-4 is first copied the same way into `.stage-<name>.partial` in
   the backups folder (room for the copy and the backup is checked) and compressed from that copy, so the game's next
   autosave over it cannot spoil a long compression. The keeper ends it first at every stop; its `.partial` files
-  are removed. A finished backup is renamed into place.
+  are removed. A finished backup is renamed into place. Measured with a 760 MB save (3 runs per arm): with 16
+  threads UPS stayed at 60 at levels 2 and 4 (tick p50 12.4 ms, 13.7 ms while compressing at 2, 13.3 ms at 4);
+  with 4 cores the game was already CPU-bound and ran 6 % slower while compressing at 2 (34.2 to 32.0 UPS, 0.7 %
+  over the whole run). Level 2 took 20-35 s (51 % smaller), level 4 (zstd 19) about 500 s (58 % smaller).
 - **Format.** `<YYYY-MM-DD_HH-MM-SS>_<reason>_<name>.tar.zst` (zstd content checksum on) with `backup.json` last
   (sha256 and size per file, the game version, tick and save time from the header, the compression); at
   `BACKUP_COMPRESSION=0` a plain folder of the same name. `BACKUP_COMPRESSION` 1-4 are zstd levels 1, 3, 9, 19.

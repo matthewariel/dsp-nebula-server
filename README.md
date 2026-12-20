@@ -16,8 +16,8 @@ Nebula team.**
 ## What you need
 
 - A Steam account that owns Dyson Sphere Program. The game is not in the image; your account downloads it.
-- Memory: plan for 12 GB for a new or small game and 18 GB or more for a large late-game save. The server
-  uses about 7-14 GB after loading and grows while it runs. See [Memory](#memory).
+- Memory: plan for 12 GB for a new or small game, about 18 GB for a large save (a save file up to about 2 GB),
+  40-45 GB for a late-game save of 8-10 GB and 50-60 GB for a save of 12 GB or more. See [Memory](#memory).
 - About 17 GB of disk space (the game, the previous game kept for a rollback, Steam and the mods), plus the
   backups: see [Backups](#backups).
 - Every player needs the game and the same Nebula version as the server. Their mod manager and Steam keep both
@@ -171,6 +171,10 @@ the newest one made before an update.
   the game no longer writes, and runs on one CPU core at the lowest priority, with its disk reads limited and
   paused while the game saves. An idle server does not autosave, so it makes no new backups either. After the
   game has shown an error it names its autosaves `_autosave_errored`; those are backed up too.
+- **What it costs the game.** Measured with a 760 MB save: with 16 threads the game kept its 60 ticks per second
+  while a backup ran, at `2` and at `4` (each tick took about 1 ms longer while compressing). With only 4 cores,
+  which the game already kept busy, it ran about 6 % slower while a backup compressed at `2` (34.2 to 32.0 ticks
+  per second; 0.7 % over the whole run). At `4` each backup keeps a core busy about 15 times as long as at `2`.
 - **Size:** how much smaller a backup is depends far more on the save than on the setting. Measured on five
   saves of 0.3-0.86 GB, one core of a recent desktop CPU (older or low-power CPUs take 2-3 times longer):
 
@@ -183,9 +187,16 @@ the newest one made before an update.
   | `4` max | 45-82 % | 3-8 minutes | about 250 MB |
 
   Big late-game saves shrink least: an 860 MB save became about 530 MB at `2`, so 12 backups of it take about
-  6.5 GB. A 12.5 GB save probably needs 50-100 GB for 12 backups (not measured yet). The log says at every start how many backups there are,
-  and warns (also on the setup page) when the kept ones would not fit on the disk. A backup is skipped rather
-  than fill the disk the game saves to.
+  6.5 GB. Next to a running game, a 760 MB save took about 30 s at `2` (434 MB, 51 % smaller) and about 8 minutes
+  at `4` (374 MB, 58 % smaller).
+
+  Keep `2` unless the saves are small or the server has cores to spare. `4` saves another 5-10 % of disk, but
+  on a large save one backup can take longer than the hour between backups. Not measured on a 12.5 GB save; from
+  the ratios above, an estimate: about 6-8 GB per backup at `2` (12 backups: about 75-95 GB), and at `4` about
+  5 GB but more than 2 hours of one core per backup.
+
+  The log says at every start how many backups there are, and warns (also on the setup page) when the kept ones
+  would not fit on the disk. A backup is skipped rather than fill the disk the game saves to.
 - To open one outside the server: `tar --zstd -xf NAME.tar.zst` on Linux or macOS, 7-Zip or PeaZip on Windows.
 
 ### Restore
@@ -203,40 +214,54 @@ files into the Save folder, set `SAVE` to their name once, and start.
 
 ## Memory
 
-Plan for 12 GB for a new or small game and 18 GB or more for a large late-game save: what the server uses
-after loading, plus 4 GB of room.
+Plan for what the server uses after loading, plus about 4 GB of room: that much memory free on the host (the
+*Plan for* column below). Late-game saves of several GB need far more than small ones.
 
-What the whole container used on a test server (Steam, Wine and the game together), with nobody on the
-server. "GB" here is the unit of a Docker memory limit (`8g` = 8 GiB).
+What the whole container used on test servers (Steam, Wine and the game together), with nobody on the
+server and no game mods besides Nebula. "GB" here is the unit of a Docker memory limit (`8g` = 8 GiB). The last
+column is the game's speed on a 16-thread desktop CPU (Ryzen 9 5950X or 5900XT) in ticks per second: 60 is full
+speed, 30 means the game runs at half speed.
 
-| Save | Save file | After loading | Short peak |
-|---|---|---|---|
-| New game | - | 7.2 GB | 7.6 GB |
-| Mid game, several planets | 310 MB | 8.1 GB | 8.5 GB |
-| Mid game, Dark Fog battles | 660 MB | 9.6 GB | 9.9 GB |
-| Late game, very large factory | 860 MB | 13.7 GB | 14.0 GB |
+| Save | Save file | After loading | Highest seen | Plan for | Ticks per second |
+|---|---|---|---|---|---|
+| New game | - | 7.2 GB | 7.6 GB | 12 GB | 60 |
+| Mid game, several planets | 310 MB | 8.1 GB | 8.5 GB | 12 GB | 60 |
+| Mid game, Dark Fog battles | 660 MB | 9.6 GB | 9.9 GB | 14 GB | 57-60 |
+| Large factory | 860 MB | 13.7 GB | 14.0 GB | 18 GB | 60 |
+| Late game, Dark Fog | 2.1 GB | 13.4 GB | 13.6 GB | 18 GB | about 40 |
+| Late game, large Dyson sphere | 8.7-9.8 GB | 34-38 GB | 35-39 GB | 40-45 GB | 14-26 |
+| Very late game | 12.5 GB | 45.6 GB | 47.4 GB | 50-60 GB | about 7 |
 
 - About 2.8 GB of this is the Steam client, whatever the save.
-- The short peak was measured about 2 minutes after the start, when Steam checks for a client update.
-  Steam repeats that check every few hours, and a short peak came back then too (0.2-0.35 GB, for a
-  second or two).
+- The size of the save file is only a rough guide: the 2.1 GB save used less than the 860 MB one, and of two
+  saves of one world the 8.7 GB one used more than the 9.8 GB one. Look at your own server once it has loaded
+  your save.
+- A large save fills memory fast while it loads (about 0.8 GB a second for the 12.5 GB save). That save was
+  listening after 45 s, ran after about 2 minutes, and saved in 52 s when the server stopped. With a 36 GB
+  limit it was ended while it loaded.
+- Game speed depends on the CPU and the factory, not on memory. With fewer cores it drops: on 4 cores a 760 MB
+  save that holds 60 with 16 threads ran at about 34.
+- On the small saves the highest point was a short peak about 2 minutes after the start, when Steam checks for
+  a client update. Steam repeats that check every few hours, and a short peak came back then too (0.2-0.35 GB,
+  for a second or two). The large saves still grew slowly for several minutes after loading (about 1.5 GB in
+  5 minutes for the 12.5 GB save, then flat).
 - It grows while the server runs, in steps: on an idle new game about 0.4 GB in the first 2-3 hours, then
   almost flat (under 0.03 GB over the next 5 hours). One test server with an 8 GB limit and an idle new
   game was ended after about 2 days.
 - One player joining a new game added very little (about 0.02 GB). Joins on big saves were not measured.
-- The size of the save file is only a rough guide. Look at your own server once it has loaded your save.
-- Your Docker tab may show somewhat more than this table: file cache that the system can free.
-- This was measured over up to 7 hours on the current image. If the server runs for weeks with a limit,
-  check its memory now and then, or restart it now and then (it saves when it stops).
+- Your Docker tab may show more than this table: file cache that the system can free. With the 8-12 GB saves
+  that was 10-16 GB more.
+- The small saves were measured over up to 7 hours, the saves of 2 GB and more over 10 minutes each. If the
+  server runs for weeks with a limit, check its memory now and then, or restart it now and then (it saves when
+  it stops).
 
 **The template sets no memory limit, and that is the safest choice for the game.** When a container reaches
 its limit, the system ends the game at once, without saving: everything since the last save is lost. Without
 a limit, make sure the host has that much memory free. If the whole machine runs out, Linux ends the largest
 process, which may be a VM or another container.
 
-If you want a limit anyway, take what your server uses after loading and add at least 4 GB. That makes
-12 GB for a new or small game and about 18 GB for a save like the late-game one above. Check again as your
-factory grows.
+If you want a limit anyway, take what your server uses after loading and add at least 4 GB: the *Plan for*
+column above. Check again as your factory grows.
 
 ## Updating
 
@@ -289,7 +314,7 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 | `Backups: 12 backups of about ... need about ...` | The kept backups would not fit on the disk. Lower *Backups to keep*, or point *Backups* at a bigger disk. |
 | `Backups: skipped a backup ...` | The disk is nearly full. Free some space; the game's own saves need it. |
 | `No game in /game` or `No mods in /mods`, with `read-only` | The folder must be writable for the first start. |
-| The container stops while a save loads | Not enough memory. Raise or remove the memory limit; see [Memory](#memory). |
+| The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory). |
 | The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory). Exit code 137 right after you stopped it means the stop time-out was too short (step 1). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
 | Progress is missing after a restart | The stop was cut short: check both time-outs in step 1. Or `SAVE` is still set, see [Saves](#saves). |
