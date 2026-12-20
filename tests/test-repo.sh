@@ -111,17 +111,30 @@ for wf in .github/workflows/*.yml; do
   unpinned="$(grep -E '^\s*(-\s*)?uses:' "$wf" | grep -vE 'uses:\s*[^@[:space:]]+@[0-9a-f]{40}(\s|$)' || true)"
   check "$wf: actions pinned by commit (${unpinned})" '[[ -z "$unpinned" ]]'
   check "$wf: no pull_request_target" '! grep -q pull_request_target "$wf"'
-  check "$wf: packages: write appears once" '[[ "$(grep -c "packages: write" "$wf")" -le 1 ]]'
+  check "$wf: packages: write only in the dev and release jobs" '[[ "$(grep -c "packages: write" "$wf")" -le 2 ]]'
 done
 
-# --- release tags: "latest" only goes to the newest <nebula>-r<N>, compared by number
+# --- release tags: v<MAJOR>.<MINOR>.<PATCH>, ranked by number above the old <nebula>-r<N> tags
 newest() { printf '%s\n' "$@" | scripts/newest-release.sh; }
-check "newest release: by number" '[[ "$(newest 0.9.27-r2 0.9.27-r10 0.9.9-r30 0.10.1-r1 v1 0.10.1-r1-test)" == 0.10.1-r1 ]]'
-check "newest release: a later fix for an older Nebula is not newest" '[[ "$(newest 0.9.28-r1 0.9.27-r3)" == 0.9.28-r1 ]]'
-check "newest release: revisions by number" '[[ "$(newest 0.9.27-r9 0.9.27-r10)" == 0.9.27-r10 ]]'
-check "newest release: a date ranks above every <nebula>-r<N>" '[[ "$(newest 0.9.27-r2 2026.12.20 0.10.99-r9)" == 2026.12.20 ]]'
-check "newest release: dates by number, a second release that day" '[[ "$(newest 2026.12.20 2026.12.20.2 2026.12.9 2027.1.1)" == 2026.12.20.2 ]]'
-check "workflow accepts both tag forms" 'grep -qF "neither a date (2026.12.20, 2026.12.20.2) nor <nebula>-r<N>" .github/workflows/build.yml'
+check "newest release: SemVer by number" '[[ "$(newest v1.9.3 v1.10.0 v1.2.10 v2.0.0-rc1 v1 v01.0.0 1.0.0)" == v1.10.0 ]]'
+check "newest release: a v-tag ranks above every <nebula>-r<N>" '[[ "$(newest 0.9.27-r2 v1.0.0 0.10.99-r9)" == v1.0.0 ]]'
+check "newest release: old tags still compared by number" '[[ "$(newest 0.9.27-r2 0.9.27-r10 0.9.9-r30 0.10.1-r1 0.10.1-r1-test)" == 0.10.1-r1 ]]'
+check "newest release: dates are not release tags" '[[ "$(newest v1.0.0 2026.12.20 2026.12.20.2)" == v1.0.0 ]]'
+check "newest release: --sorted lists oldest first" '[[ "$(printf "%s\n" v1.0.1 0.9.27-r2 v1.0.0 | scripts/newest-release.sh --sorted | tr "\n" " ")" == "0.9.27-r2 v1.0.0 v1.0.1 " ]]'
+check "newest release: no tags, no output" '[[ -z "$(newest)" ]]'
+check "workflow: release tags are v-tags only" 'grep -qF "tags: ['"'"'v[0-9]+.[0-9]+.[0-9]+'"'"']" .github/workflows/build.yml && ! grep -qE "^ +tags:.*-r\[0-9\]" .github/workflows/build.yml'
+check "workflow: refuses a tag that is not vMAJOR.MINOR.PATCH" 'grep -qF "is not vMAJOR.MINOR.PATCH (like v1.0.0)" .github/workflows/build.yml'
+check "workflow: release only from main" 'grep -qF "merge-base --is-ancestor \"\$GITHUB_SHA\" origin/main" .github/workflows/build.yml'
+check "workflow: pushes dev and dev-<commit> on dev" 'grep -qF "scripts/build.sh \"\$IMAGE:dev\" \"\$IMAGE:\$SHORT\"" .github/workflows/build.yml'
+check "workflow: the dev job never pushes latest" '! awk "/^  dev:/,/^  release:/" .github/workflows/build.yml | grep -q latest'
+check "workflow: the build job (pull requests, main) cannot push" '! awk "/^  build:/,/^  dev:/" .github/workflows/build.yml | grep -qE "packages: write|docker push|docker login"'
+check "workflow: release notes from scripts/release-notes.sh" 'grep -qF "scripts/release-notes.sh \"\$GITHUB_REF_NAME\"" .github/workflows/build.yml'
+notes_rc=0; notes="$(scripts/release-notes.sh HEAD 9.99 2>/dev/null)" || notes_rc=$?
+check "release notes: work for HEAD (exit 0)" '[[ $notes_rc == 0 ]]'
+check "release notes: a non-empty line follows \"## Changes\"" '[[ -n "$(sed -n "/^## Changes\$/,\$p" <<<"$notes" | sed 1d | grep -m1 -v "^[[:space:]]*\$")" ]]'
+game_pin="$(sed -n "s/^ARG DSP_GAME_VERSION=//p" Dockerfile)"; nebula_pin="$(sed -n "s/^ARG NEBULA_VERSION=//p" Dockerfile)"
+check "release notes: first line names the pinned game and Nebula" '[[ "$(head -n 1 <<<"$notes")" == "**For Dyson Sphere Program $game_pin and Nebula $nebula_pin** (tested together; the container keeps both up to date by itself)" ]]'
+check "release notes: then the Wine version" '[[ "$(sed -n 3p <<<"$notes")" == "Wine 9.99" ]]'
 check "workflow runs the backup tests in the image" 'grep -qF "dsp-nebula-server:ci tests/test_backup.py" .github/workflows/build.yml'
 
 # --- the update and backup settings: one default, the same in the code, the template, the compose file and the README
@@ -195,8 +208,15 @@ done
 check "template: Stop wait help is shown" '[[ "$(tpl_attr STOP_WAIT Display)" == always ]]'
 check "template: ExtraParams keeps --stop-timeout=150" 'grep -qF "<ExtraParams>--init --stop-timeout=150</ExtraParams>" "$tpl"'
 check "template: Requires does not list the time-outs" 'python3 -c "import sys, xml.etree.ElementTree as E; sys.exit(\"timeout\" in E.parse(sys.argv[1]).getroot().findtext(\"Requires\").lower())" "$tpl"'
-for what in "## Stopping and Unraid's time-outs" "Strongly recommended" "Docker stop timeout" "Shutdown time-out" "52 s" "_lastexit_" "## Releases" "2026.12.20.2" "0.9.27-r1"; do
+for what in "## Stopping and Unraid's time-outs" "Strongly recommended" "Docker stop timeout" "Shutdown time-out" "52 s" "_lastexit_" "## Releases" "v1.0.0" "set the image tag to \`1\`" "\`dev\` is built from" "not for a live server" "0.9.27-r1" "CONTRIBUTING.md"; do
   check "README names '$what'" 'grep -qF -- "$what" README.md'
+done
+changes="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().findtext("Changes"))' "$tpl")"
+for what in "1.0.0" "Patch" "Minor" "Major" "you may need to act" "dev tag is for testers" "game and Nebula versions"; do
+  check "template: Changes names '$what'" '[[ "$changes" == *"$what"* ]]'
+done
+for what in "main** holds released code only" "Community Applications reads the Unraid template from main" "Pull requests target **dev**" "Feature branches** start from dev" "merge of dev into main, then a tag \`vMAJOR.MINOR.PATCH\`"; do
+  check "CONTRIBUTING names '$what'" 'grep -qF -- "$what" CONTRIBUTING.md'
 done
 for what in "DOCKER_TIMEOUT" "rc.docker" "DockerClient.php" "FileMode.Create"; do
   check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'

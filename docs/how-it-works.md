@@ -154,10 +154,36 @@ everything is force-stopped. The README recommends 150 (60 for saves up to about
 above it; neither is required.
 
 What a cut-short stop costs: `GameSave.SaveCurrentGame` opens `_lastexit_.dsv` with `FileMode.Create` (truncated,
-rewritten in place, the header's length 0 until the end), so a kill leaves an incomplete `_lastexit_` and the
-earlier one is gone. Autosaves go to `_autosave_tmp` and are renamed (or, after an error, written over
-`_autosave_errored` in place), and the backups are separate files; a stop does not touch them. `server.sh` loads the
-newest `.dsv` when `SAVE` is empty, which is that `_lastexit_`; `SAVE` set to the newest autosave, or `RESTORE`, gets around it.
+rewritten in place, the header's length 0 until the end), so a kill leaves an incomplete `_lastexit_`. Nebula writes
+`_lastexit_.server` (`SaveManager.SaveServerData`, `File.WriteAllBytes`) in its prefix to `SaveCurrentGame`, before
+the `.dsv`, so after a kill the `.server` is new and the `.dsv` incomplete. Autosaves go to `_autosave_tmp` and are
+renamed (or, after an error, written over `_autosave_errored` in place), and the backups are separate files; a stop
+does not touch them. Two guards keep a cut-short exit save from costing more than the play since the last autosave:
+
+- **Before the exit save** (`save_and_stop`, also before the restart for an update): `dsp-backup keep-exit` renames
+  the set `_lastexit_.*` (`.dsv`, `.server`, mod files; `save_set`) to `_lastexit_prev.*`, the `.dsv` last, and
+  removes any `_lastexit_prev.*` file the new set does not have. A rename: no time, no room, nothing to clean up. A
+  hard link would not do (the game's `FileMode.Create` truncates the shared inode), and a copy of a 12 GB save
+  would eat the stop's time and need room. Only a complete `_lastexit_` is renamed; an incomplete one (an earlier
+  stop cut short, its file never replaced) leaves `_lastexit_prev` as it is. The name has no dot, so it is a save
+  name of its own for the game (`-load _lastexit_prev`), Nebula (`_lastexit_prev.server`) and `save_set`.
+- **At start** (`server.sh`, before Steam starts): `dsp-backup pick` chooses the save instead of the game's
+  `-load-latest` (Nebula's `FindLatestSaveFile`: the newest `*.dsv` by write time, links followed, whatever its
+  state). It goes through the `.dsv` files newest first by the same time (links followed; `_autosave_tmp` included,
+  as the game does, which only happens after a crash between an autosave and its rename) and takes the first whose
+  header is complete: magic `VFSAVE` and the stored length (offset 6, written last) equal to the file's size. Each
+  newer file passed over gets one log line naming it, why, and the save loaded instead. `server.sh` then passes
+  `-load <name>`, so Nebula loads `<name>.server` with it: the players always come from the same save as the world.
+  The incomplete file is not renamed or deleted: it stays for a look, cannot be picked again (its header stays
+  incomplete), and the next exit save writes over it, so repeated short stops do not pile up broken files of
+  several GB. No complete `.dsv` at all: the start stops (`die`) rather than create a new game that would autosave
+  and exit-save over them.
+- **`SAVE` names an incomplete save:** the start stops with an error naming the newest complete save. It does not
+  fall back to another save: a named save is a deliberate choice (a test world, a restored copy), and loading a
+  different world in its place, then autosaving it, would be a bigger surprise than a server that does not start.
+  A `SAVE` with no `.dsv` is passed on as before (Nebula says it cannot find it). `RESTORE` saves come from
+  backups, which are only made from complete saves.
+- `dsp-backup now` / `restore` / `status` use the same rule (`newest_save` passes over incomplete files).
 
 ## Versions
 
@@ -237,7 +263,7 @@ which cannot happen next to the running game's offline Steam, so it is downloade
 `bin/dsp-backup`. A save set is every regular file `Save/<name>.*` (`.dsv`, Nebula's `.server`, `.moddsv`, other mod
 files); links are skipped (the lab links its seed saves in). The game writes an autosave to `_autosave_tmp` and then
 renames it (`_autosave_0` to `_3`); a renamed file is never written again. `_lastexit_` is rewritten in place at
-every stop (and by Nebula's save command). Once the game has shown an error (`GameMain.errored`: any exception it
+every stop (and by Nebula's save command); the one before is kept as `_lastexit_prev` (see Stop time-outs). Once the game has shown an error (`GameMain.errored`: any exception it
 reports, such as the UI minimap's on some saves on a headless server), it writes every autosave over
 `_autosave_errored` in place instead (`GameSave.AutoSaveAfterErrored`: no `_autosave_tmp`, no rename).
 
@@ -320,7 +346,7 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
   update steps with stand-ins for Steam and `dsp-mods`; offline.
 - `python3 tests/test_mods.py`: the mod tool against a made-up Thunderstore, offline, with the update decision
   table row by row.
-- `python3 tests/test_backup.py`: save headers, settling, backups, restore, keeping, disk checks, the worker's stop,
+- `python3 tests/test_backup.py`: save headers, settling, the exit-save guard (a truncated `_lastexit_` next to a good autosave, `keep-exit`, `pick`), backups, restore, keeping, disk checks, the worker's stop,
   the keeper's steps; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
 - `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.

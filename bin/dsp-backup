@@ -11,6 +11,9 @@
   dsp-backup extract NAME DIR   unpack a backup into DIR, files under their own names
   dsp-backup restore NAME       back up the current newest save, then put the backup into the Save folder under a
                                 new name, restored-<time>; prints that name (the server loads it)
+  dsp-backup pick [NAME]        the save server.sh loads: NAME when its .dsv is complete, else the newest complete
+                                .dsv (a cut-short exit save is skipped, with a log line); see cmd_pick
+  dsp-backup keep-exit          before the stop's exit save: _lastexit_.* to _lastexit_prev.* (see keep_exit)
   dsp-backup worker JOB         (internal) write one backup at the lowest CPU and disk priority
 
 A save is a set of files with one name: <name>.dsv (the game), <name>.server (Nebula's players), <name>.moddsv and
@@ -176,18 +179,80 @@ def save_set(saves, stem):
     return out
 
 
-def newest_save(saves):
-    """The stem of the newest .dsv (a regular file, not a link), or ""."""
-    best = None
+def by_time(saves, links=False, tmp=False):
+    """The .dsv files of SAVES, newest first (by modification time, as the game's -load-latest). Links only with
+    LINKS; _autosave_tmp (an autosave being written while the game runs) only with TMP."""
+    found = []
     try:
         for p in Path(saves).glob("*.dsv"):
-            if p.is_file() and not p.is_symlink() and not p.name.startswith("_autosave_tmp"):
-                m = p.stat().st_mtime
-                if best is None or m > best[0]:
-                    best = (m, p.name[:-4])
+            if p.is_file() and (links or not p.is_symlink()) and (tmp or not p.name.startswith("_autosave_tmp")):
+                found.append((p.stat().st_mtime, p))
     except OSError:
         pass
-    return best[1] if best else ""
+    return [p for _, p in sorted(found, key=lambda x: x[0], reverse=True)]
+
+
+def newest_save(saves):
+    """The stem of the newest complete .dsv (a regular file, not a link), or "". An incomplete one (an exit save
+    cut short) is passed over, as pick_save does."""
+    for p in by_time(saves):
+        header = read_header(p)
+        if header and header["complete"]:
+            return p.name[:-4]
+    return ""
+
+
+def why_not(header):
+    """Why a .dsv cannot be loaded, or "" when it can."""
+    if header is None:
+        return "not a DSP save, or too short to be one"
+    if not header["complete"]:
+        return ("incomplete: the game had not finished writing it, as when a stop is cut short "
+                f"({human(header['size'])} on disk)")
+    return ""
+
+
+# The exit save the game writes at every stop, and where the previous one is kept (see keep_exit).
+LAST_EXIT = "_lastexit_"
+LAST_EXIT_PREV = "_lastexit_prev"
+
+
+def pick_save(saves):
+    """The save to load when SAVE is empty: the newest .dsv whose header is complete (links count: the game loads
+    them). Returns (stem, skipped), skipped being [(stem, reason)] of the newer files passed over; stem "" when no
+    .dsv is complete. As the game's -load-latest, an _autosave_tmp left by a crash counts too (the game is not
+    running when this is asked). Nothing is renamed or deleted: a broken file stays for a look, and the game's next save of that
+    name (the exit save writes _lastexit_ anew) replaces it."""
+    skipped = []
+    for p in by_time(saves, links=True, tmp=True):
+        why = why_not(read_header(p))
+        if not why:
+            return p.name[:-4], skipped
+        skipped.append((p.name[:-4], why))
+    return "", skipped
+
+
+def keep_exit(saves):
+    """Before the stop's exit save: _lastexit_.* (the .dsv, Nebula's .server, any mod's file) is renamed to
+    _lastexit_prev.*, so an exit save cut short cannot take the last good one with it (the game opens
+    _lastexit_.dsv with FileMode.Create: truncated, then rewritten). A rename, not a copy or a hard link: no time, no
+    room, and a hard link would be truncated with the file. Only a complete _lastexit_ is kept: an incomplete one
+    (an earlier stop cut short) leaves the _lastexit_prev there is. Returns a line for the log, or ""."""
+    saves = Path(saves)
+    dsv = saves / f"{LAST_EXIT}.dsv"
+    if dsv.is_symlink() or not dsv.is_file():
+        return ""
+    why = why_not(read_header(dsv))
+    if why:
+        return f"Saves: {LAST_EXIT} is {why.split(':')[0]}; the earlier exit save stays as {LAST_EXIT_PREV}"
+    files = save_set(saves, LAST_EXIT)
+    suffixes = {p.name[len(LAST_EXIT):] for p in files}
+    for p in save_set(saves, LAST_EXIT_PREV):
+        if p.name[len(LAST_EXIT_PREV):] not in suffixes:
+            p.unlink()  # a file of the older set that the new one does not have (a mod since removed)
+    for p in sorted(files, key=lambda p: p.name == dsv.name):  # the .dsv last
+        os.replace(p, saves / (LAST_EXIT_PREV + p.name[len(LAST_EXIT):]))
+    return ""
 
 
 def saving_now(saves, now=None):
@@ -987,6 +1052,37 @@ class Keeper:
             time.sleep(min(POLL_S, max(1.0, self.idle_s / 5)))
 
 
+def cmd_pick(saves, name):
+    """dsp-backup pick [NAME]: prints the save to load. Exit 0: printed (NAME as given when it has no .dsv yet: the
+    game says so); 1: no .dsv at all (a new game); 2: NAME, or every .dsv, cannot be loaded (logged)."""
+    if name:
+        stem = name[:-4] if name.endswith(".dsv") else name
+        path = Path(saves) / f"{stem}.dsv"
+        why = why_not(read_header(path)) if path.exists() else ""
+        if why:
+            best, _ = pick_save(saves)
+            log(f"Saves: ERROR: SAVE names {stem}, and {path.name} is {why}. The server does not start with it, "
+                "and does not load another save in its place while SAVE names one. "
+                + (f"The newest complete save is {best}: set SAVE to it, or clear SAVE to load it. " if best else "")
+                + "Or restore a backup (RESTORE).")
+            return 2
+        print(stem)
+        return 0
+    stem, skipped = pick_save(saves)
+    for bad, why in skipped:
+        log(f"Saves: skipped {bad}.dsv, {why}. "
+            + (f"Loading {stem} instead, the newest complete save. " if stem else "")
+            + f"{bad}.dsv is left as it is.")
+    if stem:
+        print(stem)
+        return 0
+    if skipped:
+        log("Saves: ERROR: no save in the Save folder is complete, so the server does not start (a new game would "
+            "write over them). Restore a backup (RESTORE), or put a good save in the Save folder.")
+        return 2
+    return 1
+
+
 def main(argv):
     cfg = Config()
     cmd = argv[0] if argv else ""
@@ -1013,6 +1109,15 @@ def main(argv):
         if warn:
             log(warn)
             return 3
+    elif cmd == "pick" and len(argv) <= 2:
+        return cmd_pick(cfg.saves, argv[1] if len(argv) == 2 else "")
+    elif cmd == "keep-exit" and len(argv) == 1:
+        try:
+            line = keep_exit(cfg.saves)
+        except OSError as e:
+            line = f"Saves: WARNING: could not keep the earlier exit save as {LAST_EXIT_PREV}: {e}"
+        if line:
+            log(line)
     elif cmd == "list" and len(argv) == 1:
         cmd_list(cfg)
     elif cmd == "verify" and len(argv) == 2:
