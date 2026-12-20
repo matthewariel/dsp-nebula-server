@@ -4,8 +4,8 @@ A headless multiplayer server for [Dyson Sphere Program](https://store.steampowe
 using the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula). It runs the Windows game
 under Wine, next to a real Steam client. Made for Unraid, works with plain Docker too.
 
-Image: `ghcr.io/matthewariel/dsp-nebula-server` (tag `latest`; each release also has a dated tag, see
-[Releases](#releases)).
+Image: `ghcr.io/matthewariel/dsp-nebula-server` (tag `latest`; each release also has a version tag like `1.0.0`,
+see [Releases](#releases)).
 The game, Nebula and its mods update by themselves (see [Updating](#updating)), and the saves are backed up
 (see [Backups](#backups)).
 
@@ -379,19 +379,36 @@ this container.
 
 ## Releases
 
-Each release of the image has a dated tag: `2026.12.20`, and `2026.12.20.2` for a second release the same day.
-These replace the older tags made of the Nebula version and a revision (`0.9.27-r1`, `0.9.27-r2`), which stay
-valid. The game, Nebula and the mods update at run time, so a release is about the image itself; the notes of
-each release on [GitHub](https://github.com/matthewariel/dsp-nebula-server/releases) list the game, Nebula and
-Wine versions it was tested with. `latest` is always the newest release.
+Releases have version numbers like `v1.0.0` (MAJOR.MINOR.PATCH). The game, Nebula and the mods update at run time,
+so a version number is about the image itself, and the number tells you what a release means for you:
+
+| Release | Example | What it means for you |
+|---|---|---|
+| Patch | 1.0.0 → 1.0.1 | Fixes only. Nothing to do. |
+| Minor | 1.0.1 → 1.1.0 | New features. Your settings and saves keep working as they are; nothing to change. |
+| Major | 1.1.0 → 2.0.0 | You may need to act, for example change a setting or a path. The release notes say what. |
+
+Each release is pushed as `1.0.1`, and also moves `1.0`, `1` and `latest` when it is the newest release of
+that line. `latest` (the default, and what the Unraid template uses) follows every release. To stay on one line,
+set the image tag to `1` (every 1.x release, never 2.0) or `1.0` (fixes only). `1.0.1` never changes.
+
+The notes of each release on [GitHub](https://github.com/matthewariel/dsp-nebula-server/releases) start with the
+Dyson Sphere Program and Nebula versions it was tested with (the container keeps both up to date by itself), then
+the Wine version in the image and the changes.
+
+`dev` is built from every change on the dev branch before it is released: for people who want to try what comes
+next and report problems, not for a live server. `dev-<commit>` names one of those builds.
+
+The older tags `0.9.27-r1` and `0.9.27-r2` (Nebula version and revision) stay valid but get no new releases.
+How changes become releases: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Building it yourself
 
 `scripts/build.sh` builds the image (tag `dsp-nebula-server:local`). `tests/test-lib.sh`,
 `python3 tests/test_mods.py`, `python3 tests/test_backup.py`, `tests/test-repo.sh` and `node tests/test-tracker.mjs`
 run offline. `scripts/inspect-image.sh IMAGE` checks
-a built image without starting it. Releases are built by the workflow in `.github/workflows/` from a dated tag
-like `2026.12.20` (older ones: `0.9.27-r1`); the Wine version of each release is in its workflow summary and in
+a built image without starting it. Releases are built by the workflow in `.github/workflows/` from a version tag
+like `v1.0.0` on main; the Wine version of each release is in its notes, its workflow summary and in
 `/usr/share/doc/dsp-nebula-server/packages.txt` inside the image.
 How the scripts work, and how to build an image on top of this one: [docs/how-it-works.md](docs/how-it-works.md).
 

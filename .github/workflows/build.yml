@@ -1,14 +1,16 @@
-# Push and pull request: run the tests, build the image, look inside it. Nothing is pushed.
-# Tag like 2026.12.20 (a date; .2 for a second release that day) or, the older scheme, 0.9.27-r1 (Nebula version,
-# then the image's own revision): the same, then push the image to ghcr.io/<owner>/dsp-nebula-server with that tag,
-# and with "latest" when it is the newest release.
-# A released tag is never pushed twice.
+# What runs when (see CONTRIBUTING.md for the branches):
+#   pull request, push to main: the tests, build the image, look inside it. Nothing is pushed.
+#   push to dev: the same, then push ghcr.io/<owner>/dsp-nebula-server:dev and :dev-<short commit>. Never "latest".
+#   tag vMAJOR.MINOR.PATCH (v1.0.0), on a commit of main: the tests, build, look inside, push the image as X.Y.Z, and
+#     as X.Y, X and "latest" when it is the newest release of that line, then make the GitHub release, whose notes
+#     start with the game and Nebula versions (scripts/release-notes.sh).
+# The old tags (0.9.27-r1, 0.9.27-r2) stay valid but no new ones are made. A released version is never pushed twice.
 name: build
 
 on:
   push:
-    branches: [main]
-    tags: ['[0-9]+.[0-9]+.[0-9]+-r[0-9]+', '[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]', '[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]+']
+    branches: [main, dev]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
 
 permissions:
@@ -37,8 +39,9 @@ jobs:
       - name: Setup page steps
         run: node tests/test-tracker.mjs
 
+  # Pull requests and main: build and look inside, nothing is pushed.
   build:
-    if: github.ref_type != 'tag'
+    if: github.ref_type != 'tag' && !(github.event_name == 'push' && github.ref == 'refs/heads/dev')
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -56,8 +59,9 @@ jobs:
         run: |
           { echo '### Image (not pushed)'; echo '```'; cat inspect.txt; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
 
-  release:
-    if: github.ref_type == 'tag'
+  # Every push to dev: the test image for people who want to try what comes next. Not for live servers.
+  dev:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -68,46 +72,117 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0  # all tags, to find the newest release
-      - name: Check the tag
+      - name: Names
         run: |
-          if [[ "$GITHUB_REF_NAME" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-r[1-9][0-9]*$ ]]; then
-            pin="$(sed -n 's/^ARG NEBULA_VERSION=//p' Dockerfile)"
-            [[ "${BASH_REMATCH[1]}" == "$pin" ]] || { echo "::error::tag $GITHUB_REF_NAME does not match the Dockerfile's Nebula version $pin"; exit 1; }
-          elif ! [[ "$GITHUB_REF_NAME" =~ ^20[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])(\.[2-9]|\.[1-9][0-9]+)?$ ]]; then
-            echo "::error::tag $GITHUB_REF_NAME is neither a date (2026.12.20, 2026.12.20.2) nor <nebula>-r<N>"; exit 1
-          fi
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >>"$GITHUB_ENV"
-          # "latest" moves only to the newest release, so a fix for an older Nebula never takes it back.
-          newest="$( { git tag -l; echo "$GITHUB_REF_NAME"; } | scripts/newest-release.sh)"
-          if [[ "$newest" == "$GITHUB_REF_NAME" ]]; then echo "LATEST=1" >>"$GITHUB_ENV"; else
-            echo "LATEST=0" >>"$GITHUB_ENV"; echo "::notice::$newest is newer, so latest stays where it is"; fi
+          echo "SHORT=dev-${GITHUB_SHA::7}" >>"$GITHUB_ENV"
+      - name: Build
+        run: |
+          IMAGE_VERSION="$SHORT" IMAGE_SOURCE="https://github.com/$GITHUB_REPOSITORY" \
+            scripts/build.sh "$IMAGE:dev" "$IMAGE:$SHORT"
+      - name: Look inside
+        run: scripts/inspect-image.sh "$IMAGE:dev" | tee inspect.txt
+      - name: Backups with the image's own Python and zstd
+        run: docker run --rm --entrypoint python3 -v "$PWD:/src:ro" -w /src "$IMAGE:dev" tests/test_backup.py
       - name: Log in to ghcr.io
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Refuse a tag that is already released
-        run: |
-          if docker manifest inspect "$IMAGE:$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "::error::$IMAGE:$GITHUB_REF_NAME already exists. A released tag never changes: make a new revision."; exit 1
-          fi
-      - name: Build
-        env:
-          IMAGE_VERSION: ${{ github.ref_name }}
-        run: |
-          tags=("$IMAGE:$GITHUB_REF_NAME"); if [[ "$LATEST" == 1 ]]; then tags+=("$IMAGE:latest"); fi
-          IMAGE_SOURCE="https://github.com/$GITHUB_REPOSITORY" scripts/build.sh "${tags[@]}"
-      - name: Look inside
-        run: scripts/inspect-image.sh "$IMAGE:$GITHUB_REF_NAME" | tee inspect.txt
       - name: Push
         run: |
-          docker push "$IMAGE:$GITHUB_REF_NAME"
-          if [[ "$LATEST" == 1 ]]; then docker push "$IMAGE:latest"; fi
+          docker push "$IMAGE:$SHORT"
+          docker push "$IMAGE:dev"
       - name: Summary
         run: |
           {
-            echo "### $IMAGE:$GITHUB_REF_NAME$([[ "$LATEST" == 1 ]] && echo ' (also latest)')"
+            echo "### $IMAGE:dev ($SHORT)"
             echo "Nebula $(sed -n 's/^ARG NEBULA_VERSION=//p' Dockerfile), game $(sed -n 's/^ARG DSP_GAME_VERSION=//p' Dockerfile)"
+            echo '```'; cat inspect.txt; echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Log out
+        if: always()
+        run: docker logout ghcr.io
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write  # the GitHub release
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # all tags and main, to find the newest release and the changes since the one before
+      - name: Check the tag
+        run: |
+          # The tag again, so an annotated tag keeps its message (the release notes use it).
+          git fetch --force --no-tags origin "+refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME" \
+            || echo "::warning::could not fetch the tag again; the notes list the commits instead of its message"
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not vMAJOR.MINOR.PATCH (like v1.0.0)"; exit 1
+          fi
+          major="${BASH_REMATCH[1]}"; minor="${BASH_REMATCH[2]}"
+          # Community Applications reads the template from main, so a release is always something main has.
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_REF_NAME is not on main: merge dev into main first, then tag main"; exit 1; }
+          {
+            echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}"
+            echo "VERSION=${GITHUB_REF_NAME#v}"
+            echo "MAJOR=$major"
+            echo "MINOR=$major.$minor"
+          } >>"$GITHUB_ENV"
+          # 1, 1.0 and latest move only to the newest release of their line, so a fix for an older line
+          # (v1.0.5 after v1.1.0) never takes them back.
+          tags="$( { git tag -l; echo "$GITHUB_REF_NAME"; } | sort -u)"
+          newest() { grep -E "^$1" <<<"$tags" | scripts/newest-release.sh; }
+          moving=()
+          [[ "$(newest "v$major\.$minor\.")" == "$GITHUB_REF_NAME" ]] && moving+=("$major.$minor")
+          [[ "$(newest "v$major\.")" == "$GITHUB_REF_NAME" ]] && moving+=("$major")
+          [[ "$(newest "")" == "$GITHUB_REF_NAME" ]] && moving+=(latest)
+          echo "MOVING=${moving[*]}" >>"$GITHUB_ENV"
+          echo "::notice::image tags: ${GITHUB_REF_NAME#v} ${moving[*]}"
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Refuse a version that is already released
+        run: |
+          if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$VERSION already exists. A released version never changes: tag the next patch."; exit 1
+          fi
+      - name: Build
+        run: |
+          tags=("$IMAGE:$VERSION"); for t in $MOVING; do tags+=("$IMAGE:$t"); done
+          IMAGE_VERSION="$VERSION" IMAGE_SOURCE="https://github.com/$GITHUB_REPOSITORY" scripts/build.sh "${tags[@]}"
+      - name: Look inside
+        run: scripts/inspect-image.sh "$IMAGE:$VERSION" | tee inspect.txt
+      - name: Backups with the image's own Python and zstd
+        run: docker run --rm --entrypoint python3 -v "$PWD:/src:ro" -w /src "$IMAGE:$VERSION" tests/test_backup.py
+      - name: Push
+        run: |
+          docker push "$IMAGE:$VERSION"
+          for t in $MOVING; do docker push "$IMAGE:$t"; done
+      - name: Release notes
+        run: |
+          wine="$(sed -n 's/^ *Wine: //p' inspect.txt | head -n 1)"
+          scripts/release-notes.sh "$GITHUB_REF_NAME" "$wine" | tee notes.md
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::notice::the release $GITHUB_REF_NAME already exists; its notes are left as they are"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
+          fi
+      - name: Summary
+        run: |
+          {
+            echo "### $IMAGE:$VERSION${MOVING:+ (also $MOVING)}"
+            cat notes.md; echo
             echo '```'; cat inspect.txt; echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
       - name: Log out
