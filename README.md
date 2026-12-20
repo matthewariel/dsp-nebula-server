@@ -145,8 +145,9 @@ Save folder, and start again.
 
 Saves are in `data/docs/Dyson Sphere Program/Save/` inside your appdata folder.
 
-- Stopping the server saves the game as `_lastexit_`. With `SAVE` empty, the next start loads the
-  newest save.
+- Stopping the server saves the game as `_lastexit_`, and keeps the one before as `_lastexit_prev`. With
+  `SAVE` empty, the next start loads the newest complete save (one cut short by a stop is skipped: see
+  [Stopping](#stopping-and-unraids-time-outs)).
 - To use your own save, copy the `.dsv` file into that folder, set `SAVE` to its name and start the
   server once. Then clear `SAVE` again. While it is set, every start loads that same file and the
   progress since then is not used.
@@ -180,10 +181,21 @@ command line:
 autosave is lost. While the server runs, the game autosaves every 8 minutes (its default); an idle server does
 not autosave, so it has nothing newer to lose. The autosaves (`_autosave_0` to `_autosave_3`, or
 `_autosave_errored` after the game has shown an error) and the backups are separate files that the exit save does
-not touch. `_lastexit_` is written over in place, though: a cut-short exit save leaves it incomplete (the earlier
-`_lastexit_` is gone with it), and as the newest save it is the one the next start loads. If that start does not
-load, set `SAVE` to the newest autosave (`_autosave_0`, or `_autosave_errored` when that is newer) for one start,
-or restore a backup (see [Restore](#restore)).
+not touch.
+
+The exit save itself cannot take your game with it:
+
+- Before the server asks the game to save, it renames the last exit save to `_lastexit_prev` (with Nebula's
+  `.server` file for the players, and any mod's file). That is instant and needs no room.
+- A cut-short exit save leaves `_lastexit_` incomplete. At the next start the server checks each save's header,
+  skips the incomplete one with a line in the log (`Saves: skipped _lastexit_.dsv, incomplete ... Loading
+  _autosave_0 instead`), and loads the newest complete save: the newest autosave, or `_lastexit_prev` when the
+  server had not autosaved since (idle). The incomplete file is left where it is, so you can look at it; the next
+  exit save writes over it.
+- When `SAVE` names a save that is incomplete, the server does not start, and says which complete save is the
+  newest. It never loads a different save than the one you named. Set `SAVE` to that one, clear `SAVE`, or
+  restore a backup (see [Restore](#restore)). The same when no save in the folder is complete: it does not start
+  a new game over them.
 
 ## Backups
 
@@ -347,7 +359,8 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 | The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory-ram). |
 | The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory-ram). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
-| Progress is missing after a restart | The stop was cut short: see [Stopping](#stopping-and-unraids-time-outs). Or `SAVE` is still set, see [Saves](#saves). |
+| Progress is missing after a restart | The stop was cut short: the log then has a line `Saves: skipped _lastexit_.dsv ...`; see [Stopping](#stopping-and-unraids-time-outs). Or `SAVE` is still set, see [Saves](#saves). |
+| The log says `Saves: ERROR: SAVE names ...` or `no save in the Save folder is complete` and the server does not start | That save was cut short by a stop. Set `SAVE` to the newest complete save the line names, clear `SAVE`, or restore a backup: see [Restore](#restore). |
 
 When a setup step fails, the message is in the log and on the setup page. The container waits 5 minutes
 before it stops (with Compose it then tries again).

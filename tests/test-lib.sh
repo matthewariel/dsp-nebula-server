@@ -570,6 +570,12 @@ eq "server.sh: a cut-short swap is seen to before the first run" 1 "$(awk '/game
 eq "server.sh: the kept mod profile is not staged" 1 "$(grep -c -- '--exclude /.previous/' "$here/../bin/server.sh")"
 # The staged instance never sees the kept folders: server.sh links /game/* without dot files.
 eq "server.sh stages without dot files" 1 "$(grep -c '^for entry in /game/\*; do$' "$here/../bin/server.sh")"
+# A stop cut short leaves _lastexit_ truncated (tests/test_backup.py, ExitSave): the exit save is kept as
+# _lastexit_prev before the game is asked to save, and the save to load is picked by its header before Steam starts.
+eq "server.sh: the earlier exit save is kept before the save request" 1 "$(awk '/^save_and_stop\(\)/ { s = 1 } s && /dsp-backup keep-exit/ { k = NR } s && /kill -INT "\$game_pid"/ { i = NR; s = 0 } END { print (k && i && k < i) ? 1 : 0 }' "$here/../bin/server.sh")"
+eq "server.sh: the game never picks the save itself" 0 "$(grep -c 'args+=(-load-latest)' "$here/../bin/server.sh")"
+eq "server.sh: the save is picked by its header, before Steam starts" 1 "$(awk '/loaded_stem="\$\(dsp-backup pick\)"/ { p = NR } /^start_steam / { s = NR } END { print (p && s && p < s) ? 1 : 0 }' "$here/../bin/server.sh")"
+eq "server.sh: a named SAVE is checked too" 1 "$(grep -c 'loaded_stem="$(dsp-backup pick "$SAVE")" || die' "$here/../bin/server.sh")"
 
 # --- the record of tried pairs
 UPDATE_RECORD="$tmp/updates.json"

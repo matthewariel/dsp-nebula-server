@@ -7,7 +7,8 @@
 #   /seed   optional, read-only: options.xml, Achievement, Property from an install that was started once
 # Whatever is missing (Steam sign-in, game, mods) is set up first, with progress in the log and on the setup page:
 # see firstrun.sh for that and for SETUP, NEBULA_VERSION and MODS.
-# Environment: SAVE (name to load), NEW_GAME=1 (only when no save exists; NEW_GAME_FORCE=1 to override), UPS,
+# Environment: SAVE (name to load; empty: the newest complete save, see "The save to load" below),
+#   NEW_GAME=1 (only when no save exists; NEW_GAME_FORCE=1 to override), UPS,
 #   EXTRA_ARGS, SEED_OPTIONS=0 (do not write a starting options.xml), STEAM_WAIT (seconds, default 180),
 #   STEAM_OFFLINE (default 1), STEAM_ARGS, STOP_WAIT (default 90),
 #   STEAM_FAIL_HOLD (seconds to wait before exiting when Steam needs a new sign-in, default 300; exit code 78),
@@ -86,6 +87,26 @@ if [[ "$backups" != off ]]; then
     log "WARNING: could not restore the backup $RESTORE (see the line above); starting as usual. \`dsp-backup list\` in the container's console lists the backups."
   fi
 fi
+
+# The save to load, chosen before Steam starts, so a save that cannot be loaded stops the start at once.
+# `dsp-backup pick` reads the headers: an incomplete .dsv (an exit save cut short by a short stop time-out) is
+# skipped with a log line, and the newest complete save is loaded by name (not the game's -load-latest, which would
+# take the broken file). A SAVE that names an incomplete file stops the start instead of loading another save.
+args=(-batchmode -nographics -nebula-server -logFile 'Z:\data\logs\player.log')
+loaded_stem=""
+if [[ -n "$restored" ]]; then args+=(-load "$restored"); loading="Loading the restored save $restored"; loaded_stem="$restored"
+elif [[ -n "${SAVE:-}" ]]; then
+  loaded_stem="$(dsp-backup pick "$SAVE")" || die "Not starting: SAVE=$SAVE cannot be loaded (see the line above)"
+  args+=(-load "$loaded_stem"); loading="Loading the save $loaded_stem"
+elif [[ "${NEW_GAME:-0}" == 1 ]] && { [[ "${NEW_GAME_FORCE:-0}" == 1 ]] || ! compgen -G "$saves/*.dsv" >/dev/null; }; then
+  args+=(-newgame-cfg); loading="Creating a new game"
+elif compgen -G "$saves/*.dsv" >/dev/null; then
+  loaded_stem="$(dsp-backup pick)" || die "Not starting: no save in $saves can be loaded (see the line above)"
+  args+=(-load "$loaded_stem"); loading="Loading the save $loaded_stem"
+else log "No save yet: creating a new game from nebulaGameDescSettings.cfg"; args+=(-newgame-cfg); loading="Creating a new game"
+fi
+[[ -n "${UPS:-}" ]] && args+=(-ups "$UPS")
+read -ra extra <<<"${EXTRA_ARGS:-}"; args+=("${extra[@]}")
 
 # Stage: links to the read-only game files, real copies of everything that gets written.
 find "$game" -maxdepth 1 -xtype l -delete
@@ -179,22 +200,6 @@ if ! steam_ready; then
 fi
 sleep 5  # the login state flips slightly before Steam answers games
 
-args=(-batchmode -nographics -nebula-server -logFile 'Z:\data\logs\player.log')
-loaded_stem=""
-if [[ -n "$restored" ]]; then args+=(-load "$restored"); loading="Loading the restored save $restored"; loaded_stem="$restored"
-elif [[ -n "${SAVE:-}" ]]; then args+=(-load "$SAVE"); loading="Loading the save $SAVE"; loaded_stem="$SAVE"
-elif [[ "${NEW_GAME:-0}" == 1 ]] && { [[ "${NEW_GAME_FORCE:-0}" == 1 ]] || ! compgen -G "$saves/*.dsv" >/dev/null; }; then
-  args+=(-newgame-cfg); loading="Creating a new game"
-elif compgen -G "$saves/*.dsv" >/dev/null; then
-  args+=(-load-latest)
-  newest=""
-  for f in "$saves"/*.dsv; do if [[ -z "$newest" || "$f" -nt "$newest" ]]; then newest="$f"; fi; done
-  newest="${newest##*/}"; loading="Loading the save ${newest%.dsv}"; loaded_stem="${newest%.dsv}"
-else log "No save yet: creating a new game from nebulaGameDescSettings.cfg"; args+=(-newgame-cfg); loading="Creating a new game"
-fi
-[[ -n "${UPS:-}" ]] && args+=(-ups "$UPS")
-read -ra extra <<<"${EXTRA_ARGS:-}"; args+=("${extra[@]}")
-
 cd "$game"
 export SteamAppId="$DSP_APP_ID_DEFAULT" SteamGameId="$DSP_APP_ID_DEFAULT"
 export WINEDLLOVERRIDES="winhttp=n,b;mscoree,mshtml="
@@ -257,6 +262,9 @@ keeper_end() {
 save_and_stop() {
   log "Stop requested: asking the server to save and exit"
   local marker=/data/.stop-request prev="" stable=0 sig
+  # The game writes _lastexit_ over in place: a complete one is renamed to _lastexit_prev first (no copy, no time),
+  # so a save cut short here cannot take the last good exit save with it. The next start skips an incomplete one.
+  dsp-backup keep-exit || true
   : >"$marker"
   kill -INT "$game_pid" 2>/dev/null || true
   for _ in $(seq "${STOP_WAIT:-90}"); do
