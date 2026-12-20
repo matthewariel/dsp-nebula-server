@@ -4,7 +4,8 @@
 #   2. the Wine version in the image (when given; the release workflow reads it from scripts/inspect-image.sh)
 #   3. the changes: the tag's own message when it is an annotated tag with one, otherwise the commit subjects since
 #      the previous release tag (scripts/newest-release.sh --sorted), merges left out
-# Usage: scripts/release-notes.sh TAG [WINE_VERSION]   (in a checkout with all tags; TAG may also be a commit or HEAD)
+# Usage: scripts/release-notes.sh TAG [WINE_VERSION]   (in a checkout with all tags; TAG may also be a commit or HEAD:
+#   then the changes are those since the newest release it contains)
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo"
@@ -30,9 +31,15 @@ fi
 if [[ -n "${message//[[:space:]]/}" ]]; then
   printf '%s\n' "$message"
 else
-  prev="$(git tag -l | grep -vxF -- "$tag" | { cat; echo "$tag"; } | scripts/newest-release.sh --sorted \
-    | grep -B1 -xF -- "$tag" | head -n 1)"
-  [[ "$prev" == "$tag" ]] && prev=""
+  if [[ -n "$(printf '%s\n' "$tag" | scripts/newest-release.sh)" ]]; then
+    # A release tag: the release before it.
+    prev="$( { git tag -l | grep -vxF -- "$tag" || true; echo "$tag"; } | scripts/newest-release.sh --sorted \
+      | { grep -B1 -xF -- "$tag" || true; } | head -n 1)"
+    [[ "$prev" == "$tag" ]] && prev=""
+  else
+    # A commit, a branch or HEAD: the newest release it contains.
+    prev="$(git tag -l --merged "$tag" | scripts/newest-release.sh)"
+  fi
   if [[ -n "$prev" ]]; then
     echo "Since $prev:"; echo
     log="$(git log --no-merges --reverse --format='- %s' "$prev..$tag")"

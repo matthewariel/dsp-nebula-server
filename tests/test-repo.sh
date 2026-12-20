@@ -129,7 +129,9 @@ check "workflow: pushes dev and dev-<commit> on dev" 'grep -qF "scripts/build.sh
 check "workflow: the dev job never pushes latest" '! awk "/^  dev:/,/^  release:/" .github/workflows/build.yml | grep -q latest'
 check "workflow: the build job (pull requests, main) cannot push" '! awk "/^  build:/,/^  dev:/" .github/workflows/build.yml | grep -qE "packages: write|docker push|docker login"'
 check "workflow: release notes from scripts/release-notes.sh" 'grep -qF "scripts/release-notes.sh \"\$GITHUB_REF_NAME\"" .github/workflows/build.yml'
-notes="$(scripts/release-notes.sh HEAD 9.99 2>/dev/null || true)"; notes="$(head -n 3 <<<"$notes")"
+notes_rc=0; notes="$(scripts/release-notes.sh HEAD 9.99 2>/dev/null)" || notes_rc=$?
+check "release notes: work for HEAD (exit 0)" '[[ $notes_rc == 0 ]]'
+check "release notes: a non-empty line follows \"## Changes\"" '[[ -n "$(sed -n "/^## Changes\$/,\$p" <<<"$notes" | sed 1d | grep -m1 -v "^[[:space:]]*\$")" ]]'
 game_pin="$(sed -n "s/^ARG DSP_GAME_VERSION=//p" Dockerfile)"; nebula_pin="$(sed -n "s/^ARG NEBULA_VERSION=//p" Dockerfile)"
 check "release notes: first line names the pinned game and Nebula" '[[ "$(head -n 1 <<<"$notes")" == "**For Dyson Sphere Program $game_pin and Nebula $nebula_pin** (tested together; the container keeps both up to date by itself)" ]]'
 check "release notes: then the Wine version" '[[ "$(sed -n 3p <<<"$notes")" == "Wine 9.99" ]]'

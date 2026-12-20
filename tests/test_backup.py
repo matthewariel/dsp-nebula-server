@@ -641,7 +641,7 @@ class Worker(Base):
         env = dict(os.environ, **self.env)
         p = subprocess.Popen([sys.executable, "-I", PATH, "worker", str(job)], env=env,
                              stderr=subprocess.PIPE, text=True)
-        deadline = time.time() + 20
+        deadline = time.time() + 120  # the worker runs at idle priority: slow to start on a busy runner
         while time.time() < deadline and not list(self.backups.glob(".*.partial")):
             time.sleep(0.1)
         self.assertTrue(list(self.backups.glob(".*.partial")), "the worker did not start writing")
@@ -650,10 +650,10 @@ class Worker(Base):
         size = list(self.backups.glob(".*.partial"))[0].stat().st_size
         time.sleep(1.5)
         self.assertEqual(list(self.backups.glob(".*.partial"))[0].stat().st_size, size)
-        t0 = time.time()
+        # The game's save never ends here, so exiting at all shows it did not wait for it. No time limit of its own:
+        # the worker runs at idle priority, so on a busy runner it may take a while to get the CPU.
         p.send_signal(signal.SIGTERM)
-        rc = p.wait(10)
-        self.assertLess(time.time() - t0, 3)
+        rc = p.wait(120)
         self.assertEqual(rc, 1)
         self.assertEqual(list(self.backups.iterdir()), [])
         p.stderr.close()
@@ -675,29 +675,54 @@ class Worker(Base):
                 "b.backup_set = lambda *a, **k: print(json.dumps([os.nice(0), os.sched_getscheduler(0) == os.SCHED_IDLE]))\n"
                 f"b.worker(b.Config(), {str(job)!r})\n")
         out = subprocess.run([sys.executable, "-I", "-c", code], env=dict(os.environ, **self.env), capture_output=True,
-                             text=True, timeout=30)
+                             text=True, timeout=120)
         self.assertEqual(json.loads(out.stdout), [19, True], out.stderr)
         del real, probe, seen
 
     def test_source_pauses_and_throttles(self):
-        data = b"x" * (3 * bk.CHUNK)
-        sleeps = []
-        real_sleep = bk.time.sleep
-        bk.time.sleep = lambda s: sleeps.append(s)
+        """On a controlled clock (no wall time), so a slow machine cannot change what is checked: each pause step
+        sleeps 1 s and does not count against the rate; reads ahead of the rate sleep the difference; reads behind it
+        (hashing slower than the rate) do not sleep."""
+        data = b"x" * (4 * bk.CHUNK)
+        clock, sleeps = [1000.0], []
+        real_sleep, real_monotonic = bk.time.sleep, bk.time.monotonic
+
+        def fake_sleep(s):
+            sleeps.append(s)
+            clock[0] += s
+        bk.time.sleep, bk.time.monotonic = fake_sleep, lambda: clock[0]
         try:
+            # No rate: only the pause sleeps, 1 s per step while it is true.
             states = iter([True, True, False] + [False] * 10)
             src = bk.Source(io.BytesIO(data), len(data), rate=0, pause=lambda: next(states))
             src.f.fileno = lambda: -1
             got = b"".join(iter(lambda: src.read(bk.CHUNK), b""))
             self.assertEqual(got, data)
             self.assertEqual(sleeps, [1, 1])
+            # Two chunks a second: after a 2 s pause each chunk waits 0.5 s (the pause is not owed back).
             sleeps.clear()
-            src = bk.Source(io.BytesIO(data), len(data), rate=1e9)
+            states = iter([True, True, False] + [False] * 10)
+            src = bk.Source(io.BytesIO(data), len(data), rate=2 * bk.CHUNK, pause=lambda: next(states))
             src.f.fileno = lambda: -1
+            self.assertEqual(len(src.read(bk.CHUNK)), bk.CHUNK)
+            self.assertEqual(len(src.read(bk.CHUNK)), bk.CHUNK)
+            self.assertEqual(sleeps, [1, 1, 0.5, 0.5])
+            # Behind the rate (3 s went by in reading for 1 s of data): no sleep until it is ahead again.
+            sleeps.clear()
+            clock[0] += 3
             src.read(bk.CHUNK)
-            self.assertTrue(sleeps and 0 < sleeps[0] <= 4.2e-3)
+            self.assertEqual(sleeps, [])
+            src.read(bk.CHUNK)
+            self.assertEqual(sleeps, [])
+            # Fast reads, far ahead of a slow rate: the sleep is what the rate is owed.
+            sleeps.clear()
+            src = bk.Source(io.BytesIO(data), len(data), rate=bk.CHUNK / 4)
+            src.f.fileno = lambda: -1
+            clock[0] += 1
+            src.read(bk.CHUNK)
+            self.assertEqual(sleeps, [3])
         finally:
-            bk.time.sleep = real_sleep
+            bk.time.sleep, bk.time.monotonic = real_sleep, real_monotonic
 
 
 class FakeProc:

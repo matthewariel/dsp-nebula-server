@@ -24,7 +24,8 @@ A release is a merge of dev into main, then a tag `vMAJOR.MINOR.PATCH` on main:
   say what.
 
 The tag starts the release job in `.github/workflows/build.yml`. It refuses a tag that is not on main or a version
-that is already released, pushes the image as `X.Y.Z` (and moves `X.Y`, `X` and `latest` when it is the newest
+that is already released (a rerun of the same tag on the same commit is let through: it pushes nothing new as
+`X.Y.Z` and only finishes the moving tags and the GitHub release), writes the release notes before any push, pushes the image as `X.Y.Z` (and moves `X.Y`, `X` and `latest` when it is the newest
 release of that line), and makes the GitHub release. Its notes start with the game and Nebula versions pinned in the
 `Dockerfile` (`DSP_GAME_VERSION`, `NEBULA_VERSION`), so update those pins to what the release was tested with
 before tagging. Then come the Wine version and the changes: the tag's message when it is an annotated tag

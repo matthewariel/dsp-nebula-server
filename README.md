@@ -389,7 +389,7 @@ so a version number is about the image itself, and the number tells you what a r
 | Major | 1.1.0 → 2.0.0 | You may need to act, for example change a setting or a path. The release notes say what. |
 
 Each release is pushed as `1.0.1`, and also moves `1.0`, `1` and `latest` when it is the newest release of
-that line. `latest` (the default, and what the Unraid template uses) follows every release. To stay on one line,
+that line. `latest` (the default, and what the Unraid template uses) follows the newest release. To stay on one line,
 set the image tag to `1` (every 1.x release, never 2.0) or `1.0` (fixes only). `1.0.1` never changes.
 
 The notes of each release on [GitHub](https://github.com/matthewariel/dsp-nebula-server/releases) start with the

@@ -4,7 +4,9 @@
 #   tag vMAJOR.MINOR.PATCH (v1.0.0), on a commit of main: the tests, build, look inside, push the image as X.Y.Z, and
 #     as X.Y, X and "latest" when it is the newest release of that line, then make the GitHub release, whose notes
 #     start with the game and Nebula versions (scripts/release-notes.sh).
-# The old tags (0.9.27-r1, 0.9.27-r2) stay valid but no new ones are made. A released version is never pushed twice.
+# The old tags (0.9.27-r1, 0.9.27-r2) stay valid but no new ones are made. A released version is never pushed twice:
+# only a rerun of the same tag on the same commit (the image's revision label) may go on, to finish what failed
+# after the push (the moving tags, the GitHub release); it pushes nothing new as X.Y.Z.
 name: build
 
 on:
@@ -18,7 +20,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  # Not for tags (a release half pushed) and not for dev (a cancelled run would leave :dev behind the branch).
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/dev' }}
 
 jobs:
   test:
@@ -131,8 +134,6 @@ jobs:
           {
             echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}"
             echo "VERSION=${GITHUB_REF_NAME#v}"
-            echo "MAJOR=$major"
-            echo "MINOR=$major.$minor"
           } >>"$GITHUB_ENV"
           # 1, 1.0 and latest move only to the newest release of their line, so a fix for an older line
           # (v1.0.5 after v1.1.0) never takes them back.
@@ -151,24 +152,38 @@ jobs:
       - name: Refuse a version that is already released
         run: |
           if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
-            echo "::error::$IMAGE:$VERSION already exists. A released version never changes: tag the next patch."; exit 1
+            docker pull -q "$IMAGE:$VERSION"
+            revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE:$VERSION")"
+            if [[ "$revision" != "$GITHUB_SHA" ]]; then
+              echo "::error::$IMAGE:$VERSION already exists (commit ${revision:-unknown}). A released version never changes: tag the next patch."
+              exit 1
+            fi
+            # A rerun of this release: use the image that was pushed, finish the moving tags and the GitHub release.
+            echo "::notice::$IMAGE:$VERSION was pushed from this commit already; this run finishes the release with it"
+            echo "RERUN=1" >>"$GITHUB_ENV"
           fi
       - name: Build
+        if: env.RERUN != '1'
         run: |
-          tags=("$IMAGE:$VERSION"); for t in $MOVING; do tags+=("$IMAGE:$t"); done
-          IMAGE_VERSION="$VERSION" IMAGE_SOURCE="https://github.com/$GITHUB_REPOSITORY" scripts/build.sh "${tags[@]}"
+          IMAGE_VERSION="$VERSION" IMAGE_SOURCE="https://github.com/$GITHUB_REPOSITORY" scripts/build.sh "$IMAGE:$VERSION"
       - name: Look inside
-        run: scripts/inspect-image.sh "$IMAGE:$VERSION" | tee inspect.txt
+        run: |
+          set -o pipefail
+          scripts/inspect-image.sh "$IMAGE:$VERSION" | tee inspect.txt
       - name: Backups with the image's own Python and zstd
         run: docker run --rm --entrypoint python3 -v "$PWD:/src:ro" -w /src "$IMAGE:$VERSION" tests/test_backup.py
-      - name: Push
-        run: |
-          docker push "$IMAGE:$VERSION"
-          for t in $MOVING; do docker push "$IMAGE:$t"; done
+      # The notes before any push, so nothing that can fail is left after it but the release itself.
       - name: Release notes
         run: |
+          set -o pipefail
           wine="$(sed -n 's/^ *Wine: //p' inspect.txt | head -n 1)"
           scripts/release-notes.sh "$GITHUB_REF_NAME" "$wine" | tee notes.md
+          [[ -s notes.md ]] || { echo "::error::empty release notes"; exit 1; }
+      - name: Push
+        run: |
+          if [[ "${RERUN:-}" != 1 ]]; then docker push "$IMAGE:$VERSION"; fi
+          # The moving tags point at the same image; pushing them again on a rerun changes nothing.
+          for t in $MOVING; do docker tag "$IMAGE:$VERSION" "$IMAGE:$t"; docker push "$IMAGE:$t"; done
       - name: GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
