@@ -18,7 +18,7 @@ Nebula team.**
 
 - A Steam account that owns Dyson Sphere Program. The game is not in the image; your account downloads it.
 - Memory: plan for 12 GB for a new or small game, about 18 GB for a large save (a save file up to about 2 GB),
-  40-45 GB for a late-game save of 8-10 GB and 50-60 GB for a save of 12 GB or more. See [Memory](#memory).
+  40-45 GB for a late-game save of 8-10 GB and 50-60 GB for a save of 12 GB or more. See [Memory](#memory-ram).
 - About 17 GB of disk space (the game, the previous game kept for a rollback, Steam and the mods), plus the
   backups: see [Backups](#backups).
 - Every player needs the game and the same Nebula version as the server. Their mod manager and Steam keep both
@@ -344,8 +344,8 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 | `Backups: 12 backups of about ... need about ...` | The kept backups would not fit on the disk. Lower *Backups to keep*, or point *Backups* at a bigger disk. |
 | `Backups: skipped a backup ...` | The disk is nearly full. Free some space; the game's own saves need it. |
 | `No game in /game` or `No mods in /mods`, with `read-only` | The folder must be writable for the first start. |
-| The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory). |
-| The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |
+| The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory-ram). |
+| The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory-ram). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
 | Progress is missing after a restart | The stop was cut short: see [Stopping](#stopping-and-unraids-time-outs). Or `SAVE` is still set, see [Saves](#saves). |
 
