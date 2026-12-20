@@ -1,8 +1,7 @@
 <CommunityApplications>
   <Profile>
     Dyson Sphere Program (DSP) dedicated server with the Nebula multiplayer mod, as a Docker app for Unraid.
-    Unofficial community project. Support: the issue tracker of this project on GitHub
-    (https://github.com/matthewariel/dsp-nebula-server/issues), not the Nebula team.
+    Unofficial community project: questions go to this app's support link, not to the Nebula team.
   </Profile>
   <Icon>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/assets/icon.png</Icon>
   <WebPage>https://github.com/matthewariel/dsp-nebula-server</WebPage>

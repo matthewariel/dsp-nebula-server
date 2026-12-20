@@ -142,9 +142,22 @@ was started once; each one is copied into the documents folder when it is not th
 ## Stop time-outs
 
 The server saves when it stops and needs up to 150 s: `STOP_WAIT` (90) for the save, then up to 45 s to close the
-game and Steam. The template sets `--stop-timeout=150` and the compose file `stop_grace_period: 150s`, which a
-plain `docker stop` uses. Unraid can stop containers through its own settings instead (*Docker Stop Timeout*),
-and a shutdown is also capped by its *Shutdown time-out*, so the README asks for both to be raised.
+game and Steam (measured exit saves: 5-6 s for 660-860 MB saves, 52 s for a 12.5 GB save). The template sets
+`--stop-timeout=150` and the compose file `stop_grace_period: 150s`, which a plain `docker stop` uses.
+
+Unraid passes its own time-out instead (its webgui source): the Docker tab's Stop button calls the Docker API's
+`/containers/<id>/stop?t=<DOCKER_TIMEOUT>` (`DockerClient.php`, `stopContainer`), and stopping the Docker service,
+the array, or a shutdown or reboot runs `docker stop --time=${DOCKER_TIMEOUT:-10}` (`rc.docker`). `DOCKER_TIMEOUT`
+is *Settings > Docker > Docker stop timeout* (default 10 s), and an explicit time-out overrides the container's
+own. A shutdown is also capped by *Settings > Disk Settings > Shutdown time-out* (default 90 s), after which
+everything is force-stopped. The README recommends 150 (60 for saves up to about 1 GB) and a shutdown time-out
+above it; neither is required.
+
+What a cut-short stop costs: `GameSave.SaveCurrentGame` opens `_lastexit_.dsv` with `FileMode.Create` (truncated,
+rewritten in place, the header's length 0 until the end), so a kill leaves an incomplete `_lastexit_` and the
+earlier one is gone. Autosaves go to `_autosave_tmp` and are renamed (or, after an error, written over
+`_autosave_errored` in place), and the backups are separate files; a stop does not touch them. `server.sh` loads the
+newest `.dsv` when `SAVE` is empty, which is that `_lastexit_`; `SAVE` set to the newest autosave, or `RESTORE`, gets around it.
 
 ## Versions
 

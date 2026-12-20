@@ -4,7 +4,8 @@ A headless multiplayer server for [Dyson Sphere Program](https://store.steampowe
 using the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula). It runs the Windows game
 under Wine, next to a real Steam client. Made for Unraid, works with plain Docker too.
 
-Image: `ghcr.io/matthewariel/dsp-nebula-server` (tag `latest`; each release also has its own tag).
+Image: `ghcr.io/matthewariel/dsp-nebula-server` (tag `latest`; each release also has a dated tag, see
+[Releases](#releases)).
 The game, Nebula and its mods update by themselves (see [Updating](#updating)), and the saves are backed up
 (see [Backups](#backups)).
 
@@ -25,31 +26,29 @@ Nebula team.**
 
 ## Quick start on Unraid
 
-1. **Give containers time to stop.** The server needs up to 150 seconds to save when it stops.
-   - *Settings > Docker > Docker Stop Timeout*: set `150` (the default is 10).
-   - *Settings > Disk Settings > Shutdown time-out*: set at least 150 plus the VM shutdown time-out
-     (*Settings > VM Manager*), plus a margin. With VMs, `240` is a good value. The default is 90.
-
-   Both are global settings: they apply to every container and to every shutdown of the server.
-
-2. **Install.** In *Apps*, search for `Dyson Sphere Program` and install *Dyson-Sphere-Program-Nebula*.
+1. **Install.** In *Apps*, search for `Dyson Sphere Program` and install *Dyson-Sphere-Program-Nebula*.
    It starts by itself.
 
    For a much faster first start, change *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`
    (your pool's name in place of `cache`) before you click *Apply*.
    The default `/mnt/user/...` path works too, only slower. See [Storage on Unraid](#storage-on-unraid).
 
-3. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
+2. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
    your phone, or type your account name and password. Leave *Remember me* ticked, so the sign-in is
    kept. The first start prepares Wine and installs Steam before the window appears. The page lists
    every step and marks the one under way.
 
-4. **Wait.** Steam downloads the game (about 2 GB) and the mods are fetched. The page and the
+3. **Wait.** Steam downloads the game (about 2 GB) and the mods are fetched. The page and the
    container log show the progress. Then the server starts, and the page closes once it has loaded.
 
-5. **Join.** The log says `Listening server on port 8469` when the server is ready. In the game:
+4. **Join.** The log says `Listening server on port 8469` when the server is ready. In the game:
    *Multiplayer* > *Join Game*, then your server's address and port `8469`.
    For friends outside your home, forward TCP port 8469 on your router.
+
+5. **Strongly recommended: give it time to save when it stops.** Unraid gives every container 10 seconds by
+   default, which can cut the server's exit save short. Set *Settings > Docker > Docker stop timeout* to `150`,
+   and *Settings > Disk Settings > Shutdown time-out* longer than that. See
+   [Stopping and Unraid's time-outs](#stopping-and-unraids-time-outs).
 
 Later starts skip all of this and go straight to the server, after a short check for updates. The WebUI only
 answers while a setup step or an update is running at a start, and after one until the server has loaded.
@@ -153,7 +152,38 @@ Saves are in `data/docs/Dyson Sphere Program/Save/` inside your appdata folder.
   progress since then is not used.
 - The server backs the saves up by itself: see [Backups](#backups).
 
-Give the server time to stop: see step 1 of the quick start.
+Give the server time to save when it stops: see [Stopping and Unraid's time-outs](#stopping-and-unraids-time-outs).
+
+## Stopping and Unraid's time-outs
+
+The server saves the game when it stops, as `_lastexit_`. That exit save took 5-6 s with saves of 660-860 MB and
+52 s with a 12.5 GB save; closing the game and Steam afterwards takes up to 45 s more. The container asks Docker
+for 150 s (`--stop-timeout=150` in the template), but on Unraid that only applies to a plain `docker stop` on the
+command line:
+
+- The Docker tab's *Stop* button stops the container with the global *Settings > Docker > Docker stop timeout*
+  (default 10 s) instead.
+- Stopping the Docker service, stopping the array, and a shutdown or reboot of Unraid run `docker stop` with that
+  same time-out.
+- A shutdown or reboot also has *Settings > Disk Settings > Shutdown time-out* (default 90 s) for everything,
+  VMs included. When it runs out, Unraid ends whatever still runs.
+
+**Strongly recommended** (both are optional, global settings):
+
+- *Settings > Docker > Docker stop timeout*: `150`. It can be changed without stopping Docker. `60` is enough
+  for saves up to about 1 GB (an exit save of 5-6 s, plus up to 45 s to close). Containers that stop sooner
+  are not held up: the time-out is only the longest Docker waits.
+- *Settings > Disk Settings > Shutdown time-out*: longer than the Docker stop timeout, plus the VM shutdown
+  time-out (*Settings > VM Manager*) if you run VMs. With VMs, `240` is a good value.
+
+**When a time-out is too short,** the game is ended before its exit save is done, and the play since its last
+autosave is lost. While the server runs, the game autosaves every 8 minutes (its default); an idle server does
+not autosave, so it has nothing newer to lose. The autosaves (`_autosave_0` to `_autosave_3`, or
+`_autosave_errored` after the game has shown an error) and the backups are separate files that the exit save does
+not touch. `_lastexit_` is written over in place, though: a cut-short exit save leaves it incomplete (the earlier
+`_lastexit_` is gone with it), and as the newest save it is the one the next start loads. If that start does not
+load, set `SAVE` to the newest autosave (`_autosave_0`, or `_autosave_errored` when that is newer) for one start,
+or restore a backup (see [Restore](#restore)).
 
 ## Backups
 
@@ -315,9 +345,9 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 | `Backups: skipped a backup ...` | The disk is nearly full. Free some space; the game's own saves need it. |
 | `No game in /game` or `No mods in /mods`, with `read-only` | The folder must be writable for the first start. |
 | The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory). |
-| The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory). Exit code 137 right after you stopped it means the stop time-out was too short (step 1). |
+| The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
-| Progress is missing after a restart | The stop was cut short: check both time-outs in step 1. Or `SAVE` is still set, see [Saves](#saves). |
+| Progress is missing after a restart | The stop was cut short: see [Stopping](#stopping-and-unraids-time-outs). Or `SAVE` is still set, see [Saves](#saves). |
 
 When a setup step fails, the message is in the log and on the setup page. The container waits 5 minutes
 before it stops (with Compose it then tries again).
@@ -334,13 +364,21 @@ Open an issue at https://github.com/matthewariel/dsp-nebula-server/issues. Add t
 `Versions:` line from the log, and the last lines of the log. Please do not ask the Nebula team about
 this container.
 
+## Releases
+
+Each release of the image has a dated tag: `2026.12.20`, and `2026.12.20.2` for a second release the same day.
+These replace the older tags made of the Nebula version and a revision (`0.9.27-r1`, `0.9.27-r2`), which stay
+valid. The game, Nebula and the mods update at run time, so a release is about the image itself; the notes of
+each release on [GitHub](https://github.com/matthewariel/dsp-nebula-server/releases) list the game, Nebula and
+Wine versions it was tested with. `latest` is always the newest release.
+
 ## Building it yourself
 
 `scripts/build.sh` builds the image (tag `dsp-nebula-server:local`). `tests/test-lib.sh`,
 `python3 tests/test_mods.py`, `python3 tests/test_backup.py`, `tests/test-repo.sh` and `node tests/test-tracker.mjs`
 run offline. `scripts/inspect-image.sh IMAGE` checks
-a built image without starting it. Releases are built by the workflow in `.github/workflows/` from a tag
-like `0.9.27-r1` or a date like `2026.12.20`; the Wine version of each release is in its workflow summary and in
+a built image without starting it. Releases are built by the workflow in `.github/workflows/` from a dated tag
+like `2026.12.20` (older ones: `0.9.27-r1`); the Wine version of each release is in its workflow summary and in
 `/usr/share/doc/dsp-nebula-server/packages.txt` inside the image.
 How the scripts work, and how to build an image on top of this one: [docs/how-it-works.md](docs/how-it-works.md).
 

@@ -14,35 +14,20 @@
   <License>GPL-3.0-or-later</License>
   <Category>GameServers:</Category>
   <ExtraSearchTerms>dyson sphere program dsp nebula multiplayer dedicated server</ExtraSearchTerms>
-  <Overview>Dyson Sphere Program (DSP) dedicated multiplayer server, using the Nebula multiplayer mod. Unofficial community project; questions go to this project, not to the Nebula team.
-
-You need a Steam account that owns the game. The game is not part of the image. At the first start, open the WebUI and sign in to Steam once (QR code or password). Steam then downloads the game, the mods are fetched, and the server starts. Join on port 8469.
-
-Updates: the game, Nebula and its mods update by themselves. The game only moves to a version Nebula supports, and the server says so when Nebula is not ready for a new game version yet. While it runs, an update is applied by a save and restart once nobody has been connected for 5 minutes. If an update does not load, the previous game and mods come back by themselves.
-
-Backups: the save is backed up when the server starts and every hour while it runs (12 kept, compressed), without slowing the game down. Backups on the same disk protect against mistakes, a broken save or a bad update, not against a failed disk.
-
-The WebUI only answers while that setup or an update runs. It is not encrypted, so use it on your home network only.
-
-Storage: the default Appdata path under /mnt/user works, but the first start is much slower through Unraid's share layer: about 23 minutes on one server, against about 1 minute writing to the pool directly. For a faster first start, set Appdata to /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache; when the appdata share is kept on that pool only). The log and the setup page say so when this applies; it is not an error.
-
-Memory: plan for 12 GB for a new or small game, about 18 GB for a large save (a save file up to about 2 GB), 40-45 GB for a late-game save of 8-10 GB and 50-60 GB for a save of 12 GB or more. The server uses about 7-14 GB after loading a save of up to 2 GB, 34-47 GB with the 8-12 GB saves we tested, and grows slowly while it runs. This template sets no memory limit, so make sure the host has that much free: if the whole machine runs out, Linux ends the largest process, which may be a VM. If you add a limit, leave at least 4 GB above what the server uses after loading: at the limit the game is ended without saving. Measured over up to 7 hours on small saves: if it runs for weeks with a limit, check its memory now and then, or restart it now and then (it saves when it stops). Details: README, Memory.
-
-Stopping: the server saves when it stops and needs up to 150 seconds. Unraid's default is 10 seconds, so first set Settings, Docker, Docker Stop Timeout to 150, and Settings, Disk Settings, Shutdown time-out to at least 150 plus the VM shutdown time-out (240 is a good value with VMs). Both settings are global and apply to every container.
-
-Sign-in: leave Remember me ticked, so the sign-in is kept.</Overview>
-  <Requires>A Steam account that owns Dyson Sphere Program. Memory: plan for 12 GB for a new or small game, about 18 GB for a large save, 40-60 GB for a late-game save of 8 GB or more. Docker Stop Timeout set to 150 (Settings, Docker), and Shutdown time-out set to at least 150 plus the VM shutdown time-out (Settings, Disk Settings).</Requires>
+  <Overview>Dyson Sphere Program (DSP) dedicated multiplayer server with the Nebula mod: it runs the game headless and keeps the game, Nebula and its mods up to date by itself. At the first start, open the WebUI and sign in once to a real Steam account that owns the game; Steam then downloads it, and players join on port 8469. It needs memory to match your save, from 12 GB for a new game to 50-60 GB for a very late one: see Memory in the README before you install.</Overview>
+  <Requires>A Steam account that owns Dyson Sphere Program, and memory to match your save: 12 GB for a new or small game, about 18 GB for a large one, 40-60 GB for a late-game save of 8 GB or more (README, Memory).</Requires>
+  <Changes>Release tags are dates: 2026.12.20, and 2026.12.20.2 for a second release the same day. They replace the older tags of Nebula version and revision (0.9.27-r1, 0.9.27-r2), which stay valid. The notes of each release list the game, Nebula and Wine versions it was tested with: https://github.com/matthewariel/dsp-nebula-server/releases</Changes>
   <!-- The setup page (Steam sign-in, download progress). The server itself has no web page. -->
   <WebUI>http://[IP]:[PORT:6080]/</WebUI>
-  <!-- init reaps Wine's child processes and passes the stop signal on. The 150 s stop timeout is what a plain
-       "docker stop" uses; Unraid's own stops also depend on Settings, Docker, Docker Stop Timeout, and a shutdown on
-       Settings, Disk Settings, Shutdown time-out (see docs/how-it-works.md). -->
+  <!-- init reaps Wine's child processes and passes the stop signal on. The 150 s stop timeout only applies to a plain
+       "docker stop": Unraid's Stop button and its shutdowns use the global Docker stop timeout instead, and a
+       shutdown is capped by Settings, Disk Settings, Shutdown time-out (see docs/how-it-works.md, Stop time-outs). -->
   <ExtraParams>--init --stop-timeout=150</ExtraParams>
   <PostArgs>server</PostArgs>
 
   <Config Name="Game port" Target="8469" Default="8469" Mode="tcp" Description="Port players connect to. Forward it on your router for players outside your network." Type="Port" Display="always" Required="true" Mask="false">8469</Config>
 
-  <Config Name="Setup page" Target="6080" Default="8479" Mode="tcp" Description="Port of the setup page (WebUI). Only answers during the first start, while an update runs at a start, or when Steam needs a new sign-in." Type="Port" Display="always" Required="true" Mask="false">8479</Config>
+  <Config Name="Setup page" Target="6080" Default="8479" Mode="tcp" Description="Port of the setup page (WebUI). Only answers during the first start, while an update runs at a start, or when Steam needs a new sign-in. It is not encrypted: use it on your home network only." Type="Port" Display="always" Required="true" Mask="false">8479</Config>
 
   <Config Name="Appdata" Target="/appdata" Default="/mnt/user/appdata/dyson-sphere-program-nebula" Mode="rw" Description="Everything: the Steam client and its sign-in, the game (and the previous game, kept for a rollback), the mods, saves and logs. About 17 GB, plus the backups when they are kept here. A /mnt/user path works, but the first start is much slower through Unraid's share layer (about 23 min instead of about 1 min). Faster: /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache; when the appdata share is kept on that pool only). See Storage in the README." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/dyson-sphere-program-nebula</Config>
 
@@ -66,5 +51,5 @@ Sign-in: leave Remember me ticked, so the sign-in is kept.</Overview>
   <Config Name="Update check (hours)" Target="UPDATE_CHECK_HOURS" Default="6" Description="How often a running server looks for updates. It applies one by saving and restarting once nobody has been connected for 5 minutes; it never removes a player. 0: only when the container starts." Type="Variable" Display="advanced" Required="false" Mask="false">6</Config>
   <Config Name="Worker threads" Target="WORKERS" Default="auto" Description="Simulation worker threads. auto fits them to the CPUs this container may use (CPU pinning). game leaves the game's own choice. Or a number." Type="Variable" Display="advanced" Required="false" Mask="false">auto</Config>
   <Config Name="Steam wait" Target="STEAM_WAIT" Default="180" Description="Seconds to wait for Steam at start before giving up." Type="Variable" Display="advanced" Required="false" Mask="false">180</Config>
-  <Config Name="Stop wait" Target="STOP_WAIT" Default="90" Description="Seconds to wait for the save when the server stops. Closing the game and Steam takes up to 45 more, so keep it at least 45 below the Docker stop timeout." Type="Variable" Display="advanced" Required="false" Mask="false">90</Config>
+  <Config Name="Stop wait" Target="STOP_WAIT" Default="90" Description="Seconds the server waits for its exit save when it stops (90 fits a Docker stop timeout of 150); closing the game and Steam takes up to 45 more. Strongly recommended: Settings, Docker, Docker stop timeout 150 (default 10; 60 is enough for saves up to about 1 GB), and Settings, Disk Settings, Shutdown time-out longer than that, plus the VM shutdown time-out if you run VMs (default 90; 240 is a good value with VMs). Unraid's Stop button and every Unraid shutdown or reboot use that global Docker stop timeout, not this container's own 150 s. If it is too short, the game is ended before its exit save is done, and the play since its last autosave (every 8 minutes by default) is lost. See README, Stopping." Type="Variable" Display="always" Required="false" Mask="false">90</Config>
 </Container>

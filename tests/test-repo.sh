@@ -36,11 +36,16 @@ for f in files:
     need(t("Name") not in names, "two templates with the same Name"); names.add(t("Name"))
     need(t("Repository") == f"{image}:latest", f"Repository is not {image}:latest")
     need(t("TemplateURL") == f"{raw}/{f}", "TemplateURL is not the raw URL of this file")
-    need(t("Support") == f"{repo}/issues", "Support is not this repository's issues")
+    # Support: this repository's issues, or an Unraid forum [Support] thread (a one-line change in the template).
+    need(t("Support") == f"{repo}/issues" or re.fullmatch(r"https://forums\.unraid\.net/topic/\d+-[a-z0-9-]+/?", t("Support")),
+         "Support is neither this repository's issues nor an Unraid forum thread")
     need(t("Project") == repo, "Project is not this repository")
     need(t("Icon") == f"{raw}/assets/icon.png", "Icon is not assets/icon.png of this repository")
     need(t("Category") in ("GameServers:",), "Category is not GameServers:")
     need(t("Overview").startswith("Dyson Sphere Program (DSP)"), "Overview does not open with Dyson Sphere Program (DSP)")
+    # Short and sweet: details live in the README and the settings' help texts.
+    need(len(re.findall(r"[.!?](\s|$)", t("Overview"))) <= 3 and len(t("Overview")) <= 600, "Overview is longer than 3 sentences / 600 characters")
+    need("README" in t("Overview") and "Memory" in t("Overview"), "Overview does not point to Memory in the README")
     terms = t("ExtraSearchTerms").split()
     need(all(w in terms for w in "dyson sphere program dsp nebula multiplayer dedicated server".split()),
          "ExtraSearchTerms lacks some of: dyson sphere program dsp nebula multiplayer dedicated server")
@@ -168,8 +173,8 @@ for f in templates/*.xml; do
   check "$f: Appdata default stays /mnt/user/appdata/... ($default)" '[[ "$default" == /mnt/user/appdata/* ]]'
   for what in "$pool_path" "23 min"; do
     check "$f: Appdata description names '$what'" '[[ "$desc" == *"$what"* ]]'
-    check "$f: Overview names '$what'" '[[ "$over" == *"$what"* ]]'
   done
+  check "$f: Overview leaves the storage detail to the README and Appdata" '[[ "$over" != *"$pool_path"* ]]'
   # The container's check looks at the folder the template mounts: on through shfs, off on the pool's own file system.
   mi="$tmp/mountinfo"
   printf '%s\n' "600 500 0:61 / / rw - overlay overlay rw" "700 600 0:52 /appdata/x $target rw,noatime - fuse.shfs shfs rw" >"$mi"
@@ -181,6 +186,20 @@ for f in README.md docs/how-it-works.md; do
   for what in "$pool_path" "23 min" "1 min" "47 s" "not like-for-like" "## Storage on Unraid"; do
     check "$f names '$what'" 'grep -qF -- "$what" "$f"'
   done
+done
+# Unraid's stop time-outs: recommended (not required), with the real mechanism, everywhere it is explained.
+stopdesc="$(tpl_attr STOP_WAIT Description)"
+for what in "Strongly recommended" "Docker stop timeout 150" "Shutdown time-out" "Stop button" "last autosave"; do
+  check "template: Stop wait help names '$what'" '[[ "$stopdesc" == *"$what"* ]]'
+done
+check "template: Stop wait help is shown" '[[ "$(tpl_attr STOP_WAIT Display)" == always ]]'
+check "template: ExtraParams keeps --stop-timeout=150" 'grep -qF "<ExtraParams>--init --stop-timeout=150</ExtraParams>" "$tpl"'
+check "template: Requires does not list the time-outs" 'python3 -c "import sys, xml.etree.ElementTree as E; sys.exit(\"timeout\" in E.parse(sys.argv[1]).getroot().findtext(\"Requires\").lower())" "$tpl"'
+for what in "## Stopping and Unraid's time-outs" "Strongly recommended" "Docker stop timeout" "Shutdown time-out" "52 s" "_lastexit_" "## Releases" "2026.12.20.2" "0.9.27-r1"; do
+  check "README names '$what'" 'grep -qF -- "$what" README.md'
+done
+for what in "DOCKER_TIMEOUT" "rc.docker" "DockerClient.php" "FileMode.Create"; do
+  check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
 done
 check "no exclusive-shares advice anywhere" '! grep -rniE "exclusive share|Permit exclusive|stop the array" --exclude-dir=.git --exclude-dir=tests --exclude=LICENSE .'
 check "README: install step points to the storage advice" 'grep -qF "See [Storage on Unraid](#storage-on-unraid)." README.md'
