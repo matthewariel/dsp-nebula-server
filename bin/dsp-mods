@@ -1,27 +1,44 @@
 #!/usr/bin/env python3
-"""Mods for the server: the mod profile from Thunderstore, plus the user's own mods.
+"""Mods for the server: the mod profile from Thunderstore, the user's own mods, and the update check.
 
   dsp-mods build DIR PACKAGE[-VERSION] ...   build the mod profile in DIR from Thunderstore packages
   dsp-mods user SRC GAMEDIR [LOCKFILE]       add the user's own mods from SRC to a staged game folder
+  dsp-mods rollback DIR                      put back the profile the last build replaced (DIR/.previous)
+  dsp-mods latest AUTHOR-NAME                the newest version on Thunderstore
+  dsp-mods needs-game AUTHOR-NAME-VERSION [DIR]
+                                             the game build a Nebula release was made for; nothing when unknown
+  dsp-mods check DIR GAME RECORD PACKAGE[-VERSION] ...
+                                             what an update would do now, as one JSON line (see plan())
+  dsp-mods fetch DIR PACKAGE[-VERSION] ...   download what a build would need into DIR/cache, change nothing else
 
 A profile is laid out the way r2modman does it and is copied over the game folder:
   DIR/{winhttp.dll,doorstop_config.ini,BepInEx/...}, DIR/profile.lock (what is in it), DIR/managed.txt (what it
   was built from), DIR/cache (the downloaded zips). DIR/user is the user's and is never touched by build.
 While a build swaps the old profile for the new one, managed.txt says "incomplete", so a build that was cut short
-is simply run again.
+is simply run again. The profile a build replaces is kept in DIR/.previous (with its managed.txt, profile.lock and
+state.json), so `rollback` can put it back. DIR/state.json says which Nebula the profile has and which game build
+that Nebula was made for.
 Dependencies are resolved recursively. A version given on the command line wins; otherwise the version named by
 the first dependant is used, and a package named without a version gets the newest one.
 User mods (SRC) are Thunderstore zips as downloaded, plugin folders, or single .dll files. Their dependencies are
 not downloaded; a missing one is named in one line. Config files in them are only added, never written over, so
 changes made on the server survive a restart.
-Downloads: https only. A package version listed in SHA256 (the set this image was tested with) must match it.
+Downloads: https only. A package version listed in SHA256 (the set this image was tested with) must match it. Any
+other zip's sha256 is recorded in DIR/cache/SHA256SUMS the first time it is downloaded, and a later download of the
+same version must match it (Thunderstore versions never change once published). The zip's manifest must name the
+package and version that were asked for.
+Which game build a Nebula release needs: Thunderstore's changelog for that version ("Compatible with game version
+X"), else the CHANGELOG.md in the zip, else the one build number in NebulaPatcher.dll.
 """
+import datetime
 import hashlib
 import json
 import os
 import re
 import shutil
 import sys
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -29,10 +46,14 @@ from pathlib import Path
 BASE = os.environ.get("THUNDERSTORE_URL", "https://thunderstore.io").rstrip("/")
 API = BASE + "/api/experimental/package/{ns}/{name}/"
 DL = BASE + "/package/download/{ns}/{name}/{ver}/"
+CHANGELOG = BASE + "/api/experimental/package/{ns}/{name}/{ver}/changelog/"
+NEBULA = "nebula-NebulaMultiplayerMod"
 # Top-level folders in a package that map onto BepInEx folders of the same name.
 ROUTED = {"plugins", "patchers", "config", "core", "monomod"}
 # Entries of DIR that a rebuild leaves alone.
-KEEP = {"cache", "user", ".build"}
+KEEP = {"cache", "user", ".build", ".previous"}
+PREVIOUS = ".previous"
+SUMS = "SHA256SUMS"
 INCOMPLETE = "incomplete\n"
 # Thunderstore package versions never change once published. These are the files of the tested set (the image's
 # Nebula pin and its dependencies), as downloaded on 2026-12-13; any other version is taken as it comes.
@@ -73,26 +94,72 @@ def split(spec):
     return ns, name, ver
 
 
+def sums_read(cache):
+    """cache/SHA256SUMS -> {zip name: sha256}."""
+    out = {}
+    try:
+        for line in (cache / SUMS).read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+                out[parts[1]] = parts[0]
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def sums_add(cache, name, digest):
+    with open(cache / SUMS, "a") as f:
+        f.write(f"{digest}  {name}\n")
+
+
+def manifest_of(zip_path):
+    with zipfile.ZipFile(zip_path) as z:
+        return json.loads(z.read("manifest.json").decode("utf-8-sig"))
+
+
 def fetch(cache, ns, name, ver):
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / f"{ns}-{name}-{ver}.zip"
     if not path.exists():
         tmp = path.with_suffix(".part")
         data = get(DL.format(ns=ns, name=name, ver=ver))
+        digest = hashlib.sha256(data).hexdigest()
         want = SHA256.get(f"{ns}-{name}-{ver}")
-        if want and hashlib.sha256(data).hexdigest() != want:
+        if want and digest != want:
             raise Problem(f"{path.name} is not the file this image was tested with (checksum differs)")
+        seen = sums_read(cache).get(path.name)
+        if seen and digest != seen:
+            raise Problem(f"{path.name} changed on Thunderstore since it was first downloaded (checksum differs); not used")
+        if not data:
+            raise Problem(f"empty download: {path.name}")
         tmp.write_bytes(data)
         try:
             with zipfile.ZipFile(tmp) as z:
                 bad = z.testzip()
         except zipfile.BadZipFile:
             bad = path.name
+        if not bad:
+            # The zip must be the package that was asked for, not another one under its name.
+            try:
+                m = manifest_of(tmp)
+                if m.get("name") != name or str(m.get("version_number")) != ver:
+                    bad = f"{path.name} holds {m.get('name')} {m.get('version_number')}"
+            except (KeyError, ValueError, zipfile.BadZipFile):
+                bad = f"{path.name} has no readable manifest.json"
         if bad:
             tmp.unlink()
-            raise Problem(f"corrupt download: {path.name}")
+            raise Problem(f"corrupt download: {bad}")
         os.replace(tmp, path)
+        if not seen and not want:
+            sums_add(cache, path.name, digest)
     return path
+
+
+def latest(ns, name):
+    ver = json.loads(get(API.format(ns=ns, name=name)))["latest"]["version_number"]
+    if not re.fullmatch(r"[0-9][A-Za-z0-9_.]*", str(ver)):
+        raise Problem(f"{ns}-{name}: Thunderstore named an odd version")
+    return str(ver)
 
 
 def resolve(cache, specs):
@@ -103,14 +170,10 @@ def resolve(cache, specs):
         if key in chosen:
             continue
         if ver is None:
-            ver = json.loads(get(API.format(ns=ns, name=name)))["latest"]["version_number"]
-            if not re.fullmatch(r"[0-9][A-Za-z0-9_.]*", str(ver)):
-                raise Problem(f"{key}: Thunderstore named an odd version")
+            ver = latest(ns, name)
         chosen[key] = ver
         order.append((ns, name, ver))
-        with zipfile.ZipFile(fetch(cache, ns, name, ver)) as z:
-            manifest = json.loads(z.read("manifest.json").decode("utf-8-sig"))
-        todo += [split(d) for d in manifest.get("dependencies", [])]
+        todo += [split(d) for d in manifest_of(fetch(cache, ns, name, ver)).get("dependencies", [])]
     return order
 
 
@@ -152,6 +215,44 @@ def install(profile, zip_path, full, loader=True):
     return True
 
 
+def lock_versions(lock):
+    """profile.lock -> {"ns-name": version}."""
+    out = {}
+    try:
+        for line in Path(lock).read_text().split():
+            ns, name, ver = split(line)
+            if ver:
+                out[f"{ns}-{name}"] = ver
+    except (FileNotFoundError, Problem):
+        pass
+    return out
+
+
+def read_json(path):
+    try:
+        data = json.loads(Path(path).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path, data):
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def complete(root):
+    """A finished profile of ours: managed.txt says what it was built from, and the mod loader is there."""
+    managed = root / "managed.txt"
+    return managed.is_file() and managed.read_text() != INCOMPLETE and (root / "BepInEx" / "core").is_dir()
+
+
 def build(root, specs):
     root = Path(root)
     cache = root / "cache"
@@ -163,24 +264,275 @@ def build(root, specs):
     if not (tmp / "BepInEx" / "core").is_dir():
         raise Problem("the packages do not contain the BepInEx mod loader")
     (tmp / "profile.lock").write_text("".join(f"{ns}-{name}-{ver}\n" for ns, name, ver in order))
+    versions = dict((f"{ns}-{name}", ver) for ns, name, ver in order)
+    nebula = versions.get(NEBULA, "")
+    try:
+        made_for = needs_game(*split(f"{NEBULA}-{nebula}"), cache) if nebula else ""
+    except OSError:
+        made_for = ""
+    write_json(tmp / "state.json", {"nebula": nebula, "needs_game": made_for, "built": utc_now(), "spec": list(specs)})
+    # The profile being replaced is kept for a rollback, when it is a complete one. A half-swapped folder (a build
+    # cut short) is not: then .previous still holds the last complete profile and stays as it is.
+    keep_old = complete(root)
+    old_managed = (root / "managed.txt").read_text() if keep_old else ""
+    prev = root / PREVIOUS
+    if keep_old:
+        shutil.rmtree(prev, ignore_errors=True)
+        prev.mkdir()
     # From here until the last line the folder is neither the old profile nor the new one.
     (root / "managed.txt").write_text(INCOMPLETE)
     for entry in root.iterdir():
         if entry.name not in KEEP and entry.name != "managed.txt":
-            shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+            if keep_old:
+                entry.rename(prev / entry.name)
+            else:
+                shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+    if keep_old:
+        (prev / "managed.txt").write_text(old_managed)
     for entry in tmp.iterdir():
         entry.rename(root / entry.name)
     tmp.rmdir()
-    used = {f"{ns}-{name}-{ver}.zip" for ns, name, ver in order}
-    for old in cache.iterdir():
-        if old.name not in used:
-            old.unlink()
+    prune(root)
     # Last: only a complete profile says what it was built from.
     (root / "managed.txt").write_text(" ".join(specs) + "\n")
-    versions = dict((f"{ns}-{name}", ver) for ns, name, ver in order)
-    print(f"Mods: Nebula {versions.get('nebula-NebulaMultiplayerMod', 'none')}, "
+    print(f"Mods: Nebula {versions.get(NEBULA, 'none')}, "
           f"BepInEx {versions.get('xiaoye97-BepInEx', 'none')} and {max(len(order) - 2, 0)} more "
           f"from Thunderstore (list: profile.lock in the mods folder)", flush=True)
+
+
+def prune(root):
+    """Removes the cached zips that neither the profile nor the kept previous one uses. SHA256SUMS stays."""
+    cache = root / "cache"
+    used = set()
+    for lock in (root / "profile.lock", root / PREVIOUS / "profile.lock"):
+        used |= {f"{k}-{v}.zip" for k, v in lock_versions(lock).items()}
+    if cache.is_dir():
+        for old in cache.iterdir():
+            if old.suffix in (".zip", ".part") and old.name not in used:
+                old.unlink()
+
+
+def rollback(root):
+    """Puts the profile the last build replaced back in place. The current one is removed."""
+    root = Path(root)
+    prev = root / PREVIOUS
+    if not complete(prev):
+        raise Problem("there is no previous mod profile to go back to")
+    (root / "managed.txt").write_text(INCOMPLETE)
+    for entry in root.iterdir():
+        if entry.name not in KEEP and entry.name != "managed.txt":
+            shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+    managed = (prev / "managed.txt").read_text()
+    for entry in prev.iterdir():
+        if entry.name != "managed.txt":
+            entry.rename(root / entry.name)
+    shutil.rmtree(prev)
+    (root / "managed.txt").write_text(managed)
+    print(f"Mods: went back to Nebula {lock_versions(root / 'profile.lock').get(NEBULA, 'none')}", flush=True)
+
+
+# --- Which game build a Nebula release needs
+
+GAME_BUILD = re.compile(r"Compatible with game version (\d+(?:\.\d+){3})")
+
+
+def build_from_changelog(text, ver):
+    """The build named in VER's section of a changelog ("0.9.27:" up to the next "x.y.z:" line); "" when none."""
+    section, inside = [], False
+    for line in text.replace("\r", "").split("\n"):
+        head = re.fullmatch(r"\s*v?(\d+\.\d+\.\d+)\s*:\s*", line)
+        if head:
+            if inside:
+                break
+            inside = head.group(1) == ver
+            continue
+        if inside:
+            section.append(line)
+    found = {m.group(1) for m in GAME_BUILD.finditer("\n".join(section))}
+    return found.pop() if len(found) == 1 else ""
+
+
+def build_from_dll(data):
+    """The one build number (a.b.c.dddd) stored as a UTF-16 string in NebulaPatcher.dll; "" for none or several."""
+    pat = rb"(?:\d\x00)+\.\x00(?:\d\x00)+\.\x00(?:\d\x00)+\.\x00(?:\d\x00){4,6}(?!\d\x00)"
+    found = {m.decode("utf-16-le") for m in re.findall(pat, data)}
+    return found.pop() if len(found) == 1 else ""
+
+
+def build_from_zip(path, ver):
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+            for n in names:
+                if n.rsplit("/", 1)[-1].lower() == "changelog.md":
+                    found = build_from_changelog(z.read(n).decode("utf-8-sig", "replace"), ver)
+                    if found:
+                        return found
+            for n in names:
+                if n.rsplit("/", 1)[-1] == "NebulaPatcher.dll":
+                    return build_from_dll(z.read(n))
+    except (OSError, zipfile.BadZipFile, KeyError):
+        pass
+    return ""
+
+
+def needs_game(ns, name, ver, cache=None, online=True):
+    """The game build NS-NAME-VER was made for, "" when unknown. A zip in the cache first (no network), then
+    Thunderstore's changelog for that version. Raises OSError when Thunderstore cannot be reached."""
+    if cache is not None:
+        found = build_from_zip(Path(cache) / f"{ns}-{name}-{ver}.zip", ver)
+        if found:
+            return found
+    if not online:
+        return ""
+    try:
+        data = json.loads(get(CHANGELOG.format(ns=ns, name=name, ver=ver)))
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            return ""
+        raise
+    return build_from_changelog(str(data.get("markdown") or ""), ver) if isinstance(data, dict) else ""
+
+
+# --- The update check
+
+def vkey(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or ""))
+
+
+def pair_in(pairs, game, nebula, now=None):
+    """GAME/NEBULA is in PAIRS. With NOW: a pair marked "crash" (the game ended before it had loaded, without
+    Nebula's own words; that can be a one-off) only counts for RETRY_HOURS."""
+    for p in pairs or []:
+        if not isinstance(p, dict) or p.get("game") != game or p.get("nebula") != nebula:
+            continue
+        if now is not None and p.get("why") == "crash" and now - float(p.get("at") or 0) >= RETRY_HOURS * 3600:
+            continue
+        return True
+    return False
+
+
+RETRY_HOURS = 24
+
+
+def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
+    """The decision table of an update (docs/how-it-works.md, "Updates"). Pure: no files, no network.
+      game       A, the installed game build ("" unknown)
+      nebula     N, the Nebula wanted now (the newest, or NEBULA_VERSION)
+      needs      B, the game build N was made for ("" unknown)
+      cur        P, the Nebula in the profile; cur_needs: the build P was made for ("" unknown)
+      others     the other mods that change, as texts "Author-Name 1.0.0 -> 1.1.0"
+      record     /data/.updates.json: "bad" pairs that did not load, "good" pairs that did, the last "steam" try
+    Returns {"action": none|keep|mods|game|wait, "text": one line for the log and the page, "watch": bool}.
+      none/keep  start what is installed (keep: something newer exists but is held back; the text says why)
+      mods       rebuild the mods (Nebula N and the other mods), then start and watch the first load
+      game       download game B with Steam, swap it in when it is exactly B, then as mods
+      wait       no working pair: do not start the game, check again later
+    watch: the pair that starts is not known to load (its first load is watched and rolled back on failure)."""
+    now = time.time() if now is None else now
+    record = record if isinstance(record, dict) else {}
+    bad, good = record.get("bad") or [], record.get("good") or []
+    is_bad = lambda g, n: pair_in(bad, g, n, now)
+    change = nebula != cur or bool(others)
+    what = []
+    if nebula != cur:
+        what.append(f"Nebula {cur or 'none'} \u2192 {nebula}")
+    what += others
+    what = ", ".join(what)
+
+    def out(action, text, watch=None):
+        if watch is None:
+            # The pair that will run: proven when it loaded before, or when Nebula names exactly this game build.
+            run_n = nebula if action in ("mods", "game") else cur
+            run_g = needs if action == "game" else game
+            run_b = needs if run_n == nebula else cur_needs
+            watch = action in ("mods", "game") or not (run_b and run_b == run_g) and not pair_in(good, run_g, run_n)
+        return {"action": action, "text": text, "watch": bool(watch and action != "wait"), "game": game,
+                "nebula": nebula, "needs_game": needs, "from_nebula": cur, "from_needs_game": cur_needs}
+
+    if not game:
+        return out("mods" if change else "none",
+                   f"Updating the mods: {what}" if change else f"Updates: nothing new (Nebula {cur}; the game version is unknown)")
+    if not needs:
+        if not change:
+            return out("none", f"Updates: nothing new (Nebula {cur}; which game build it is made for is unknown)")
+        if is_bad(game, nebula):
+            return out("keep", f"Nebula {nebula} did not load with game {game} before; staying on Nebula {cur}.")
+        return out("mods", f"Could not tell which game build Nebula {nebula} needs; trying it. Updating the mods: {what}")
+    c = (vkey(needs) > vkey(game)) - (vkey(needs) < vkey(game))
+    if c == 0:
+        if is_bad(game, nebula):
+            if nebula != cur:
+                return out("keep", f"Nebula {nebula} did not load with game {game} before; staying on Nebula {cur} "
+                                   f"until a newer Nebula is out.")
+            return out("wait", waiting_text(game, nebula, needs))
+        if not change:
+            return out("none", f"Updates: up to date (game {game}, Nebula {cur})")
+        return out("mods", f"Updating {what} (made for game {game})")
+    if c > 0:
+        steam = record.get("steam") or {}
+        if is_bad(needs, nebula):
+            return out("keep", f"Nebula {nebula} did not load with game {needs} before; staying on game {game} with "
+                               f"Nebula {cur} until a newer Nebula is out.")
+        if steam.get("wanted") == needs and now - float(steam.get("at") or 0) < RETRY_HOURS * 3600:
+            if steam.get("why") and not steam.get("had"):
+                return out("keep", f"Nebula {nebula} needs game {needs}; the last try to update the game did not work "
+                                   f"({steam['why']}). Staying on game {game} with Nebula {cur}; trying again in "
+                                   f"{RETRY_HOURS} hours, or at the next start of the container.")
+            return out("keep", f"Nebula {nebula} needs game {needs}, but Steam offered {steam.get('had') or 'another build'}. "
+                               f"Staying on game {game} with Nebula {cur}; checking again later.")
+        return out("game", f"Updating the game {game} \u2192 {needs}" + (f" and {what}" if change else ""))
+    # Nebula N is made for an older game build than the one installed.
+    if is_bad(game, nebula):
+        if nebula != cur and cur and cur_needs == game and not is_bad(game, cur):
+            return out("keep", f"Nebula {nebula} is made for game {needs}, older than this server's game {game}. "
+                               f"Staying on Nebula {cur}.")
+        return out("wait", waiting_text(game, nebula, needs))
+    if nebula != cur and cur and cur_needs == game:
+        return out("keep", f"Nebula {nebula} is made for game {needs}, older than this server's game {game}. "
+                           f"Staying on Nebula {cur}.")
+    if not change:
+        return out("none", f"Updates: nothing new (Nebula {cur} is made for game {needs}; it runs with game {game} here)")
+    return out("mods", f"Nebula {nebula} is made for game {needs}; this server has game {game}. Trying it. "
+                       f"Updating the mods: {what}")
+
+
+def waiting_text(game, nebula, needs):
+    return (f"The game was updated to {game}, and Nebula does not support it yet (newest: {nebula}, made for {needs}). "
+            f"The server starts by itself once a Nebula release for {game} is out. Players who have not updated "
+            f"their game yet cannot join a server either way.")
+
+
+def check(root, game, record_path, specs):
+    """Looks up what an update would do now. Network failures give action "offline" and change nothing."""
+    root = Path(root)
+    cache = root / "cache"
+    have = lock_versions(root / "profile.lock")
+    state = read_json(root / "state.json")
+    cur = have.get(NEBULA, "")
+    try:
+        nebula, others = cur, []
+        for spec in specs:
+            ns, name, ver = split(spec)
+            key = f"{ns}-{name}"
+            want = ver or latest(ns, name)
+            if key == NEBULA:
+                nebula = want
+            elif have.get(key) != want:
+                others.append(f"{key} {have.get(key, 'none')} \u2192 {want}")
+        needs = needs_game(*split(f"{NEBULA}-{nebula}"), cache) if nebula else ""
+        if state.get("nebula") == cur and cur:
+            cur_needs = str(state.get("needs_game") or "")
+        elif cur == nebula:
+            cur_needs = needs
+        else:
+            cur_needs = needs_game(*split(f"{NEBULA}-{cur}"), cache) if cur else ""
+    except (OSError, ValueError, KeyError, Problem) as err:
+        reason = getattr(err, "reason", None) or err
+        return {"action": "offline", "text": f"Updates: could not reach Thunderstore ({reason}); starting with what is "
+                                             f"installed.", "watch": False, "game": game, "nebula": cur,
+                "needs_game": "", "from_nebula": cur, "from_needs_game": str(state.get("needs_game") or "")}
+    return plan(game, nebula, needs, cur, cur_needs, others, read_json(record_path))
 
 
 def user(src, game, lock=None):
@@ -232,6 +584,20 @@ def main(argv):
             build(argv[1], argv[2:])
         elif len(argv) in (3, 4) and argv[0] == "user":
             user(*argv[1:])
+        elif len(argv) == 2 and argv[0] == "rollback":
+            rollback(argv[1])
+        elif len(argv) == 2 and argv[0] == "latest":
+            ns, name, _ = split(argv[1])
+            print(latest(ns, name))
+        elif len(argv) in (2, 3) and argv[0] == "needs-game":
+            ns, name, ver = split(argv[1])
+            if not ver:
+                raise Problem("needs-game wants AUTHOR-NAME-VERSION")
+            print(needs_game(ns, name, ver, Path(argv[2]) / "cache" if len(argv) == 3 else None))
+        elif len(argv) >= 5 and argv[0] == "check":
+            print(json.dumps(check(argv[1], argv[2], argv[3], argv[4:]), ensure_ascii=False))
+        elif len(argv) >= 3 and argv[0] == "fetch":
+            resolve(Path(argv[1]) / "cache", argv[2:])
         else:
             sys.exit(__doc__)
     except Problem as err:

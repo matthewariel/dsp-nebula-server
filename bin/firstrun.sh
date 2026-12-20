@@ -4,9 +4,9 @@
 #   1. Steam sign-in   no saved sign-in in /steam: the setup page shows the Steam window until somebody signs in
 #   2. Game            no game in /game: the signed-in Steam client downloads it, then it is moved to /game
 #   3. Mods            no mod profile in /mods: BepInEx, Nebula and its dependencies come from Thunderstore
-# The game is only ever downloaded when /game has none. To update it later, empty that folder and start again.
-# Environment: SETUP=off (never run this; missing parts are errors, as before), NEBULA_VERSION (a version or
-#   "latest"; default: the version this image was tested with), MODS (more Thunderstore packages, "Author-Name"
+# Keeping the game and the mods up to date afterwards is update.sh's part (AUTO_UPDATE).
+# Environment: SETUP=off (never run this; missing parts are errors, as before), NEBULA_VERSION (a version; empty or
+#   "latest": the newest), MODS (more Thunderstore packages, "Author-Name"
 #   or "Author-Name-1.2.3", separated by spaces or commas), GAME_STALL (seconds without any download progress
 #   before giving up, default 600), LOGIN_URL (address of the setup page, only for the log), NOVNC_PORT.
 
@@ -99,60 +99,85 @@ steam_sign_in() {
   rm -f "$SIGN_IN_MARK"
 }
 
-# Lets the signed-in Steam client download the game into its own library, then moves it to /game and makes
-# Steam forget it, so Steam can never update the server's copy by itself.
-game_install() {
-  local lib used sig prev="" quiet=0 asking=0 again=0 text step shown=- phase stall="${GAME_STALL:-600}"
-  lib="$(steam_game_dir)"
+# game_download MODE: lets the signed-in Steam client download the game into its own library (steam_game_dir).
+# The app record says "update required" (app_manifest_stub), so Steam downloads the newest public build by itself.
+#   install  the first start: a sign-in Steam asks for opens the sign-in page; anything else is a setup failure
+#   update   update.sh: the same, but an unattended start (DSP_UNATTENDED, a restart for an update) or a second
+#            sign-in drops the update instead (return 1), and so does a stalled download. The setup page shows it
+#            as "game-update" with DETAIL_PREFIX in front of the progress.
+# Returns 0 once Steam reports the game installed, with Steam closed.
+game_download() {
+  local mode="${1:-install}" used sig prev="" quiet=0 asking=0 again=0 text step shown=- phase stall="${GAME_STALL:-600}"
+  local state=game-download prefix="${DETAIL_PREFIX:-}"
+  [[ "$mode" == update ]] && state=game-update
   [[ "$stall" =~ ^[0-9]+$ ]] || stall=600
+  app_installed && return 0
+  login_status "$state" "${prefix}Starting Steam"
+  # A record that is already there belongs to a download that was cut short: Steam picks it up again. One that
+  # says "installed" while Steam's folder has no game is left from a move that was cut short: start over.
+  if [[ ! -f "$(app_manifest)" ]] || [[ "$(app_state_flags)" == 4 ]]; then app_manifest_stub; fi
+  steam_set_offline 0
+  # Read by content_log_app in lib.sh.
+  CONTENT_MARK="$(log_mark "$STEAM_DIR/logs/content_log.txt")"; export CONTENT_MARK
+  start_steam -silent
+  until app_installed; do
+    if steam_needs_login; then
+      # Five checks in a row, so a state Steam only passes through does not count.
+      if ((++asking >= 5)); then
+        if [[ "$mode" == update ]] && [[ -n "${DSP_UNATTENDED:-}" || "$again" == 1 ]]; then
+          log "Updates: Steam needs a new sign-in before the game can be updated. Restart the container and open $(setup_where) to sign in."
+          notice_add steam-sign-in
+          steam_shutdown
+          return 1
+        fi
+        ((again == 0)) || setup_failed "Steam asks for a sign-in again right after one. Details: /data/logs/steam-wine.log"
+        again=1; asking=0
+        log "Setup: the saved Steam sign-in has expired. Open $(setup_where) and sign in again."
+        steam_shutdown
+        steam_sign_in
+        log "Game: downloading with Steam"
+        login_status "$state" "${prefix}Starting Steam"
+        steam_set_offline 0
+        start_steam -silent
+      fi
+    else
+      asking=0
+    fi
+    # Steam makes this folder only once a download begins; until then there is nothing to count.
+    used="$(du -sk "$STEAM_DIR/steamapps/downloading" 2>/dev/null | cut -f1 || true)"
+    phase="$(game_phase)"
+    text="$(game_progress "${used:-0}")"
+    case "$phase" in
+      ""|Downloading|Preallocating|Reconfiguring) ;;
+      Verifying*) text="Checking the files" ;;
+      Committing) text="Finishing" ;;
+      *) text="${text:-$phase}" ;;
+    esac
+    login_status "$state" "${prefix}${text:-Starting Steam}"
+    # One log line per 10 percent or new step, not one per check.
+    step="${text%%[0-9]%*}"
+    if [[ -n "$text" && "$step" != "$shown" ]]; then log "Game: $text"; shown="$step"; fi
+    sig="${used:-0}:$(content_log_app | wc -l):$(steam_login_state)"
+    if [[ "$sig" == "$prev" ]]; then quiet=$((quiet + 3)); else quiet=0; prev="$sig"; fi
+    if ((quiet >= stall)); then
+      [[ "$mode" == update ]] || setup_failed "Steam is not downloading the game. Check the internet connection, and that this Steam account owns the game."
+      log "Updates: Steam is not downloading the game update; staying on the game that is installed."
+      steam_shutdown
+      return 1
+    fi
+    sleep 3
+  done
+  log "Game: download complete"
+  steam_shutdown
+}
+
+# The first start: downloads the game, then moves it to /game and makes Steam forget it, so Steam can never
+# update the server's copy by itself (update.sh does that, only to a build Nebula is made for).
+game_install() {
+  local lib; lib="$(steam_game_dir)"
   if ! app_installed; then
     log "Game: downloading with Steam (about 2 GB, 5 GB on disk)"
-    login_status game-download "Starting Steam"
-    # A record that is already there belongs to a download that was cut short: Steam picks it up again. One that
-    # says "installed" while Steam's folder has no game is left from a move that was cut short: start over.
-    if [[ ! -f "$(app_manifest)" ]] || [[ "$(app_state_flags)" == 4 ]]; then app_manifest_stub; fi
-    steam_set_offline 0
-    # Read by content_log_app in lib.sh.
-    CONTENT_MARK="$(log_mark "$STEAM_DIR/logs/content_log.txt")"; export CONTENT_MARK
-    start_steam -silent
-    until app_installed; do
-      if steam_needs_login; then
-        # Five checks in a row, so a state Steam only passes through does not count.
-        if ((++asking >= 5)); then
-          ((again == 0)) || setup_failed "Steam asks for a sign-in again right after one. Details: /data/logs/steam-wine.log"
-          again=1; asking=0
-          log "Setup: the saved Steam sign-in has expired. Open $(setup_where) and sign in again."
-          steam_shutdown
-          steam_sign_in
-          log "Game: downloading with Steam"
-          login_status game-download "Starting Steam"
-          steam_set_offline 0
-          start_steam -silent
-        fi
-      else
-        asking=0
-      fi
-      # Steam makes this folder only once a download begins; until then there is nothing to count.
-      used="$(du -sk "$STEAM_DIR/steamapps/downloading" 2>/dev/null | cut -f1 || true)"
-      phase="$(game_phase)"
-      text="$(game_progress "${used:-0}")"
-      case "$phase" in
-        ""|Downloading|Preallocating|Reconfiguring) ;;
-        Verifying*) text="Checking the files" ;;
-        Committing) text="Finishing" ;;
-        *) text="${text:-$phase}" ;;
-      esac
-      login_status game-download "${text:-Starting Steam}"
-      # One log line per 10 percent or new step, not one per check.
-      step="${text%%[0-9]%*}"
-      if [[ -n "$text" && "$step" != "$shown" ]]; then log "Game: $text"; shown="$step"; fi
-      sig="${used:-0}:$(content_log_app | wc -l):$(steam_login_state)"
-      if [[ "$sig" == "$prev" ]]; then quiet=$((quiet + 3)); else quiet=0; prev="$sig"; fi
-      ((quiet < stall)) || setup_failed "Steam is not downloading the game. Check the internet connection, and that this Steam account owns the game."
-      sleep 3
-    done
-    log "Game: download complete"
-    steam_shutdown
+    game_download install
   fi
   login_status game-move "Moving the game into place"
   game_adopt "$lib" /game || setup_failed "Could not move the game from Steam's folder to /game. Is there enough free disk space?"
@@ -162,19 +187,39 @@ game_install() {
 }
 
 # What the mod profile should hold: Nebula (its dependencies, BepInEx among them, follow by themselves) plus MODS.
+# Nebula without a version (NEBULA_VERSION empty or "latest") is the newest; with AUTO_UPDATE it stays the newest.
 mods_spec() {
-  local nebula="${NEBULA_VERSION:-${DSP_NEBULA_PIN:-latest}}" spec=nebula-NebulaMultiplayerMod extra
-  [[ "${nebula,,}" == latest ]] || spec+="-$nebula"
+  local nebula="${NEBULA_VERSION:-}" spec=nebula-NebulaMultiplayerMod extra
+  [[ -z "$nebula" || "${nebula,,}" == latest ]] || spec+="-$nebula"
   extra="${MODS:-}"; read -ra extra <<<"${extra//,/ }"
   echo "$spec${extra[*]:+ ${extra[*]}}"
 }
+# spec_names SPEC...: the package names without versions ("Author-Name"), sorted, one line.
+spec_names() {
+  local s out=()
+  for s in "$@"; do
+    if [[ "$s" =~ ^(.+)-[0-9][A-Za-z0-9_.]*$ ]]; then out+=("${BASH_REMATCH[1]}"); else out+=("$s"); fi
+  done
+  printf '%s\n' "${out[@]}" | LC_ALL=C sort -u | paste -sd' '
+}
 # Build when there is no profile, or when ours (managed.txt holds what it was built from, or "incomplete" while a
-# build is under way) no longer matches the settings. A profile somebody else put there (no managed.txt) is never
-# touched. "latest" is looked up only when the profile is built: to get a newer release later, delete
-# /mods/BepInEx while the server is stopped.
+# build is under way) no longer matches the settings: another list of packages, or a version given in the settings
+# that the profile does not have. A package named without a version matches whatever version the profile has;
+# moving it to the newest is the update's part (update.sh). A profile somebody else put there (no managed.txt) is
+# never touched.
 mods_needed() {
-  [[ -d /mods/BepInEx/core ]] || return 0
-  [[ -f /mods/managed.txt && -w /mods && "$(<"/mods/managed.txt")" != "$(mods_spec)" ]]
+  local m="${DSP_MODS_DIR:-/mods}" managed s
+  [[ -d "$m/BepInEx/core" ]] || return 0
+  [[ -f "$m/managed.txt" && -w "$m" ]] || return 1
+  managed="$(<"$m/managed.txt")"
+  [[ "$managed" != incomplete ]] || return 0
+  local -a want have
+  read -ra want <<<"$(mods_spec)"; read -ra have <<<"$managed"
+  [[ "$(spec_names "${want[@]}")" == "$(spec_names "${have[@]}")" ]] || return 0
+  for s in "${want[@]}"; do
+    if [[ "$s" =~ -[0-9][A-Za-z0-9_.]*$ ]] && ! grep -qxF -- "$s" "$m/profile.lock" 2>/dev/null; then return 0; fi
+  done
+  return 1
 }
 mods_install() {
   local spec; spec="$(mods_spec)"

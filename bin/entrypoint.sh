@@ -22,8 +22,11 @@ if [[ "${1:-}" == health ]]; then
   [[ -n "$since" ]] || since="$(sed -n 's/.*"since":\([0-9]*\).*/\1/p' <<<"$status")"
   case "$state" in
     wine-prefix|steam-install|starting|waiting-for-sign-in|saving|game-download|game-move|mods) echo "first-run setup: $state"; exit 0 ;;
+    update-check|backup|game-update) echo "updating: $state"; exit 0 ;;
+    # On purpose: no Nebula supports this game build yet, and the log says so. Nothing to restart.
+    waiting-for-nebula) echo "waiting for a Nebula release for this game build"; exit 0 ;;
     # The setup has just finished and the server is loading; the start period is long gone after a long setup.
-    server-starting|server-loading) if (($(date +%s) - ${since:-0} < 1800)); then echo "server starting after setup"; exit 0; fi ;;
+    server-starting|server-loading|rolled-back) if (($(date +%s) - ${since:-0} < 1800)); then echo "server starting after setup"; exit 0; fi ;;
   esac
   echo "server does not listen on $port"
   exit 1
@@ -61,11 +64,16 @@ if [[ "$(id -u)" == 0 ]]; then
     [[ "$(stat -c %u:%g /appdata)" == "$PUID:$PGID" ]] || chown "$PUID:$PGID" /appdata
     cd /data
   fi
-  for d in /data /steam /game /mods; do
+  # Save backups: their own volume at /backups, else a folder next to the others (dsp-backup finds either).
+  if [[ -d /appdata && ! -d /backups ]]; then mkdir -p /appdata/backups; fi
+  for d in /data /steam /game /mods /appdata/backups; do
+    [[ -d "$d" ]] || continue
     # Only when the folder itself has the wrong owner, so a large existing folder is not walked on every start.
     # Read-only folders (a game or mods mounted that way) are left alone.
     if [[ -w "$d/." && "$(stat -c %u:%g "$d/.")" != "$PUID:$PGID" ]]; then chown -R "$PUID:$PGID" "$d/."; fi
   done
+  # A Backups volume may be a share with other files in it: only the folder itself is given to the user.
+  if [[ -d /backups && -w /backups/. && "$(stat -c %u:%g /backups/.)" != "$PUID:$PGID" ]]; then chown "$PUID:$PGID" /backups/.; fi
   # Written again below by the dsp user, whose id may differ from the last start's. The setup page's status is from
   # the last start too (a restarted container keeps /tmp): without this, the health check would read it.
   rm -f /tmp/dsp-mode /tmp/dsp-login/status.json

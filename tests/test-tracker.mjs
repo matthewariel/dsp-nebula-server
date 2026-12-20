@@ -24,13 +24,13 @@ for (const [state, step] of Object.entries(STEP_OF)) {
   eq(`text for ${state}`, true, Array.isArray(TEXT[state]) && TEXT[state].every((t) => typeof t === 'string' && t.length > 0));
 }
 for (const id of ids) eq(`step ${id} has a state`, true, Object.values(STEP_OF).includes(id));
-eq('nine steps', 9, STEPS.length);
+eq('ten steps', 10, STEPS.length);
 
 // --- a first start, in order: one current step, everything before it done, everything after waiting
 const order = [
-  ['wine-prefix', 'cwwwwwwww'], ['steam-install', 'dcwwwwwww'], ['starting', 'ddcwwwwww'],
-  ['waiting-for-sign-in', 'dddcwwwww'], ['saving', 'ddddcwwww'], ['game-download', 'dddddcwww'],
-  ['game-move', 'dddddcwww'], ['mods', 'ddddddcww'], ['server-starting', 'dddddddcw'], ['server-loading', 'dddddddcw'],
+  ['wine-prefix', 'cwwwwwwwww'], ['steam-install', 'dcwwwwwwww'], ['starting', 'ddcwwwwwww'],
+  ['waiting-for-sign-in', 'dddcwwwwww'], ['saving', 'ddddcwwwww'], ['game-download', 'ddddddcwww'],
+  ['game-move', 'ddddddcwww'], ['mods', 'dddddddcww'], ['server-starting', 'ddddddddcw'], ['server-loading', 'ddddddddcw'],
 ];
 for (const [state, want] of order) {
   const v = view(st(state), now);
@@ -38,7 +38,7 @@ for (const [state, want] of order) {
   eq(`first start: ${state} step number`, want.indexOf('c') + 1, v.stepNo);
   eq(`first start: ${state} is not final`, false, v.final);
 }
-eq('server running: all done', 'ddddddddd', marks(view(st('server-running'), now)));
+eq('server running: all done', 'dddddddddd', marks(view(st('server-running'), now)));
 eq('server running: final', true, view(st('server-running'), now).final);
 
 // --- what the current step shows
@@ -77,29 +77,29 @@ eq('elapsed: clock behind the start', '', view(st('mods', { step_since: now + 60
 eq('elapsed: no clock given', '', view(st('mods'), NaN).elapsed);
 
 // --- a later start (sign-in saved, game missing): the skipped steps show as done
-eq('later start: download', 'dddddcwww', marks(view(st('game-download'), now)));
-eq('later start: sign-in again in the middle of a download', 'dddcwwwww', marks(view(st('waiting-for-sign-in'), now)));
+eq('later start: download', 'ddddddcwww', marks(view(st('game-download'), now)));
+eq('later start: sign-in again in the middle of a download', 'dddcwwwwww', marks(view(st('waiting-for-sign-in'), now)));
 
 // --- failures: the step that was under way, with the container's message
 v = view({ state: 'failed', detail: 'Could not download the mods from Thunderstore.', step: 'mods', step_since: now - 30, last: 'server-running' }, now);
-eq('failed: marks', 'ddddddfww', marks(v));
+eq('failed: marks', 'dddddddfww', marks(v));
 eq('failed: message', 'Could not download the mods from Thunderstore.', v.text);
 eq('failed: tone', 'bad', v.tone);
 eq('failed: no clock', '', v.elapsed);
 v = view({ state: 'failed', detail: 'Steam did not install.', step: 'steam-install' }, now);
-eq('failed: install', 'dfwwwwwww', marks(v));
+eq('failed: install', 'dfwwwwwwww', marks(v));
 v = view({ state: 'failed', detail: 'x' }, now);
-eq('failed before any step', 'wwwwwwwww', marks(v));
+eq('failed before any step', 'wwwwwwwwww', marks(v));
 eq('failed before any step: no number', 0, v.stepNo);
 v = view({ state: 'steam-stopped', step: 'sign-in' }, now);
-eq('steam stopped: at the sign-in', 'dddfwwwww', marks(v));
+eq('steam stopped: at the sign-in', 'dddfwwwwww', marks(v));
 eq('steam stopped: its own text', TEXT['steam-stopped'][1], v.text);
 eq('steam stopped: window shown', false, v.covered);
-eq('steam stopped: older container', 'dddfwwwww', marks(view({ state: 'steam-stopped' }, now)));
+eq('steam stopped: older container', 'dddfwwwwww', marks(view({ state: 'steam-stopped' }, now)));
 v = view({ state: 'lost', step: 'game', last: 'server-running' }, now);
-eq('lost: at the last step', 'dddddswww', marks(v));
+eq('lost: at the last step', 'ddddddswww', marks(v));
 eq('lost: tone', 'lost', v.tone);
-eq('lost before any reply', 'wwwwwwwww', marks(view({ state: 'lost' }, now)));
+eq('lost before any reply', 'wwwwwwwwww', marks(view({ state: 'lost' }, now)));
 
 // --- steam-login mode: only the steps up to the saved sign-in
 v = view(st('waiting-for-sign-in', { last: 'save-sign-in' }), now);
@@ -110,13 +110,13 @@ eq('steam-login: done', 'ddddd', marks(v));
 eq('steam-login: final', true, v.final);
 
 // --- an older container: state, detail and since only
-eq('older: download', 'dddddcwww', marks(view({ state: 'game-download', detail: '10% of 1.9 GB', since: now }, now)));
-eq('older: starting', 'ddcwwwwww', marks(view({ state: 'starting', detail: '', since: now }, now)));
+eq('older: download', 'ddddddcwww', marks(view({ state: 'game-download', detail: '10% of 1.9 GB', since: now }, now)));
+eq('older: starting', 'ddcwwwwwww', marks(view({ state: 'starting', detail: '', since: now }, now)));
 eq('older: no clock', '', view({ state: 'mods', since: now }, now).elapsed);
-eq('unknown state', 'ddcwwwwww', marks(view({ state: 'something-new' }, now)));
-eq('nothing at all', 'ddcwwwwww', marks(view(null, now)));
-eq('step from elsewhere ignored', 'dddddcwww', marks(view(st('game-download', { step: 'nonsense' }), now)));
-eq('page: checking', 'wwwwwwwww', marks(view({ state: 'checking' }, now)));
+eq('unknown state', 'ddcwwwwwww', marks(view({ state: 'something-new' }, now)));
+eq('nothing at all', 'ddcwwwwwww', marks(view(null, now)));
+eq('step from elsewhere ignored', 'ddddddcwww', marks(view(st('game-download', { step: 'nonsense' }), now)));
+eq('page: checking', 'wwwwwwwwww', marks(view({ state: 'checking' }, now)));
 
 // --- storage on an Unraid user share (status.storage "shfs"): a calm note, and a word in the "taking longer" note
 v = view(st('starting', { storage: 'shfs' }), now);
@@ -126,7 +126,7 @@ eq('shfs: notice names the caveat', true, v.notice.text.includes('when the appda
 eq('shfs: notice gives only the pool path', false, /exclusive|stop the array/i.test(v.notice.text));
 eq('shfs: notice says it works', true, v.notice.text.includes('That works, but'));
 eq('shfs: notice is calm', false, /error|warning|fail/i.test(v.notice.title + v.notice.text));
-eq('shfs: step marks unchanged', 'ddcwwwwww', marks(v));
+eq('shfs: step marks unchanged', 'ddcwwwwwww', marks(v));
 eq('shfs: tone unchanged', 'busy', v.tone);
 eq('shfs: notice on every step', true, ['wine-prefix', 'game-download', 'mods', 'server-running']
   .every((s) => view(st(s, { storage: 'shfs' }), now).notice !== null));
@@ -145,7 +145,38 @@ eq('shfs long saving: names the user share', true, /\/mnt\/user/.test(view(st('s
 eq('shfs not slow yet: no note', '', view(st('server-loading', { step_since: now - 599, storage: 'shfs' }), now).slow);
 eq('shfs not slow yet: rough time', 'usually about a minute', view(st('server-loading', { storage: 'shfs' }), now).usually);
 eq('long load without shfs: no storage words', false, /mnt\/user/.test(view(st('server-loading', { step_since: now - 601 }), now).slow));
-eq('one notice kind', ['shfs'], Object.keys(NOTICE));
+eq('notice kinds', ['backup-space', 'steam-sign-in', 'shfs'], Object.keys(NOTICE));
+
+// --- updates at a later start: the update step and its states, after the steps that were skipped
+eq('update: checking', 'dddddcwwww', marks(view(st('update-check'), now)));
+eq('update: backup', 'dddddcwwww', marks(view(st('backup'), now)));
+eq('update: game', 'ddddddcwww', marks(view(st('game-update', { detail: 'Update 0.10.35.29659 → 0.10.36.30100: 40% of 1.9 GB' }), now)));
+eq('update: game percent from the detail', 40, view(st('game-update', { detail: 'Update 0.10.35.29659 → 0.10.36.30100: 40% of 1.9 GB' }), now).percent);
+eq('update: game percent', 40, view(st('game-update', { detail: '40% of 1.9 GB' }), now).percent);
+eq('update: game text', 'About 2 GB. The server starts afterwards.', view(st('game-update'), now).text);
+v = view(st('waiting-for-nebula', { detail: 'The game was updated to 0.10.36.30200, and Nebula does not support it yet (newest: 0.9.28, made for 0.10.36.30100).' }), now);
+eq('waiting: at the update step', 'dddddcwwww', marks(v));
+eq('waiting: title', 'Waiting for Nebula', v.title);
+eq('waiting: the container says which versions', true, v.text.includes('newest: 0.9.28'));
+eq('waiting: not an error', 'busy', v.tone);
+eq('waiting: not final', false, v.final);
+eq('waiting: own text without detail', true, /starts by itself once a Nebula release/.test(view(st('waiting-for-nebula'), now).text));
+v = view(st('rolled-back', { detail: 'Nebula 0.9.28 did not load with game 0.10.36.30100; went back to game 0.10.35.29659 with Nebula 0.9.27.' }), now);
+eq('rolled back: at the server start', 'ddddddddcw', marks(v));
+eq('rolled back: the message', true, v.text.startsWith('Nebula 0.9.28 did not load'));
+eq('rolled back: Steam window covered', true, v.covered);
+eq('update states: covered', true, ['update-check', 'backup', 'waiting-for-nebula', 'game-update'].every((x) => view(st(x), now).covered));
+
+// --- notes from the notices list: ids only, known ones, no duplicates, the storage note first
+v = view(st('server-loading', { notices: ['backup-space'] }), now);
+eq('notices: one', ['Backups need more room'], v.notices.map((n) => n.title));
+eq('notices: names the setting', true, v.notices[0].text.includes('Backups to keep'));
+eq('notices: the first is the notice', 'Backups need more room', v.notice && v.notice.title);
+v = view(st('server-loading', { storage: 'shfs', notices: ['steam-sign-in', 'backup-space', 'steam-sign-in', 'nonsense', 'shfs', '__proto__', 3] }), now);
+eq('notices: several, storage first', ['Slower on /mnt/user', 'Steam needs a new sign-in', 'Backups need more room'], v.notices.map((n) => n.title));
+eq('notices: not a list', [], view(st('starting', { notices: 'backup-space' }), now).notices);
+eq('notices: an older container', [], view({ state: 'mods', since: now }, now).notices);
+eq('notices: calm', false, v.notices.some((n) => /error|fail/i.test(n.title + n.text)));
 
 // --- times
 eq('duration s', '45 s', duration(45));

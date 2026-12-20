@@ -43,8 +43,9 @@ RUN curl -fsSL -o /tmp/novnc.tar.gz https://github.com/novnc/noVNC/archive/refs/
 RUN useradd -m -u 1000 -s /bin/bash dsp \
  && mkdir -p /game /steam /data /mods && chown dsp:dsp /steam /data /mods
 
-# Each Nebula release works with exactly one game build. This is the pair the image is tested with: the first
-# start downloads that Nebula version, and the server says so when the game on disk is another build.
+# Each Nebula release is made for exactly one game build. This is the pair the image was tested with. The server
+# itself follows the newest Nebula and the game build it is made for (bin/update.sh); the pin stays as "tested
+# with" information and for the built-in checksums of the tested mods (bin/dsp-mods).
 # tests/test-lib.sh checks that README.md names the same pair and that bin/dsp-mods has the checksums.
 ARG NEBULA_VERSION=0.9.27
 ARG DSP_GAME_VERSION=0.10.35.29659
@@ -62,9 +63,10 @@ COPY web/ /opt/dsp-login/
 RUN ln -s /opt/novnc/core /opt/novnc/vendor /opt/dsp-login/ \
  && ln -s /tmp/dsp-login/status.json /opt/dsp-login/status.json
 
-COPY bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/server.sh bin/steam-login.sh bin/dsp-mods /usr/local/bin/
+COPY bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh bin/dsp-mods bin/dsp-backup /usr/local/bin/
 RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/server.sh /usr/local/bin/steam-login.sh /usr/local/bin/dsp-mods \
- && chmod 644 /usr/local/bin/lib.sh /usr/local/bin/firstrun.sh
+      /usr/local/bin/dsp-backup \
+ && chmod 644 /usr/local/bin/lib.sh /usr/local/bin/firstrun.sh /usr/local/bin/update.sh
 COPY LICENSE THIRD-PARTY-NOTICES.md /usr/share/doc/dsp-nebula-server/
 # Starts as root only to take ownership of the mounted folders, then drops to the dsp user (see entrypoint.sh).
 ENV PUID=1000 PGID=1000 HOME=/home/dsp

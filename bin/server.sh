@@ -11,23 +11,27 @@
 #   EXTRA_ARGS, SEED_OPTIONS=0 (do not write a starting options.xml), STEAM_WAIT (seconds, default 180),
 #   STEAM_OFFLINE (default 1), STEAM_ARGS, STOP_WAIT (default 90),
 #   STEAM_FAIL_HOLD (seconds to wait before exiting when Steam needs a new sign-in, default 300; exit code 78),
-#   WORKERS (simulation worker threads: auto, game or a number; see "Worker threads" below).
+#   WORKERS (simulation worker threads: auto, game or a number; see "Worker threads" below),
+#   AUTO_UPDATE, UPDATE_CHECK_HOURS (update.sh), BACKUP_KEEP, BACKUP_EVERY, BACKUP_COMPRESSION (dsp-backup),
+#   RESTORE (the name of a backup to restore once, before the game starts).
 #   All of them are described in README.md and docs/how-it-works.md.
 # Stop it with a grace period of at least 150 s (docker run --stop-timeout 150), or a save can be cut short:
 # STOP_WAIT (90) for the save, then up to 45 s to close the game and Steam (end_game).
 #
 # Hooks, for an image built on this one: DSP_MODE (set by entrypoint.sh, default server) names a file
 # /usr/local/lib/dsp-nebula-server/hooks/<mode>.sh, sourced here when it exists. It may
-# change `setup` (auto or off) and `WORKERS_DEFAULT`, and define hook_prepare (called once the instance is staged,
+# change `setup` (auto or off), `update` and `backups` (on or off; on by default in mode server only: automatic
+# updates, and dsp-backup's keeper with save backups and RESTORE) and `WORKERS_DEFAULT`, and define hook_prepare (called once the instance is staged,
 # before Steam starts; it may set its own TERM/INT trap) and hook_run (called once the game process runs; when it
 # returns, the server goes on as usual). This image has no hook files.
 set -euo pipefail
 # shellcheck source=lib.sh
 source /usr/local/bin/lib.sh
 mode="${DSP_MODE:-server}"
-# Only this script's own restart (below) hands the open setup page on.
-[[ -n "${DSP_SIGNED_IN_AGAIN:-}" ]] || SETUP_PAGE_PID=""
+# Only this script's own restarts (below) hand the open setup page on.
+[[ -n "${DSP_SIGNED_IN_AGAIN:-}${DSP_RESTART:-}" ]] || SETUP_PAGE_PID=""
 setup="${SETUP:-auto}"
+if [[ "$mode" == server ]]; then update=on; backups=on; else update=off; backups=off; fi
 WORKERS_DEFAULT=auto
 hooks="/usr/local/lib/dsp-nebula-server/hooks/$mode.sh"
 # shellcheck source=/dev/null
@@ -42,16 +46,46 @@ start_display
 # One log line, and a note on the setup page, when the folders are on an Unraid user share (slow first start).
 # Once per start: this script's own restart after a new sign-in keeps DSP_STORAGE.
 [[ -n "${DSP_SIGNED_IN_AGAIN:-}" ]] || storage_check
+# shellcheck source=update.sh
+source /usr/local/bin/update.sh
 if [[ "$setup" != off ]]; then
+  # A game update cut short (a stop, a full disk) is finished or undone first, whatever AUTO_UPDATE says now:
+  # otherwise the first run would take a half-moved game for a missing one.
+  if [[ -w "$GAME_DIR" ]]; then game_swap_recover "$GAME_DIR" "$(steam_game_dir)"; fi
   # shellcheck source=firstrun.sh
   source /usr/local/bin/firstrun.sh
   first_run
+fi
+if [[ "$setup" != off && "$update" != off ]] && updates_on; then
+  trap 'log "Stop requested: closing Steam"; steam_shutdown; exit 0' TERM INT
+  update_on_start
+  trap - TERM INT
+  # Also without the page: the health check then counts the 30 minutes of a start from here, not "updating" for good.
+  login_status server-starting
+else
+  rm -f "$UPDATE_PENDING"
 fi
 game_present || die "No game in /game. Start with a writable /game and SETUP left on, and Steam downloads it."
 [[ -d /mods/BepInEx/core ]] || die "No mods in /mods. Start with a writable /mods and SETUP left on, and they are downloaded."
 init_prefix
 [[ -n "$(steam_exe)" ]] || die "Steam is not installed in /steam. Start this container with SETUP left on (the default) and it is installed."
-log "$(version_line "$(game_version /game)" "$(nebula_version /mods/profile.lock)" || true)"
+nebula_now="$(nebula_version /mods/profile.lock)"
+log "$(version_line "$(game_version /game)" "$nebula_now" "$(made_for /mods/state.json "$nebula_now")" || true)"
+# Backups: one line about them, a warning when the kept ones would not fit, and RESTORE (once per name).
+restored=""
+if [[ "$backups" != off ]]; then
+  dsp-backup status || notice_add backup-space
+  if [[ -z "${RESTORE:-}" ]]; then
+    rm -f /data/.restored
+  elif [[ "$(cat /data/.restored 2>/dev/null)" == "$RESTORE" ]]; then
+    log "Backups: $RESTORE was restored at an earlier start; it is not restored again. Clear Restore backup (RESTORE) in the settings."
+  elif restored="$(dsp-backup restore "$RESTORE")" && [[ -n "$restored" ]]; then
+    printf '%s\n' "$RESTORE" >/data/.restored
+  else
+    restored=""
+    log "WARNING: could not restore the backup $RESTORE (see the line above); starting as usual. \`dsp-backup list\` in the container's console lists the backups."
+  fi
+fi
 
 # Stage: links to the read-only game files, real copies of everything that gets written.
 find "$game" -maxdepth 1 -xtype l -delete
@@ -63,7 +97,8 @@ done
 # config files are only added, never overwritten, so settings edited on the server survive.
 rsync -a --exclude profile.lock --exclude '/BepInEx/config/' --exclude '/BepInEx/plugins/' \
       --exclude '/BepInEx/patchers/' --exclude '/BepInEx/core/' \
-      --exclude /cache/ --exclude /user/ --exclude /managed.txt --exclude /.build/ /mods/ "$game/"
+      --exclude /cache/ --exclude /user/ --exclude /managed.txt --exclude /.build/ --exclude /.previous/ \
+      --exclude /state.json /mods/ "$game/"
 for d in plugins patchers core; do
   if [[ -d "/mods/BepInEx/$d" ]]; then rsync -a --delete "/mods/BepInEx/$d/" "$game/BepInEx/$d/"; fi
 done
@@ -145,14 +180,16 @@ fi
 sleep 5  # the login state flips slightly before Steam answers games
 
 args=(-batchmode -nographics -nebula-server -logFile 'Z:\data\logs\player.log')
-if [[ -n "${SAVE:-}" ]]; then args+=(-load "$SAVE"); loading="Loading the save $SAVE"
+loaded_stem=""
+if [[ -n "$restored" ]]; then args+=(-load "$restored"); loading="Loading the restored save $restored"; loaded_stem="$restored"
+elif [[ -n "${SAVE:-}" ]]; then args+=(-load "$SAVE"); loading="Loading the save $SAVE"; loaded_stem="$SAVE"
 elif [[ "${NEW_GAME:-0}" == 1 ]] && { [[ "${NEW_GAME_FORCE:-0}" == 1 ]] || ! compgen -G "$saves/*.dsv" >/dev/null; }; then
   args+=(-newgame-cfg); loading="Creating a new game"
 elif compgen -G "$saves/*.dsv" >/dev/null; then
   args+=(-load-latest)
   newest=""
   for f in "$saves"/*.dsv; do if [[ -z "$newest" || "$f" -nt "$newest" ]]; then newest="$f"; fi; done
-  newest="${newest##*/}"; loading="Loading the save ${newest%.dsv}"
+  newest="${newest##*/}"; loading="Loading the save ${newest%.dsv}"; loaded_stem="${newest%.dsv}"
 else log "No save yet: creating a new game from nebulaGameDescSettings.cfg"; args+=(-newgame-cfg); loading="Creating a new game"
 fi
 [[ -n "${UPS:-}" ]] && args+=(-ups "$UPS")
@@ -183,6 +220,35 @@ follow_end() {
   if [[ -n "$follow_pid" ]] && kill -0 "$follow_pid" 2>/dev/null; then kill "$follow_pid" 2>/dev/null || true; setup_page_stop; fi
   follow_pid=""
 }
+# SIGUSR1 from the keeper: an update is ready and nobody is connected. SIGUSR2 from the update watch: the new
+# Nebula does not load.
+restart_for=""
+trap 'restart_for=update' USR1
+trap 'restart_for=rollback' USR2
+# The first load after an update is watched (update.sh): a Nebula that does not load is rolled back.
+watch_pid=""
+if [[ -f "$UPDATE_PENDING" ]]; then
+  update_watch "$game_pid" "$game/BepInEx/LogOutput.log" "$$" &
+  watch_pid=$!
+fi
+# The keeper (dsp-backup): backups while the game runs, the update check, the restart for an update. It is ended
+# first at every stop, so the stop's time is the game's.
+keeper_pid=""
+keeper_auto=off
+if [[ "$setup" != off && "$update" != off ]] && updates_on && declare -F mods_spec >/dev/null; then keeper_auto=on; fi
+if [[ "$backups" != off || "$keeper_auto" == on ]]; then
+  keeper_keep="${BACKUP_KEEP:-12}"; [[ "$backups" != off ]] || keeper_keep=0
+  DSP_SERVER_PID=$$ DSP_GAME_LOG="$game/BepInEx/LogOutput.log" DSP_LOADED_SAVE="$loaded_stem" BACKUP_KEEP="$keeper_keep" \
+    AUTO_UPDATE="$keeper_auto" DSP_UPDATE_SPEC="$(if [[ "$keeper_auto" == on ]]; then mods_spec; fi)" \
+    DSP_SAVES="$saves" dsp-backup keeper &
+  keeper_pid=$!
+fi
+# shellcheck disable=SC2329  # called from end_game and the stop trap
+keeper_end() {
+  if [[ -n "$keeper_pid" ]]; then kill "$keeper_pid" 2>/dev/null || true; wait "$keeper_pid" 2>/dev/null || true; fi
+  if [[ -n "$watch_pid" ]]; then kill "$watch_pid" 2>/dev/null || true; fi
+  keeper_pid=""; watch_pid=""
+}
 
 # Stop: Nebula saves to _lastexit_ on Ctrl+C, which Wine delivers for SIGINT. Wine can then hang in its
 # console handler, so wait until both save files are newer than the stop request and no longer changing.
@@ -208,6 +274,7 @@ save_and_stop() {
 # Ends the game, then closes Steam properly (its saved sign-in), then ends whatever Wine still runs. With STOP_WAIT
 # at 90 the whole stop stays under 150 s: 90 (save) + 10 (game) + 15 (ask Steam) + 20 (Steam closing).
 end_game() {
+  keeper_end
   follow_end
   kill -TERM "$game_pid" 2>/dev/null || true
   for _ in $(seq 10); do kill -0 "$game_pid" 2>/dev/null || break; sleep 1; done
@@ -219,10 +286,44 @@ end_game() {
 if declare -F hook_run >/dev/null; then hook_run; fi
 
 # shellcheck disable=SC2329  # called from the trap
-stop() { follow_end; save_and_stop || true; exit 0; }
+stop() { keeper_end; follow_end; save_and_stop || true; exit 0; }
 trap stop TERM INT
 
-rc=0; wait "$game_pid" || rc=$?
+# rollback_restart: the first load after an update failed. Back to the previous game and mods, then this script
+# once more (a second failure ends as usual).
+# shellcheck disable=SC2329  # called below
+rollback_restart() {
+  local msg
+  msg="$(update_rollback "${rollback_why:-}")" || return 0
+  log "$msg"
+  # The page, when it was open for the update, shows what happened while the previous pair starts.
+  if [[ -n "$page_was_open" ]] && declare -F setup_page_start >/dev/null; then setup_page_start; login_status rolled-back "$msg"; fi
+  [[ -z "${DSP_ROLLED_BACK:-}" ]] || return 0
+  DSP_ROLLED_BACK=1 DSP_UNATTENDED=1 DSP_RESTART=rollback SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" exec /usr/local/bin/server.sh "$@"
+}
+
+page_was_open="${SETUP_PAGE_PID:-}"
+rc=0
+while :; do
+  rc=0; wait "$game_pid" || rc=$?
+  [[ -z "$restart_for" ]] || break
+  kill -0 "$game_pid" 2>/dev/null || break
+done
+case "$restart_for" in
+  update)
+    keeper_end
+    save_and_stop || log "WARNING: the save before the restart did not complete"
+    log "Restarting the server to apply the update"
+    DSP_UNATTENDED=1 DSP_RESTART=update DSP_ROLLED_BACK="" exec /usr/local/bin/server.sh "$@" ;;
+  rollback)
+    log "Nebula did not load with this game; ending the game"
+    end_game
+    rollback_restart "$@"
+    exit 1 ;;
+esac
 log "Game process ended (exit $rc)"
 end_game
+# Ended before it had loaded, on the first start after an update: roll back. Without Nebula's own words this may
+# also be a one-off (memory), so the pair is tried again after 24 hours.
+if [[ -f "$UPDATE_PENDING" ]]; then rollback_why=crash rollback_restart "$@"; fi
 exit "$rc"

@@ -4,7 +4,10 @@ A headless multiplayer server for [Dyson Sphere Program](https://store.steampowe
 using the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula). It runs the Windows game
 under Wine, next to a real Steam client. Made for Unraid, works with plain Docker too.
 
-Image: `ghcr.io/matthewariel/dsp-nebula-server` (tags `<Nebula version>-r<N>` and `latest`).
+Image: `ghcr.io/matthewariel/dsp-nebula-server` (tag `latest`; each release also has a dated tag, see
+[Releases](#releases)).
+The game, Nebula and its mods update by themselves (see [Updating](#updating)), and the saves are backed up
+(see [Backups](#backups)).
 
 This is an unofficial community project. It is not made or supported by Youthcat Studio, Gamera Games,
 Valve or the Nebula team. **Questions and problems go to the
@@ -14,41 +17,41 @@ Nebula team.**
 ## What you need
 
 - A Steam account that owns Dyson Sphere Program. The game is not in the image; your account downloads it.
-- Memory: plan for 12 GB for a new or small game and 18 GB or more for a large late-game save. The server
-  uses about 7-14 GB after loading and grows while it runs. See [Memory](#memory).
-- About 12 GB of disk space.
-- Every player needs the game and the same Nebula version as the server.
+- Memory: plan for 12 GB for a new or small game, about 18 GB for a large save (a save file up to about 2 GB),
+  40-45 GB for a late-game save of 8-10 GB and 50-60 GB for a save of 12 GB or more. See [Memory](#memory).
+- About 17 GB of disk space (the game, the previous game kept for a rollback, Steam and the mods), plus the
+  backups: see [Backups](#backups).
+- Every player needs the game and the same Nebula version as the server. Their mod manager and Steam keep both
+  up to date, and so does the server.
 
 ## Quick start on Unraid
 
-1. **Give containers time to stop.** The server needs up to 150 seconds to save when it stops.
-   - *Settings > Docker > Docker Stop Timeout*: set `150` (the default is 10).
-   - *Settings > Disk Settings > Shutdown time-out*: set at least 150 plus the VM shutdown time-out
-     (*Settings > VM Manager*), plus a margin. With VMs, `240` is a good value. The default is 90.
-
-   Both are global settings: they apply to every container and to every shutdown of the server.
-
-2. **Install.** In *Apps*, search for `Dyson Sphere Program` and install *Dyson-Sphere-Program-Nebula*.
+1. **Install.** In *Apps*, search for `Dyson Sphere Program` and install *Dyson-Sphere-Program-Nebula*.
    It starts by itself.
 
    For a much faster first start, change *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`
    (your pool's name in place of `cache`) before you click *Apply*.
    The default `/mnt/user/...` path works too, only slower. See [Storage on Unraid](#storage-on-unraid).
 
-3. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
+2. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
    your phone, or type your account name and password. Leave *Remember me* ticked, so the sign-in is
    kept. The first start prepares Wine and installs Steam before the window appears. The page lists
    every step and marks the one under way.
 
-4. **Wait.** Steam downloads the game (about 2 GB) and the mods are fetched. The page and the
+3. **Wait.** Steam downloads the game (about 2 GB) and the mods are fetched. The page and the
    container log show the progress. Then the server starts, and the page closes once it has loaded.
 
-5. **Join.** The log says `Listening server on port 8469` when the server is ready. In the game:
+4. **Join.** The log says `Listening server on port 8469` when the server is ready. In the game:
    *Multiplayer* > *Join Game*, then your server's address and port `8469`.
    For friends outside your home, forward TCP port 8469 on your router.
 
-Later starts skip all of this and go straight to the server. The WebUI only answers while a setup step
-is running, and after one until the server has loaded.
+5. **Strongly recommended: give it time to save when it stops.** Unraid gives every container 10 seconds by
+   default, which can cut the server's exit save short. Set *Settings > Docker > Docker stop timeout* to `150`,
+   and *Settings > Disk Settings > Shutdown time-out* longer than that. See
+   [Stopping and Unraid's time-outs](#stopping-and-unraids-time-outs).
+
+Later starts skip all of this and go straight to the server, after a short check for updates. The WebUI only
+answers while a setup step or an update is running at a start, and after one until the server has loaded.
 
 The server runs Steam in offline mode, which is meant to leave your account free for your own PC.
 
@@ -72,9 +75,10 @@ Compose; mounted at `/appdata`):
 | Folder | What is in it |
 |---|---|
 | `steam/` | The Steam client and its saved sign-in. |
-| `game/` | The game, as downloaded by Steam. |
-| `mods/` | BepInEx, Nebula and the other mods. Your own mods go in `mods/user/`. |
+| `game/` | The game, as downloaded by Steam. `game/.previous` holds the game before the last update. |
+| `mods/` | BepInEx, Nebula and the other mods. Your own mods go in `mods/user/`. `mods/.previous` holds the mods before the last update. |
 | `data/` | Saves, settings and logs. |
+| `backups/` | Save backups, unless the *Backups* path points elsewhere. See [Backups](#backups). |
 
 ### Storage on Unraid
 
@@ -104,8 +108,14 @@ When the container finds its folders on the share layer, the log says so in one 
 |---|---|
 | `SAVE` | Name of a save to load, without `.dsv`. It is loaded on **every** start while it is set. Empty (normal): load the newest save, or create a new game when there is none. |
 | `UPS` | Simulation speed in ticks per second. Empty: the game's default of 60. |
-| `NEBULA_VERSION` | Nebula version to install. Empty (normal): the version this image was tested with. `latest`: the newest one on Thunderstore when the mods folder is built. It does not update by itself later: stop the server, delete `mods/BepInEx`, start again. |
-| `MODS` | More mods from Thunderstore, as `Author-Name` or `Author-Name-1.2.3`, separated by spaces. Their dependencies are added too. |
+| `NEBULA_VERSION` | Empty (normal): the newest Nebula, kept up to date. A version number pins Nebula; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
+| `MODS` | More mods from Thunderstore, as `Author-Name` (kept at the newest version) or `Author-Name-1.2.3` (that version), separated by spaces. Their dependencies are added too. |
+| `AUTO_UPDATE` | `on` (default): the game, Nebula and the mods update by themselves. `off`: never look. See [Updating](#updating). |
+| `UPDATE_CHECK_HOURS` | How often a running server looks for updates, default `6`. `0`: only when the container starts. |
+| `BACKUP_KEEP` | Save backups to keep, default `12`. `0`: no backups. See [Backups](#backups). |
+| `BACKUP_EVERY` | Minutes between backups while the server runs, default `60`. `0`: only at start and before updates. |
+| `BACKUP_COMPRESSION` | `0` to `4`, default `2`. See [Backups](#backups). |
+| `RESTORE` | Normally empty. The name of a backup to restore once at the next start. See [Restore](#restore). |
 | `WORKERS` | Simulation worker threads. `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or give a number. |
 | `STEAM_OFFLINE` | `1` (default) runs Steam offline, which is meant to leave your account free for your own PC. |
 | `PUID`, `PGID` | Owner of the files. Unraid: `99` and `100`. |
@@ -128,7 +138,8 @@ Save folder, and start again.
   a missing one.
 - Config files that come in your zips are only added once. Changes you make to them in
   `data/game/BepInEx/config/` are kept.
-- Players need the same mods as the server.
+- Players need the same mods as the server, in the same versions. Mods named without a version in `MODS`
+  follow the newest version, like Nebula; pin one (`Author-Name-1.2.3`) to keep it where it is.
 
 ## Saves
 
@@ -139,66 +150,183 @@ Saves are in `data/docs/Dyson Sphere Program/Save/` inside your appdata folder.
 - To use your own save, copy the `.dsv` file into that folder, set `SAVE` to its name and start the
   server once. Then clear `SAVE` again. While it is set, every start loads that same file and the
   progress since then is not used.
-- To back up, copy the folder while the server is stopped.
+- The server backs the saves up by itself: see [Backups](#backups).
 
-Give the server time to stop: see step 1 of the quick start.
+Give the server time to save when it stops: see [Stopping and Unraid's time-outs](#stopping-and-unraids-time-outs).
+
+## Stopping and Unraid's time-outs
+
+The server saves the game when it stops, as `_lastexit_`. That exit save took 5-6 s with saves of 660-860 MB and
+52 s with a 12.5 GB save; closing the game and Steam afterwards takes up to 45 s more. The container asks Docker
+for 150 s (`--stop-timeout=150` in the template), but on Unraid that only applies to a plain `docker stop` on the
+command line:
+
+- The Docker tab's *Stop* button stops the container with the global *Settings > Docker > Docker stop timeout*
+  (default 10 s) instead.
+- Stopping the Docker service, stopping the array, and a shutdown or reboot of Unraid run `docker stop` with that
+  same time-out.
+- A shutdown or reboot also has *Settings > Disk Settings > Shutdown time-out* (default 90 s) for everything,
+  VMs included. When it runs out, Unraid ends whatever still runs.
+
+**Strongly recommended** (both are optional, global settings):
+
+- *Settings > Docker > Docker stop timeout*: `150`. It can be changed without stopping Docker. `60` is enough
+  for saves up to about 1 GB (an exit save of 5-6 s, plus up to 45 s to close). Containers that stop sooner
+  are not held up: the time-out is only the longest Docker waits.
+- *Settings > Disk Settings > Shutdown time-out*: longer than the Docker stop timeout, plus the VM shutdown
+  time-out (*Settings > VM Manager*) if you run VMs. With VMs, `240` is a good value.
+
+**When a time-out is too short,** the game is ended before its exit save is done, and the play since its last
+autosave is lost. While the server runs, the game autosaves every 8 minutes (its default); an idle server does
+not autosave, so it has nothing newer to lose. The autosaves (`_autosave_0` to `_autosave_3`, or
+`_autosave_errored` after the game has shown an error) and the backups are separate files that the exit save does
+not touch. `_lastexit_` is written over in place, though: a cut-short exit save leaves it incomplete (the earlier
+`_lastexit_` is gone with it), and as the newest save it is the one the next start loads. If that start does not
+load, set `SAVE` to the newest autosave (`_autosave_0`, or `_autosave_errored` when that is newer) for one start,
+or restore a backup (see [Restore](#restore)).
+
+## Backups
+
+The server backs up the save it loaded when it starts, then the game's newest autosave every hour while it
+runs, and the newest save before every update and every restore. The newest 12 are kept (`BACKUP_KEEP`), plus
+the newest one made before an update.
+
+- **Where:** the *Backups* path (`/mnt/user/appdata/dyson-sphere-program-nebula/backups` by default; with Compose
+  `./dsp-nebula/backups`). Backups on the same disk protect against mistakes, a broken save or a bad update,
+  not against a failed disk. For that, point *Backups* at a share on another disk (for example on the array).
+- **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
+  made (`start`, `hourly`, `update`, `restore`) and the save's name. It holds the save, Nebula's `.server` file
+  for the players, and any file a mod keeps next to the save.
+- **The game does not wait for it.** A backup only starts after the game has finished an autosave, reads files
+  the game no longer writes, and runs on one CPU core at the lowest priority, with its disk reads limited and
+  paused while the game saves. An idle server does not autosave, so it makes no new backups either. After the
+  game has shown an error it names its autosaves `_autosave_errored`; those are backed up too.
+- **What it costs the game.** Measured with a 760 MB save: with 16 threads the game kept its 60 ticks per second
+  while a backup ran, at `2` and at `4` (each tick took about 1 ms longer while compressing). With only 4 cores,
+  which the game already kept busy, it ran about 6 % slower while a backup compressed at `2` (34.2 to 32.0 ticks
+  per second; 0.7 % over the whole run). At `4` each backup keeps a core busy about 15 times as long as at `2`.
+- **Size:** how much smaller a backup is depends far more on the save than on the setting. Measured on five
+  saves of 0.3-0.86 GB, one core of a recent desktop CPU (older or low-power CPUs take 2-3 times longer):
+
+  | `BACKUP_COMPRESSION` | Smaller than the save | CPU time per GB of save | Memory |
+  |---|---|---|---|
+  | `0` off | not at all (a plain folder you can copy out) | none | - |
+  | `1` fast | 35-75 % | about 2 s | about 30 MB |
+  | `2` balanced (default) | 40-80 % | about 5 s | 30-60 MB |
+  | `3` strong | 1-2 % more than `2` | about 15 s | up to 160 MB |
+  | `4` max | 45-82 % | 3-8 minutes | about 250 MB |
+
+  Big late-game saves shrink least: an 860 MB save became about 530 MB at `2`, so 12 backups of it take about
+  6.5 GB. Next to a running game, a 760 MB save took about 30 s at `2` (434 MB, 51 % smaller) and about 8 minutes
+  at `4` (374 MB, 58 % smaller).
+
+  Keep `2` unless the saves are small or the server has cores to spare. `4` saves another 5-10 % of disk, but
+  on a large save one backup can take longer than the hour between backups. Not measured on a 12.5 GB save; from
+  the ratios above, an estimate: about 6-8 GB per backup at `2` (12 backups: about 75-95 GB), and at `4` about
+  5 GB but more than 2 hours of one core per backup.
+
+  The log says at every start how many backups there are, and warns (also on the setup page) when the kept ones
+  would not fit on the disk. A backup is skipped rather than fill the disk the game saves to.
+- To open one outside the server: `tar --zstd -xf NAME.tar.zst` on Linux or macOS, 7-Zip or PeaZip on Windows.
+
+### Restore
+
+1. Find the backup's name: the log names the newest at every start (`Backups: 12 kept in /backups, newest ...`).
+   All of them: open the container's console and run `dsp-backup list`.
+2. Set *Restore backup* (`RESTORE`) to that name and start (or restart) the server.
+3. The server first backs up the current save, then puts the backup in the Save folder as a new save named
+   `restored-<date>_<time>`, and loads it. Nothing is overwritten.
+4. Clear *Restore backup* again. While it stays set, later starts do not restore again (unlike `SAVE`), but
+   setting it to another name does.
+
+By hand: `dsp-backup extract NAME /data/restore-here` in the console unpacks a backup; or stop the server, copy the
+files into the Save folder, set `SAVE` to their name once, and start.
 
 ## Memory (RAM)
 
-Plan for 12 GB for a new or small game and 18 GB or more for a large late-game save: what the server uses
-after loading, plus 4 GB of room.
+Plan for what the server uses after loading, plus about 4 GB of room: that much memory free on the host (the
+*Plan for* column below). Late-game saves of several GB need far more than small ones.
 
-What the whole container used on a test server (Steam, Wine and the game together), with nobody on the
-server. "GB" here is the unit of a Docker memory limit (`8g` = 8 GiB).
+What the whole container used on test servers (Steam, Wine and the game together), with nobody on the
+server and no game mods besides Nebula. "GB" here is the unit of a Docker memory limit (`8g` = 8 GiB). The last
+column is the game's speed on a 16-thread desktop CPU (Ryzen 9 5950X or 5900XT) in ticks per second: 60 is full
+speed, 30 means the game runs at half speed.
 
-| Save | Save file | After loading | Short peak |
-|---|---|---|---|
-| New game | - | 7.2 GB | 7.6 GB |
-| Mid game, several planets | 310 MB | 8.1 GB | 8.5 GB |
-| Mid game, Dark Fog battles | 660 MB | 9.6 GB | 9.9 GB |
-| Late game, very large factory | 860 MB | 13.7 GB | 14.0 GB |
+| Save | Save file | After loading | Highest seen | Plan for | Ticks per second |
+|---|---|---|---|---|---|
+| New game | - | 7.2 GB | 7.6 GB | 12 GB | 60 |
+| Mid game, several planets | 310 MB | 8.1 GB | 8.5 GB | 12 GB | 60 |
+| Mid game, Dark Fog battles | 660 MB | 9.6 GB | 9.9 GB | 14 GB | 57-60 |
+| Large factory | 860 MB | 13.7 GB | 14.0 GB | 18 GB | 60 |
+| Late game, Dark Fog | 2.1 GB | 13.4 GB | 13.6 GB | 18 GB | about 40 |
+| Late game, large Dyson sphere | 8.7-9.8 GB | 34-38 GB | 35-39 GB | 40-45 GB | 14-26 |
+| Very late game | 12.5 GB | 45.6 GB | 47.4 GB | 50-60 GB | about 7 |
 
 - About 2.8 GB of this is the Steam client, whatever the save.
-- The short peak was measured about 2 minutes after the start, when Steam checks for a client update.
-  Steam repeats that check every few hours, and a short peak came back then too (0.2-0.35 GB, for a
-  second or two).
+- The size of the save file is only a rough guide: the 2.1 GB save used less than the 860 MB one, and of two
+  saves of one world the 8.7 GB one used more than the 9.8 GB one. Look at your own server once it has loaded
+  your save.
+- A large save fills memory fast while it loads (about 0.8 GB a second for the 12.5 GB save). That save was
+  listening after 45 s, ran after about 2 minutes, and saved in 52 s when the server stopped. With a 36 GB
+  limit it was ended while it loaded.
+- Game speed depends on the CPU and the factory, not on memory. With fewer cores it drops: on 4 cores a 760 MB
+  save that holds 60 with 16 threads ran at about 34.
+- On the small saves the highest point was a short peak about 2 minutes after the start, when Steam checks for
+  a client update. Steam repeats that check every few hours, and a short peak came back then too (0.2-0.35 GB,
+  for a second or two). The large saves still grew slowly for several minutes after loading (about 1.5 GB in
+  5 minutes for the 12.5 GB save, then flat).
 - It grows while the server runs, in steps: on an idle new game about 0.4 GB in the first 2-3 hours, then
   almost flat (under 0.03 GB over the next 5 hours). One test server with an 8 GB limit and an idle new
   game was ended after about 2 days.
 - One player joining a new game added very little (about 0.02 GB). Joins on big saves were not measured.
-- The size of the save file is only a rough guide. Look at your own server once it has loaded your save.
-- Your Docker tab may show somewhat more than this table: file cache that the system can free.
-- This was measured over up to 7 hours on the current image. If the server runs for weeks with a limit,
-  check its memory now and then, or restart it now and then (it saves when it stops).
+- Your Docker tab may show more than this table: file cache that the system can free. With the 8-12 GB saves
+  that was 10-16 GB more.
+- The small saves were measured over up to 7 hours, the saves of 2 GB and more over 10 minutes each. If the
+  server runs for weeks with a limit, check its memory now and then, or restart it now and then (it saves when
+  it stops).
 
 **The template sets no memory limit, and that is the safest choice for the game.** When a container reaches
 its limit, the system ends the game at once, without saving: everything since the last save is lost. Without
 a limit, make sure the host has that much memory free. If the whole machine runs out, Linux ends the largest
 process, which may be a VM or another container.
 
-If you want a limit anyway, take what your server uses after loading and add at least 4 GB. That makes
-12 GB for a new or small game and about 18 GB for a save like the late-game one above. Check again as your
-factory grows.
+If you want a limit anyway, take what your server uses after loading and add at least 4 GB: the *Plan for*
+column above. Check again as your factory grows.
 
 ## Updating
 
-Each Nebula release works with exactly one game version. Every release of this image names the pair
-it was tested with, and the server log says at each start whether the pair on disk matches:
+The server keeps the game, Nebula and the mods up to date by itself. You do not need to do anything when the
+game or Nebula is updated.
+
+- **When:** at every start, and every 6 hours while it runs (`UPDATE_CHECK_HOURS`). A running server applies an
+  update by saving and restarting once nobody has been connected for 5 minutes. It never removes a player:
+  players whose game or Nebula has already updated cannot join the old server anyway, so it empties by itself.
+- **How:** each Nebula release is made for exactly one game version. The server takes the newest Nebula and
+  moves the game only to the version that Nebula is made for: Steam downloads it (signed in with the saved
+  sign-in, online for a few minutes), and it replaces the old game when it is that version. Steam only offers its
+  newest version: when that is a newer hotfix than the one Nebula names, the server tries it (players' games have
+  it already) and goes back by itself if Nebula does not load. A Nebula update alone takes about a minute; a game
+  update a few minutes more. The save is backed up first. A game update that cannot happen (no room, Steam needs a
+  new sign-in) is tried again after 24 hours, or at once when you restart the container.
+- **When Nebula is not ready yet:** after a game update, Nebula often needs a few days. Until then the server stays
+  on the game version it has. On a new install that already gets the newer game from Steam, the server tries
+  the newest Nebula; if Nebula does not load, the server waits and says so (on the setup page too):
+  `The game was updated to ..., and Nebula does not support it yet (...). The server starts by itself once a
+  Nebula release for ... is out.`
+- **When an update does not load:** the previous game and mods come back by themselves (`game/.previous`,
+  `mods/.previous`), the log says `Nebula ... did not load with game ...; went back to ...`, and that pair is not
+  tried again (when the game just stopped while loading, without Nebula's own error, it is tried again after 24
+  hours: that can be a one-off). The next Nebula release is tried by itself.
+- **Pinning:** set `NEBULA_VERSION` to a version to stay on it; the game then stays on the version that Nebula
+  is made for. `AUTO_UPDATE=off` turns all of this off (the server then never looks, as in older releases).
+- **The image itself** (the server's own scripts): on Unraid use the Docker tab and *apply update*. With Compose:
+  `docker compose pull && docker compose up -d`.
+
+The log says at every start which versions run:
 
 ```
-Versions: game 0.10.35.29659, Nebula 0.9.27 (a matching pair)
+Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matching pair; this image was tested with the same pair)
 ```
-
-- **Image:** on Unraid use the Docker tab and *apply update*. With Compose: `docker compose pull && docker compose up -d`.
-- **Game:** the server's copy never updates by itself. To update it: stop the container, empty the
-  `game` folder, start the container. Steam downloads the current version. Do this only when a Nebula
-  release for that game version exists.
-- **Nebula:** a new image brings its tested version. Or set `NEBULA_VERSION` yourself.
-- Steam always delivers the newest game version. After a game update, a fresh install can therefore
-  get a game that is newer than Nebula supports. The log then says so in one line starting with
-  `WARNING: game`. Wait for the next Nebula release, then update the image, or set `NEBULA_VERSION` to
-  that release.
-- Players get game updates first. Ask them to hold an update back until Nebula supports it.
 
 ## Troubleshooting
 
@@ -209,20 +337,25 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (a matching pair)
 | `Steam is not downloading the game` | Check the internet connection, and that the account you signed in with owns the game. Then start the container again. |
 | Signed in with the wrong Steam account | Stop the container, delete the `steam` folder, start it again and sign in. |
 | `Could not download the mods from Thunderstore` | Check the internet connection and start again. |
-| `WARNING: game ... does not match Nebula ...` | See [Updating](#updating). |
+| `WARNING: game ... does not match Nebula ...` | Nebula is made for another game version. With automatic updates this clears up by itself; see [Updating](#updating). |
+| `Waiting for Nebula` / `Nebula does not support it yet` | The game was updated and no Nebula release supports it yet. Nothing to do: the server starts by itself once one is out. |
+| `Steam needs a new sign-in before the game can be updated` | Restart the container and open the WebUI to sign in. Until then the server runs the game it has. |
+| `Nebula ... did not load with game ...; went back to ...` | An update did not load. The previous game and mods are back; the next Nebula release is tried by itself. |
+| `Backups: 12 backups of about ... need about ...` | The kept backups would not fit on the disk. Lower *Backups to keep*, or point *Backups* at a bigger disk. |
+| `Backups: skipped a backup ...` | The disk is nearly full. Free some space; the game's own saves need it. |
 | `No game in /game` or `No mods in /mods`, with `read-only` | The folder must be writable for the first start. |
-| The container stops while a save loads | Not enough memory. Raise or remove the memory limit; see [Memory](#memory). |
-| The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory). Exit code 137 right after you stopped it means the stop time-out was too short (step 1). |
+| The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory). |
+| The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
-| Progress is missing after a restart | The stop was cut short: check both time-outs in step 1. Or `SAVE` is still set, see [Saves](#saves). |
+| Progress is missing after a restart | The stop was cut short: see [Stopping](#stopping-and-unraids-time-outs). Or `SAVE` is still set, see [Saves](#saves). |
 
 When a setup step fails, the message is in the log and on the setup page. The container waits 5 minutes
 before it stops (with Compose it then tries again).
 
 Logs are in `data/logs/`, and the server's own log is `data/game/BepInEx/LogOutput.log`.
 
-The setup page is not encrypted and has no password. It only answers while a setup step runs, and until the
-server has loaded after it. Use it
+The setup page is not encrypted and has no password. It only answers while a setup step or an update runs at a
+start, and until the server has loaded after it. Use it
 on your home network only, and prefer the QR code.
 
 ## Support
@@ -231,12 +364,21 @@ Open an issue at https://github.com/matthewariel/dsp-nebula-server/issues. Add t
 `Versions:` line from the log, and the last lines of the log. Please do not ask the Nebula team about
 this container.
 
+## Releases
+
+Each release of the image has a dated tag: `2026.12.20`, and `2026.12.20.2` for a second release the same day.
+These replace the older tags made of the Nebula version and a revision (`0.9.27-r1`, `0.9.27-r2`), which stay
+valid. The game, Nebula and the mods update at run time, so a release is about the image itself; the notes of
+each release on [GitHub](https://github.com/matthewariel/dsp-nebula-server/releases) list the game, Nebula and
+Wine versions it was tested with. `latest` is always the newest release.
+
 ## Building it yourself
 
 `scripts/build.sh` builds the image (tag `dsp-nebula-server:local`). `tests/test-lib.sh`,
-`python3 tests/test_mods.py`, `tests/test-repo.sh` and `node tests/test-tracker.mjs` run offline. `scripts/inspect-image.sh IMAGE` checks
-a built image without starting it. Releases are built by the workflow in `.github/workflows/` from a tag
-like `0.9.27-r1`; the Wine version of each release is in its workflow summary and in
+`python3 tests/test_mods.py`, `python3 tests/test_backup.py`, `tests/test-repo.sh` and `node tests/test-tracker.mjs`
+run offline. `scripts/inspect-image.sh IMAGE` checks
+a built image without starting it. Releases are built by the workflow in `.github/workflows/` from a dated tag
+like `2026.12.20` (older ones: `0.9.27-r1`); the Wine version of each release is in its workflow summary and in
 `/usr/share/doc/dsp-nebula-server/packages.txt` inside the image.
 How the scripts work, and how to build an image on top of this one: [docs/how-it-works.md](docs/how-it-works.md).
 

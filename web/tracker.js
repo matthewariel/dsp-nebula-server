@@ -1,6 +1,6 @@
 // The setup page's list of steps: which step a state belongs to, and what each row shows. No page code in here, so
 // tests/test-tracker.mjs can run it under node. The container writes status.json (bin/lib.sh, login_status):
-//   { state, detail, since, step, step_since, last, storage }
+//   { state, detail, since, step, step_since, last, storage, notices }
 // Older containers write only state, detail and since; the step then comes from STEP_OF.
 
 // Every step of a first start, in order. Later starts skip what is already there; skipped steps show as done.
@@ -10,6 +10,7 @@ export const STEPS = [
   { id: 'steam-start', label: 'Start Steam' },
   { id: 'sign-in', label: 'Sign in to Steam' },
   { id: 'save-sign-in', label: 'Save the sign-in' },
+  { id: 'update', label: 'Check for updates' },
   { id: 'game', label: 'Download the game' },
   { id: 'mods', label: 'Get the mods' },
   { id: 'server-start', label: 'Start the server' },
@@ -24,11 +25,16 @@ export const STEP_OF = {
   'waiting-for-sign-in': 'sign-in',
   'saving': 'save-sign-in',
   'signed-in': 'save-sign-in',
+  'update-check': 'update',
+  'backup': 'update',
+  'waiting-for-nebula': 'update',
   'game-download': 'game',
   'game-move': 'game',
+  'game-update': 'game',
   'mods': 'mods',
   'server-starting': 'server-start',
   'server-loading': 'server-start',
+  'rolled-back': 'server-start',
   'server-running': 'server-running',
 };
 
@@ -42,11 +48,19 @@ export const TEXT = {
     'Scan the QR code or type your account name and password in the Steam window.'],
   'saving': ['Signed in', 'Saving your sign-in so the server can start by itself from now on, also after restarts.'],
   'signed-in': ['Signed in', 'Saved. The server starts without signing in again, also after restarts. You can close this page.'],
+  'update-check': ['Checking for updates', 'Nebula and the game, from Thunderstore.'],
+  'backup': ['Backing up the save', 'Before the update. The server starts afterwards.'],
+  'waiting-for-nebula': ['Waiting for Nebula',
+    'The game was updated, and Nebula does not support the new version yet. The server starts by itself once a '
+    + 'Nebula release for it is out. Players who have not updated their game yet cannot join a server either way.'],
   'game-download': ['Downloading the game', 'About 2 GB.'],
+  'game-update': ['Updating the game', 'About 2 GB. The server starts afterwards.'],
   'game-move': ['Downloading the game', 'Moving it into place.'],
   'mods': ['Getting the mods', 'Nebula and what it needs, from Thunderstore.'],
   'server-starting': ['Server is starting', 'Setup is done. You can close this page; the server goes on by itself.'],
   'server-loading': ['Server is starting', 'Loading the game.'],
+  'rolled-back': ['The update did not load; went back',
+    'The previous game and mods are back, and the server starts with them. The next Nebula release is tried by itself.'],
   'server-running': ['Server is running', 'Players can join now. You can close this page.'],
   'failed': ['Setup stopped', 'Look at the container log, then start the container again.'],
   'steam-stopped': ['Steam stopped before anyone signed in',
@@ -76,7 +90,14 @@ export const SLOW = {
 
 // A note above the list, from the container's storage field ("shfs": its folders are on an Unraid user share,
 // storage_check in bin/lib.sh). Not an error: everything works, the first start is only much slower.
+// More notes come in the notices list (login_status in bin/lib.sh, notice_add): ids only, the texts are here.
 export const NOTICE = {
+  'backup-space': ['Backups need more room',
+    'The backups that are kept would not fit on the backups disk. Keep fewer (Backups to keep), or point Backups at '
+    + 'a bigger disk. The container log has the numbers.'],
+  'steam-sign-in': ['Steam needs a new sign-in',
+    'The game could not be updated because Steam asks for a new sign-in. Restart the container and open this page to '
+    + 'sign in; the update then goes on.'],
   shfs: ['Slower on /mnt/user',
     'The appdata folder is on /mnt/user, which goes through Unraid\'s share layer. That works, but the first start '
     + 'writes many small files and is much slower there: about 23 minutes on one server, against about 1 minute on a '
@@ -114,7 +135,8 @@ export function duration(seconds) {
 //   rows: [{ id, label, mark: done|current|waiting|failed|stopped, note }], only up to the run's last step
 //   title, text, elapsed ('' when not counting), usually, slow (a note once the step takes far longer than
 //   usually; then usually is ''), percent (0-100 from a text like "40% of 1.9 GB", else
-//   null), stepNo (1-based, 0 for none), total, tone, covered, final, notice ({ title, text } or null)
+//   null), stepNo (1-based, 0 for none), total, tone, covered, final, notices ([{ title, text }], the storage
+//   note first), notice (the first of them, or null)
 export function view(status, now) {
   const state = status && TEXT[status.state] ? status.state : 'starting';
   const detail = (status && typeof status.detail === 'string' && status.detail) || '';
@@ -134,9 +156,12 @@ export function view(status, now) {
   const counting = here === 'current' && Number.isFinite(begun) && Number.isFinite(now) && now >= begun - 5;
   const slow = counting && SLOW_AFTER[stepId] !== undefined && now - begun >= SLOW_AFTER[stepId];
   const [title, fallback] = TEXT[state];
-  const pct = /^(\d{1,3})% /.exec(detail);
-  const storage = status && typeof status.storage === 'string'
-    && Object.prototype.hasOwnProperty.call(NOTICE, status.storage) ? status.storage : '';
+  const pct = /(?:^|: )(\d{1,3})% /.exec(detail);
+  const known = (id) => typeof id === 'string' && Object.prototype.hasOwnProperty.call(NOTICE, id);
+  const storage = status && status.storage === 'shfs' ? 'shfs' : '';
+  const ids = [storage, ...(status && Array.isArray(status.notices) ? status.notices : [])]
+    .filter((id, i, all) => id && (id === 'shfs') === (i === 0) && known(id) && all.indexOf(id) === i);
+  const notices = ids.map((id) => ({ title: NOTICE[id][0], text: NOTICE[id][1] }));
   return {
     rows,
     title,
@@ -150,6 +175,7 @@ export function view(status, now) {
     tone: final ? 'ok' : broken ? 'bad' : state === 'lost' ? 'lost' : 'busy',
     covered: !WINDOW.includes(state),
     final,
-    notice: storage ? { title: NOTICE[storage][0], text: NOTICE[storage][1] } : null,
+    notices,
+    notice: notices[0] || null,
   };
 }
