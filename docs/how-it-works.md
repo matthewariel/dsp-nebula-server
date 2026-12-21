@@ -641,8 +641,12 @@ speed:   null                                   (the game does not run)
 `dsp-web`): Nebula writes, at Info level in BepInEx's `LogOutput.log`, `Client connected ID: <hash>` when a client
 connects, `Client<N> - <name> joined` when it plays (`SimulatedWorld.cs`), `Client disconnected: <hash>, reason:
 ...` and `Client<N> - <name> left` when it goes. A connected client with no `joined` yet is `joining` (it has no
-name yet; Nebula syncs one client at a time, so a `joined` belongs to the oldest one still joining); after `joined`
-it is `playing` until `left` or its `disconnected` (either alone is enough). `since` is when `dsp-web` read the line
+name yet; a `joined` removes one joining row, and which one does not matter since they have no name: connect order
+is not join order, as a new player waits in the lobby while a returning one can sync first). A `disconnected` removes
+only a joining client; a playing one goes at its `left`, which Nebula logs after `disconnected` for every player that
+joined (the `joined` line has no hash, so `disconnected` cannot tell which player it was). A client turned away
+while another syncs (host still loading) logs `connected` and nothing after it, so the list shows at most `count`
+minus the playing ones as joining. `since` is when `dsp-web` read the line
 (the log lines carry no time); entries replayed when `dsp-web` starts have none. `source` is `log` when the log gave
 at least one name, else `connections`; `log` gives the log's own numbers, so a difference with `count` stays
 visible (the card notes it, and the count stays the connections). `dsp-web` reads only the bytes added since its

@@ -270,9 +270,10 @@ class State(Web):
                     "[Info   :NebulaMultiplayerMod] Client connected ID: cd34\n")
         time.sleep(3.2)
         p = self.req("GET", "/api/state")[2]["players"]
+        # The log's own numbers stay in "log"; joining rows only up to count - playing (here none).
         self.assertEqual({k: v for k, v in p.items() if k != "list"},
                          {"count": 0, "source": "log", "log": {"playing": 1, "joining": 1}})
-        self.assertEqual([(r["name"], r["status"]) for r in p["list"]], [("Matt", "playing"), ("", "joining")])
+        self.assertEqual([(r["name"], r["status"]) for r in p["list"]], [("Matt", "playing")])
         self.assertTrue(all(isinstance(r["since"], int) for r in p["list"]))
         # Not set: players join on the game's own port. Set (Settings > Game, Join port): that port, at once.
         self.assertEqual(s["join_port"], 8471)
@@ -1859,13 +1860,42 @@ class PlayerLogUnits(unittest.TestCase):
         self.add("Client disconnected: bbbb, reason: Mod mismatch")
         self.assertEqual(self.now(), [("Sam", "playing")])
 
-    def test_disconnect_without_left(self):
+    def test_disconnect_then_left(self):
+        # Nebula logs "disconnected" then "left" for a player that joined: the "left" removes it.
         self.add("Client connected ID: aaaa", "Client2 - Ann joined", "Client connected ID: bbbb", "Client3 - Bo joined")
         self.assertEqual(self.now(), [("Ann", "playing"), ("Bo", "playing")])
         self.add("Client disconnected: aaaa, reason: timeout")
+        self.assertEqual(self.now(), [("Ann", "playing"), ("Bo", "playing")])
+        self.add("Client2 - Ann left")
         self.assertEqual(self.now(), [("Bo", "playing")])
-        self.add("Client2 - Ann left")  # late: nothing changes
+        # The error form removes a joining client too.
+        self.add("Client connected ID: cccc")
+        self.assertEqual(self.now(), [("Bo", "playing"), ("", "joining")])
+        self.add("Client disconnected because of an error: cccc, reason: System.IO.IOException")
         self.assertEqual(self.now(), [("Bo", "playing")])
+
+    def test_out_of_order_join_then_disconnect(self):
+        # A new player waits in the lobby; a returning one who connected later syncs and joins first.
+        self.add("Client connected ID: uuu", "Client connected ID: kkk", "Client3 - K joined", "Client2 - U joined")
+        self.assertEqual(self.now(), [("K", "playing"), ("U", "playing")])
+        self.add("Client disconnected: uuu, reason: Player left the game")
+        self.assertEqual(self.now(), [("K", "playing"), ("U", "playing")])  # nobody removed by a guessed hash
+        self.add("Client2 - U left")
+        self.assertEqual(self.now(), [("K", "playing")])
+
+    def test_connect_without_disconnect_line(self):
+        # Turned away while another syncs (HostStillLoading): "connected" and no "disconnected" ever.
+        self.add("Client connected ID: aaa", "Client connected ID: rej", "Client2 - A joined")
+        self.now()
+        rows = self.pl.players()
+        self.assertEqual([(r["name"], r["status"]) for r in rows], [("A", "playing"), ("", "joining")])
+        trim = self.web.PlayerLog.trim_joining
+        self.assertEqual([(r["name"], r["status"]) for r in trim(rows, 1)], [("A", "playing")])
+        self.assertEqual([(r["name"], r["status"]) for r in trim(rows, 0)], [("A", "playing")])
+        self.assertEqual([(r["name"], r["status"]) for r in trim(rows, 2)], [("A", "playing"), ("", "joining")])
+        j = [{"name": "", "status": "joining", "since": i} for i in range(3)]
+        self.assertEqual([r["since"] for r in trim(j, 2)], [1, 2])  # the newest ones stay
+        self.assertEqual(trim([], 3), [])
 
     def test_duplicate_names_and_reused_ids(self):
         self.add("Client connected ID: a", "Client2 - Matt joined", "Client connected ID: b", "Client3 - Matt joined")

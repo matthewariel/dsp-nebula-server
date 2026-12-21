@@ -654,11 +654,15 @@ class Limiter:
 
 class PlayerLog:
     """Who plays, from Nebula's lines in the game's log (BepInEx LogOutput.log, Info level):
-      Client connected ID: <hash>              a client connects and syncs ("joining")
-      Client<N> - <name> joined                it plays ("playing"; Nebula joins one client at a time, so it is the
-                                               oldest one still joining)
-      Client disconnected: <hash>, reason: ... it is gone (also when no "left" line follows)
-      Client<N> - <name> left                  it is gone
+      Client connected ID: <hash>              a client connects and syncs ("joining", no name yet)
+      Client<N> - <name> joined                it plays ("playing"); one joining row goes (rows have no name, so
+                                               which one does not matter: connect order is not join order)
+      Client disconnected: <hash>, reason: ... a joining client is gone (also "...because of an error: <hash>")
+      Client<N> - <name> left                  a playing one is gone (Nebula logs it after "disconnected" for every
+                                               player that joined, Server.cs)
+    A playing entry is never removed by hash: the hash of a "joined" is not in the log. A client turned away while
+    another syncs (HostStillLoading) logs "connected" and no "disconnected"; App.players() shows at most
+    count - playing joining rows, so such a leftover does not show.
     Names are chosen by the players: a label, not an identity (not unique, not checked). They are cut at NAME_MAX
     characters with control characters removed, and the page escapes them.
 
@@ -674,7 +678,7 @@ class PlayerLog:
     TAIL = 64
     PREFIX = re.compile(r"^\[Info\s*:\s*NebulaMultiplayerMod\] ")
     CONNECTED = re.compile(r"Client connected ID: ([0-9A-Za-z-]{1,64})$")
-    DISCONNECTED = re.compile(r"Client disconnected: ([0-9A-Za-z-]{1,64}), reason: ")
+    DISCONNECTED = re.compile(r"Client disconnected(?: because of an error)?: ([0-9A-Za-z-]{1,64}), reason: ")
     JOIN_LEFT = re.compile(r"Client(\d{1,9}) - (.*) (joined|left)$")
 
     def __init__(self, path):
@@ -687,7 +691,7 @@ class PlayerLog:
 
     def reset(self):
         self.joining = collections.OrderedDict()   # hash -> since
-        self.playing = collections.OrderedDict()   # N -> {name, since, hash}
+        self.playing = collections.OrderedDict()   # N -> {name, since}
         self.offset, self.tail, self.rest = 0, b"", b""
 
     @classmethod
@@ -706,21 +710,16 @@ class PlayerLog:
             while len(self.joining) > self.CAP:
                 self.joining.popitem(last=False)
         elif m := self.DISCONNECTED.match(msg):
-            h = m.group(1)
-            self.joining.pop(h, None)
-            for n, p in list(self.playing.items()):
-                if p["hash"] == h:
-                    del self.playing[n]
+            self.joining.pop(m.group(1), None)
         elif m := self.JOIN_LEFT.match(msg):
             n = int(m.group(1))
             if m.group(3) == "left":
                 self.playing.pop(n, None)
                 return
-            h = None
             if self.joining:
-                h, _ = self.joining.popitem(last=False)
+                self.joining.popitem(last=False)
             self.playing.pop(n, None)
-            self.playing[n] = {"name": self.clean_name(m.group(2)), "since": since, "hash": h}
+            self.playing[n] = {"name": self.clean_name(m.group(2)), "since": since}
             while len(self.playing) > self.CAP:
                 self.playing.popitem(last=False)
 
@@ -770,6 +769,15 @@ class PlayerLog:
             out = [{"name": p["name"], "status": "playing", "since": p["since"]} for p in self.playing.values()]
             out += [{"name": "", "status": "joining", "since": s} for s in self.joining.values()]
         return out[:self.CAP]
+
+    @staticmethod
+    def trim_joining(rows, count):
+        """ROWS with at most COUNT - playing joining rows (the newest): the connections say how many can still be
+        joining, and a client turned away during another's sync leaves a "connected" line and nothing after it."""
+        playing = [r for r in rows if r["status"] == "playing"]
+        joining = [r for r in rows if r["status"] != "playing"]
+        room = max(0, count - len(playing))
+        return playing + (joining[len(joining) - room:] if room else [])
 
 
 class App:
@@ -917,7 +925,8 @@ class App:
 
     def players(self, status):
         """{count, source, list?, log?}: the players contract (docs/how-it-works.md, Players and game speed). count is
-        the connections on the game's port. list: who the game's log shows (PlayerLog: names, playing or joining);
+        the connections on the game's port. list: who the game's log shows (PlayerLog: names, playing or joining;
+        at most count - playing joining rows);
         source is "log" when it gave at least one name, else "connections"; log: {playing, joining} from it, kept
         apart from count (count stays the connections when the two differ). A stats plugin may later add values to
         the rows (source "plugin"). None while the game does not run or the count cannot be read."""
@@ -936,7 +945,10 @@ class App:
             rows = self.player_log.players()
             if rows:
                 playing = sum(1 for r in rows if r["status"] == "playing")
-                out.update(list=rows, log={"playing": playing, "joining": len(rows) - playing})
+                out["log"] = {"playing": playing, "joining": len(rows) - playing}
+                shown = PlayerLog.trim_joining(rows, n)
+                if shown:
+                    out["list"] = shown
                 if playing:
                     out["source"] = "log"
         return out
