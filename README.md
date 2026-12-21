@@ -305,6 +305,7 @@ is not valid is ignored with a line in the log, and the default applies.
 | `BACKUP_KEEP` | First value only (*Backups > Backup settings*). Backups to keep per save, default `12`. `0`: no backups. See [Backups](#backups). |
 | `BACKUP_EVERY` | First value only. Minutes between backups while the server runs, default `60`. `0`: only at start and before updates. |
 | `BACKUP_COMPRESSION` | First value only. `0` to `4`, default `2`. See [Backups](#backups). |
+| `BACKUP_ACTIVITY` | First value only. `on` (default): an extra backup after big changes, between the timed ones. `off`: only the timed ones. See [Backups](#backups). |
 | `STOP_WAIT` | First value only (*Settings > Advanced*). Seconds a stop waits for the exit save, default `90`; keep it at least 45 below the container's stop timeout. See [Stopping](#stopping-and-unraids-time-outs). |
 | `WORLD_LOAD_TIMEOUT_MIN` | First value only. Minutes a save may take to load after a switch before the server switches back to the save before, default `30`. `0`: no limit. |
 | `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`. |
@@ -489,12 +490,21 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   `./dsp-nebula/backups`). Backups on the same disk protect against mistakes, a broken save or a bad update,
   not against a failed disk. For that, point *Backups* at a share on another disk (for example on the array).
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
-  made (`start`, `hourly`, `update`, `restore`) and the save's name. It holds the save, Nebula's `.server` file
+  made (`start`, `hourly`, `activity`, `update`, `restore`, `manual`) and the save's name. It holds the save, Nebula's `.server` file
   for the players, and any file a mod keeps next to the save.
 - **The game does not wait for it.** A backup only starts after the game has finished an autosave, reads files
   the game no longer writes, and runs on one CPU core at the lowest priority, with its disk reads limited and
   paused while the game saves. An idle server does not autosave, so it makes no new backups either. After the
   game has shown an error it names its autosaves `_autosave_errored`; those are backed up too.
+- **Extra backup after big changes.** On by default (*Backups > Backup settings*). Between the timed backups,
+  the server takes one more right after an autosave when, since the last backup, the game has run for 15 minutes
+  or more and the save grew or shrank by 5 % or more (at least 1 MB): a lot of building, or tearing down. It is
+  named `activity` and shown as *after big changes*. The newest 3 of these are kept on top of *Backups to keep*, so
+  a long building session never pushes out the timed backups or the one from the start, and it never delays the
+  next timed backup. If a backup was skipped because the disk is full, no extra ones are tried until a backup works
+  again. At most one every 15 minutes, and none while timed backups are off (`0`). It costs nothing you would
+  notice: the check only reads the first 64 bytes of the autosave the game just wrote (its play time) and its
+  size, once per autosave; it never watches the game itself. A paused or empty server does not count as play.
 - **What it costs the game.** Measured with a 760 MB save: with 16 threads the game kept its 60 ticks per second
   while a backup ran, at `2` and at `4` (each tick took about 1 ms longer while compressing). With only 4 cores,
   which the game already kept busy, it ran about 6 % slower while a backup compressed at `2` (34.2 to 32.0 ticks

@@ -133,14 +133,14 @@ print(c[0].get(sys.argv[3]) if c else "MISSING")' "$tpl" "$1" "$2"
 # Settings live in the WebUI (data/settings.json); a variable only seeds the first value. Each one: a commented example
 # in the compose file with the code's default, a row in the README's variables table, and not in the template.
 for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 NEBULA_VERSION: MODS: WORKERS:auto STEAM_OFFLINE:1 \
-            BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 STOP_WAIT:90 STEAM_WAIT:180 WORLD_LOAD_TIMEOUT_MIN:30 \
+            BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 BACKUP_ACTIVITY:on STOP_WAIT:90 STEAM_WAIT:180 WORLD_LOAD_TIMEOUT_MIN:30 \
             TRASH_DAYS:14 EXTRA_ARGS: SAVE: RESTORE:; do
   var="${pair%%:*}"; def="${pair#*:}"
   check "template has no $var (set in the WebUI)" '[[ "$(tpl_attr "$var" Default)" == MISSING ]] && ! grep -q "\b$var\b" "$tpl"'
   check "compose has $var: \"$def\" as a commented example" 'grep -qE "^      # $var: \"$def\" " docker-compose.yml && ! grep -qE "^      $var:" docker-compose.yml'
   check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'
 done
-for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS; do
+for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION BACKUP_ACTIVITY STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS; do
   check "README: $var sets the first value only" 'grep -qE "^\| \`$var\` \| First value only" README.md'
 done
 # UPS is gone (Nebula's -ups never holds on a dedicated server): nowhere offered as settable, only named as ignored.
@@ -164,6 +164,8 @@ for pair in auto_update:True update_check_hours:6 nebula_version:'""' workers:'"
 done
 check "code default BACKUP_KEEP 12" 'grep -qF "SETTINGS_DEFAULTS = {\"backups_on\": True, \"backup_keep\": 12," bin/dsp-backup'
 check "code default BACKUP_EVERY 60" 'grep -qF "\"backup_every\": 60," bin/dsp-backup'
+check "code default BACKUP_ACTIVITY on" 'grep -qF "\"backup_activity\": True," bin/dsp-backup'
+check "README: extra backups after big changes" 'grep -qF "**Extra backup after big changes.**" README.md'
 check "the keeper reads the settings, not a BACKUP_KEEP of its own" '! grep -qF "BACKUP_KEEP=" bin/server.sh'
 check "code default BACKUP_COMPRESSION 2" 'grep -qF "DEFAULT_STEP = 2" bin/dsp-backup'
 check "template: a Backups path at /backups" '[[ "$(tpl_attr /backups Type)" == Path && "$(tpl_attr /backups Default)" == /mnt/user/appdata/dsp-nebula/backups ]]'
