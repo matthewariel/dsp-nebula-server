@@ -30,8 +30,8 @@ A backup is <time>_<reason>_<name>.tar.zst (zstd in a tar, with backup.json insi
 name at compression 0. Reasons: start (the save the server loaded), hourly (the game's newest autosave, every
 BACKUP_EVERY minutes), activity (an extra one between those after big changes, see big_change), update (before an
 update), restore (before a restore), manual (`now manual`, "Back up now").
-Only names of that form are ever deleted from the backups folder; the newest BACKUP_KEEP of start/hourly/activity/
-restore/manual are kept, plus the newest update one, per world: with worlds, each world's backups are in backups/<world>/
+Only names of that form are ever deleted from the backups folder; the newest BACKUP_KEEP of start/hourly/restore/
+manual are kept, plus the newest update one and the newest ACTIVITY_KEEP activity ones (on top of BACKUP_KEEP), per world: with worlds, each world's backups are in backups/<world>/
 (the 1.0 ones, in the folder itself, count as the world made from the 1.0 saves, main).
 
 The game writes an autosave to _autosave_tmp and then renames it; a renamed _autosave_N file is never written again.
@@ -107,6 +107,9 @@ ACTIVITY_GAP_S = 15 * 60
 ACTIVITY_TICKS = 15 * 60 * 60
 ACTIVITY_CHANGE = 0.05
 ACTIVITY_MIN_BYTES = 1 << 20
+# Activity backups have their own few slots, on top of BACKUP_KEEP: a long building session never pushes out the
+# timed ones (and the start backup), so the history still reaches BACKUP_KEEP x BACKUP_EVERY back.
+ACTIVITY_KEEP = 3
 
 
 LOG_MAX = 4 << 20  # the server log (DSP_LOG_FILE) moves to .1 past this
@@ -1096,15 +1099,19 @@ def size_of(path):
 
 
 def prune(cfg):
-    """Keeps the newest BACKUP_KEEP of start/hourly/activity/restore/manual and the newest update backup; deletes the
-    rest of ours."""
-    kept, update_kept, gone = 0, False, []
+    """Keeps the newest BACKUP_KEEP of start/hourly/restore/manual, the newest update backup and the newest
+    ACTIVITY_KEEP activity ones (not counted in BACKUP_KEEP); deletes the rest of ours."""
+    kept, update_kept, activity_kept, gone = 0, False, 0, []
     # Per world: one world's hourly backups never push out another's.
     for name, path, reason, _ in own_entries(cfg):
         if reason == "update" and not update_kept:
             update_kept = True
             continue
-        if reason != "update" and kept < cfg.keep:
+        if reason == "activity":
+            if activity_kept < ACTIVITY_KEEP:
+                activity_kept += 1
+                continue
+        elif reason != "update" and kept < cfg.keep:
             kept += 1
             continue
         shutil.rmtree(path) if path.is_dir() else path.unlink()
@@ -1148,12 +1155,14 @@ def space_warning(cfg, dsv_size, free=None):
     mine = {e[1] for e in own_entries(cfg)}
     every = [e[2][1] for e in all_entries(cfg)]
     others = sum(size_of(p) for p in every if p not in mine)
-    total = cfg.keep * one + others
+    extra = ACTIVITY_KEEP if getattr(cfg, "activity", False) and cfg.every else 0
+    total = (cfg.keep + extra) * one + others
     ours = sum(size_of(p) for p in every)
     free = free_bytes(cfg.backups) if free is None else free
     if free + ours - total >= min(WARN_FREE, (free + ours) / 2):
         return ""
-    return (f"Backups: {cfg.keep} backups of about {human(one)}" + (f" plus {human(others)} of other saves" if others else "")
+    return (f"Backups: {cfg.keep} backups" + (f" (and {extra} after big changes)" if extra else "") + f" of about {human(one)}"
+            + (f" plus {human(others)} of other saves" if others else "")
             + f" need about {human(total)}; the backups disk has "
             f"{human(free)} free. Keep fewer, or point Backups at a bigger disk.")
 
@@ -1423,10 +1432,12 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False):
     except OSError as err:
         log(f"Backups: cannot use the backups folder {cfg.backups} ({err.strerror or err}); no backup of {stem}.")
         cfg.last_skip = f"cannot use the backups folder ({err.strerror or err})"
+        state_write(cfg, activity_held=True)
         return ""
     if why:
         log(f"Backups: skipped a backup of {stem}: {why}.")
         cfg.last_skip = why
+        state_write(cfg, activity_held=True)
         return ""
     t0 = time.monotonic()
     folder = cfg.backups / f".stage-{stem}.partial" if staged else None
@@ -1443,11 +1454,15 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False):
         # A full or read-only disk, a folder with the wrong owner: one line, not a traceback; nothing is left.
         log(f"Backups: no backup of {stem} this time: {err.strerror or err} ({cfg.backups}).")
         cfg.last_skip = f"{err.strerror or err}"
+        state_write(cfg, activity_held=True)
         return ""
     finally:
         if folder is not None:
             shutil.rmtree(folder, ignore_errors=True)
-    state_write(cfg, last_identity=identity(header), last_name=name, last_at=time.time())
+    # last_timed_at: the keeper's timed backups count from it; an activity backup does not push them back.
+    # activity_held: set when a backup was skipped (no room, the folder); no extra backups until one works again.
+    timed = {} if reason == "activity" else {"last_timed_at": time.time()}
+    state_write(cfg, last_identity=identity(header), last_name=name, last_at=time.time(), activity_held=False, **timed)
     gone = prune(cfg)
     saved = f", {100 - 100 * size / max(1, sum(p.stat().st_size for p in files)):.0f}% smaller" if cfg.level is not None else ""
     log(f"Backups: {name} ({human(size)}{saved}, {time.monotonic() - t0:.0f} s)"
@@ -1819,7 +1834,11 @@ class Keeper:
         self.worker = None
         self.loaded = False
         now = clock()
-        self.last_at = float(state_read(cfg).get("last_at") or 0)
+        st = state_read(cfg)
+        # last_at: the last backup of any kind (the 15 minutes between extra ones); last_timed_at: the last one that
+        # was not an activity backup (the BACKUP_EVERY timer), so extra backups never push the timed one back.
+        self.last_at = float(st.get("last_at") or 0)
+        self.last_timed_at = float(st.get("last_timed_at") or self.last_at)
         self.next_check = now + min(3600, self.check_s) if self.check_s > 0 else None
         self.ready = None
         self.idle_since = None
@@ -1904,7 +1923,12 @@ class Keeper:
         job = self.cfg.state.with_name(f".backup-job-{reason}-{int(self.clock())}.json")
         job.write_text(json.dumps({"reason": reason, "stem": stem, "identity": ident}))
         self.worker = subprocess.Popen([sys.executable, "-I", self.me, "worker", str(job)])
+        self.started_backup(reason)
+
+    def started_backup(self, reason):
         self.last_at = self.clock()
+        if reason != "activity":
+            self.last_timed_at = self.last_at
 
     def busy(self):
         if self.worker is not None and self.worker.poll() is not None:
@@ -1934,9 +1958,9 @@ class Keeper:
             return
         # Timed backups (every BACKUP_EVERY minutes) and, between them, the extra one after big changes
         # (big_change): both look only at the newest settled autosave, its header and its files' sizes and times.
-        since = self.clock() - self.last_at
-        hourly = bool(self.cfg.every) and since >= self.cfg.every * 60
-        activity = bool(self.cfg.every) and self.cfg.activity and since >= ACTIVITY_GAP_S
+        now = self.clock()
+        hourly = bool(self.cfg.every) and now - self.last_timed_at >= self.cfg.every * 60
+        activity = bool(self.cfg.every) and self.cfg.activity and now - self.last_at >= ACTIVITY_GAP_S
         if not (hourly or activity):
             self.settle.prev = None
             return
@@ -1951,7 +1975,10 @@ class Keeper:
         if ident == self.activity_seen:  # this autosave was weighed already
             return
         self.activity_seen = ident
-        why = big_change(state_read(self.cfg).get("last_identity"), got[1])
+        st = state_read(self.cfg)
+        if st.get("activity_held"):  # the last backup was skipped (no room): wait for the next timed one
+            return
+        why = big_change(st.get("last_identity"), got[1])
         if why:
             log(f"Backups: an extra backup after big changes ({why})")
             self.spawn("activity", self.settle.stem, ident)

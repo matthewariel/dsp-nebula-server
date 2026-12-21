@@ -267,6 +267,10 @@ class State(Web):
         self.assertEqual(s["backup"], {"every": 60, "due": None})
         (self.data / ".backup-state.json").write_text(json.dumps({"last_at": 1_800_000_000}))
         self.assertEqual(self.req("GET", "/api/state")[2]["backup"], {"every": 60, "due": 1_800_003_600})
+        # An extra backup after big changes (last_at) does not move the next timed one (last_timed_at).
+        (self.data / ".backup-state.json").write_text(json.dumps({"last_at": 1_800_001_200,
+                                                                  "last_timed_at": 1_800_000_000}))
+        self.assertEqual(self.req("GET", "/api/state")[2]["backup"], {"every": 60, "due": 1_800_003_600})
         rev = s["rev"]
         self.post("/api/worlds/cancel")
         self.assertNotEqual(self.req("GET", "/api/state")[2]["rev"], rev)

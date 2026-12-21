@@ -595,7 +595,7 @@ const SETTING_ROWS = [
     + 'and before updates.'],
   ['backup_activity', 'Extra backup after big changes', 'bool', 'Between the timed backups, one more when the save '
     + 'grew or shrank by 5% or more over 15 minutes or more of play, as after a lot of building. At most one every '
-    + '15 minutes; it counts toward the backups kept.'],
+    + '15 minutes. The newest 3 are kept on top of Backups to keep.'],
   ['backup_keep', 'Backups to keep', 'number', 'Per save; the newest one before an update is kept as well.'],
   ['backup_compression', 'Compression', 'choice', 'Runs on one core at the lowest priority.'],
 ];

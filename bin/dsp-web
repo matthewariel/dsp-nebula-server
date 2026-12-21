@@ -790,6 +790,11 @@ class App:
         n = self.cached("players", port, lambda: self.bk.players(port), max_age=5)
         return None if n is None else {"count": n, "source": "connections"}
 
+    def _last_timed(self, cfg):
+        """The last timed backup (an extra one after big changes does not move the next timed one)."""
+        st = self.bk.state_read(cfg)
+        return st.get("last_timed_at") or st.get("last_at")
+
     def backup_next(self, status):
         """When the next scheduled backup is due: {every (minutes), due (time) or None}. The keeper takes it at the
         first finished autosave after DUE. None while backups are off, only at start, or the game does not run."""
@@ -798,7 +803,7 @@ class App:
         cfg = self.cfg()
         if not cfg.on or not cfg.every:
             return None
-        last = self.cached("backup-state", stat_key(cfg.state), lambda: self.bk.state_read(cfg).get("last_at"))
+        last = self.cached("backup-state", stat_key(cfg.state), lambda: self._last_timed(cfg))
         due = last + cfg.every * 60 if isinstance(last, (int, float)) and last > 0 else None
         return {"every": cfg.every, "due": int(due) if due else None}
 

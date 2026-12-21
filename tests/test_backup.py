@@ -446,6 +446,22 @@ class Retention(Base):
         self.assertEqual(len(gone), 8)
         self.assertTrue(all(f.exists() for f in foreign))
 
+    def test_activity_has_its_own_slots(self):
+        """Hours of building (an activity backup every 15 minutes) never push out the timed or start backups."""
+        self.make("2026-12-01_08-00-00_start_mysave")
+        for h in range(9, 12):
+            self.make(f"2026-12-01_{h:02d}-00-00_hourly__autosave_0")
+        acts = [f"2026-12-01_{h:02d}-{m:02d}-00_activity__autosave_0" for h in range(8, 12) for m in (15, 30, 45)]
+        for n in acts:
+            self.make(n)
+        gone = bk.prune(self.cfg(BACKUP_KEEP=4))
+        left = sorted(e[0] for e in bk.entries(self.backups))
+        self.assertIn("2026-12-01_08-00-00_start_mysave", left)
+        self.assertEqual([n for n in left if "_hourly_" in n], [f"2026-12-01_{h:02d}-00-00_hourly__autosave_0"
+                                                                for h in range(9, 12)])
+        self.assertEqual([n for n in left if "_activity_" in n], acts[-bk.ACTIVITY_KEEP:])
+        self.assertEqual(sorted(gone), acts[:-bk.ACTIVITY_KEEP])
+
     def test_entries_match_kind(self):
         self.make("2026-12-01_10-00-00_hourly_x", kind="dir")
         (self.backups / "2026-12-01_10-00-01_hourly_y.tar.zst").mkdir()  # a folder named like an archive
@@ -455,8 +471,13 @@ class Retention(Base):
 class Disk(Base):
     @needs_zstd
     def test_warning(self):
-        cfg = self.cfg(BACKUP_KEEP=12)
+        cfg = self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="off")
         self.assertEqual(bk.space_warning(cfg, 860_000_000, free=50 * bk.GB), "")
+        # With extra backups after big changes on, their own few slots count too.
+        on = self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="on")
+        self.assertEqual(bk.space_warning(on, 860_000_000, free=12 * bk.GB),
+                         "Backups: 12 backups (and 3 after big changes) of about 559 MB need about 8.4 GB; the backups "
+                         "disk has 12.0 GB free. Keep fewer, or point Backups at a bigger disk.")
         w = bk.space_warning(cfg, 860_000_000, free=12 * bk.GB)
         self.assertEqual(w, "Backups: 12 backups of about 559 MB need about 6.7 GB; the backups disk has 12.0 GB "
                             "free. Keep fewer, or point Backups at a bigger disk.")
@@ -469,7 +490,8 @@ class Disk(Base):
         self.assertEqual(bk.space_warning(cfg, 200_000, free=6.9 * bk.GB), "")
         # Once a backup exists, its size is the estimate, and what our backups use counts as free.
         (self.backups / "2026-12-01_10-00-00_hourly_x.tar.zst").write_bytes(b"x" * 1000)
-        self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=12), 860_000_000, free=10 * bk.GB + 12000), "")
+        self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="off"), 860_000_000,
+                                          free=10 * bk.GB + 12000), "")
 
     def test_hard_stop(self):
         cfg = self.cfg()
@@ -853,7 +875,7 @@ class KeeperSteps(Base):
         def spawn(reason, stem, ident):
             self.spawned.append((reason, stem))
             k.worker = FakeProc()
-            k.last_at = self.now[0]
+            k.started_backup(reason)
         k.spawn = spawn
         self.log = log
         return k
@@ -1080,6 +1102,61 @@ class KeeperActivity(KeeperSteps):
                 k = self.started(**env)
                 self.autosave(k, 30, 8 * self.MB)
                 self.assertEqual(self.spawned, [("start", "mysave")])
+
+    def test_activity_does_not_push_back_the_timed_backup(self):
+        """A long building session: an extra backup every 15-20 minutes, and the hourly one still comes on time."""
+        k = self.started()
+        size = 4 * self.MB
+        for minutes in (20, 40):
+            size *= 2
+            self.autosave(k, minutes, size)
+            self.assertEqual(self.spawned[-1], ("activity", "_autosave_0"))
+            k.worker.done = True
+            bk.state_write(bk.Config(), last_identity=bk.identity(bk.read_header(self.saves / "_autosave_0.dsv")))
+        self.autosave(k, 61, size + 1)  # 61 minutes after the start backup, 21 after the last extra one
+        self.assertEqual(self.spawned[-1], ("hourly", "_autosave_0"))
+        self.assertEqual(len(self.spawned), 4)
+
+    def test_held_after_a_skip(self):
+        """A backup skipped for lack of room: no extra backups (and no retry every 15 minutes) until one works."""
+        k = self.started()
+        bk.state_write(bk.Config(), activity_held=True)
+        self.autosave(k, 20, 8 * self.MB)
+        self.autosave(k, 40, 16 * self.MB, tick_minutes=40)
+        self.assertEqual(self.spawned, [("start", "mysave")])
+        self.autosave(k, 61, 16 * self.MB + 1, tick_minutes=61)
+        self.assertEqual(self.spawned[-1], ("hourly", "_autosave_0"))  # the timed one still tries
+        k.worker.done = True
+        bk.state_write(bk.Config(), activity_held=False,
+                       last_identity=bk.identity(bk.read_header(self.saves / "_autosave_0.dsv")))
+        self.autosave(k, 80, 32 * self.MB, tick_minutes=80)
+        self.assertEqual(self.spawned[-1], ("activity", "_autosave_0"))
+
+    def test_backup_set_holds_and_clears(self):
+        self.save("mysave", size=4 * self.MB)
+        cfg = bk.Config()
+        real = bk.room_for
+        bk.room_for = lambda *a, **kw: "no room"
+        try:
+            self.assertEqual(quiet(bk.backup_set, cfg, "activity", "mysave")[0], "")
+        finally:
+            bk.room_for = real
+        self.assertTrue(bk.state_read(cfg).get("activity_held"))
+        before = bk.state_read(cfg).get("last_timed_at")
+        name = quiet(bk.backup_set, cfg, "activity", "mysave")[0]
+        self.assertIn("_activity_mysave", name)
+        st = bk.state_read(cfg)
+        self.assertFalse(st.get("activity_held"))
+        self.assertEqual(st.get("last_timed_at"), before)  # an activity backup is not a timed one
+        self.assertIn("_hourly_mysave", quiet(bk.backup_set, cfg, "hourly", "mysave")[0])
+        self.assertTrue(bk.state_read(cfg).get("last_timed_at"))
+
+    def test_keeper_reads_timers_from_state(self):
+        bk.state_write(bk.Config(), last_at=1_000_000.0 - 60, last_timed_at=1_000_000.0 - 1800)
+        k = self.keeper()
+        self.assertEqual((k.last_at, k.last_timed_at), (1_000_000.0 - 60, 1_000_000.0 - 1800))
+        bk.state_write(bk.Config(), last_timed_at=None)
+        self.assertEqual(self.keeper().last_timed_at, 1_000_000.0 - 60)  # a state from before: last_at
 
     def test_setting_applies_live(self):
         k = self.started()

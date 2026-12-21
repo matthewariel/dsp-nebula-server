@@ -499,10 +499,12 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
 - **Extra backup after big changes.** On by default (*Backups > Backup settings*). Between the timed backups,
   the server takes one more right after an autosave when, since the last backup, the game has run for 15 minutes
   or more and the save grew or shrank by 5 % or more (at least 1 MB): a lot of building, or tearing down. It is
-  named `activity` and shown as *after big changes*; it counts toward the backups kept, like the others. At most
-  one every 15 minutes, and none while timed backups are off (`0`). It costs nothing you would notice: the check
-  only reads the first 64 bytes of the autosave the game just wrote (its play time) and its size, once per
-  autosave; it never watches the game itself. A paused or empty server does not count as play.
+  named `activity` and shown as *after big changes*. The newest 3 of these are kept on top of *Backups to keep*, so
+  a long building session never pushes out the timed backups or the one from the start, and it never delays the
+  next timed backup. If a backup was skipped because the disk is full, no extra ones are tried until a backup works
+  again. At most one every 15 minutes, and none while timed backups are off (`0`). It costs nothing you would
+  notice: the check only reads the first 64 bytes of the autosave the game just wrote (its play time) and its
+  size, once per autosave; it never watches the game itself. A paused or empty server does not count as play.
 - **What it costs the game.** Measured with a 760 MB save: with 16 threads the game kept its 60 ticks per second
   while a backup ran, at `2` and at `4` (each tick took about 1 ms longer while compressing). With only 4 cores,
   which the game already kept busy, it ran about 6 % slower while a backup compressed at `2` (34.2 to 32.0 ticks

@@ -606,7 +606,8 @@ keeps their times. `running_since` is when the game had loaded: the header's *up
 line fills while no page is open (one status read and a few `stat()` calls; headers only when an autosave changed).
 
 **Next backup** (`backup` in `/api/state`, while `server-running`): `{every, due}`, `due` being the last backup's
-time (`last_at` in `data/.backup-state.json`) plus `every` minutes, or null before the first one; the keeper takes
+time (`last_timed_at` in `data/.backup-state.json`, else `last_at`; an `activity` backup does not move it) plus
+`every` minutes, or null before the first one; the keeper takes
 the backup at the first finished autosave after it. Null while backups are off or only at start and updates.
 
 ### Players and game speed (for the stats plugin)
@@ -732,12 +733,15 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
   length (offset 6, written last by the game) equals the file size, the set's sizes and times are unchanged over two
   polls 15 s apart and at least 10 s old. One backup at a time; while one is written, none is started.
   Between timed backups (`backup_activity` on, `BACKUP_EVERY` not 0, 15 minutes or more since the keeper's last
-  backup) each new settled autosave is weighed once against `last_identity` in the backup state, the [save time,
+  backup of any kind) each new settled autosave is weighed once against `last_identity` in the backup state, the [save time,
   tick, size] of the last backup (`big_change`): at least 54000 ticks (15 minutes at 60 per second) played and the
   size changed by at least 5 % (and 1 MiB) gives a backup with reason `activity`. Inputs are only what the settle
   check already has: the 64-byte header and `stat`; nothing polls the game. Measured in the tests: three rounds
   with a 2 GB autosave read 294 bytes and took under 1 ms. The tick only moves while the game runs, so a paused
-  server never triggers it; an older save loaded (a smaller tick) never does either.
+  server never triggers it; an older save loaded (a smaller tick) never does either. The timed backups count from
+  the last backup that was not an `activity` one (`last_timed_at`), so extra backups never push them back. After a
+  backup was skipped (no room, the folder unusable, a write error) `activity_held` is set in the backup state and no
+  extra backup is tried until a backup works again (the next timed one), not every 15 minutes.
   `server.sh` also runs `dsp-backup now update` before an update and `restore` before a restore. Nothing at a stop:
   its time is the game's.
 - **Not slowing the game.** The worker opens all files of the set at once and reads through them, so a rename or
@@ -756,7 +760,9 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
 - **Format.** `<YYYY-MM-DD_HH-MM-SS>_<reason>_<name>.tar.zst` (zstd content checksum on) with `backup.json` last
   (sha256 and size per file, the game version, tick and save time from the header, the compression); at
   `BACKUP_COMPRESSION=0` a plain folder of the same name. `BACKUP_COMPRESSION` 1-4 are zstd levels 1, 3, 9, 19.
-- **Keeping.** After each backup: the newest `BACKUP_KEEP` of `start`/`hourly`/`activity`/`restore`/`manual`, plus the newest `update`.
+- **Keeping.** After each backup: the newest `BACKUP_KEEP` of `start`/`hourly`/`restore`/`manual`, plus the newest
+  `update`, plus the newest 3 `activity` (`ACTIVITY_KEEP`, not counted in `BACKUP_KEEP`; the disk-fit warning counts
+  them while they are on), so a long building session never shortens the timed history or removes the start backup.
   Only names of that form are deleted. At start the log has one line about the folder and, when `BACKUP_KEEP` times
   the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the
   page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
