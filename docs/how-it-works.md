@@ -580,7 +580,7 @@ for 5 s (read from `/proc/net/tcp` and `tcp6`, no process); the game's port once
 line's bytes are read again). Reads import `dsp-backup` as a
 module and call the same functions as its JSON commands; every change runs `dsp-backup` as a process (argv a list,
 never a shell). Quick actions (load, cancel, new, rename, delete, dismiss, retry, settings, PIN) run one at a time
-with a 30 s limit; long ones (import, restore, back up now, verify) run in a single job slot, answer 202 at once,
+with a 30 s limit; long ones (import, restore, back up save now, verify) run in a single job slot, answer 202 at once,
 and a thread that only waits for the process records the result in `/api/state`'s `job`. The page polls
 `/api/state` every 2 s while something changes and every 10 s otherwise, not while its tab is hidden, and reads the
 lists again only when `rev` changes. The Server tab also asks for `/api/log` every 5 s while it is open and visible.
@@ -628,7 +628,7 @@ keeps their times. `running_since` is when the game had loaded: the header's *up
 line fills while no page is open (one status read and a few `stat()` calls; headers only when an autosave changed).
 
 **Join address** (`join_port` in `/api/state`): the container cannot see Docker's port mapping, so the host port
-players use is a WebUI setting (*Settings > Game > Join port*, `join_port`). Not set, it is `port`, the game's own
+players use is a WebUI setting (*Settings > Game > Game port*, `join_port`). Not set, it is `port`, the game's own
 port from the mod loader's log. The page shows the browser's host (`location.hostname`; an IPv6 address in
 brackets) with it, and *Copy* (the clipboard API needs HTTPS: on plain HTTP the text is selected and copied with
 `execCommand`). A page opened as `localhost` shows `<server IP>:port` instead.
@@ -707,13 +707,32 @@ before it sends anything.
 
 **The save finder** (Saves tab, in the page only; no API of its own). A page on plain HTTP has no
 `showDirectoryPicker`, and no browser lets a page open a folder by itself. So the page shows the save folder's path
-for Windows or Linux (guessed from the user agent) to paste into the window of an `<input webkitdirectory>`, or takes
+(*Where are my saves?*) for Windows or Linux (guessed from the user agent) to paste into the window of an `<input webkitdirectory>`, or takes
 a dropped folder (`webkitGetAsEntry`, up to 20,000 entries and 8 folders deep). `folderSaves` in `views.js` groups the
 files of the chosen folder by save (subfolders are left out; when it has no `.dsv`, a `Dyson Sphere Program/Save` inside
 it is used) and lists at most 500, newest first. Of each `.dsv` the browser reads 64 bytes (`readSaveHeader`, the same
 layout as `read_header` in `dsp-backup`) and the save's own PNG (at most 2 MB, 4096 px); nothing leaves the PC until
 *Upload*. A save that is cut short or made by a newer game than the server's cannot be ticked. Ticked saves go through the
 uploads above. Phones get the file picker only.
+
+**The Saves tab's import card**, top to bottom: the drop area (tiles for `.dsv` and `.server`; *Choose save folder*, *Choose
+files*), the saves in `saves/import/` (`GET /api/import`), the saves found in a chosen folder, the uploads, the path
+help. A row that can be imported is amber until *Import* is pressed. When `POST /api/import` is accepted, the page takes
+the row and that save's finished uploads away (`importStarted`), and reads the folder again if the job fails.
+
+**Notes and finished actions.** The note under the tabs goes after 8 s or with a change of tab; an error stays until the
+next action. A finished job that went well shows only on its own tab (import: Saves; backup, restore, verify:
+Backups); running and failed ones show on Server, Saves and Backups.
+
+**The live line** at the end of the Server log card (`liveLine` in `views.js`) comes from `status` in `/api/state` while the
+state is not `server-running`: `detail` (or the state in words) and the time since `since` (since `step_since` for a
+percentage, which is written again and again). States that wait for somebody show no clock and no pulse.
+
+**The size estimate** under *Backups to keep* (`keepEstimate`): the kept number, plus 3 `activity` backups while they are
+on and one `update`, times the middle size of the newest three stored like the newest one (compressed or not). With 4 or more `hourly`
+backups of different sizes, the median step between them (never below 0) is added for each backup still to come. It is
+amber when that is more than the free space plus what they take now. With *All saves* only the running save is
+estimated; the others count as they are.
 
 **Security.** Every answer carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer` and a Content-Security-Policy without inline script (`script-src 'self'`); `/api/*`

@@ -7,6 +7,7 @@ import {
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
   headerView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
+  liveLine, importStarted, keepEstimate,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -78,6 +79,7 @@ async function poll() {
     if (!s || typeof s !== 'object' || !('v' in s)) throw new Error('bad state');
     misses = 0;
     state = s;
+    importEnded();
   } catch (err) {
     misses++;
   }
@@ -242,6 +244,7 @@ for (const t of TABS) {
   $(`tabbtn-${t}`).addEventListener('click', () => showTab(t));
 }
 function showTab(t) {
+  if (t !== tab && !$('note').classList.contains('bad')) note('');
   tab = t;
   try { localStorage.setItem('dsp-tab', t); } catch (err) { /* no storage */ }
   history.replaceState(null, '', `#${t}`);
@@ -342,7 +345,8 @@ function focusSig(box, el) {
   return { tag, text, nth };
 }
 
-// An action: shows its error (or OK note) under the tabs, then reads the state again.
+// An action: shows its error (or OK note) under the tabs, then reads the state again. An error stays until the next
+// action; any other note goes after 8 seconds, or when another tab is opened.
 async function run(fn, okText) {
   const r = await fn();
   note(r && r.ok ? (okText || '') : errorText(r && r.error, r && r.message), r && r.ok ? 'ok' : 'bad');
@@ -351,7 +355,10 @@ async function run(fn, okText) {
   await poll();
   return r;
 }
+let noteTimer = null;
 function note(text, tone) {
+  clearTimeout(noteTimer);
+  if (text && tone !== 'bad') noteTimer = setTimeout(() => note(''), 8000);
   $('note').textContent = text || '';
   $('note').className = `note-line ${tone || ''}`;
   $('note').hidden = !text;
@@ -362,7 +369,7 @@ function disabledBtn(label, c, onclick, extra = {}) {
 }
 
 function jobCard() {
-  const j = jobView(state && state.job);
+  const j = jobView(state && state.job, tab);
   if (!j) return null;
   return h('div', { class: `card job ${j.tone}` }, h('b', {}, j.title), h('p', {}, j.text),
     j.canDismiss ? h('button', { type: 'button', onclick: () => run(() => post('/api/job/dismiss', { id: j.id })) }, 'Dismiss') : null,
@@ -391,7 +398,7 @@ function drawServer() {
   return out.filter(Boolean);
 }
 
-// JOIN: the address players type, big, with Copy (views.joinView). The port is Settings > Game, Join port.
+// JOIN: the address players type, big, with Copy (views.joinView). The port is Settings > Game, Game port.
 function joinCard() {
   const j = joinView(state, location.hostname);
   const addr = h('span', { class: 'join-addr', id: 'join-addr' }, j.address);
@@ -467,6 +474,7 @@ function playersCardEl(c) {
 // It opens at the newest lines, and follows them while it is scrolled to the end.
 let logWhich = 'server', logData = null, logTimer = null, logEl = null, logPre = null, logEmpty = null, logJump = true;
 let logPaused = false, pauseBtn = null, backupBtn = null, logTag = null, dlBtn = null, dlBusy = false;
+let logLive = null;
 const DL_TITLE = 'One file with the logs, versions and settings (passwords and the PIN removed), '
   + 'to attach when you ask for help. '
   + 'It holds player names and IP addresses: share it only with people you trust.';
@@ -487,13 +495,16 @@ function logCard() {
       if (!logPaused) drawLog(true);
     } }, 'Pause');
     backupBtn = h('button', { type: 'button', class: 'primary',
-      onclick: () => run(() => post('/api/backups/now', {}), 'Backup started.') }, 'Back up now');
+      onclick: () => run(() => post('/api/backups/now', {}), 'Backup started.') }, 'Back up save now');
     dlBtn = h('button', { type: 'button', onclick: downloadLogs }, 'Download logs');
     logPre = h('pre', { class: 'log', tabindex: '0', 'aria-label': 'Server log', 'aria-live': 'off' });
     logEmpty = h('p', { class: 'muted' }, 'Loading…');
+    // What the server does now, until it runs. Only the text is announced, not the seconds.
+    logLive = h('p', { class: 'log-live', hidden: true }, h('span', { class: 'dot', 'aria-hidden': 'true' }),
+      h('span', { role: 'status' }), h('span', { class: 'live-time' }));
     logEl = h('section', { class: 'log-panel' },
       h('div', { class: 'log-head' }, h('h2', {}, 'Server log'), h('div', { class: 'actions' }, sel, pauseBtn, dlBtn, backupBtn)),
-      h('div', { class: 'log-body' }, logEmpty, logPre,
+      h('div', { class: 'log-body' }, logEmpty, logPre, logLive,
         h('p', { class: 'muted small' }, 'The newest lines, read-only. The full log: the container log (Unraid: the '
           + 'container\'s Logs), and data/logs/ in the Appdata folder.')));
   }
@@ -504,7 +515,18 @@ function logCard() {
   dlBtn.disabled = dlBusy || !d.ok;
   dlBtn.title = d.ok ? DL_TITLE : d.why;
   drawLog(false);
+  drawLive();
   return logEl;
+}
+function drawLive() {
+  if (!logLive) return;
+  const v = misses >= 3 ? null : liveLine(state, now());
+  logLive.hidden = !v;
+  if (!v) return;
+  const [, text, time] = logLive.children;
+  logLive.classList.toggle('still', v.still);
+  if (text.textContent !== v.text) text.textContent = v.text;
+  time.textContent = v.time;
 }
 function drawLog(jump, force) {
   if (!logPre || (logPaused && !force && logPre.textContent)) return;
@@ -646,42 +668,58 @@ async function deleteWorld(c) {
   if (v) run(() => post('/api/worlds/delete', { id: c.id, confirm: v.confirm }), `${c.id} moved to the trash.`);
 }
 
-async function checkImport() {
+// REVEAL: bring the first row into view, as it may be drawn above what is on the screen.
+async function checkImport(reveal) {
   const r = await getJSON('/api/import').catch(() => null);
   lists.scan = r && r.ok ? r : { sets: [], error: r && r.message };
   lastTabsKey = '';
   drawTab();
+  const row = reveal && tab === 'saves' ? $('tab-saves').querySelector('.import-row') : null;
+  if (row) row.scrollIntoView({ block: 'nearest' });
+}
+
+// What was typed for a save that waits for its import, by source and name: { id, tick }. A redraw keeps it.
+const importDrafts = {};
+let importing = null;      // the import started from this page: { job, key }
+// Its job is over: when it failed the save is still in the import folder, so the list is read again.
+function importEnded() {
+  const job = state && state.job;
+  // An answer asked for before the import started still has an older job, or none.
+  if (!importing || !job || job.id < importing.job || (job.id === importing.job && job.running)) return;
+  const { job: id, key } = importing;
+  importing = null;
+  if (job.id === id && job.exit === 0 && (job.result || {}).ok !== false) delete importDrafts[key];
+  else checkImport();
 }
 
 function drawImport() {
-  const box = h('div', { class: 'card import' }, h('h2', {}, 'Import a save from your PC'),
-    h('p', {}, 'Bring a single-player or multiplayer save to this server. Factories, research and the galaxy come over; '
-      + 'from a single-player save, players join with fresh mechas. The server can stay running.'),
-    finder.os === 'phone' ? null : finderBox(),
+  const s = lists.scan;
+  const rows = s ? importRows(s) : [];
+  return h('div', { class: 'card import' }, h('h2', {}, 'Import a save from your PC'),
     dropZone(),
+    rows.map(importRow),
+    finder.os === 'phone' ? null : finderBox(),
+    uploadList(),
+    h('h3', {}, 'Where are my saves?'),
+    finder.os === 'phone' ? h('p', { class: 'muted' }, 'On the PC you play on. Open this page there to see the path.') : finder.help,
     h('p', { class: 'muted' }, 'Or copy the files into saves/import inside your Appdata folder, for example ',
       h('code', {}, '\\\\TOWER\\appdata\\dsp-nebula\\saves\\import'), ', then check the import folder.'),
-    h('button', { type: 'button', onclick: checkImport }, 'Check import folder'));
-  const s = lists.scan;
-  if (s) {
-    const rows = importRows(s);
-    if (!rows.length) box.append(h('p', { class: 'muted' }, s.error || 'Nothing to import.'));
-    for (const r of rows) box.append(importRow(r));
-  }
-  return box;
+    h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => checkImport(true) }, 'Check import folder'),
+      s && !rows.length ? h('span', { class: 'muted' }, s.error || 'Nothing to import.') : null));
 }
 
 // -- uploads: files dropped or picked go to saves/import one at a time (POST /api/upload), then the import list
-// above takes them from there. The list of uploads is one element kept across redraws.
+// (right under the drop area) takes them from there. The list of uploads is one element kept across redraws.
 let uploads = [];          // [{ name, size, sent, state: waiting|sending|done|failed|cancelled, error, xhr }]
 let uploadEl = null, uploadsBusy = false;
 
 // -- the save finder: the user chooses (or drops) the PC's save folder, the page lists its saves, the ticked ones go to
 // pickFiles below. The browser hands over the file list only; the page reads each save's first bytes and its picture.
-// The box is one element kept across redraws, so the list and its ticks stay.
+// The box (status and list) and the help with the folder's path are elements kept across redraws, so the list and its
+// ticks stay. The button that opens the folder window is in the drop area.
 const FINDER_FIRST = 12, WALK_MAX = 20000, WALK_DEPTH = 8;
 const SAVE_FILE = /\.(dsv|server|moddsv)$|\.dsv\./;
-const finder = { os: guessOs(navigator.userAgent), el: null, turn: 0, files: [], found: null, heads: new Map(), shots: new Map(),
+const finder = { os: guessOs(navigator.userAgent), el: null, help: null, input: null, turn: 0, files: [], found: null, heads: new Map(), shots: new Map(),
   picked: new Set(), all: false, busy: false, sending: false, info: {} };
 
 function finderReset() {
@@ -694,10 +732,10 @@ function finderReset() {
 function finderBox() {
   if (!finder.el) {
     // The status line is one element whose text changes, so screen readers hear each change once.
-    finder.steps = h('div', {});
+    finder.help = h('div', { class: 'finder-help' });
     finder.status = h('p', { class: 'muted', role: 'status', tabindex: '-1' });
     finder.list = h('div', {});
-    finder.el = h('div', { class: 'finder' }, finder.steps, finder.status, finder.list);
+    finder.el = h('div', { class: 'finder' }, finder.status, finder.list);
   }
   drawFinder();
   return finder.el;
@@ -706,19 +744,11 @@ function finderBox() {
 function drawFinder() {
   if (!finder.el) return;
   const act = document.activeElement;
-  const had = finder.el.contains(act) && act !== finder.status ? focusSig(finder.el, act) : null;
+  const part = [finder.el, finder.help].find((x) => x.contains(act));
+  const had = part && act !== finder.status ? focusSig(part, act) : null;
   const where = SAVE_FOLDERS[finder.os];
   const path = h('code', { id: 'save-path' }, where.path);
-  const input = h('input', { type: 'file', webkitdirectory: true, multiple: true, class: 'sr-only', tabindex: '-1', 'aria-hidden': 'true',
-    id: 'folder-input', onchange: (ev) => {
-      // Nothing chosen (the browser's own question was answered with Cancel): what is on the page stays. The size and
-      // date of a file are slow to read in Chromium, so only a save's files are looked at.
-      const all = [...ev.target.files];
-      ev.target.value = '';
-      if (!all.length) return;
-      openFolder(all.filter((f) => SAVE_FILE.test(f.name)).map((f) => ({ file: f, path: f.webkitRelativePath || f.name })), { count: all.length });
-    } });
-  finder.steps.replaceChildren(
+  finder.help.replaceChildren(
     h('ol', { class: 'finder-steps' },
       h('li', {}, 'Copy the path of the save folder on ',
         h('span', { class: 'os-pick', role: 'group', 'aria-label': 'Your PC' }, Object.entries(SAVE_FOLDERS).map(([os, x]) =>
@@ -726,17 +756,31 @@ function drawFinder() {
             onclick: () => { finder.os = os; drawFinder(); } }, x.label))),
         h('div', { class: 'path-row' }, path, h('button', { type: 'button', onclick: () => copyText(where.path, path) }, 'Copy path')),
         h('p', { class: 'muted small' }, where.hint)),
-      h('li', {}, 'Choose that folder: paste the path in the window that opens',
-        finder.os === 'linux' ? ' (press Ctrl+L first if there is no place to paste)' : '', ', or drop the folder in the box below.',
-        h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', onclick: () => input.click() }, 'Choose save folder')),
-        h('p', { class: 'muted small' }, 'Your browser may ask to upload every file in it. Nothing is sent until you tick a save and press Upload.')),
-    ), input);
+      h('li', {}, 'Press Choose save folder above and paste the path in the window that opens',
+        finder.os === 'linux' ? ' (press Ctrl+L first if there is no place to paste)' : '', ', or drop the folder in the box.',
+        h('p', { class: 'muted small' }, 'Your browser may ask to upload every file in it. Nothing is sent until you tick a save and press Upload.'))));
   const text = finderStatus(finder);
   if (finder.status.textContent !== text) finder.status.textContent = text;
   const list = finderList();
   finder.list.replaceChildren(...(list ? [list] : []));
   // The focus stays where it was, or goes to the status line when that button is gone.
-  if (had && !refocus(finder.el, had)) finder.status.focus({ preventScroll: true });
+  if (had && !refocus(part, had)) finder.status.focus({ preventScroll: true });
+}
+
+// The folder window's input: one element, so it is still there when the window closes after a redraw.
+function folderInput() {
+  if (!finder.input) {
+    finder.input = h('input', { type: 'file', webkitdirectory: true, multiple: true, class: 'sr-only', tabindex: '-1', 'aria-hidden': 'true',
+      id: 'folder-input', onchange: (ev) => {
+        // Nothing chosen (the browser's own question was answered with Cancel): what is on the page stays. The size and
+        // date of a file are slow to read in Chromium, so only a save's files are looked at.
+        const all = [...ev.target.files];
+        ev.target.value = '';
+        if (!all.length) return;
+        openFolder(all.filter((f) => SAVE_FILE.test(f.name)).map((f) => ({ file: f, path: f.webkitRelativePath || f.name })), { count: all.length });
+      } });
+  }
+  return finder.input;
 }
 
 function finderList() {
@@ -869,22 +913,29 @@ async function uploadPicked() {
 function dropZone() {
   const c = can(state, 'upload');
   // No accept filter: it would hide the NAME.dsv.<mod> files (the page checks every name anyway).
-  const input = h('input', { type: 'file', multiple: true, class: 'sr-only',
+  const input = h('input', { type: 'file', multiple: true, class: 'sr-only', tabindex: '-1', 'aria-hidden': 'true',
     id: 'upload-input', disabled: !c.ok, onchange: (ev) => { pickFiles(ev.target.files); ev.target.value = ''; } });
+  const phone = finder.os === 'phone';
+  const tile = (ext, title, text) => h('div', { class: 'tile' }, h('span', { class: 'ext' }, ext), h('b', {}, title), h('span', {}, text));
   const zone = h('div', { class: `drop${c.ok ? '' : ' off'}`, title: c.ok ? null : c.why },
-    h('p', {}, h('b', {}, finder.os === 'phone' ? 'Drop a save here' : 'Drop the save folder or single files here'), ', or ',
-      h('label', { for: 'upload-input', id: 'upload-pick', class: 'linkish', role: 'button', tabindex: c.ok ? '0' : '-1',
-        onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); input.click(); } } },
-      'choose files'), '.'),
-    h('p', { class: 'muted small' }, c.ok ? 'The .dsv, plus its .server, .moddsv and .dsv.<mod> files if it has them. '
-      + 'Large saves take a while; keep this page open until they are in.' : c.why),
-    input);
+    h('p', { class: 'drop-title' }, phone ? 'Choose a save' : 'Drop a save here'),
+    h('div', { class: 'tiles' },
+      tile('.dsv', 'The game', 'Required. Galaxy, factories, research, Dyson spheres.'),
+      tile('.server', 'The players', 'From multiplayer saves. Mechas, inventory, positions. Without it, players start with fresh mechas.')),
+    h('p', { class: 'muted small' }, 'Mod files (.moddsv, .dsv.<mod>) go along too. '
+      + `${phone ? '' : 'You can also drop the whole save folder. '}Unpack .zip files first.`),
+    h('div', { class: 'actions' },
+      phone ? null : h('button', { type: 'button', class: 'primary', id: 'folder-pick', disabled: !c.ok, onclick: () => folderInput().click() }, 'Choose save folder'),
+      h('button', { type: 'button', class: phone ? 'primary' : null, id: 'upload-pick', disabled: !c.ok, onclick: () => input.click() }, 'Choose files')),
+    h('p', { class: 'muted small' }, c.ok ? 'The server can keep running. Large saves take a while: keep this page open until they are in.' : c.why),
+    input, phone ? null : folderInput());
   if (c.ok) {
     zone.addEventListener('dragover', (ev) => { ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; zone.classList.add('over'); });
-    zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+    // Also fired when the pointer moves onto a tile or a button inside: only leaving the area counts.
+    zone.addEventListener('dragleave', (ev) => { if (!zone.contains(ev.relatedTarget)) zone.classList.remove('over'); });
     zone.addEventListener('drop', (ev) => { ev.preventDefault(); zone.classList.remove('over'); dropped(ev.dataTransfer); });
   }
-  return h('div', {}, zone, uploadList());
+  return zone;
 }
 // A file dropped next to the zone would make the browser leave the page to show it.
 for (const ev of ['dragover', 'drop']) window.addEventListener(ev, (e) => { if (!e.defaultPrevented) e.preventDefault(); });
@@ -960,8 +1011,8 @@ async function runUploads() {
   }
   const left = uploadLeftovers(uploads);
   if (left) note(left, 'bad');
-  else if (any) note('Uploaded. The save is in the import list below: check it, then Import.', 'ok');
-  if (any) checkImport();
+  else if (any) note('Uploaded, not imported yet. Choose a name for it, then press Import.', 'ok');
+  if (any) checkImport(true);
 }
 
 function sendUpload(u) {
@@ -1009,9 +1060,17 @@ function cancelUpload(u) {
   else if (u.xhr) u.xhr.abort();
 }
 
+// One save in the import folder. One that waits for the person at the page stands out in amber (r.ask).
 function importRow(r) {
-  const idIn = h('input', { value: r.suggestedId, pattern: '[a-z0-9][a-z0-9_\\-]{0,39}', 'aria-label': 'Save id', size: 20 });
-  const tick = r.needsConfirm ? h('input', { type: 'checkbox', id: `mm-${r.name}` }) : null;
+  const key = `${r.source}/${r.name}`;
+  const d = importDrafts[key] || {};
+  const at = encodeURIComponent(key);        // for ids: a save's name may hold spaces
+  const idIn = h('input', { id: `import-id-${at}`, value: d.id !== undefined ? d.id : r.suggestedId, pattern: '[a-z0-9][a-z0-9_\\-]{0,39}',
+    size: 24, maxlength: 40, autocomplete: 'off', spellcheck: 'false', 'aria-describedby': `import-hint-${at}` });
+  const tick = r.needsConfirm ? h('input', { type: 'checkbox', id: `mm-${at}`, checked: d.tick }) : null;
+  const keep = () => { importDrafts[key] = { id: idIn.value, tick: !!(tick && tick.checked) }; };
+  idIn.addEventListener('input', keep);
+  if (tick) tick.addEventListener('change', keep);
   const go = async (load) => {
     if (!validId(idIn.value)) return note(ID_RULE, 'bad');
     let when = 'no';
@@ -1021,18 +1080,32 @@ function importRow(r) {
       if (!v) return;
       when = v.when;
     }
-    run(() => post('/api/import', { name: r.name, source: r.source, id: idIn.value, load: when,
-      ...(tick && tick.checked ? { allow_server_mismatch: true } : {}) }), 'Import started.');
+    run(async () => {
+      const a = await post('/api/import', { name: r.name, source: r.source, id: idIn.value, load: when,
+        ...(tick && tick.checked ? { allow_server_mismatch: true } : {}) });
+      if (a.ok) {
+        const left = importStarted(uploads, lists.scan, r.name, r.source);
+        uploads = left.uploads;
+        lists.scan = left.scan;
+        importing = { job: a.job && a.job.id, key };
+      }
+      return a;
+    }, `Importing ${idIn.value}.`);
   };
   const c = can(state, 'import');
-  return h('div', { class: `import-row ${r.tone}` },
+  return h('div', { class: `import-row ${r.tone}${r.ask ? ' ask' : ''}` },
     h('div', {}, h('b', {}, r.title), ' ', h('code', {}, r.name), ' ', h('span', { class: `badge ${r.tone}` }, r.statusText)),
+    r.ask ? h('p', { class: 'ask-line' }, r.ask) : null,
     h('p', { class: 'muted' }, [`From ${r.from}`, ...r.facts].join(' · ')),
     r.refused.length ? h('ul', { class: 'bad-list' }, r.refused.map((x) => h('li', {}, x))) : null,
     r.warnings.length ? h('ul', { class: 'warn-list' }, r.warnings.map((x) => h('li', {}, x))) : null,
-    r.canImport ? h('div', { class: 'actions' }, h('label', {}, 'Id ', idIn),
-      tick ? h('label', { for: `mm-${r.name}` }, tick, ' Import anyway (the .server file does not match)') : null,
-      disabledBtn('Import', c, () => go(false)), disabledBtn('Import and load', c, () => go(true))) : null);
+    r.canImport ? [
+      tick ? h('label', { class: 'tick', for: tick.id }, tick, ' Import anyway (the .server file does not match)') : null,
+      h('div', { class: 'name-row' }, h('label', { for: idIn.id }, 'Save name'), idIn,
+        h('span', { class: 'small', id: `import-hint-${at}` }, 'Lowercase letters, digits, - and _.')),
+      h('div', { class: 'actions' }, disabledBtn('Import', c, () => go(false), { class: 'go' }),
+        disabledBtn('Import and load', c, () => go(true), { class: 'go2' })),
+    ] : null);
 }
 
 // -- Backups
@@ -1043,9 +1116,14 @@ function drawBackups() {
   const sel = h('select', { 'aria-label': 'Save', onchange: (ev) => { backupFilter = ev.target.value; lastTabsKey = ''; drawTab(); } },
     g.options.map((o) => h('option', { value: o.id, selected: o.id === g.filter ? true : null }, o.label)));
   const out = [jobCard(), h('div', { class: 'row-head' }, h('h2', {}, 'Backups'), sel,
-    disabledBtn('Back up now', can(state, 'backup'), () => run(() => post('/api/backups/now', {}), 'Backup started.')))];
+    disabledBtn('Back up save now', can(state, 'backup'), () => run(() => post('/api/backups/now', {}), 'Backup started.')))];
   if (!lists.backups) out.push(h('p', { class: 'muted' }, 'Loading…'));
   else if (!g.rows.length) out.push(h('p', { class: 'muted' }, 'No backups of this save yet.'));
+  if (g.rows.length) {
+    out.push(h('div', { class: 'ways' },
+      h('p', {}, h('b', {}, 'Restore as a copy'), ' makes a separate save next to the current one; nothing running changes.'),
+      h('p', {}, h('b', {}, 'Roll back'), ' puts the save back to that moment. What came after is replaced, and a copy of it is kept.')));
+  }
   const table = h('div', { class: 'backups' });
   for (const b of g.rows) {
     table.append(h('div', { class: 'card backup' },
@@ -1053,66 +1131,74 @@ function drawBackups() {
         g.filter === 'all' && b.worldName ? h('span', { class: 'muted' }, ` · ${b.worldName}`) : null),
       h('p', { class: 'muted' }, [b.playTime && `Play time ${b.playTime}`, b.size].filter(Boolean).join(' · ')),
       h('div', { class: 'actions' },
-        disabledBtn('Restore as new save', can(state, 'restore'), () => restoreNew(b)),
-        b.world && !b.gone ? disabledBtn(`Restore over ${b.worldName || b.world}`, can(state, 'restore'), () => restoreOver(b), { class: 'danger' }) : null,
-        disabledBtn('Verify', can(state, 'verify'), () => run(() => post('/api/backups/verify', { backup: b.ref }), 'Verify started.')))));
+        disabledBtn('Restore as a copy', can(state, 'restore'), () => restoreNew(b)),
+        b.world && !b.gone ? disabledBtn(`Roll back ${b.worldName || b.world}`, can(state, 'restore'), () => rollBack(b), { class: 'danger' }) : null,
+        disabledBtn('Check file', can(state, 'verify'), () => run(() => post('/api/backups/verify', { backup: b.ref }), 'Check started.'),
+          { title: 'Reads the backup to see that it is whole.' }))));
   }
   out.push(table);
   if (g.keep !== undefined && g.keep !== null) out.push(h('p', { class: 'muted' }, `Keeping the newest ${g.keep} per save (Backup settings below), plus the newest one made before an update.`));
-  out.push(backupSettings());
+  out.push(backupSettings(g));
   return out.filter(Boolean);
 }
 
-// The backup settings, under the list on the Backups tab.
-function backupSettings() {
+// The backup settings, under the list on the Backups tab. G: the list's view (backupGroups), for the size estimate of
+// the save it shows. What is typed is kept across redraws (drafts), as on the Settings tab.
+function backupSettings(g) {
   const v = settingsView(lists.settings);
   if (!v) return h('section', { class: 'card' }, h('h2', {}, 'Backup settings'), h('p', { class: 'muted' }, 'Loading…'));
   const c = can(state, 'settings');
-  const inputs = {};
-  const rows = v.backups.map((r) => {
-    let input;
-    if (r.type === 'bool') input = h('input', { type: 'checkbox', checked: r.value, disabled: !c.ok });
-    else if (r.type === 'choice') input = h('select', { disabled: !c.ok }, r.choices.map((o) => h('option', { value: o.value, selected: o.value === r.value ? true : null }, o.text)));
-    else input = h('input', { type: 'number', value: r.value, min: r.min, max: r.max, step: 1, disabled: !c.ok });
-    inputs[r.key] = { el: input, row: r };
-    return h('div', { class: 'setting' },
-      h('label', {}, h('span', { class: 'label' }, r.label), input),
-      h('span', { class: 'badge' }, r.badge),
-      h('p', { class: 'muted' }, r.help),
-      r.templateSays ? h('p', { class: 'warn-text' }, r.templateSays, ' ',
-        h('button', { type: 'button', disabled: !c.ok, onclick: () => run(() => post('/api/settings', { reset: [r.key] }), 'Template value applied.') }, 'Use template value')) : null);
-  });
-  const save = () => {
-    const set = {};
-    for (const [k, { el, row }] of Object.entries(inputs)) {
-      const val = row.type === 'bool' ? el.checked : Number(el.value);
-      if (val !== row.value) set[k] = val;
-    }
-    if (!Object.keys(set).length) return note('Nothing changed.', '');
-    run(() => post('/api/settings', { set }), 'Saved. Backup settings apply within 15 seconds.');
+  const gets = {};
+  const size = h('p', { class: 'muted', id: 'keep-size' });
+  const rows = Object.fromEntries(v.backups.map((r) => {
+    const inp = settingInput(r, c);
+    gets[r.key] = inp.get;
+    return [r.key, settingEl(r, c, inp, r.key === 'backup_keep' ? size : null)];
+  }));
+  const id = g.filter === 'all' ? lists.worlds && lists.worlds.active : g.filter;
+  const known = ((lists.worlds && lists.worlds.worlds) || []).find((x) => x.id === id);
+  const keepRow = v.backups.find((r) => r.key === 'backup_keep');
+  const estimate = () => {
+    const keep = String(gets.backup_keep()).trim();
+    const e = keepEstimate({ list: lists.backups && lists.backups.backups, world: g.filter, active: lists.worlds && lists.worlds.active,
+      name: (known && known.name) || id, keep: /^\d+$/.test(keep) && Number(keep) <= (keepRow.max || 1000) ? Number(keep) : NaN, extras: gets.backup_activity() && Number(gets.backup_every()) > 0,
+      compressed: Number(gets.backup_compression()) > 0,
+      free: state && state.disk && state.disk.backups ? state.disk.backups.free : undefined });
+    size.textContent = lists.backups ? e.text : '';
+    size.className = e.low ? 'warn-text' : 'muted';
   };
-  return h('section', { class: 'card' }, h('h2', {}, 'Backup settings'), rows,
-    h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok, onclick: save }, 'Save settings')));
+  estimate();
+  const save = async () => {
+    const ch = serverSettingsChange({ rows: v.backups }, Object.fromEntries(Object.entries(gets).map(([k, get]) => [k, get()])));
+    if (ch.error !== undefined) return note(ch.error || 'Nothing changed.', ch.error ? 'bad' : '');
+    const r = await run(() => post('/api/settings', { set: ch.set }), 'Saved. Backup settings apply within 15 seconds.');
+    if (r && r.ok) for (const k of Object.keys(gets)) delete drafts[k];
+  };
+  const { backups_on: on, backup_activity: extra, ...rest } = rows;
+  return h('section', { class: 'card', oninput: estimate }, h('h2', {}, 'Backup settings'),
+    h('div', { class: 'pair' }, on, extra), Object.values(rest),
+    h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok, onclick: save }, 'Save backup settings')));
 }
 
 async function restoreNew(b) {
-  const v = await dialog({ title: 'Restore as a new save', text: `Backup ${b.name} becomes a save of its own; `
-    + 'nothing running is touched. Load it afterwards from Saves.', fields: [
-    { name: 'id', label: 'Id (optional)', pattern: '[a-z0-9][a-z0-9_\\-]{0,39}' },
-    { name: 'name', label: 'Display name (optional)', maxlength: 80 }], ok: 'Restore' });
+  const v = await dialog({ title: 'Restore as a copy', text: `The backup from ${b.when} becomes a separate save next to the `
+    + 'current one; nothing running changes. Good for looking at an old state, or for taking back one mistake without '
+    + 'losing newer play. Load it afterwards from Saves. Leave the name empty and the server picks one.', fields: [
+    { name: 'id', label: 'Save name (lowercase letters, digits, - and _)', placeholder: b.world ? `${b.world.slice(0, 18)}-restored-...` : '',
+      pattern: '[a-z0-9][a-z0-9_\\-]{0,39}', maxlength: 40 }], ok: 'Restore as a copy' });
   if (!v) return;
-  run(() => post('/api/backups/restore', { backup: b.ref, mode: 'new', ...(v.id ? { id: v.id } : {}),
-    ...(v.name ? { name: v.name } : {}) }), 'Restore started.');
+  run(() => post('/api/backups/restore', { backup: b.ref, mode: 'new', ...(v.id ? { id: v.id } : {}) }), 'Restore started.');
 }
 
-async function restoreOver(b) {
+async function rollBack(b) {
   const running = b.running;
-  const text = `This replaces the current progress of ${b.worldName || b.world} with backup ${b.name}. Its save before `
-    + 'is kept in its previous/ folder' + (running ? ', and the newest save is backed up first. This save is running: '
-    + 'the server restarts for it.' : '.');
-  const v = await dialog({ title: `Restore over ${b.worldName || b.world}`, text,
+  const name = b.worldName || b.world;
+  const text = `This puts ${name} back to ${b.when}. What came after is replaced; a copy of it is kept in the save's `
+    + 'previous/ folder' + (running ? ', and the newest save is backed up first. This save is running: the server '
+    + 'restarts for it.' : '.') + ' To keep playing the newer save, use Restore as a copy instead.';
+  const v = await dialog({ title: `Roll back ${name}`, text,
     choice: running ? { name: 'when', options: loadDialog({ id: b.world }, state).options } : null,
-    ok: `Restore over ${b.world}`, danger: true });
+    ok: 'Roll back', danger: true });
   if (!v) return;
   const send = (force) => post('/api/backups/restore', { backup: b.ref, mode: 'over',
     ...(running ? { when: v.when } : {}), ...(force ? { force: true } : {}) });
@@ -1121,10 +1207,10 @@ async function restoreOver(b) {
   const n = playerCount(state) || 0;
   if (running && v.when === 'now' && n > 0) {
     const d = loadDialog({ id: b.world }, state);
-    if (!(await dialog({ title: 'Players are connected', text: d.confirmNow(n), ok: 'Restore now', danger: true }))) return;
+    if (!(await dialog({ title: 'Players are connected', text: d.confirmNow(n), ok: 'Roll back now', danger: true }))) return;
     force = true;
   }
-  run(() => send(force), 'Restore started.');
+  run(() => send(force), 'Roll back started.');
 }
 
 // -- Settings
@@ -1177,8 +1263,8 @@ function modsPart(v, c) {
     'Saved. The mods change at the next restart.');
   return h('div', { class: 'setting' }, h('h3', {}, 'Extra mods'),
     h('p', { class: 'muted' }, 'One Thunderstore package per line: Author-Name (kept at the newest version) or '
-      + 'Author-Name-1.2.3 (that version). Applies at the next restart. Players need the same mods. ',
-    h('a', { href: THUNDERSTORE, target: '_blank', rel: 'noopener noreferrer' }, 'Browse DSP mods on Thunderstore')),
+      + 'Author-Name-1.2.3 (that version). Applies at the next restart. Players need the same mods.'),
+    h('p', {}, h('a', { class: 'touch', href: THUNDERSTORE, target: '_blank', rel: 'noopener noreferrer' }, 'Browse DSP mods on Thunderstore')),
     h('label', {}, mods), h('span', { class: 'badge' }, v.mods.badge),
     v.mods.templateSays ? h('p', { class: 'warn-text' }, v.mods.templateSays, ' ',
       h('button', { type: 'button', disabled: !c.ok, onclick: () => run(() => post('/api/settings', { reset: ['mods'] }), 'Template value applied.') }, 'Use template value')) : null,
@@ -1187,7 +1273,7 @@ function modsPart(v, c) {
     h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok, onclick: saveMods }, 'Save mods')));
 }
 
-// What was typed into a server setting and not saved yet, by key: a redraw (a poll) keeps it. Cleared when its
+// What was typed into a server or backup setting and not saved yet, by key: a redraw (a poll) keeps it. Cleared when its
 // card is saved.
 const drafts = {};
 
@@ -1202,16 +1288,26 @@ function settingInput(r, c) {
     el.addEventListener('change', remember(get));
     return { els: [el], get };
   }
-  if (r.type === 'workers' || r.type === 'version') {
+  if (r.type === 'choice') {
+    const cur = Number(d !== undefined ? d : r.value);
+    const el = h('select', { disabled: off, 'aria-label': r.label },
+      r.choices.map((o) => h('option', { value: o.value, selected: o.value === cur ? true : null }, o.text)));
+    const get = () => el.value;
+    el.addEventListener('change', remember(get));
+    return { els: [el], get };
+  }
+  if (['workers', 'threads', 'version'].includes(r.type)) {
     const cur = d !== undefined ? d : r.value;
-    const opts = r.type === 'workers' ? [['auto', 'Auto'], ['game', 'Game'], ['number', 'Number']] : [['newest', 'Newest'], ['pin', 'Pinned']];
-    const field = r.type === 'workers' ? 'number' : 'version';
+    const opts = { workers: [['auto', 'Auto: all CPU threads (recommended)'], ['game', 'Game default'], ['number', 'Fixed number']],
+      threads: [['auto', 'Auto'], ['number', 'Fixed number']], version: [['newest', 'Newest'], ['pin', 'Pinned']] }[r.type];
+    const field = r.type === 'version' ? 'version' : 'number';
+    const [min, max] = r.type === 'threads' ? [1, 64] : [0, 999];
     const sel = h('select', { disabled: off, 'aria-label': r.label },
       opts.map(([value, text]) => h('option', { value, selected: value === cur.mode ? true : null }, text)));
-    const box = r.type === 'workers'
-      ? h('input', { type: 'number', min: 0, max: 999, step: 1, value: cur.number, disabled: off, 'aria-label': `${r.label}: number`, placeholder: '0-999', class: 'short' })
+    const box = field === 'number'
+      ? h('input', { type: 'number', min, max, step: 1, value: cur.number, disabled: off, 'aria-label': `${r.label}: number`, placeholder: `${min}-${max}`, class: 'short' })
       : h('input', { type: 'text', value: cur.version, disabled: off, 'aria-label': `${r.label}: version`, placeholder: 'e.g. 0.9.27', class: 'short', spellcheck: 'false' });
-    const sync = () => { box.hidden = sel.value !== (r.type === 'workers' ? 'number' : 'pin'); };
+    const sync = () => { box.hidden = sel.value !== (field === 'number' ? 'number' : 'pin'); };
     sync();
     const get = () => ({ mode: sel.value, [field]: box.value });
     sel.addEventListener('change', () => { sync(); drafts[r.key] = get(); });
@@ -1248,17 +1344,25 @@ function restartPart(v, c) {
   return out;
 }
 
+// One setting: label, input, where the value comes from, the help, the live value (r.live), MORE, and what the
+// template says when that differs.
+function settingEl(r, c, inp, more) {
+  return h('div', { class: 'setting', id: `setting-${r.key}` },
+    h('label', {}, h('span', { class: 'label' }, r.label), ...inp.els, h('span', { class: 'badge' }, r.badge)),
+    h('p', { class: 'muted' }, r.help),
+    r.live ? h('p', { class: 'live-value' }, r.live) : null,
+    more,
+    r.templateSays ? h('p', { class: 'warn-text' }, r.templateSays, ' ',
+      h('button', { type: 'button', disabled: !c.ok, onclick: () => { delete drafts[r.key]; run(() => post('/api/settings', { reset: [r.key] }), 'Template value applied.'); } }, 'Use template value')) : null);
+}
+
 // Settings > Game, Updates, Advanced: one card of server settings (views.serverSettingsView), with one Save.
 function serverCard(v, c, extra) {
   const gets = {};
   const rows = v.rows.map((r) => {
     const inp = settingInput(r, c);
     gets[r.key] = inp.get;
-    return h('div', { class: 'setting', id: `setting-${r.key}` },
-      h('label', {}, h('span', { class: 'label' }, r.label), ...inp.els, h('span', { class: 'badge' }, r.badge)),
-      h('p', { class: 'muted' }, r.help),
-      r.templateSays ? h('p', { class: 'warn-text' }, r.templateSays, ' ',
-        h('button', { type: 'button', disabled: !c.ok, onclick: () => { delete drafts[r.key]; run(() => post('/api/settings', { reset: [r.key] }), 'Template value applied.'); } }, 'Use template value')) : null);
+    return settingEl(r, c, inp);
   });
   const save = async () => {
     const fields = Object.fromEntries(Object.entries(gets).map(([k, get]) => [k, get()]));
@@ -1366,5 +1470,6 @@ $('logout-btn').addEventListener('click', () => run(() => post('/api/logout', {}
 
 // Keep the step's clock ticking between two replies, without asking the container.
 setInterval(() => { if (state && misses < 3 && !document.hidden && !$('setup-view').hidden) drawSteps(state.status || { state: 'checking' }); }, 1000);
+setInterval(() => { if (tab === 'server' && !document.hidden) drawLive(); }, 1000);
 render();
 poll().then(logPoll);

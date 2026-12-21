@@ -50,7 +50,7 @@ Nebula team.**
 4. **Join.** The log says `Listening server on port 8469` when the server is ready. In the game:
    *Multiplayer* > *Join Game*, then your server's address and port `8469`. The WebUI's Server tab shows the
    address to type, with *Copy*. If you mapped the game port to another host port in the template (say `8460`),
-   set *Settings > Game > Join port* to it, so the page shows the right one: the container cannot see the mapping.
+   set *Settings > Game > Game port* to it, so the page shows the right one: the container cannot see the mapping.
    For friends outside your home, forward that TCP port on your router.
 
 5. **Strongly recommended: give it time to save when it stops.** Unraid gives every container 10 seconds by
@@ -126,18 +126,19 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
 
 - **Server:** the join address (the address and port players type, big, with *Copy*), then three cards: *Game speed* (with a small trend line of this run), *Save* (the running save, its seed,
   stars, size and last autosave, free disk space) and *Players* (how many are connected). Under them the server
-  log (the newest lines, read-only, with *Pause*, *Download logs* and *Back up now*). A pending switch or restore shows above the
+  log (the newest lines, read-only, with *Pause*, *Download logs* and *Back up save now*; while the server starts, stops or switches, a live line at its end says what it does and
+  for how long). A pending switch or restore shows above the
   cards, with *Cancel*.
 - **Saves:** one card per save (in-game name, seed, stars, Dark Fog, play time, size, mods with data in the save)
-  with *Load*, *Rename* and *Delete*, *New save*, and the import panel for saves from your PC (drop the files on
-  the page, or copy them into the import folder).
-- **Backups:** the backup settings (on or off, how often, how many, compression), and the backups of each save,
-  newest first, with *Restore as new save*, *Restore over <save>* and *Verify*.
-- **Settings:** every other setting, in cards: *Game* (worker threads, join port, Steam offline mode, extra mods),
+  with *Load*, *Rename* and *Delete*, *New save*, and the import panel for saves from your PC (drop the save on the
+  page, or copy its files into the import folder).
+- **Backups:** the backup settings (on or off, how often, how many, compression) with a live estimate of the disk space, and
+  the backups of each save, newest first, with *Restore as a copy*, *Roll back <save>* and *Check file*.
+- **Settings:** every other setting, in cards: *Game* (worker threads, game port, Steam offline mode, extra mods),
   *Multiplayer* (join password, player commands; see [Player commands and passwords](#player-commands-and-passwords)),
   *Updates*, *Advanced*, *Access* (the PIN), and the versions. See [Settings](#settings).
 
-The header shows the address, the join port (*Settings > Game > Join port*), how long the game has run and when the next backup is due on the
+The header shows the address, the game port (*Settings > Game > Game port*), how long the game has run and when the next backup is due on the
 left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game versions, and the status:
 *Running*, *Starting*, *Switching*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
 nothing from the internet.
@@ -265,9 +266,9 @@ When the container finds its folders on the share layer, the log says so in one 
 
 Every setting is set in the WebUI:
 
-- *Settings > Game*: worker threads, join port, Steam offline mode, extra mods. *Join port* is the port players
-  use, as the Server tab shows it: set it to the host port in your template if you changed it (e.g. `8460`). It
-  changes only what the page shows; it is a WebUI setting with no variable.
+- *Settings > Game*: worker threads, game port, Steam offline mode, extra mods. *Game port* is the port players
+  join on, and the one to forward on your router. If your template maps it to another host port (e.g. `8460`), put
+  that one here: the container cannot see it. It changes only the address the page shows; it is a WebUI setting with no variable.
 - *Settings > Multiplayer*: join password, player commands, pause, invincibility (see
   [Player commands and passwords](#player-commands-and-passwords)).
 - *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned).
@@ -409,10 +410,13 @@ saves/
 - **Going back to 1.0.0 after switching saves:** 1.0 sees only the save that is in the Save folder (the running
   one). Clear `SAVE` first if it holds a save's id: 1.0 does not know ids and would not start. Backups 1.0 makes
   then land in the top of `backups/`; back on 1.1 they belong to no known save (*save unknown*): listed under
-  *All saves*, never pruned, and they can only be restored as a new save.
+  *All saves*, never pruned, and they can only be restored as a copy.
 - **Bring in a save from your PC, with the WebUI:**
-  1. On the PC, open the WebUI > *Saves* > *Import a save from your PC*. Press *Copy path*, then *Choose save folder*,
-     and paste the path in the window that opens (or drop the whole folder on the page). The saves are in:
+  1. On the PC, open the WebUI > *Saves* > *Import a save from your PC*. The big box takes two kinds of files: `.dsv` is the game
+     (required: galaxy, factories, research, Dyson spheres), `.server` is the players (from multiplayer saves: mechas,
+     inventory, positions). Drop the save there, or the whole save folder. Or, under *Where are my saves?*, press
+     *Copy path*, then *Choose save folder* and paste the path in the window that opens. Unpack `.zip` files first.
+     The saves are in:
      - Windows: `%USERPROFILE%\Documents\Dyson Sphere Program\Save` (with OneDrive: `%USERPROFILE%\OneDrive\Documents\...`)
      - Linux and Steam Deck: `~/.local/share/Steam/steamapps/compatdata/1366540/pfx/drive_c/users/steamuser/Documents/Dyson Sphere Program/Save`
        (with the game in another Steam library, `compatdata` is in that library's `steamapps` folder)
@@ -429,7 +433,8 @@ saves/
      and press *Check import folder*. Any size works this way.
   4. Each save in the import folder shows its in-game name, seed, stars, play time, size and any check it failed.
      A `.server` file that does not belong to the save needs the tick box first.
-  5. Type an id (it is filled in from the in-game name), then *Import* or *Import and load*.
+  5. The save is not imported yet: its row is amber until you do this. Type a *Save name* (its id: lowercase letters,
+     digits, `-` and `_`; it is filled in from the in-game name), then press *Import* or *Import and load*.
 - **The same by hand (no WebUI):** copy the files into `saves/import/` and restart the container: each good save
   becomes a save of its own and the log names it. If there was none yet, the new one runs. Refused files go to
   `import/rejected/` with a `.why.txt`.
@@ -506,7 +511,7 @@ The exit save itself cannot take your game with it:
 The server backs up the save it loaded when it starts, then the game's newest autosave every hour while it
 runs, and the newest save before every update and every restore. The newest 12 of each save are kept, plus
 the newest one made before an update. *Backup settings* on the WebUI's *Backups* tab changes all of this (the
-`BACKUP_*` variables only give the first values, see [Settings](#settings)); *Back up now* on the
+`BACKUP_*` variables only give the first values, see [Settings](#settings)); *Back up save now* on the
 *Server* or *Backups* tab makes one at once.
 
 - **Where:** the *Backups* path (`/mnt/user/appdata/dsp-nebula/backups` by default; with Compose
@@ -573,18 +578,23 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
 
   The log says at every start how many backups there are, and warns (also on the WebUI) when the kept ones
   would not fit on the disk. A backup is skipped rather than fill the disk the game saves to.
+- **How many fit:** under *Backups to keep* the page shows what the shown save's backups take now and about what the
+  number you type would take, at the size of the newest ones (and their growth, once four timed backups of different
+  sizes exist), with the 3 extra ones and the one before an update counted, and the free space on that disk. It turns
+  amber when that does not fit.
 - To open one outside the server: `tar --zstd -xf NAME.tar.zst` on Linux or macOS, 7-Zip or PeaZip on Windows.
 
 ### Restore
 
 With the WebUI: *Backups*, pick the save, then on a backup:
 
-- *Restore as new save* (safe): the backup becomes a save of its own, `<id>-restored-<time>`; nothing running
-  is touched. Load it from *Saves* when you like.
-- *Restore over <save>*: the backup replaces that save's progress (what it had before goes to its `previous/`
-  folder). For the running save the newest progress is backed up first, and the server restarts for it, when nobody
+- *Restore as a copy* (safe): the backup becomes a separate save next to the current one, under the name you type or
+  `<id>-restored-<time>`; nothing running changes. Good for looking at an old state, or for taking back one mistake
+  without losing newer play. Load it from *Saves* when you like.
+- *Roll back <save>*: puts that save back to that moment. What came after is replaced (a copy of it goes to the save's
+  `previous/` folder). For the running save the newest progress is backed up first, and the server restarts for it, when nobody
   is connected or now, as you choose (*Now* asks again when players would be disconnected).
-- *Verify* reads a backup through and checks every file. A backup or a verify that runs can be stopped (*Stop*).
+- *Check file* reads a backup through to see that it is whole. A backup or a check that runs can be stopped (*Stop*).
 - Restores and imports run at the lowest priority while the game runs, at most 100 MB/s, and pause while the game
   saves.
 
@@ -656,8 +666,8 @@ column above. Check again as your factory grows.
 
 ## CPU (worker threads and pinning)
 
-*Settings > Game > Worker threads* is *Auto* by default: the game gets as many simulation workers as the CPUs the
-container may use. More workers cost CPU, not speed: on a 16-core Ryzen 9 5900XT, going from 7 to 15 workers
+*Settings > Game > Worker threads* is *Auto* by default: the game uses every CPU thread the container may use, and
+follows CPU pinning (the page shows how many that is now). *Game default* looks at the whole host and ignores pinning. More workers cost CPU, not speed: on a 16-core Ryzen 9 5900XT, going from 7 to 15 workers
 used 55-90% more CPU without a faster game. With the whole CPU, one save used 8.6 cores' worth of CPU and another
 20.9 (of 32 threads).
 
