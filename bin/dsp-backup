@@ -173,7 +173,6 @@ class Config:
             w = "/appdata/saves" if os.path.isdir("/appdata") else str(self.data / "saves")
         self.worlds = Path(w)
         self.game_dir = Path(get("DSP_GAME_DIR", "/game"))
-        self.trash_days = env_int("TRASH_DAYS", 14, 0, 100000)
         wstate = read_json(self.data / ".world-state.json")
         # The world the 1.0 backups (in the root of the backups folder) belong to: only a migration from 1.0 sets it.
         # A fresh install keeps any 1.0 backups it finds as "world unknown" (listed, never pruned, restored as new).
@@ -194,6 +193,8 @@ class Config:
         self.keep_setting = self.settings.effective("backup_keep", d, warn)[0]
         self.every = self.settings.effective("backup_every", d, warn)[0]
         step = self.settings.effective("backup_compression", d, warn)[0]
+        # Days a deleted world waits in saves/trash (Settings > Advanced).
+        self.trash_days = self.settings.effective("trash_days", d, warn)[0]
         if self.env.get("DSP_BACKUPS_OFF") == "1":
             on, on_from = False, "mode"
         self.off_why = "" if on else {"template": "BACKUP_KEEP=0", "mode": "not in this mode"}.get(
@@ -265,10 +266,33 @@ def write_json(path, data, sync=True, mode=None):
 # The file is mode 0600 (it holds the PIN's hash) and written whole under the flock data/.settings.lock.
 
 SETTINGS_DEFAULTS = {"backups_on": True, "backup_keep": 12, "backup_every": 60, "backup_compression": DEFAULT_STEP,
-                     "mods": []}
+                     "mods": [],
+                     # The server settings (Settings tab: Updates, Game, Advanced). ups None: the game's own 60;
+                     # nebula_version "": the newest; workers "auto", "game" or a number as text.
+                     "auto_update": True, "update_check_hours": 6, "nebula_version": "", "ups": None,
+                     "workers": "auto", "steam_offline": True, "stop_wait": 90, "world_load_timeout_min": 30,
+                     "trash_days": 14, "steam_wait": 180, "extra_args": ""}
 SETTINGS_ENV = {"backups_on": "BACKUP_KEEP", "backup_keep": "BACKUP_KEEP", "backup_every": "BACKUP_EVERY",
-                "backup_compression": "BACKUP_COMPRESSION", "mods": "MODS"}
-SETTINGS_RANGE = {"backup_keep": (1, 1000), "backup_every": (0, 100000), "backup_compression": (0, 4)}
+                "backup_compression": "BACKUP_COMPRESSION", "mods": "MODS", "auto_update": "AUTO_UPDATE",
+                "update_check_hours": "UPDATE_CHECK_HOURS", "nebula_version": "NEBULA_VERSION", "ups": "UPS",
+                "workers": "WORKERS", "steam_offline": "STEAM_OFFLINE", "stop_wait": "STOP_WAIT",
+                "world_load_timeout_min": "WORLD_LOAD_TIMEOUT_MIN", "trash_days": "TRASH_DAYS",
+                "steam_wait": "STEAM_WAIT", "extra_args": "EXTRA_ARGS"}
+SETTINGS_RANGE = {"backup_keep": (1, 1000), "backup_every": (0, 100000), "backup_compression": (0, 4),
+                  "update_check_hours": (0, 720), "ups": (1, 1000), "stop_wait": (5, 3600),
+                  "world_load_timeout_min": (0, 1440), "trash_days": (0, 100000), "steam_wait": (10, 3600)}
+SETTINGS_BOOL = ("backups_on", "auto_update", "steam_offline")
+# Numbers that may have a fraction (hours: 0.5 is half an hour); the others are whole numbers.
+SETTINGS_FRACTION = ("update_check_hours",)
+# Read once when the game starts (server.sh): a change waits for the next restart of the server. The others apply
+# at once (the keeper re-reads them, STOP_WAIT is read at the stop, STEAM_WAIT only matters at a start anyway).
+SETTINGS_RESTART = ("nebula_version", "ups", "workers", "steam_offline", "extra_args")
+# What server.sh reads from `settings shell`, as DSP_CFG_<KEY>.
+SETTINGS_SHELL = ("auto_update", "nebula_version", "ups", "workers", "steam_offline", "stop_wait", "steam_wait",
+                  "extra_args", "mods")
+NEBULA_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+WORKERS_RE = re.compile(r"\d{1,3}")
+EXTRA_ARGS_MAX = 1000
 # Thunderstore packages as dsp-mods takes them: Author-Name, or Author-Name-1.2.3 for that version.
 MOD_SPEC = re.compile(r"[A-Za-z0-9_.]+-[A-Za-z0-9_.]+(-\d[A-Za-z0-9_.]*)?")
 MODS_MAX = 30
@@ -287,13 +311,36 @@ def mods_list(raw):
 
 def setting_check(key, value):
     """A value as the WebUI sends it: (True, clean value) or (False, why)."""
-    if key == "backups_on":
+    if key in SETTINGS_BOOL:
         return (True, value) if isinstance(value, bool) else (False, "on or off")
+    if key == "ups" and value in (None, ""):
+        return True, None  # empty: the game's own 60
     if key in SETTINGS_RANGE:
         lo, hi = SETTINGS_RANGE[key]
-        if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
-            return False, f"a whole number from {lo} to {hi}"
-        return True, value
+        whole = isinstance(value, int) or (isinstance(value, float) and value.is_integer())
+        number = whole or (key in SETTINGS_FRACTION and isinstance(value, float) and value == value)
+        if isinstance(value, bool) or not number or not lo <= value <= hi:
+            what = "a number" if key in SETTINGS_FRACTION else "a whole number"
+            return False, f"{what} from {lo} to {hi}" + (", or empty for 60" if key == "ups" else "")
+        return True, int(value) if whole else value
+    if key == "nebula_version":
+        if not isinstance(value, str):
+            return False, "empty for the newest, or a version such as 0.9.27"
+        v = value.strip()
+        if v.lower() in ("", "latest"):
+            return True, ""
+        if not NEBULA_VERSION_RE.fullmatch(v):
+            return False, "empty for the newest, or a version such as 0.9.27"
+        return True, v
+    if key == "workers":
+        v = str(value).strip().lower() if isinstance(value, (str, int)) and not isinstance(value, bool) else None
+        if v in ("auto", "game") or (v is not None and WORKERS_RE.fullmatch(v)):
+            return True, v if v in ("auto", "game") else str(int(v))
+        return False, "auto, game or a whole number from 0 to 999"
+    if key == "extra_args":
+        if not isinstance(value, str) or len(value) > EXTRA_ARGS_MAX or not value.isprintable():
+            return False, f"up to {EXTRA_ARGS_MAX} characters on one line"
+        return True, " ".join(value.split())
     if key == "mods":
         if isinstance(value, list) and all(isinstance(x, str) for x in value):
             value = " ".join(value)
@@ -305,17 +352,34 @@ def setting_check(key, value):
     return False, "not a setting"
 
 
+ENV_TRUE, ENV_FALSE = ("on", "1", "true", "yes"), ("off", "0", "false", "no")
+
+
 def setting_from_env(key, raw):
-    """A template (environment) value: (True, value) when it is set and valid, else (False, None)."""
+    """A template (environment) value: (True, value) when it is set and valid, else (False, None). Numbers out of
+    range are moved into it, as the scripts did before these settings moved to the WebUI."""
     raw = (raw or "").strip()
     if not raw:
         return False, None
     if key == "mods":
         got = mods_list(raw)
         return got is not None, got
+    if key in ("auto_update", "steam_offline"):
+        low = raw.lower()
+        if key == "auto_update":  # as before: anything but off, 0, false or no is on
+            return True, low not in ENV_FALSE
+        return (True, low in ENV_TRUE) if low in ENV_TRUE + ENV_FALSE else (False, None)
+    if key == "extra_args":  # tabs and line breaks split arguments too, as the scripts split them before
+        raw = " ".join(raw.split())
+    if key in ("nebula_version", "workers", "extra_args"):
+        ok, v = setting_check(key, raw)
+        return (True, v) if ok else (False, None)
     try:
-        n = int(raw)
+        n = float(raw) if key in SETTINGS_FRACTION or key not in ("backups_on", "backup_keep", "backup_every",
+                                                                     "backup_compression") else int(raw)
     except ValueError:
+        return False, None
+    if n != n or n in (float("inf"), float("-inf")):
         return False, None
     if key == "backups_on":
         return True, n > 0
@@ -325,14 +389,59 @@ def setting_from_env(key, raw):
         return True, min(max(n, 0), 100000)
     if key == "backup_compression":
         return (True, n) if n in LEVELS else (False, None)
+    if key == "ups" and not 1 <= n <= 1000:  # 0 or 5000 ticks per second is no speed to run at: the game's 60
+        return False, None
+    if key in SETTINGS_RANGE:
+        lo, hi = SETTINGS_RANGE[key]
+        n = min(max(n, lo), hi)
+        if key not in SETTINGS_FRACTION or float(n).is_integer():
+            # A value above 0 never rounds to 0, which turns some of these off (0.4 minutes is 1, not "no limit").
+            n = max(int(round(n)), 1) if n > 0 else 0
+        return True, n
     return False, None
 
 
+def setting_env_note(key, raw):
+    """A log line when a template number was moved into its range or rounded (setting_from_env), else ""."""
+    raw = (raw or "").strip()
+    ok, v = setting_from_env(key, raw)
+    if not ok or key not in SETTINGS_RANGE or isinstance(v, bool):
+        return ""
+    try:
+        n = float(raw)
+    except ValueError:
+        return ""
+    if n == v:
+        return ""
+    lo, hi = SETTINGS_RANGE[key]
+    why = f"outside {lo} to {hi}" if not lo <= n <= hi else "not a whole number"
+    return f"Settings: {SETTINGS_ENV[key]}={raw} is {why}; using {v}"
+
+
 def setting_text(key, value):
-    if key == "backups_on":
+    if key in SETTINGS_BOOL:
         return "on" if value else "off"
     if key == "mods":
         return " ".join(value) or "none"
+    if key == "ups":
+        return "60 (the game's own)" if value is None else str(value)
+    if key == "nebula_version":
+        return value or "newest"
+    if key == "extra_args":
+        return value or "none"
+    return str(value)
+
+
+def setting_shell(key, value):
+    """A value as server.sh takes it (DSP_CFG_<KEY>): on/off, 1/0, numbers, text; empty for the defaults."""
+    if key == "auto_update":
+        return "on" if value else "off"
+    if key == "steam_offline":
+        return "1" if value else "0"
+    if key == "mods":
+        return " ".join(value)
+    if value is None:
+        return ""
     return str(value)
 
 
@@ -372,6 +481,7 @@ class Settings:
         self.data = Path(data)
         self.path = self.data / "settings.json"
         self.lock_path = self.data / ".settings.lock"
+        self.started_path = self.data / ".settings-started.json"
 
     def read(self):
         """The stored settings. A file that is there but cannot be read gives the template's values and the defaults
@@ -403,6 +513,8 @@ class Settings:
         raw = (self.env.get(SETTINGS_ENV[key]) or "").strip()
         ok, v = setting_from_env(key, raw)
         if ok:
+            if warn and setting_env_note(key, raw):
+                log(setting_env_note(key, raw))
             return v, "template"
         if warn and raw and key in ("backups_on", "backup_every", "backup_compression"):
             var = SETTINGS_ENV[key]
@@ -485,6 +597,8 @@ class Settings:
                     if ok:
                         d["values"][key] = v
                         d["origin"][key] = {"from": "template", "raw": raw, "at": now}
+                        if setting_env_note(key, raw):
+                            lines.append(setting_env_note(key, raw))
                     elif raw and key != "backup_keep":
                         lines.append(f"Settings: {var}={raw!r} in the template is not valid; using "
                                      f"{setting_text(key, self.effective(key, d)[0])}")
@@ -518,11 +632,43 @@ class Settings:
         rec = d.get("pin") if isinstance(d.get("pin"), dict) else None
         pin = {"state": "set" if (rec or {}).get("state") == "set" else "off", "from": (rec or {}).get("from")}
         installed = mods_installed(mods_dir)
+        # The values the running server started with (`settings shell --started`): a setting read only at a start
+        # that differs from them waits for the next restart.
+        started = read_json(self.started_path).get("values")
+        started = started if isinstance(started, dict) else {}
+        pending = [k for k in SETTINGS_RESTART if k in started and started[k] != values[k]]
+        restart = read_json(self.data / ".restart-request.json") or None
         return {"values": values, "origin": origin, "env": env,
                 "defaults": {k: (list(v) if isinstance(v, list) else v) for k, v in SETTINGS_DEFAULTS.items()},
                 "ranges": {k: list(v) for k, v in SETTINGS_RANGE.items()}, "pin": pin,
                 "mods_installed": installed or [],
-                "restart_needed": installed is not None and sorted(installed) != sorted(values["mods"])}
+                "restart_needed": installed is not None and sorted(installed) != sorted(values["mods"]),
+                "restart_keys": list(SETTINGS_RESTART), "pending_restart": pending, "restart": restart}
+
+    def shell(self, started=False):
+        """The values server.sh uses, as DSP_CFG_<KEY>=VALUE lines (one per key, no line breaks in a value).
+        STARTED: they are also kept in data/.settings-started.json, so the WebUI can tell which changes wait for the
+        next restart. A MODS this version cannot read (not stored) is passed on as it is, as in 1.0 (dsp-mods then
+        says what is wrong). Workers left at the default give "" (a hook's WORKERS_DEFAULT then applies)."""
+        d = self.read()
+        lines, keep = [], {}
+        for key in SETTINGS_SHELL:
+            v, src = self.effective(key, d, warn=True)
+            text = setting_shell(key, v)
+            if key == "mods" and src == "default":
+                raw = (self.env.get("MODS") or "").strip()
+                if raw and mods_list(raw) is None:
+                    text = raw
+            if key == "workers" and src == "default":
+                text = ""
+            lines.append(f"DSP_CFG_{key.upper()}=" + " ".join(text.split()))
+        if started:
+            keep = {k: self.effective(k, d)[0] for k in SETTINGS_RESTART}
+            try:
+                write_json(self.started_path, {"values": keep, "at": int(time.time())}, sync=False)
+            except OSError as err:
+                log(f"Settings: WARNING: could not write {self.started_path.name} ({err.strerror or err})")
+        return lines
 
     def change(self, payload):
         """{"set": {key: value}, "reset": [key]}: all or nothing. Reset deletes the key, so the template's value
@@ -1610,7 +1756,11 @@ class Keeper:
          autosave (_autosave_0, or _autosave_errored when that is newer: see Settle) is backed up. Never two at once: while one is written, none is started.
       3. Every UPDATE_CHECK_HOURS (the first one hour after the start): `dsp-mods check`. When it would update,
          the new mods are downloaded ahead, one line says so, and once nobody has been connected for 5 minutes
-         the server is asked to save and restart (SIGUSR1 to server.sh). Players are never kicked."""
+         the server is asked to save and restart (SIGUSR1 to server.sh). Players are never kicked.
+    Automatic updates, the check interval and the save load time-out come from the settings (Settings > Updates
+    and Advanced; the template's AUTO_UPDATE, UPDATE_CHECK_HOURS and WORLD_LOAD_TIMEOUT_MIN only seed them) and
+    apply live, like the backup settings. DSP_UPDATES_OFF=1 (server.sh: SETUP=off, or a mode without updates)
+    turns the update check off whatever they say."""
 
     def __init__(self, cfg, env=None, clock=time.time):
         e = os.environ if env is None else env
@@ -1618,11 +1768,10 @@ class Keeper:
         self.server_pid = int(e.get("DSP_SERVER_PID") or 0)
         self.game_log = e.get("DSP_GAME_LOG", "/data/game/BepInEx/LogOutput.log")
         self.loaded_stem = e.get("DSP_LOADED_SAVE", "")
-        self.updates = (e.get("AUTO_UPDATE") or "on").lower() not in ("off", "0", "false", "no")
-        try:
-            self.check_s = float(e.get("UPDATE_CHECK_SECONDS") or float(e.get("UPDATE_CHECK_HOURS") or 6) * 3600)
-        except ValueError:
-            self.check_s = 6 * 3600
+        self.env = e
+        self.settings = Settings(cfg.data, e)
+        self.updates_off = e.get("DSP_UPDATES_OFF") == "1"
+        self.updates, self.check_s, self.load_timeout = self.live_settings()
         self.spec = (e.get("DSP_UPDATE_SPEC") or "").split()
         try:  # only for tests: how long nobody must be connected before the restart
             self.idle_s = float(e.get("UPDATE_IDLE_SECONDS") or IDLE_PLAYERS_S)
@@ -1644,10 +1793,6 @@ class Keeper:
         self.next_reminder = 0
         # Worlds (server.sh passes DSP_WORLD when they are on): the load after a switch, and a switch request.
         self.worlds = Worlds(cfg, e) if e.get("DSP_WORLD") else None
-        try:
-            self.load_timeout = float(e.get("WORLD_LOAD_TIMEOUT_MIN") or 30) * 60
-        except ValueError:
-            self.load_timeout = 1800
         self.started = now
         self.load_seen = False
         # The world's load is confirmed (the worlds state and status.json) once, on its own flag: step_backup also
@@ -1672,8 +1817,22 @@ class Keeper:
         except OSError:
             return None
 
+    def live_settings(self):
+        """(updates on, seconds between update checks, seconds a world may take to load) from the settings.
+        UPDATE_CHECK_SECONDS overrides the interval (tests only)."""
+        d = self.settings.read()
+        on = self.settings.effective("auto_update", d)[0] and not self.updates_off
+        try:
+            check_s = float(self.env.get("UPDATE_CHECK_SECONDS") or 0)
+        except ValueError:
+            check_s = 0
+        if not check_s:
+            check_s = float(self.settings.effective("update_check_hours", d)[0]) * 3600
+        return on, check_s, float(self.settings.effective("world_load_timeout_min", d)[0]) * 60
+
     def reload_settings(self):
-        """The WebUI changed the settings: the backup settings apply from now on (one stat per round)."""
+        """The WebUI changed the settings: the backup settings, automatic updates, the check interval and the save
+        load time-out apply from now on (one stat per round)."""
         key = self.settings_stat()
         if key == self.settings_key:
             return False
@@ -1684,6 +1843,18 @@ class Keeper:
         if (c.on, c.keep, c.every, c.step) != before:
             log(f"Backups: settings changed: " + (f"keeping {c.keep}, every {c.every} min, compression {c.step}"
                                                    if c.on else f"off ({c.off_why})"))
+        updates, check_s, self.load_timeout = self.live_settings()
+        if (updates, check_s) != (self.updates, self.check_s):
+            now = self.clock()
+            if check_s <= 0:
+                self.next_check = None
+            else:  # sooner when the interval got shorter; a check already due stays due
+                self.next_check = min(self.next_check or float("inf"), now + check_s)
+            if not updates:
+                self.ready = None
+            log("Updates: settings changed: " + (f"checking every {check_s / 3600:g} h" if updates and check_s > 0
+                                                 else "checking only at a start" if updates else "off"))
+            self.updates, self.check_s = updates, check_s
         return True
 
     def game_loaded(self):
@@ -3959,6 +4130,9 @@ class Multiplayer:
         fd = self.lock()
         try:
             text = self.read_text()
+            # Values already in effect (in the file, or waiting for the next start) are no change: no restart mark.
+            now = dict(self.values(text), **self.pending())
+            clean = {k: v for k, v in clean.items() if now.get(k) != v}
             after = dict(self.values(text), **clean)
             if after["commands_on"] and not mp_password_set(after["commands_password"]):
                 raise Fail("bad-request", "Set a password for player commands, or leave them off.",
@@ -4090,12 +4264,14 @@ def multiplayer_main(cfg, argv, cmd):
 
 SETTINGS_USAGE = """dsp-backup settings COMMAND [--json]   (the WebUI's Settings; data/settings.json)
   show                 every setting: its value, where it comes from, what the template says
-  get KEY              one value as text (mods: separated by spaces)
+  get KEY              one value as text (mods: separated by spaces; the keys server.sh reads as it takes them)
   set                  stdin: {"set": {KEY: VALUE}, "reset": [KEY]}; all or nothing
   pin                  stdin: {"new": "PIN"} or {"remove": true}
   reset KEY            back to the template's value (or the default)
   reset pin            forgotten PIN: removes it (set a new one in the WebUI's Settings, Access)
   seed                 (server.sh, each start) the template's values for settings not stored yet
+  shell [--started]    (server.sh) the values it uses, as DSP_CFG_<KEY>=VALUE lines; --started also keeps them
+                       as the running server's (data/.settings-started.json)
  keys: """ + ", ".join(SETTINGS_DEFAULTS)
 
 
@@ -4119,10 +4295,10 @@ def settings_main(cfg, argv):
     try:
         if args == ["show"]:
             r = s.show()
-            return out(r, "\n".join(f"{k:<20} {setting_text(k, v):<12} ({r['origin'][k]['from']})"
+            return out(r, "\n".join(f"{k:<24} {setting_text(k, v):<12} ({r['origin'][k]['from']})"
                                     + (f"; the template says {r['env'][k]['raw']} (ignored)" if r["env"][k]["differs"]
                                        else "") for k, v in r["values"].items())
-                       + f"\npin                  {r['pin']['state']}")
+                       + f"\npin                      {r['pin']['state']}")
         if len(args) == 2 and args[0] == "get" and args[1] in SETTINGS_DEFAULTS:
             key = args[1]
             d = s.read()
@@ -4130,7 +4306,8 @@ def settings_main(cfg, argv):
             if key == "mods" and not s.stored(d, key)[0] and raw and mods_list(raw) is None:
                 print(raw)  # not a list this version can read: passed on as it is (dsp-mods says what is wrong)
                 return 0
-            print(setting_text(key, s.effective(key, d)[0]) if key != "mods" else " ".join(s.effective(key, d)[0]))
+            v = s.effective(key, d)[0]
+            print(setting_shell(key, v) if key in SETTINGS_SHELL else setting_text(key, v))
             return 0
         if args == ["set"]:
             r = s.change(stdin_json())
@@ -4146,6 +4323,9 @@ def settings_main(cfg, argv):
             return out(r, f"{args[1]}: {setting_text(args[1], r['values'][args[1]])}")
         if args == ["seed"]:
             s.seed()
+            return 0
+        if args in (["shell"], ["shell", "--started"]):
+            print("\n".join(s.shell(started=args[1:] == ["--started"])))
             return 0
         raise Fail("bad-request", SETTINGS_USAGE)
     except SettingsUnreadable as err:

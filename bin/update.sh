@@ -15,7 +15,8 @@
 #      (update_rollback), the pair is remembered as bad (not tried again), and server.sh starts once more.
 # While the server runs, dsp-backup's keeper checks every UPDATE_CHECK_HOURS and restarts the server for an update
 # once nobody has been connected for 5 minutes (server.sh, SIGUSR1).
-# Environment: AUTO_UPDATE (on; off = never look), UPDATE_CHECK_HOURS (6; 0 = only at container start),
+# Settings (Settings > Updates; the environment only seeds them, see server.sh): AUTO_UPDATE (on; off = never look),
+#   UPDATE_CHECK_HOURS (6; 0 = only at a start; the keeper's). Environment:
 #   DSP_UNATTENDED (set by server.sh's own restart: a Steam sign-in then drops a game update instead of waiting for
 #   one), DSP_ROLLED_BACK (set after a rollback: no second one).
 UPDATE_RECORD="${DSP_UPDATE_RECORD:-/data/.updates.json}"
@@ -28,7 +29,12 @@ SWAP_JOURNAL=.swap.json
 GAME_UPDATE_FREE_KB=$((10 * 1000 * 1000))
 UPDATE_WAIT_S="${UPDATE_WAIT_S:-3600}"
 
-updates_on() { [[ "${AUTO_UPDATE:-on}" != off && "${AUTO_UPDATE:-on}" != 0 && "${AUTO_UPDATE:-on}" != false ]]; }
+# The setting (DSP_CFG_AUTO_UPDATE, lib.sh settings_load), else AUTO_UPDATE: anything but off, 0, false or no is on.
+updates_on() {
+  local v="${DSP_CFG_AUTO_UPDATE-${AUTO_UPDATE:-on}}"
+  v="${v,,}"
+  [[ "$v" != off && "$v" != 0 && "$v" != false && "$v" != no ]]
+}
 
 # update_record EVENT ...: adds to /data/.updates.json.
 #   bad GAME NEBULA [crash]  this pair did not load: never tried again when Nebula said so; "crash" (the game ended

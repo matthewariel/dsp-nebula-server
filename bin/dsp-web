@@ -121,6 +121,13 @@ LOG_MAX = 4 << 20       # the server log moves to .1 past this (as in dsp-backup
 # Lines of the game's log that say nothing to a person: Nebula lists every packet type it knows at each start.
 LOG_NOISE = re.compile(r"Registering .*PacketProcessor|^\s*$")
 LOG_SECRET = re.compile(r"(?i)pass(word|wd)?\b|\bpin\b|token|secret|credential")
+# Nebula's start lines that only say whether a password is set ("Protected" or "None"): kept, they help support.
+LOG_SAFE = re.compile(r">> (RemoteAccessPassword|ServerPassword): (Protected|None)\s*$")
+
+
+def log_secret(text):
+    """TEXT is a line that may hold a password or key (LOG_SECRET), and not one of LOG_SAFE."""
+    return bool(LOG_SECRET.search(text)) and not LOG_SAFE.search(text)
 # The support bundle (GET /api/logs.tar.gz): each log's last LOGS_FILE_MAX bytes, at most LOGS_TOTAL_MAX in all
 # (before compression); only tests change them.
 LOGS_FILE_MAX = int(E.get("DSP_LOGS_FILE_MAX") or (20 << 20))
@@ -276,7 +283,7 @@ def clean_log(lines, limit=LOG_LINES, hide=False):
         if LOG_NOISE.search(line):
             continue
         line = "".join(c if c.isprintable() or c == "\t" else " " for c in line[:400])
-        out.append("(a line about a password or key, not shown here)" if hide and LOG_SECRET.search(line) else line)
+        out.append("(a line about a password or key, not shown here)" if hide and log_secret(line) else line)
     return out[-limit:]
 
 
@@ -1084,8 +1091,8 @@ class App:
                 if v in line:
                     line = line.replace(v, REMOVED.encode())
             text = line.decode("utf-8", "replace")
-            if (hide and LOG_SECRET.search(text)) or any(secret_name(m.group(1))
-                                                         for m in LOG_NAME_VALUE.finditer(text)):
+            if (hide and log_secret(text)) or (not LOG_SAFE.search(text) and any(
+                    secret_name(m.group(1)) for m in LOG_NAME_VALUE.finditer(text))):
                 return LOG_HIDDEN
             return line
         return keep

@@ -8,14 +8,17 @@
 # Whatever is missing (Steam sign-in, game, mods) is set up first, with progress in the log and on the setup page:
 # see firstrun.sh for that and for SETUP, NEBULA_VERSION and MODS.
 # Environment: SAVE (name to load; empty: the newest complete save, see "The save to load" below),
-#   NEW_GAME=1 (only when no save exists; NEW_GAME_FORCE=1 to override), UPS,
-#   EXTRA_ARGS, SEED_OPTIONS=0 (do not write a starting options.xml), STEAM_WAIT (seconds, default 180),
-#   STEAM_OFFLINE (default 1), STEAM_ARGS, STOP_WAIT (default 90),
-#   STEAM_FAIL_HOLD (seconds to wait before exiting when Steam needs a new sign-in, default 300; exit code 78),
-#   WORKERS (simulation worker threads: auto, game or a number; see "Worker threads" below),
-#   AUTO_UPDATE, UPDATE_CHECK_HOURS (update.sh), BACKUP_KEEP, BACKUP_EVERY, BACKUP_COMPRESSION (dsp-backup),
-#   RESTORE (the name of a backup to restore once, before the game starts), TRASH_DAYS (deleted worlds),
-#   WORLD_LOAD_TIMEOUT_MIN (minutes a world may take to load after a switch before the server switches back, 30).
+#   NEW_GAME=1 (only when no save exists; NEW_GAME_FORCE=1 to override), SEED_OPTIONS=0 (do not write a starting
+#   options.xml), STEAM_ARGS, STEAM_FAIL_HOLD (seconds to wait before exiting when Steam needs a new sign-in,
+#   default 300; exit code 78), RESTORE (the name of a backup to restore once, before the game starts).
+# Settings (the WebUI's Settings tab; data/settings.json, see dsp-backup's Settings): in mode server the WebUI's
+#   values win and an environment variable only seeds a setting's first value. settings_load (lib.sh) reads them at
+#   each start into DSP_CFG_* shell variables, leaving the environment as it came in (the next seed reads it):
+#   UPS, EXTRA_ARGS, WORKERS (simulation worker threads: auto, game or a number; see "Worker threads" below),
+#   STEAM_OFFLINE (default 1), STEAM_WAIT (seconds, default 180), STOP_WAIT (default 90; read again at the stop),
+#   AUTO_UPDATE (update.sh), NEBULA_VERSION and MODS (firstrun.sh). The keeper reads AUTO_UPDATE, UPDATE_CHECK_HOURS,
+#   WORLD_LOAD_TIMEOUT_MIN and the backup settings itself; dsp-backup reads TRASH_DAYS. Other modes keep plain
+#   environment behaviour (the DSP_CFG_* variables are not set there).
 # Worlds (dsp-backup world; on in mode server): saves/ holds one folder per world, the Save folder only the running
 # one. SAVE names a world id (or a save in the Save folder, as in 1.0) and is applied once per value: later starts,
 # update restarts too, carry on from the newest progress. A switch (SIGHUP to this script, from `dsp-backup world
@@ -104,10 +107,11 @@ world_apply() {
 save_stem=""
 DSP_WORLD=""
 # Settings (mode server): the WebUI's values win; a template variable only seeds the first value (dsp-backup
-# settings). MODS is read from there, so the setup and the updates build what the Settings tab says.
+# settings). They are read once here, before the setup, so the setup, the updates, Steam and the game use what the
+# Settings tab says; --started keeps them as this run's, so the WebUI can say which changes wait for a restart.
 if [[ "$mode" == server ]]; then
   dsp-backup settings seed || log "WARNING: Settings: could not read or write data/settings.json"
-  MODS="$(dsp-backup settings get mods || printf '%s' "${MODS:-}")"; export MODS
+  settings_load --started
 fi
 # The first 1.1 test builds had a PIN variable in the template. It is not read any more, and the game, Steam and the mods get
 # no copy of it.
@@ -167,7 +171,7 @@ if [[ "$backups" != off ]]; then
   if [[ -z "${RESTORE:-}" ]]; then
     rm -f /data/.restored
   elif [[ "$(cat /data/.restored 2>/dev/null)" == "$RESTORE" ]]; then
-    log "Backups: $RESTORE was restored at an earlier start; it is not restored again. Clear Restore backup (RESTORE) in the settings."
+    log "Backups: $RESTORE was restored at an earlier start; it is not restored again. Remove the RESTORE variable when you like."
   elif restored="$(dsp-backup restore "$RESTORE")" && [[ -n "$restored" ]]; then
     printf '%s\n' "$RESTORE" >/data/.restored
   else
@@ -196,8 +200,9 @@ elif compgen -G "$saves/*.dsv" >/dev/null; then
   args+=(-load "$loaded_stem"); loading="Loading the save $loaded_stem"
 else log "No save yet: creating a new game from nebulaGameDescSettings.cfg"; args+=(-newgame-cfg); loading="Creating a new game"
 fi
-[[ -n "${UPS:-}" ]] && args+=(-ups "$UPS")
-read -ra extra <<<"${EXTRA_ARGS:-}"; args+=("${extra[@]}")
+ups="${DSP_CFG_UPS-${UPS:-}}"
+[[ -n "$ups" ]] && args+=(-ups "$ups")
+read -ra extra <<<"${DSP_CFG_EXTRA_ARGS-${EXTRA_ARGS:-}}"; args+=("${extra[@]}")
 
 # Stage: links to the read-only game files, real copies of everything that gets written.
 find "$game" -maxdepth 1 -xtype l -delete
@@ -248,13 +253,13 @@ fi
 #   N     0 = the game's own count, 1 = no worker threads, 2 and up = that many (at most host cpus minus 1)
 # The value goes into this instance's options.xml, which the game reads at start.
 # A hook may change WORKERS_DEFAULT (see the top of this file).
-workers="${WORKERS:-$WORKERS_DEFAULT}"
+workers="${DSP_CFG_WORKERS-${WORKERS:-}}"; workers="${workers:-$WORKERS_DEFAULT}"
 cpus="$(cpus_allowed)"; host_cpus="$(cpus_host)"
 threads="$(workers_pick "$workers" "$cpus" "$host_cpus")" || die "WORKERS must be auto, game or a number from 0 to 999, not '$workers'"
 if [[ "$threads" == game ]]; then
-  log "Workers: left to the game (WORKERS=game; this container may use $cpus of $host_cpus host cpus)"
+  log "Workers: left to the game (worker threads: game; this container may use $cpus of $host_cpus host cpus)"
 elif options_set_workers "$docs/options.xml" "$threads"; then
-  log "Workers: $(workers_describe "$threads" "$host_cpus") (WORKERS=$workers; this container may use $cpus of $host_cpus host cpus)"
+  log "Workers: $(workers_describe "$threads" "$host_cpus") (worker threads: $workers; this container may use $cpus of $host_cpus host cpus)"
 else
   log "Workers: not set, there is no readable options.xml yet; the game uses its own count"
 fi
@@ -270,15 +275,19 @@ if [[ "$restart_for" == switch ]]; then
   DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
     restart_self "$@"
 fi
-export STEAM_OFFLINE="${STEAM_OFFLINE:-1}"
+# Offline mode and the wait for Steam: the settings (DSP_CFG_*, see the top), else the environment. steam_ready
+# (lib.sh) reads the same value.
+steam_offline="$(steam_offline_want)"
+steam_wait="${DSP_CFG_STEAM_WAIT-${STEAM_WAIT:-180}}"
+[[ "$steam_wait" =~ ^[0-9]{1,5}$ ]] || steam_wait=180
 [[ -f "$STEAM_DIR/config/loginusers.vdf" ]] || steam_login_needed "Nobody has signed in to Steam yet. Start this container with SETUP left on (the default) and sign in on its setup page."
-steam_set_offline "$STEAM_OFFLINE"
+steam_set_offline "$steam_offline"
 # Plain -silent only: the usual memory-saving switches saved nothing under Wine and broke the game's Steam check.
 read -ra steam_args <<<"${STEAM_ARGS:--silent}"
 start_steam "${steam_args[@]}"
-log "Waiting for Steam ($([[ $STEAM_OFFLINE == 1 ]] && echo offline || echo online) mode)"
+log "Waiting for Steam ($([[ $steam_offline == 1 ]] && echo offline || echo online) mode)"
 asking=0
-for ((i = 0; i < ${STEAM_WAIT:-180}; i += 2)); do
+for ((i = 0; i < steam_wait; i += 2)); do
   steam_ready && break
   # Steam is asking for a sign-in. Five checks in a row, so a state it only passes through does not count.
   if steam_needs_login; then ((++asking < 5)) || break; else asking=0; fi
@@ -296,7 +305,7 @@ if ! steam_ready; then
     fi
     steam_login_needed "The saved Steam sign-in has expired. Start this container again with SETUP left on (the default) and sign in on its setup page."
   fi
-  steam_login_needed "Steam did not finish signing in within ${STEAM_WAIT:-180} s. The saved sign-in may have expired. Details: /data/logs/steam-wine.log"
+  steam_login_needed "Steam did not finish signing in within $steam_wait s. The saved sign-in may have expired. Details: /data/logs/steam-wine.log"
 fi
 sleep 5  # the login state flips slightly before Steam answers games
 
@@ -340,13 +349,18 @@ fi
 # The keeper (dsp-backup): backups while the game runs, the update check, the restart for an update. It is ended
 # first at every stop, so the stop's time is the game's.
 keeper_pid=""
+# Updates while running: allowed in this mode with the setup on (the keeper then follows the settings' Automatic
+# updates live, so turning them on in the WebUI needs no restart), else DSP_UPDATES_OFF=1.
 keeper_auto=off
-if [[ "$setup" != off && "$update" != off ]] && updates_on && declare -F mods_spec >/dev/null; then keeper_auto=on; fi
+if [[ "$setup" != off && "$update" != off ]] && declare -F mods_spec >/dev/null; then
+  if [[ "$mode" == server ]] || updates_on; then keeper_auto=on; fi
+fi
 if [[ "$backups" != off || "$keeper_auto" == on || "$worlds" != off ]]; then
-  # Its backup settings come from dsp-backup's settings (re-read when the WebUI changes them); DSP_BACKUPS_OFF (above)
-  # turns backups off for a mode without them.
+  # Its backup and update settings come from dsp-backup's settings (re-read when the WebUI changes them);
+  # DSP_BACKUPS_OFF (above) turns backups off for a mode without them, DSP_UPDATES_OFF the update check.
   DSP_SERVER_PID=$$ DSP_GAME_LOG="$game/BepInEx/LogOutput.log" DSP_LOADED_SAVE="$loaded_stem" \
-    AUTO_UPDATE="$keeper_auto" DSP_UPDATE_SPEC="$(if [[ "$keeper_auto" == on ]]; then mods_spec; fi)" \
+    DSP_UPDATES_OFF="$([[ "$keeper_auto" == on ]] && echo 0 || echo 1)" \
+    DSP_UPDATE_SPEC="$(if [[ "$keeper_auto" == on ]]; then mods_spec; fi)" \
     DSP_SAVES="$saves" dsp-backup keeper &
   keeper_pid=$!
 fi
@@ -369,7 +383,7 @@ save_and_stop() {
   dsp-backup keep-exit || true
   : >"$marker"
   kill -INT "$game_pid" 2>/dev/null || true
-  for _ in $(seq "${STOP_WAIT:-90}"); do
+  for _ in $(seq "$(stop_wait_now)"); do
     kill -0 "$game_pid" 2>/dev/null || break
     if [[ "$saves/_lastexit_.dsv" -nt "$marker" && "$saves/_lastexit_.server" -nt "$marker" ]]; then
       sig="$(stat -c '%s:%Y' "$saves/_lastexit_.dsv" "$saves/_lastexit_.server" | tr '\n' '|')"
@@ -380,6 +394,15 @@ save_and_stop() {
   done
   end_game
   [[ "$saves/_lastexit_.dsv" -nt "$marker" && "$saves/_lastexit_.server" -nt "$marker" ]]
+}
+# stop_wait_now: seconds to wait for the exit save. Read at the stop, so a change in the WebUI (Settings > Advanced)
+# needs no restart; the value read at the start (or the environment) when the settings cannot be read in 5 s.
+stop_wait_now() {
+  local w=""
+  if [[ "$mode" == server ]]; then w="$(timeout 5 dsp-backup settings get stop_wait 2>/dev/null)" || w=""; fi
+  [[ "$w" =~ ^[0-9]{1,5}$ ]] || w="${DSP_CFG_STOP_WAIT-${STOP_WAIT:-90}}"
+  [[ "$w" =~ ^[0-9]{1,5}$ ]] || w=90
+  echo "$w"
 }
 # Ends the game, then closes Steam properly (its saved sign-in), then ends whatever Wine still runs. With STOP_WAIT
 # at 90 the whole stop stays under 150 s: 90 (save) + 10 (game) + 15 (ask Steam) + 20 (Steam closing).

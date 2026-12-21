@@ -17,6 +17,29 @@ log() {
 }
 die() { log "ERROR: $*" >&2; exit 1; }
 
+# --- Settings (the WebUI's Settings tab; data/settings.json, kept by dsp-backup)
+# settings_load [--started]: the values server.sh uses (`dsp-backup settings shell`) into the shell variables
+# DSP_CFG_AUTO_UPDATE, DSP_CFG_NEBULA_VERSION, DSP_CFG_UPS, DSP_CFG_WORKERS, DSP_CFG_STEAM_OFFLINE, DSP_CFG_STOP_WAIT,
+# DSP_CFG_STEAM_WAIT, DSP_CFG_EXTRA_ARGS and DSP_CFG_MODS. They are not exported, and the environment variables of the
+# same names (UPS, MODS, ...) stay as the template gave them: the next start seeds from those, and a value written
+# over them would come back as "the template's" after a restart. Each reader takes DSP_CFG_X when it is set (also
+# when empty) and the environment's X otherwise: `${DSP_CFG_X-${X:-default}}`. When dsp-backup cannot answer at all,
+# nothing is set, so the environment applies, as before 1.1.
+settings_load() {
+  local out line
+  if ! out="$(dsp-backup settings shell "$@")"; then
+    log "WARNING: Settings: could not read them; using the environment's values"
+    return 0
+  fi
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^(DSP_CFG_[A-Z_]+)=(.*)$ ]]; then printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"; fi
+  done <<<"$out"
+}
+# steam_offline_want: 1 when Steam runs in offline mode (the setting, else STEAM_OFFLINE, default 1), else 0.
+steam_offline_want() {
+  case "${DSP_CFG_STEAM_OFFLINE-${STEAM_OFFLINE:-1}}" in 1|on|true|yes) echo 1 ;; *) echo 0 ;; esac
+}
+
 start_display() {
   xdpyinfo >/dev/null 2>&1 && return 0
   # A restarted container keeps its filesystem: clear the previous run's X lock.
@@ -86,7 +109,7 @@ log_since() {
 # Offline mode never sets that registry value, so there the sign is Steam's own login log reaching
 # "Success" after this start. STEAM_LOG_MARK is the log's mark (log_mark) from before the start.
 steam_ready() {
-  if [[ "${STEAM_OFFLINE:-1}" == 1 ]]; then
+  if [[ "$(steam_offline_want)" == 1 ]]; then
     log_since "$STEAM_DIR/logs/steamui_login.txt" "${STEAM_LOG_MARK:-0:0}" | grep -q 'SetLoginState: Success'
   else
     steam_logged_in
@@ -233,6 +256,17 @@ storage_pool_path() {
   root="$(printf '%b' "$root")"   # mountinfo writes a space as \040
   [[ "$root" =~ ^/[^\"[:cntrl:]]+$ && "$root" != */ && "$root" != *..* ]] || return 0
   printf '/mnt/cache%s' "$root"
+}
+# storage_ram: the folders of this image (/appdata, /backups, /steam, /game, /mods, /data) whose mount is the host's
+# memory (rootfs, tmpfs, ramfs), one per line. On Unraid that is a path under /mnt whose pool does not exist (the
+# template's /mnt/cache/... on a server without a pool called cache): Docker then makes the folder in the RAM-based
+# root file system, and the 17 GB of Steam and the game would fill the server's memory. entrypoint.sh stops on it.
+storage_ram() {
+  local f="${DSP_MOUNTINFO:-/proc/self/mountinfo}"
+  [[ -r "$f" ]] || return 0
+  awk '{ for (i = 7; i < NF; i++) if ($i == "-") {
+           if ($(i + 1) ~ /^(rootfs|tmpfs|ramfs)$/ && $5 ~ /^\/(appdata|backups|steam|game|mods|data)(\/|$)/) print $5
+           break } }' "$f" 2>/dev/null || true
 }
 # storage_note [POOL_PATH]: the advice of the log line; the setup page has the same words (web/tracker.js).
 storage_note() {

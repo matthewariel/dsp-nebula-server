@@ -143,26 +143,36 @@ tpl_attr() {  # tpl_attr TARGET ATTRIBUTE
 c = [c for c in E.parse(sys.argv[1]).getroot().findall("Config") if c.get("Target") == sys.argv[2]]
 print(c[0].get(sys.argv[3]) if c else "MISSING")' "$tpl" "$1" "$2"
 }
-for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 RESTORE:; do
+# Settings live in the WebUI (data/settings.json); a variable only seeds the first value. Each one: a commented example
+# in the compose file with the code's default, a row in the README's variables table, and not in the template.
+for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 NEBULA_VERSION: MODS: UPS: WORKERS:auto STEAM_OFFLINE:1 \
+            BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 STOP_WAIT:90 STEAM_WAIT:180 WORLD_LOAD_TIMEOUT_MIN:30 \
+            TRASH_DAYS:14 EXTRA_ARGS: SAVE: RESTORE:; do
   var="${pair%%:*}"; def="${pair#*:}"
-  check "template has $var with default '$def'" '[[ "$(tpl_attr "$var" Default | cut -d"|" -f1)" == "$def" ]]'
-  check "compose has $var: \"$def\"" 'grep -qE "^      $var: \"$def\" " docker-compose.yml'
+  check "template has no $var (set in the WebUI)" '[[ "$(tpl_attr "$var" Default)" == MISSING ]] && ! grep -q "\b$var\b" "$tpl"'
+  check "compose has $var: \"$def\" as a commented example" 'grep -qE "^      # $var: \"$def\" " docker-compose.yml && ! grep -qE "^      $var:" docker-compose.yml'
   check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'
 done
-check "code default AUTO_UPDATE on" 'grep -qF "updates_on() { [[ \"\${AUTO_UPDATE:-on}\" != off" bin/update.sh'
-check "code default UPDATE_CHECK_HOURS 6" 'grep -qF "float(e.get(\"UPDATE_CHECK_HOURS\") or 6)" bin/dsp-backup'
+for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS UPS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS; do
+  check "README: $var sets the first value only" 'grep -qE "^\| \`$var\` \| First value only" README.md'
+done
+for var in SAVE RESTORE; do check "README: $var is a one-shot action, not a setting" 'grep -qE "^\| \`$var\` \| Not a setting: a one-shot action" README.md'; done
+check "README: SAVE and RESTORE are covered by the WebUI's buttons" 'grep -qF "\`SAVE\` and \`RESTORE\` are for Compose and \`docker run\`" README.md && grep -qF "buttons do the same without a restart" README.md'
+check "README: Environment variables (Compose / docker run)" 'grep -qF "### Environment variables (Compose / docker run)" README.md'
+check "README: Settings are set in the WebUI" 'grep -qF "Every setting is set in the WebUI" README.md'
+check "compose: points to the README's variables table" 'grep -qF "README, \"Environment variables" docker-compose.yml'
+check "compose: only PUID, PGID, LOGIN_URL and WEBUI are set" '[[ "$(sed -n "/^    environment:/,/^    volumes:/p" docker-compose.yml | grep -cE "^      [A-Z_]+:")" == 4 ]]'
+# The code's defaults, the same as the compose examples and the README.
+for pair in auto_update:True update_check_hours:6 nebula_version:'""' ups:None workers:'"auto"' steam_offline:True stop_wait:90 world_load_timeout_min:30 trash_days:14 steam_wait:180 extra_args:'""'; do
+  key="${pair%%:*}"; def="${pair#*:}"
+  check "code default $key $def" 'grep -qF "\"$key\": $def" bin/dsp-backup'
+done
 check "code default BACKUP_KEEP 12" 'grep -qF "SETTINGS_DEFAULTS = {\"backups_on\": True, \"backup_keep\": 12," bin/dsp-backup'
 check "code default BACKUP_EVERY 60" 'grep -qF "\"backup_every\": 60," bin/dsp-backup'
 check "the keeper reads the settings, not a BACKUP_KEEP of its own" '! grep -qF "BACKUP_KEEP=" bin/server.sh'
 check "code default BACKUP_COMPRESSION 2" 'grep -qF "DEFAULT_STEP = 2" bin/dsp-backup'
-check "template: compression is a 0-4 dropdown, 2 first" '[[ "$(tpl_attr BACKUP_COMPRESSION Default)" == "2|0|1|3|4" ]]'
-check "template: automatic updates is on|off" '[[ "$(tpl_attr AUTO_UPDATE Default)" == "on|off" ]]'
-check "template: a Backups path at /backups" '[[ "$(tpl_attr /backups Type)" == Path && "$(tpl_attr /backups Default)" == /mnt/user/appdata/dsp-nebula/backups ]]'
+check "template: a Backups path at /backups" '[[ "$(tpl_attr /backups Type)" == Path && "$(tpl_attr /backups Default)" == /mnt/cache/appdata/dsp-nebula/backups ]]'
 check "template: Backups says the same disk is not a real backup" '[[ "$(tpl_attr /backups Description)" == *"not against a failed disk"* ]]'
-for what in "0 = off" "35-75%" "40-80%" "45-82%" "about 5 s per GB" "3-8 minutes per GB" "lowest priority" "2-3x longer"; do
-  check "template: compression help names '$what'" '[[ "$(tpl_attr BACKUP_COMPRESSION Description)" == *"$what"* ]]'
-done
-check "template: Nebula empty means the newest" '[[ "$(tpl_attr NEBULA_VERSION Description)" == "Normally empty: the newest Nebula"* ]]'
 check "README: compression table has every step" '[[ "$(grep -cE "^ *\| \`[0-4]\` (off|fast|balanced|strong|max)" README.md)" == 5 ]]'
 for what in "## Backups" "### Restore" "dsp-backup list" "not against a failed disk" "5 minutes" "Waiting for Nebula" "did not load with game"; do
   check "README names '$what'" 'grep -qF -- "$what" README.md'
@@ -176,7 +186,8 @@ check "inspect-image knows the new scripts" 'grep -qF "update\.sh" scripts/inspe
 check "workflow runs the WebUI tests" 'grep -qF "python3 tests/test_web.py" .github/workflows/build.yml && grep -qF "node tests/test-views.mjs" .github/workflows/build.yml'
 check "CONTRIBUTING lists the WebUI tests" 'grep -qF "python3 tests/test_web.py" CONTRIBUTING.md && grep -qF "node tests/test-views.mjs" CONTRIBUTING.md'
 
-# --- storage on an Unraid user share: the default stays /mnt/user, the advice is everywhere it should be
+# --- storage on Unraid: the default is the pool path /mnt/cache/... (Matthew, 1.1.0); without a pool /mnt/user works,
+# slower, and a pool that does not exist (a folder in RAM) stops the container. The advice is everywhere it should be.
 pool_path=/mnt/cache/appdata/dsp-nebula
 appdata_field() {  # appdata_field TEMPLATE ATTRIBUTE: an attribute of the template's Appdata config
   python3 -c 'import sys, xml.etree.ElementTree as E
@@ -186,8 +197,8 @@ print(c[0].get(sys.argv[2]) if c else "")' "$1" "$2"
 for f in templates/*.xml; do
   target="$(appdata_field "$f" Target)"; default="$(appdata_field "$f" Default)"; desc="$(appdata_field "$f" Description)"
   over="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().findtext("Overview"))' "$f")"
-  check "$f: Appdata default stays /mnt/user/appdata/... ($default)" '[[ "$default" == /mnt/user/appdata/* ]]'
-  for what in "$pool_path" "23 min"; do
+  check "$f: Appdata default is the pool path ($default)" '[[ "$default" == "$pool_path" ]]'
+  for what in "in place of cache" "/mnt/user/appdata/dsp-nebula" "23 min" "on that pool only"; do
     check "$f: Appdata description names '$what'" '[[ "$desc" == *"$what"* ]]'
   done
   check "$f: Overview leaves the storage detail to the README and Appdata" '[[ "$over" != *"$pool_path"* ]]'
@@ -197,34 +208,46 @@ for f in templates/*.xml; do
   check "$f: Appdata ($target) on shfs is noticed" '[[ -n "$target" && "$(WINEPREFIX=/x DSP_MOUNTINFO="$mi" bash -c "source bin/lib.sh; storage_shfs")" == "$target" ]]'
   printf '%s\n' "600 500 0:61 / / rw - overlay overlay rw" "700 600 0:52 /appdata/x $target rw,noatime - btrfs /dev/nvme0n1p1 rw" >"$mi"
   check "$f: Appdata on a pool is not" '[[ -z "$(WINEPREFIX=/x DSP_MOUNTINFO="$mi" bash -c "source bin/lib.sh; storage_shfs")" ]]'
+  check "$f: Appdata on a pool is not in RAM" '[[ -z "$(WINEPREFIX=/x DSP_MOUNTINFO="$mi" bash -c "source bin/lib.sh; storage_ram")" ]]'
+  # A pool that does not exist: Docker makes the folder in Unraid's RAM-based root file system.
+  for fs in rootfs tmpfs ramfs; do
+    printf '%s\n' "600 500 0:61 / / rw - overlay overlay rw" "700 600 0:2 /mnt/cache/appdata/x $target rw - $fs rootfs rw" \
+      "701 600 0:2 /mnt/cache/appdata/x/backups /backups rw - $fs rootfs rw" "702 600 0:9 / /tmp rw - tmpfs tmpfs rw" >"$mi"
+    check "$f: Appdata ($target) and Backups on $fs are noticed (not /tmp)" '[[ "$(WINEPREFIX=/x DSP_MOUNTINFO="$mi" bash -c "source bin/lib.sh; storage_ram" | tr "\n" " ")" == "$target /backups " ]]'
+  done
 done
 for f in README.md docs/how-it-works.md; do
   for what in "$pool_path" "23 min" "1 min" "47 s" "not like-for-like" "## Storage on Unraid"; do
     check "$f names '$what'" 'grep -qF -- "$what" "$f"'
   done
 done
-# Unraid's stop time-outs: recommended (not required), with the real mechanism, everywhere it is explained.
-stopdesc="$(tpl_attr STOP_WAIT Description)"
-for what in "Strongly recommended" "Docker stop timeout 150" "Shutdown time-out" "Stop button" "last autosave"; do
-  check "template: Stop wait help names '$what'" '[[ "$stopdesc" == *"$what"* ]]'
+# Unraid's stop time-outs: recommended (not required), with the real mechanism, everywhere it is explained: the
+# README and the WebUI's Stop wait help (the template no longer has a Stop wait field).
+for what in "Strongly recommended" "Docker stop timeout" "Shutdown time-out" "*Stop* button" "last"; do
+  check "README: stopping names '$what'" 'grep -qF -- "$what" README.md'
 done
-# Slim template (1.1.0): shown are the game port, the WebUI port, Appdata and Backups; everything else is under
-# "Show more settings", as an override or a first value (the WebUI wins: Backups tab, Settings tab).
-always="$(python3 -c 'import sys, xml.etree.ElementTree as E
-print("|".join(c.get("Target") for c in E.parse(sys.argv[1]).getroot().findall("Config") if c.get("Display") == "always"))' "$tpl")"
-check "template: only the game port, WebUI port, Appdata and Backups are always shown ($always)" '[[ "$always" == "8469|6080|/appdata|/backups" ]]'
-check "template: Stop wait is under more settings" '[[ "$(tpl_attr STOP_WAIT Display)" == advanced ]]'
+for what in "Docker stop timeout" "Shutdown time-out" "last autosave"; do
+  check "WebUI: Stop wait help names '$what'" 'grep -qF -- "$what" web/views.js'
+done
+# Slim template (1.1.0): exactly seven Configs. Shown: the game port, the WebUI port, Appdata and Backups; under
+# "Show more settings": WEBUI, PUID and PGID. Every other setting is in the WebUI (Settings and Backups tabs).
+configs="$(python3 -c 'import sys, xml.etree.ElementTree as E
+print(" ".join(c.get("Target") + ":" + c.get("Display") for c in E.parse(sys.argv[1]).getroot().findall("Config")))' "$tpl")"
+check "template: exactly the seven core settings ($configs)" '[[ "$configs" == "8469:always 6080:always /appdata:always /backups:always WEBUI:advanced PUID:advanced PGID:advanced" ]]'
+check "template: Appdata and Backups default to /mnt/cache/appdata/dsp-nebula" '[[ "$(tpl_attr /appdata Default)" == /mnt/cache/appdata/dsp-nebula && "$(tpl_attr /backups Default)" == /mnt/cache/appdata/dsp-nebula/backups ]]'
+check "template: the shown values match the defaults" 'python3 -c "import sys, xml.etree.ElementTree as E
+sys.exit(any((c.text or \"\") != (c.get(\"Default\") if \"|\" not in c.get(\"Default\") else c.get(\"Default\").split(\"|\")[0]) for c in E.parse(sys.argv[1]).getroot().findall(\"Config\")))" "$tpl"'
+check "entrypoint: stops on a folder in RAM before the WebUI and any mode but shell" '[[ "$(grep -n "storage_ram" bin/entrypoint.sh | head -n1 | cut -d: -f1)" -lt "$(grep -n "DSP_WEBUI=on" bin/entrypoint.sh | cut -d: -f1)" ]] && grep -qF "[[ -n \"\$ram\" && \"\$mode\" != shell ]]" bin/entrypoint.sh'
+for what in "is in the server's memory (RAM)" "in place of cache" "/mnt/user/appdata/dsp-nebula"; do
+  check "entrypoint: the RAM stop says '$what'" 'grep -qF -- "$what" bin/entrypoint.sh'
+done
+for what in "pool called \`cache\`" "in the server's memory (RAM)" "The container stops at once"; do
+  check "README: storage names '$what'" 'grep -qF -- "$what" README.md'
+done
+check "docs: storage_ram" 'grep -qF "storage_ram" docs/how-it-works.md'
 check "template: WEBUI on|off" '[[ "$(tpl_attr WEBUI Default)" == "on|off" && "$(tpl_attr WEBUI Display)" == advanced ]]'
 check "template: no WEBUI_PIN (the PIN is set in the WebUI only)" '[[ "$(tpl_attr WEBUI_PIN Default)" == MISSING ]] && ! grep -q WEBUI_PIN "$tpl"'
-for var in TRASH_DAYS WORLD_LOAD_TIMEOUT_MIN; do check "template has $var" '[[ "$(tpl_attr "$var" Display)" == advanced ]]'; done
-for var in BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION MODS; do
-  check "template: $var says it is a first value only" '[[ "$(tpl_attr "$var" Description)" == *"First value only"* ]]'
-done
-for var in BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION; do
-  check "template: $var points to the Backups tab" '[[ "$(tpl_attr "$var" Description)" == *"the WebUI'"'"'s Backups tab wins"* ]]'
-done
-check "template: MODS points to Settings" '[[ "$(tpl_attr MODS Description)" == *"the WebUI'"'"'s Settings win"* ]]'
-check "compose: backup settings on the Backups tab" 'grep -qF "backup settings on" docker-compose.yml && grep -qF "its Backups tab" docker-compose.yml'
+check "template: says the rest is set in the WebUI" 'grep -qF "is set in the" "$tpl" && grep -qF "WebUI: its Settings and Backups tabs" "$tpl"'
 check "template: the WebUI port is the WebUI" '[[ "$(tpl_attr 6080 Default)" == 8479 ]] && grep -qF "<WebUI>http://[IP]:[PORT:6080]/</WebUI>" "$tpl"'
 over="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().findtext("Overview"))' "$tpl")"
 check "template: Overview mentions the WebUI" '[[ "$over" == *WebUI* ]]'
@@ -243,7 +266,7 @@ done
 for what in "migrated_at" "previous.restore/" "ionice -c2 -n7" "world apply --final" "settings-unreadable" "100.64.0.0/10"; do
   check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
 done
-check "template: SAVE also names a save in the Save folder" '[[ "$(tpl_attr SAVE Description)" == *"name of a save file in the running save"* ]]'
+check "README: SAVE also names a save in the Save folder" 'grep -qF "or the name of a save file in the running save" README.md'
 check "compose: the WebUI stays on this machine by default" 'grep -qE "^      - \"127\.0\.0\.1:8479:6080/tcp\"" docker-compose.yml'
 check "setup page: says why a Steam sign-in is needed (real Steam, no emulator)" 'grep -q "id=\"why-steam\"" web/index.html && grep -q "no Steam emulator, no" web/index.html'
 check "setup page: that note stands out while Steam asks for the sign-in" 'grep -qF "classList.toggle('"'"'spotlight'"'"', status.state === '"'"'waiting-for-sign-in'"'"')" web/app.js && grep -q "\.note\.spotlight" web/index.html'
@@ -285,12 +308,12 @@ check "README: forgot the PIN, reset in the console" 'grep -qF "\`dsp-backup set
 check "README: the install step names dsp-nebula" 'grep -qF "install *dsp-nebula*" README.md'
 check "README: docker run names the container dsp-nebula" 'grep -q -- "--name dsp-nebula " README.md && grep -q "docker logs -f dsp-nebula" README.md'
 check "compose: the container is dsp-nebula" 'grep -qE "^    container_name: dsp-nebula$" docker-compose.yml'
-check "template: Appdata stays /mnt/user/appdata/dsp-nebula" '[[ "$(tpl_attr /appdata Default)" == /mnt/user/appdata/dsp-nebula ]]'
+check "template: Appdata is /mnt/cache/appdata/dsp-nebula" '[[ "$(tpl_attr /appdata Default)" == /mnt/cache/appdata/dsp-nebula ]]'
 # Shown text says save: the template's names and help, the compose comments, the README outside code blocks and
 # inline code (folder and command names), and the page's own text. Ids, API paths and folders keep "world".
 wording="$(python3 - "$tpl" <<'PY'
 import re, sys, xml.etree.ElementTree as E
-ok = re.compile(r"^(saves/worlds/?|worlds/<id>/?|saves/worlds/main/kept/)$", re.I)
+ok = re.compile(r"^(saves/worlds/?|worlds/<id>/?|saves/worlds/main/kept/|WORLD_LOAD_TIMEOUT_MIN)$")  # a variable's name
 def words(where, text):
     for w in re.findall(r"[A-Za-z_./<>-]*worlds?[A-Za-z_./<>-]*", text, re.I):
         if not ok.match(w):
