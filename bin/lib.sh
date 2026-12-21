@@ -130,6 +130,10 @@ steam_fonts() {
 #   last        the last step this run goes through (LOGIN_LAST): save-sign-in for the steam-login mode
 #   storage     "shfs" when this container's folders go through Unraid's user share layer (storage_check), else ""
 #   notices     a list of short ids (DSP_NOTICES, see notice_add); the page has the text for each. No free text.
+#   world       the running world's id (DSP_WORLD; empty when worlds are off or before the first start)
+#   switching   the world a switch goes to while it is under way (DSP_SWITCHING), else ""
+#   switch_failed    why the last switch did not happen or was undone (DSP_SWITCH_FAILED), else ""
+#   needs_attention  why no world runs and the server waits for another to be picked (DSP_NEEDS_ATTENTION), else ""
 # Older pages read only state and detail; every state they knew keeps its name and meaning.
 LOGIN_STATUS_FILE=/tmp/dsp-login/status.json
 # status_step STATE: the step of the page's list for a state. Returns 1 for a state that is not a step of its own.
@@ -143,14 +147,16 @@ status_step() {
     update-check|backup|waiting-for-nebula) echo update ;;
     game-download|game-move|game-update) echo game ;;
     mods) echo mods ;;
-    server-starting|server-loading|rolled-back) echo server-start ;;
+    server-starting|server-loading|rolled-back|switching|needs-attention) echo server-start ;;
     server-running) echo server-running ;;
     *) return 1 ;;
   esac
 }
+# status_text TEXT: TEXT fit for a JSON string: no quotes, backslashes or line breaks.
+status_text() { local t="${1//[\"\\]/}"; t="${t//[$'\n\r\t']/ }"; printf '%s' "$t"; }
 login_status() {
   local state="$1" detail="${2:-}" now step="" begun="" old="" notices="" id
-  detail="${detail//[\"\\]/}"
+  detail="$(status_text "$detail")"
   for id in ${DSP_NOTICES:-}; do [[ "$id" =~ ^[a-z-]+$ ]] && notices+="${notices:+,}\"$id\""; done
   now="$(date +%s)"
   mkdir -p "${LOGIN_STATUS_FILE%/*}"
@@ -158,8 +164,10 @@ login_status() {
   # A failure belongs to the step that was under way.
   step="$(status_step "$state")" || step="$(sed -n 's/.*"step":"\([a-z-]*\)".*/\1/p' <<<"$old")"
   if [[ -n "$step" && "$old" == *"\"step\":\"$step\""* ]]; then begun="$(sed -n 's/.*"step_since":\([0-9]*\).*/\1/p' <<<"$old")"; fi
-  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s","storage":"%s","notices":[%s]}\n' \
-    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" "${DSP_STORAGE:-}" "$notices" >"$LOGIN_STATUS_FILE.tmp"
+  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s","storage":"%s","notices":[%s],"world":"%s","switching":"%s","switch_failed":"%s","needs_attention":"%s"}\n' \
+    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" "${DSP_STORAGE:-}" "$notices" \
+    "$(status_text "${DSP_WORLD:-}")" "$(status_text "${DSP_SWITCHING:-}")" "$(status_text "${DSP_SWITCH_FAILED:-}")" \
+    "$(status_text "${DSP_NEEDS_ATTENTION:-}")" >"$LOGIN_STATUS_FILE.tmp"
   mv -f "$LOGIN_STATUS_FILE.tmp" "$LOGIN_STATUS_FILE"
 }
 # notice_add ID: a note for the page (backup-space, steam-sign-in); its text lives in web/tracker.js.

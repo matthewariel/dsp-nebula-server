@@ -27,6 +27,12 @@ if [[ "${1:-}" == health ]]; then
     waiting-for-nebula) echo "waiting for a Nebula release for this game build"; exit 0 ;;
     # The setup has just finished and the server is loading; the start period is long gone after a long setup.
     server-starting|server-loading|rolled-back) if (($(date +%s) - ${since:-0} < 1800)); then echo "server starting after setup"; exit 0; fi ;;
+    # A switch of worlds: the stop's save, then the next world's load (large worlds take minutes).
+    switching) if (($(date +%s) - ${since:-0} < 1800)); then echo "switching worlds"; exit 0; fi ;;
+    # No world could be loaded; the server waits on purpose for another to be picked (WebUI, or dsp-backup world
+    # load). Healthy, like waiting-for-nebula: a restart (an autoheal container) would only land here again and
+    # interrupt the WebUI, where it is fixed.
+    needs-attention) echo "needs attention: no world could be loaded; see the WebUI or the log"; exit 0 ;;
   esac
   echo "server does not listen on $port"
   exit 1
@@ -76,7 +82,8 @@ if [[ "$(id -u)" == 0 ]]; then
   if [[ -d /backups && -w /backups/. && "$(stat -c %u:%g /backups/.)" != "$PUID:$PGID" ]]; then chown "$PUID:$PGID" /backups/.; fi
   # Written again below by the dsp user, whose id may differ from the last start's. The setup page's status is from
   # the last start too (a restarted container keeps /tmp): without this, the health check would read it.
-  rm -f /tmp/dsp-mode /tmp/dsp-login/status.json
+  rm -f /tmp/dsp-mode /tmp/dsp-login/status.json /tmp/dsp-web.pid
+  rm -rf /tmp/dsp-web  # the WebUI's job files, made by the user of the last start
   exec setpriv --reuid "$PUID" --regid "$PGID" --init-groups "$0" "$@"
 fi
 if [[ -d /appdata && ! -L /data ]]; then echo "A volume at /appdata needs the container to start as root (it then runs as PUID:PGID). Remove the user setting, or mount /steam, /game, /mods and /data one by one." >&2; exit 1; fi
@@ -85,6 +92,21 @@ shift || true
 printf '%s\n' "$mode" >/tmp/dsp-mode 2>/dev/null || true
 # shellcheck source=lib.sh
 source /usr/local/bin/lib.sh
+# The WebUI (bin/dsp-web, port 6080 in the container): on all the time in mode server unless WEBUI=off. It runs in a
+# subshell that restarts it when it ends (5 s, after five quick ends 60 s); the subshell stays the same process
+# across every restart of server.sh (exec), so the page stays up through updates, switches and "needs attention",
+# and ends with the container. It ignores SIGHUP (server.sh's switch signal). Without it, the setup page appears
+# only while a setup or sign-in needs it (dsp-web --setup-only, firstrun.sh), as in 1.0.
+if [[ "$mode" == server && "${WEBUI:-on}" != [Oo][Ff][Ff] ]]; then
+  export DSP_WEBUI=on
+  ( trap '' HUP; n=0
+    while :; do
+      began=$SECONDS
+      "${DSP_WEB_CMD:-/usr/local/bin/dsp-web}" || true
+      if ((SECONDS - began > 60)); then n=0; fi
+      n=$((n + 1)); sleep $((n < 6 ? 5 : 60))
+    done ) &
+fi
 case "$mode" in
   shell)       start_display; exec bash "$@" ;;
   steam-login) exec /usr/local/bin/steam-login.sh "$@" ;;

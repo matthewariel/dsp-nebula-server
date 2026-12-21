@@ -253,7 +253,7 @@ for s in failed steam-stopped lost ""; do
 done
 # The page's own table (web/tracker.js, STEP_OF) says the same.
 page_map="$(sed -n "/^export const STEP_OF = {/,/^};/s/^ *'\([a-z-]*\)': '\([a-z-]*\)',\$/\1 \2/p" "$here/../web/tracker.js")"
-eq "page table: every state" 17 "$(wc -l <<<"$page_map")"
+eq "page table: every state" 19 "$(wc -l <<<"$page_map")"
 while read -r s step; do eq "page table: $s" "$(status_step "$s")" "$step"; done <<<"$page_map"
 rm -f "$LOGIN_STATUS_FILE"
 login_status wine-prefix
@@ -576,6 +576,134 @@ eq "server.sh: the earlier exit save is kept before the save request" 1 "$(awk '
 eq "server.sh: the game never picks the save itself" 0 "$(grep -c 'args+=(-load-latest)' "$here/../bin/server.sh")"
 eq "server.sh: the save is picked by its header, before Steam starts" 1 "$(awk '/loaded_stem="\$\(dsp-backup pick\)"/ { p = NR } /^start_steam / { s = NR } END { print (p && s && p < s) ? 1 : 0 }' "$here/../bin/server.sh")"
 eq "server.sh: a named SAVE is checked too" 1 "$(grep -c 'loaded_stem="$(dsp-backup pick "$SAVE")" || die' "$here/../bin/server.sh")"
+
+# --- worlds in server.sh: the order at the start, SAVE once per value, the switch (SIGHUP) branch
+srv="$here/../bin/server.sh"
+line_of() { grep -n -m1 -F -- "$1" "$srv" | cut -d: -f1; }
+before() { local a b; a="$(line_of "$1")"; b="$(line_of "$2")"; [[ -n "$a" && -n "$b" ]] && ((a < b)) && echo yes || echo "no ($1 @${a:-none} / $2 @${b:-none})"; }
+eq "worlds: the HUP trap is set first" yes "$(before "trap 'restart_for=switch' HUP" 'source /usr/local/bin/lib.sh')"
+eq "worlds: pid file after the trap" yes "$(before "trap 'restart_for=switch' HUP" 'printf '"'"'%s\n'"'"' "$$" >/tmp/dsp-server.pid')"
+eq "worlds: init before SAVE" yes "$(before 'dsp-backup world init' 'dsp-backup world save-var "$SAVE"')"
+eq "worlds: SAVE before the switch is applied" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply')"
+eq "worlds: applied before the setup (Steam)" yes "$(before '  world_apply' '  first_run')"
+eq "worlds: applied before RESTORE" yes "$(before '  world_apply' 'dsp-backup restore "$RESTORE"')"
+eq "worlds: applied before the save is picked" yes "$(before '  world_apply' 'loaded_stem="$(dsp-backup pick)"')"
+eq "worlds: a request while getting ready restarts before Steam" yes "$(before 'if [[ "$restart_for" == switch ]]; then' 'start_steam "${steam_args[@]}"')"
+eq "worlds: SAVE empty clears the marker" 1 "$(grep -c '^    rm -f /data/.save-applied$' "$srv")"
+eq "worlds: a SAVE that cannot load stops the start" 1 "$(grep -cF '((save_rc != 2)) || die' "$srv")"
+eq "worlds: SAVE once comes before the 1.0 SAVE" yes "$(before 'elif [[ -n "$save_stem" ]]; then' 'elif [[ -n "${SAVE:-}" && "$worlds" == off ]]; then')"
+eq "worlds: the early HUP is not reset later" 0 "$(grep -c '^restart_for=""$' <(sed -n '/^trap .restart_for=update. USR1/,$p' "$srv"))"
+eq "worlds: the wait loop sees an early request" 1 "$(grep -c '^while \[\[ -z "\$restart_for" \]\]; do$' "$srv")"
+sw="$(sed -n '/^  switch)$/,/;;$/p' "$srv")"
+eq "worlds: switch branch ends the keeper, saves, then starts again" yes "$(awk '/keeper_end/ { k = NR } /save_and_stop/ { s = NR } /restart_self/ { e = NR } END { print (k && s && e && k < s && s < e) ? "yes" : "no" }' <<<"$sw")"
+eq "worlds: switch branch marks the status" 1 "$(grep -c 'login_status switching' <<<"$sw")"
+eq "worlds: restart_self ignores HUP, drops the pid file, gives HUP its default back" 1 "$(grep -cF "restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; exec env --default-signal=HUP /usr/local/bin/server.sh \"\$@\"; }" "$srv")"
+eq "worlds: no other exec of server.sh" 1 "$(grep -c 'exec .*/usr/local/bin/server.sh' "$srv")"
+# The real mechanism: a run started by restart_self can trap HUP again (a second switch in one container run).
+rs_dir="$(mktemp -d)"
+cat >"$rs_dir/next.sh" <<'NEXT'
+trap 'echo caught; exit 0' HUP
+kill -HUP $$
+sleep 2; echo missed
+NEXT
+eq "worlds: after restart_self a HUP reaches the new trap" caught "$(bash -c "$(grep '^restart_self()' "$srv" | sed "s#/usr/local/bin/server.sh#bash $rs_dir/next.sh#")"'; restart_self' 2>&1)"
+rm -rf "$rs_dir"
+eq "worlds: a failed load after a switch goes back or waits" 1 "$(grep -c 'dsp-backup world failed' "$srv")"
+eq "worlds: the keeper runs with worlds on" 1 "$(grep -cF '|| "$worlds" != off ]]; then' "$srv")"
+eq "worlds: off outside mode server" 1 "$(grep -cF 'update=off; backups=off; worlds=off; fi' "$srv")"
+# needs_attention: waits without cpu, a HUP starts the script again, a TERM ends it with 0
+na="$(sed -n '/^needs_attention() {$/,/^}$/p' "$srv")"
+fake_bin="$tmp/na-bin"; mkdir -p "$fake_bin"
+out="$( (
+  LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=()
+  eval "$na"; restart_self() { exec "$fake_bin/again" "$@"; }
+  printf '#!/bin/bash\necho "again attention=[$DSP_NEEDS_ATTENTION] restart=$DSP_RESTART"\n' >"$fake_bin/again"; chmod +x "$fake_bin/again"
+  me=$BASHPID; ( sleep 0.5; kill -HUP "$me" ) &
+  needs_attention "world x did not load"
+) 2>&1)"
+eq "needs attention: HUP starts again" "again attention=[] restart=switch" "$(tail -n 1 <<<"$out")"
+eq "needs attention: on the page" "needs-attention|world x did not load|world x did not load" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"] + "|" + d["needs_attention"])' "$tmp/na/status.json")"
+rc=0; ( LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=(); eval "$na"; me=$BASHPID; ( sleep 0.5; kill -TERM "$me" ) & needs_attention "x" ) >/dev/null 2>&1 || rc=$?
+eq "needs attention: a stop ends it" 0 "$rc"
+# status.json carries the world fields, as valid JSON whatever the text
+( DSP_WORLD=main DSP_SWITCHING=two DSP_SWITCH_FAILED=$'b did not load: "x"\\y\nz' DSP_NEEDS_ATTENTION="" login_status switching "Saving" )
+eq "status: world fields" 'switching|server-start|main|two|b did not load: xy z|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print("|".join(str(d[k]) for k in ("state", "step", "world", "switching", "switch_failed", "needs_attention")))' "$LOGIN_STATUS_FILE")"
+for s in switching needs-attention; do
+  eq "health check: $s" 1 "$(grep -cE "^ *[a-z|-]*\b$s\b[a-z|-]*\)" "$here/../bin/entrypoint.sh")"
+done
+
+# --- the WebUI (bin/dsp-web): started by entrypoint.sh in mode server unless WEBUI=off, supervised by a loop that
+# keeps the same process across server.sh's restarts; the setup page's start and stop in both cases
+ep="$here/../bin/entrypoint.sh"
+blk="$(sed -n '/^if \[\[ "\$mode" == server && "\${WEBUI:-on}"/,/^fi$/p' "$ep")"
+eq "webui: the loop is started before the modes" yes "$(awk '/^if \[\[ "\$mode" == server && "\$\{WEBUI:-on\}"/ { l = NR } /^case "\$mode" in$/ { c = NR } END { print (l && c && l < c) ? "yes" : "no" }' "$ep")"
+eq "webui: after the drop to PUID (setpriv)" yes "$(awk '/exec setpriv/ { s = NR } /^if \[\[ "\$mode" == server && "\$\{WEBUI:-on\}"/ { l = NR } END { print (s && l && s < l) ? "yes" : "no" }' "$ep")"
+eq "webui: the loop ignores HUP (the switch signal)" 1 "$(grep -c "( trap '' HUP; n=0" <<<"$blk")"
+webui_case() {  # webui_case MODE WEBUI: what the stand-in dsp-web saw, or "none"
+  local out="$tmp/webui-out" lpid spid
+  rm -f "$out" "$tmp/webui-stub.pid"
+  printf '#!/bin/bash\necho "$$" >"%s"\necho "started DSP_WEBUI=$DSP_WEBUI args=$*" >>"%s"\nexec sleep 30\n' "$tmp/webui-stub.pid" "$out" >"$tmp/webstub"
+  chmod +x "$tmp/webstub"
+  ( mode="$1"; if [[ "$2" == unset ]]; then unset WEBUI; else WEBUI="$2"; fi; unset DSP_WEBUI
+    DSP_WEB_CMD="$tmp/webstub"; eval "$blk"; echo "${!:-}" >"$tmp/webui-loop.pid" )
+  for _ in $(seq 30); do [[ -s "$tmp/webui-stub.pid" ]] && break; command sleep 0.05; done
+  lpid="$(cat "$tmp/webui-loop.pid" 2>/dev/null)"; spid="$(cat "$tmp/webui-stub.pid" 2>/dev/null)"
+  if [[ -n "$lpid" ]]; then kill "$lpid" 2>/dev/null || true; fi
+  if [[ -n "$spid" ]]; then kill "$spid" 2>/dev/null || true; fi
+  cat "$out" 2>/dev/null || echo none
+}
+eq "webui: on by default in mode server" "started DSP_WEBUI=on args=" "$(webui_case server unset)"
+eq "webui: on" "started DSP_WEBUI=on args=" "$(webui_case server on)"
+eq "webui: off" none "$(webui_case server off)"
+eq "webui: OFF" none "$(webui_case server OFF)"
+eq "webui: not in other modes" none "$(webui_case steam-login on)"
+# setup_page_start/stop: websockify on 127.0.0.1:6081 always; dsp-web --setup-only only when the WebUI is not running.
+sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone after setup_page_stop
+  ( mkdir -p "$tmp/sp-bin"; : >"$tmp/sp-calls"
+    printf '#!/bin/bash\necho "websockify $*" >>"%s"\nexec sleep 30\n' "$tmp/sp-calls" >"$tmp/sp-bin/websockify"
+    printf '#!/bin/bash\necho "dsp-web $*" >>"%s"\nexec sleep 30\n' "$tmp/sp-calls" >"$tmp/sp-bin/dsp-web"
+    chmod +x "$tmp/sp-bin/websockify" "$tmp/sp-bin/dsp-web"
+    PATH="$tmp/sp-bin:$PATH"; DSP_WEB_CMD="$tmp/sp-bin/dsp-web"; DSP_WEBUI="$1"; SETUP_PAGE_PID=""; SETUP_WEB_PID=""
+    source "$here/../bin/firstrun.sh"; vnc_stop() { :; }
+    setup_page_start; setup_page_start  # twice: the second does nothing
+    a="$SETUP_PAGE_PID" b="$SETUP_WEB_PID"
+    command sleep 0.3
+    sort "$tmp/sp-calls" | paste -sd'|'
+    setup_page_stop
+    command sleep 0.2
+    alive=""; for p in $a $b; do kill -0 "$p" 2>/dev/null && alive+=" $p"; done
+    echo "pids=${SETUP_PAGE_PID:-}${SETUP_WEB_PID:-} alive=${alive:-none}" )
+}
+eq "setup page: WebUI on" "websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case on | paste -sd'|')"
+eq "setup page: WebUI off" "dsp-web --setup-only|websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case "" | paste -sd'|')"
+rs_calls="$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$here/../bin/server.sh" | grep -E '\brestart_self "' )"
+eq "setup page: every restart passes both pids on" "7 7" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
+# The WebUI's loop is a child of server.sh (the same process as entrypoint.sh): a bare wait would wait for it forever.
+bare="$(python3 - "$here/../bin/server.sh" "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" <<'PY'
+import re, sys
+for f in sys.argv[1:]:
+    for n, line in enumerate(open(f), 1):
+        code = re.sub(r"(^|\s)#.*$", "", line)
+        if re.search(r"(^|[\s;&|(])wait(\s*($|;|&|\|\||\))|\s+-n\b)", code):
+            print(f"{f.rsplit('/', 1)[1]}:{n}")
+PY
+)"
+eq "no bare wait or wait -n in the server scripts" "" "$bare"
+# Settings: seeded at each start in mode server, before the worlds; MODS comes from them.
+eq "settings: seeded before world init" yes "$(before 'dsp-backup settings seed' 'dsp-backup world init')"
+eq "settings: MODS from the settings, before the setup" yes "$(before 'MODS="$(dsp-backup settings get mods' '  first_run')"
+eq "settings: the keeper gets no BACKUP_KEEP of its own" 0 "$(grep -c 'BACKUP_KEEP=' "$srv")"
+eq "settings: backups off for a mode becomes DSP_BACKUPS_OFF" 1 "$(grep -cF 'if [[ "$backups" == off ]]; then export DSP_BACKUPS_OFF=1' "$srv")"
+eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply --final$/ { w = NR } /^  login_status server-starting$/ { if (w && NR == w + 2) print "yes" }' "$srv")"
+# Review fixes (1.1.0): a pending switch is finished before SAVE is read, the last apply holds "needs attention"
+# across restarts, the PIN leaves the environment, every restart keeps the setup page's pids, and the health check
+# counts needs-attention as healthy (an autoheal restart would land there again).
+eq "worlds: a pending request is applied before SAVE" yes "$(before '  if [[ -f /data/.world-request.json ]]; then world_apply; fi' 'dsp-backup world save-var "$SAVE"')"
+eq "worlds: the final apply comes after SAVE" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply --final')"
+eq "worlds: world_apply passes its flag on" 1 "$(grep -cF 'out="$(dsp-backup world apply --json "$@")"' "$srv")"
+eq "settings: WEBUI_PIN leaves the environment after the seed" yes "$(before 'dsp-backup settings seed' '  unset WEBUI_PIN')"
+eq "every restart keeps the setup page's pids" "$(grep -c 'DSP_RESTART=' "$srv")" "$(grep -A1 'DSP_RESTART=' "$srv" | grep -c 'SETUP_WEB_PID=')"
+eq "health check: needs-attention is healthy" 1 "$(grep -cE '^ *needs-attention\).*exit 0 ;;$' "$here/../bin/entrypoint.sh")"
 
 # --- the record of tried pairs
 UPDATE_RECORD="$tmp/updates.json"

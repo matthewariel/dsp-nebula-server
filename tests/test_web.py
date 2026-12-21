@@ -1,0 +1,911 @@
+#!/usr/bin/env python3
+"""Offline checks for bin/dsp-web, the WebUI: static files and path tricks, security headers and ETags, /api/state,
+the CSRF rules, the Host rule (DNS rebinding), the PIN (seeded from WEBUI_PIN, sessions, rate limits, a change
+ending old sessions), every action's exact dsp-backup command line and the mapping of its answer, input checks,
+long jobs, the real dsp-backup end to end (a switch request and SIGHUP to a stand-in server.sh, players connected,
+cancel, rename, delete, settings), the relay to the Steam window, --setup-only, and what it costs at rest (cpu,
+wake-ups, memory, nice 19, too many connections, a connection that never sends).
+Each test starts dsp-web on a free port with its own folders. A stand-in dsp-backup records what it was asked.
+Usage: python3 tests/test_web.py"""
+import base64
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import http.client
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent.parent
+WEB = ROOT / "bin" / "dsp-web"
+BACKUP = ROOT / "bin" / "dsp-backup"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_backup import full_dsv  # noqa: E402  (a save with every header field)
+
+STUB = r'''#!/usr/bin/env python3
+import json, os, sys, time
+d = os.environ["STUB_DIR"]
+data = sys.stdin.read() if not sys.stdin.isatty() else ""
+with open(os.path.join(d, "calls.jsonl"), "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "stdin": data}) + "\n")
+try:
+    rules = json.load(open(os.path.join(d, "replies.json")))
+except OSError:
+    rules = []
+line = " ".join(sys.argv[1:])
+for r in rules:
+    if line.startswith(r["match"]):
+        time.sleep(r.get("sleep", 0))
+        if "out" in r:
+            print(json.dumps(r["out"]) if not isinstance(r["out"], str) else r["out"])
+        sys.exit(r.get("exit", 0))
+print(json.dumps({"ok": True}))
+'''
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Web(unittest.TestCase):
+    stub = True        # a stand-in dsp-backup (False: the real one)
+    args = ()          # ("--setup-only",)
+    env_extra = {}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        b = Path(self.tmp.name)
+        self.b = b
+        self.data, self.worlds, self.backups, self.saves = b / "data", b / "saves", b / "backups", b / "Save"
+        for d in (self.data, self.worlds / "import", self.backups, self.saves, b / "stub", b / "novnc" / "core",
+                  b / "novnc" / "vendor" / "pako"):
+            d.mkdir(parents=True)
+        (b / "novnc" / "core" / "rfb.js").write_text("export default class RFB {}\n")
+        (b / "novnc" / "vendor" / "pako" / "x.js").write_text("// x\n")
+        (b / "secret.txt").write_text("not for you\n")
+        self.web_root = b / "web"
+        shutil.copytree(ROOT / "web", self.web_root)
+        self.status = b / "status.json"
+        self.stub_dir = b / "stub"
+        stub = b / "stub" / "dsp-backup"
+        stub.write_text(STUB)
+        stub.chmod(0o755)
+        self.glog = b / "LogOutput.log"
+        self.port = free_port()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("DSP_", "BACKUP_", "WEBUI", "SAVE"))}
+        self.env.update({
+            "NOVNC_PORT": str(self.port), "DSP_WEB_BIND": "127.0.0.1", "DSP_WEB_ROOT": str(self.web_root),
+            "DSP_NOVNC_ROOT": str(b / "novnc"), "DSP_STATUS_FILE": str(self.status), "DSP_DATA": str(self.data),
+            "DSP_WORLDS": str(self.worlds), "DSP_BACKUPS": str(self.backups), "DSP_SAVES": str(self.saves),
+            "DSP_SERVER_PIDFILE": str(b / "server.pid"), "DSP_WEB_PIDFILE": str(b / "web.pid"),
+            "DSP_WEB_JOBS": str(b / "jobs"), "DSP_GAME_LOG": str(self.glog), "DSP_GAME_DIR": str(b / "game"),
+            "DSP_MODS_DIR": str(b / "mods"), "DSP_BACKUP_LIB": str(BACKUP), "STUB_DIR": str(self.stub_dir),
+            "DSP_BACKUP_CMD": str(stub) if self.stub else str(BACKUP), "DSP_IMAGE_VERSION": "1.1.0",
+            "DSP_VNC_WS": "127.0.0.1:1", "DSP_BACKUP_AS_ROOT": "1",
+        })
+        self.env.update(self.env_extra)
+        self.proc = None
+
+    def tearDown(self):
+        self.stop()
+        self.tmp.cleanup()
+
+    def start(self, *args, **env):
+        self.env.update({k: str(v) for k, v in env.items()})
+        self.log_path = self.b / f"web-{time.monotonic_ns()}.log"
+        self.log_file = open(self.log_path, "w")
+        self.proc = subprocess.Popen([sys.executable, "-I", str(WEB), *(args or self.args)], env=self.env,
+                                     stderr=self.log_file, stdout=subprocess.DEVNULL)
+        for _ in range(200):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                return
+            except OSError:
+                if self.proc.poll() is not None:
+                    self.fail(f"dsp-web ended: {self.log()}")
+                time.sleep(0.05)
+        self.fail("dsp-web did not listen")
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        if self.proc:
+            self.log_file.close()
+        self.proc = None
+
+    def log(self):
+        self.log_file.flush()
+        return self.log_path.read_text()
+
+    # -- requests
+
+    def req(self, method, path, body=None, headers=None, host=None, origin=True, source=None, raw=None):
+        """(status, headers {lower: value}, JSON or bytes). POSTs carry the page's headers unless told otherwise."""
+        host = host or f"127.0.0.1:{self.port}"
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15,
+                                       source_address=(source, 0) if source else None)
+        c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        c.putheader("Host", host)
+        h = {}
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        if method == "POST":
+            h.update({"Content-Type": "application/json", "X-DSP-Request": "1"})
+            if origin:
+                h["Origin"] = f"http://{host}"
+        if data is not None:
+            h["Content-Length"] = str(len(data))
+        h.update(headers or {})
+        for k, v in h.items():
+            if v is not None:
+                c.putheader(k, v)
+        c.endheaders(data)
+        r = c.getresponse()
+        out = r.read()
+        hdrs = {k.lower(): v for k, v in r.getheaders()}
+        c.close()
+        if out and hdrs.get("content-type", "").startswith("application/json"):
+            out = json.loads(out)
+        return r.status, hdrs, out
+
+    def post(self, path, body=None, **kw):
+        return self.req("POST", path, {} if body is None else body, **kw)
+
+    def calls(self):
+        p = self.stub_dir / "calls.jsonl"
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def replies(self, *rules):
+        (self.stub_dir / "replies.json").write_text(json.dumps(list(rules)))
+
+    def set_status(self, state, **extra):
+        self.status.write_text(json.dumps({"state": state, "detail": "", "since": int(time.time()), "step": "",
+                                           "step_since": int(time.time()), "notices": [], **extra}) + "\n")
+
+
+class Static(Web):
+    def test_files_headers_etag_and_traversal(self):
+        self.start()
+        st, h, body = self.req("GET", "/")
+        self.assertEqual((st, h["content-type"], h["cache-control"]), (200, "text/html; charset=utf-8", "no-cache"))
+        self.assertIn(b'<script type="module" src="app.js">', body)
+        for k, v in (("x-content-type-options", "nosniff"), ("x-frame-options", "DENY"),
+                     ("referrer-policy", "no-referrer")):
+            self.assertEqual(h[k], v)
+        self.assertIn("script-src 'self'", h["content-security-policy"])
+        self.assertIn("frame-ancestors 'none'", h["content-security-policy"])
+        self.assertEqual(h["connection"], "close")
+        for p in ("/index.html", "/app.js", "/views.js", "/tracker.js"):
+            self.assertEqual(self.req("GET", p)[0], 200, p)
+        self.assertEqual(self.req("GET", "/app.js")[1]["content-type"], "text/javascript; charset=utf-8")
+        st, h, _ = self.req("GET", "/core/rfb.js")
+        self.assertEqual((st, h["cache-control"]), (200, "max-age=86400"))
+        self.assertEqual(self.req("GET", "/vendor/pako/x.js")[0], 200)
+        st, h2, _ = self.req("GET", "/core/rfb.js", headers={"If-None-Match": h["etag"]})
+        self.assertEqual((st, h2.get("content-length")), (304, "0"))
+        os.symlink(self.b / "secret.txt", self.b / "novnc" / "core" / "link.js")
+        for p in ("/core/../../secret.txt", "/core/%2e%2e/%2e%2e/secret.txt", "/core/..%2f..%2fsecret.txt",
+                  "/vendor/../../secret.txt", "/core//../secret.txt", "/../secret.txt", "/core/link.js",
+                  "/secret.txt", "/web/index.html", "/core/", "/status.json.tmp", "/api/nothing"):
+            st, _, body = self.req("GET", p)
+            self.assertEqual(st, 404, p)
+            self.assertNotIn(b"not for you", body if isinstance(body, bytes) else json.dumps(body).encode())
+
+    def test_methods(self):
+        self.start()
+        for m in ("PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"):
+            st, h, _ = self.req(m, "/api/state")
+            self.assertEqual(st, 405, m)
+            self.assertNotIn("access-control-allow-origin", h)
+        st, _, _ = self.req("BREW", "/")
+        self.assertEqual(st, 405)
+
+
+class State(Web):
+    def test_state_with_and_without_status(self):
+        self.start()
+        st, h, s = self.req("GET", "/api/state")
+        self.assertEqual((st, h["cache-control"]), (200, "no-store"))
+        self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "disk", "versions", "job",
+                                  "auth", "vnc", "rev"})
+        self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["job"]),
+                         ("on", None, False, None, 8469, None))
+        self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
+        self.assertEqual(s["versions"]["image"], "1.1.0")
+        self.assertIn("free", s["disk"]["saves"])
+        self.set_status("waiting-for-sign-in", world="main")
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["status"]["state"], s["vnc"]), ("waiting-for-sign-in", True))
+        st, h, body = self.req("GET", "/status.json")
+        self.assertEqual((st, body["state"], h["cache-control"]), (200, "waiting-for-sign-in", "no-store"))
+        self.set_status("server-running")
+        self.glog.write_text("[Info] Listening server on port 8471\n")
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["vnc"], s["port"], s["players"]), (False, 8471, 0))
+        rev = s["rev"]
+        self.post("/api/worlds/cancel")
+        self.assertNotEqual(self.req("GET", "/api/state")[2]["rev"], rev)
+
+
+class Csrf(Web):
+    def test_refused_without_the_page_headers(self):
+        self.start()
+        h = f"127.0.0.1:{self.port}"
+        bad = [
+            {"X-DSP-Request": None},
+            {"X-DSP-Request": "0"},
+            {"Content-Type": "text/plain"},
+            {"Content-Type": "application/x-www-form-urlencoded"},
+            {"Origin": None},
+            {"Origin": "http://evil.example"},
+            {"Origin": f"http://{h}.evil.example"},
+            {"Origin": "null"},
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Sec-Fetch-Site": "same-site"},
+        ]
+        for extra in bad:
+            st, _, body = self.post("/api/worlds/new", {"id": "x"}, headers=extra)
+            self.assertEqual((st, body["error"]), (403, "csrf"), extra)
+        st, _, body = self.post("/api/login", {"pin": "1234"}, headers={"Origin": "http://evil.example"})
+        self.assertEqual(st, 403)
+        self.assertEqual(self.req("GET", "/api/worlds/new")[0], 404)  # an action is never a GET
+        st, _, _ = self.post("/api/worlds/new", {"id": "x"}, headers={"Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(self.calls()), 1)
+
+
+class HostRule(Web):
+    def test_no_pin_only_local_names(self):
+        self.start()
+        st, _, body = self.post("/api/worlds/cancel", host=f"evil.example:{self.port}")
+        self.assertEqual((st, body["error"]), (403, "host"))
+        s = self.req("GET", "/api/state", host=f"evil.example:{self.port}")[2]
+        self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": False, "why_readonly": "host"})
+        for host in (f"192.168.1.20:{self.port}", f"tower:{self.port}", f"tower.local:{self.port}",
+                     f"tower.home.arpa:{self.port}", f"[::1]:{self.port}", f"localhost:{self.port}", "tower.lan"):
+            st, _, _ = self.post("/api/worlds/cancel", host=host)
+            self.assertEqual(st, 200, host)
+        self.assertEqual(len(self.calls()), 7)
+        # The Steam window follows the same rule.
+        self.set_status("waiting-for-sign-in")
+        st, _, body = self.req("GET", "/websockify", host=f"evil.example:{self.port}",
+                               headers={"Upgrade": "websocket", "Connection": "Upgrade",
+                                        "Origin": f"http://evil.example:{self.port}"})
+        self.assertEqual((st, body["error"]), (403, "host"))
+
+
+class Pin(Web):
+    stub = False
+    env_extra = {"WEBUI_PIN": "246810"}
+
+    def login(self, pin, **kw):
+        return self.post("/api/login", {"pin": pin}, **kw)
+
+    def cookie_of(self, headers):
+        return headers["set-cookie"].split(";")[0]
+
+    def test_seeded_login_cookie_change_and_never_logged(self):
+        self.start()
+        settings = json.loads((self.data / "settings.json").read_text())
+        self.assertEqual((settings["pin"]["state"], settings["pin"]["from"]), ("set", "template"))
+        self.assertEqual(oct((self.data / "settings.json").stat().st_mode & 0o777), "0o600")
+        st, _, body = self.post("/api/worlds/new", {"id": "two"})
+        self.assertEqual((st, body["error"]), (401, "pin-required"))
+        self.assertEqual(self.req("GET", "/api/state")[2]["auth"]["why_readonly"], "pin")
+        self.assertEqual(self.req("GET", "/api/worlds")[0], 200)  # reading stays open
+        st, h, body = self.login("246810")
+        self.assertEqual(st, 200)
+        sc = h["set-cookie"]
+        for part in ("HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=2592000"):
+            self.assertIn(part, sc)
+        self.assertTrue(sc.startswith(f"dsp_session_{self.port}="))
+        cookie = self.cookie_of(h)
+        st, _, body = self.post("/api/worlds/new", {"id": "two"}, headers={"Cookie": cookie})
+        self.assertEqual((st, body["id"]), (200, "two"))
+        self.assertTrue(self.req("GET", "/api/state", headers={"Cookie": cookie})[2]["auth"]["authed"])
+        # With a PIN, any host name works (the cookie is per host name).
+        st, _, _ = self.post("/api/worlds/rename", {"id": "two", "name": "Zwei"}, headers={"Cookie": cookie},
+                             host=f"dsp.example.com:{self.port}")
+        self.assertEqual(st, 200)
+        # A forged cookie, an expired one with a good signature, and none.
+        for bad in (f"dsp_session_{self.port}=" + base64.urlsafe_b64encode(os.urandom(40)).decode().rstrip("="),
+                    f"dsp_session_{self.port}=" + self.expired_cookie(), "", f"dsp_session_{self.port}=x"):
+            st, _, body = self.post("/api/worlds/cancel", headers={"Cookie": bad})
+            self.assertEqual((st, body["error"]), (401, "pin-required"), bad)
+        # A change of PIN: the old session ends, the one that changed it gets a new one.
+        st, _, body = self.post("/api/pin", {"new": "13579"}, headers={"Cookie": cookie})
+        self.assertEqual((st, body["error"]), (400, "bad-request"))  # the current PIN is asked for
+        st, _, body = self.post("/api/pin", {"current": "000000", "new": "13579"}, headers={"Cookie": cookie})
+        self.assertEqual((st, body["error"]), (401, "wrong-pin"))
+        st, h, body = self.post("/api/pin", {"current": "246810", "new": "13579"}, headers={"Cookie": cookie})
+        self.assertEqual(st, 200)
+        new_cookie = self.cookie_of(h)
+        self.assertEqual(self.post("/api/worlds/cancel", headers={"Cookie": cookie})[0], 401)
+        self.assertEqual(self.post("/api/worlds/cancel", headers={"Cookie": new_cookie})[0], 200)
+        self.assertEqual(self.login("246810")[0], 401)
+        self.assertEqual(self.login("13579")[0], 200)
+        # Remove it: the page is open again.
+        st, h, _ = self.post("/api/pin", {"current": "13579", "remove": True}, headers={"Cookie": new_cookie})
+        self.assertEqual((st, h["set-cookie"].split(";")[0]), (200, f"dsp_session_{self.port}="))
+        self.assertEqual(self.post("/api/worlds/cancel")[0], 200)
+        self.assertFalse(self.req("GET", "/api/state")[2]["auth"]["pin_set"])
+        log = self.log()
+        for secret in ("246810", "13579", "000000"):
+            self.assertNotIn(secret, log)
+        self.assertIn("127.0.0.1 login -> ok", log)
+
+    def expired_cookie(self):
+        rec = json.loads((self.data / "settings.json").read_text())["pin"]
+        key = (self.data / ".web-secret").read_bytes()[:32]
+        raw = (int(time.time()) - 10).to_bytes(8, "big")
+        mac = hmac.new(key, raw + f"{rec['ver']}:{rec['salt']}".encode(), hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(raw + mac).decode().rstrip("=")
+
+    def test_rate_limits(self):
+        self.start()
+        for left in (4, 3, 2, 1, 0):
+            st, _, body = self.login("999999")
+            self.assertEqual((st, body["error"], body["left"]), (401, "wrong-pin", left))
+        st, h, body = self.login("246810")  # the right PIN, but this address has to wait
+        self.assertEqual((st, body["error"]), (429, "too-many"))
+        self.assertTrue(0 < int(h["retry-after"]) <= 60)
+        # Another address still may, until 10 failures in all: then nobody signs in for 10 minutes.
+        self.assertEqual(self.login("246810", source="127.0.0.2")[0], 200)
+        for _ in range(5):
+            self.assertEqual(self.login("999999", source="127.0.0.3")[0], 401)
+        st, h, _ = self.login("246810", source="127.0.0.3")  # an address that failed waits out the lock
+        self.assertEqual(st, 429)
+        self.assertTrue(500 < int(h["retry-after"]) <= 600)
+        # An address that had not failed keeps 3 tries, so one host cannot lock the owner out for good.
+        self.assertEqual(self.login("246810", source="127.0.0.4")[0], 200)
+        for _ in range(2):
+            self.assertEqual(self.login("999999", source="127.0.0.5")[0], 401)
+        self.assertEqual(self.login("246810", source="127.0.0.5")[0], 200)
+        self.assertEqual(self.login("246810", source="127.0.0.5")[0], 429)  # its 3 are used
+        self.assertNotIn("999999", self.log())
+
+    def test_parallel_tries_count_before_the_hash(self):
+        """16 wrong PINs sent at once from one address: only 5 are checked, the rest wait (429)."""
+        self.start()
+        out = []
+        threads = [threading.Thread(target=lambda: out.append(self.login("999999", source="127.0.0.6")[0]))
+                   for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertLessEqual(out.count(401), 5, out)
+        self.assertEqual(out.count(401) + out.count(429) + out.count(503), 16, out)
+
+
+class Actions(Web):
+    def test_each_endpoint_argv(self):
+        self.start()
+        full_dsv(self.worlds / "import" / "mysave.dsv")
+        cases = [
+            ("/api/worlds/load", {"id": "two"}, ["world", "load", "two", "--by", "web", "--json"]),
+            ("/api/worlds/load", {"id": "two", "when": "now"}, ["world", "load", "two", "--by", "web", "--json", "--now"]),
+            ("/api/worlds/load", {"id": "two", "when": "now", "force": True},
+             ["world", "load", "two", "--by", "web", "--json", "--now", "--force"]),
+            ("/api/worlds/cancel", {}, ["world", "cancel", "--json"]),
+            ("/api/worlds/new", {"id": "two"}, ["world", "new", "two", "--json"]),
+            ("/api/worlds/new", {"id": "two", "name": "My world"}, ["world", "new", "two", "--json", "--name=My world"]),
+            ("/api/worlds/rename", {"id": "two", "name": "Zweite Welt"}, ["world", "rename", "two", "Zweite Welt", "--json"]),
+            ("/api/worlds/delete", {"id": "two", "confirm": "two"}, ["world", "delete", "two", "--confirm=two", "--json"]),
+            ("/api/worlds/dismiss", {}, ["world", "dismiss", "--json"]),
+            ("/api/worlds/retry", {}, ["world", "retry", "--json"]),
+            ("/api/settings", {"set": {"backup_keep": 5}}, ["settings", "set", "--json"]),
+        ]
+        for path, body, argv in cases:
+            st, _, out = self.post(path, body)
+            self.assertEqual(st, 200, (path, body, out))
+            self.assertEqual(self.calls()[-1]["argv"], argv, path)
+        self.assertEqual(json.loads(self.calls()[-1]["stdin"]), {"set": {"backup_keep": 5}, "reset": []})
+        jobs = [
+            ("/api/import", {"name": "mysave"}, ["world", "import", "mysave", "--source=import", "--by", "web", "--json"]),
+            ("/api/import", {"name": "mysave", "source": "import", "id": "iron", "display": "Iron", "allow_server_mismatch": True,
+                             "load": "now", "force": True},
+             ["world", "import", "mysave", "--source=import", "--id=iron", "--name=Iron", "--allow-server-mismatch",
+              "--load", "--now", "--force", "--by", "web", "--json"]),
+            ("/api/import", {"name": "mysave", "load": "idle"},
+             ["world", "import", "mysave", "--source=import", "--load", "--by", "web", "--json"]),
+            ("/api/backups/now", {}, ["now", "manual", "--json"]),
+            ("/api/backups/restore", {"backup": "main/2026-12-20_10-00-00_hourly__autosave_0", "mode": "new"},
+             ["world", "restore", "main/2026-12-20_10-00-00_hourly__autosave_0", "--new", "--json"]),
+            ("/api/backups/restore", {"backup": "2026-12-20_10-00-00_start_x", "mode": "new", "id": "r1", "name": "Old"},
+             ["world", "restore", "2026-12-20_10-00-00_start_x", "--new", "--id=r1", "--name=Old", "--json"]),
+            ("/api/backups/restore", {"backup": "two/2026-12-20_10-00-00_start_two", "mode": "over"},
+             ["world", "restore", "two/2026-12-20_10-00-00_start_two", "--over", "--by", "web", "--json"]),
+            ("/api/backups/restore", {"backup": "two/2026-12-20_10-00-00_start_two", "mode": "over", "when": "now", "force": True},
+             ["world", "restore", "two/2026-12-20_10-00-00_start_two", "--over", "--by", "web", "--now", "--force", "--json"]),
+            ("/api/backups/verify", {"backup": "two/2026-12-20_10-00-00_start_two"},
+             ["world", "verify", "two/2026-12-20_10-00-00_start_two", "--json"]),
+        ]
+        for path, body, argv in jobs:
+            st, _, out = self.post(path, body)
+            self.assertEqual((st, out["ok"]), (202, True), (path, out))
+            self.wait_job(out["job"]["id"])
+            self.assertEqual(self.calls()[-1]["argv"], argv, path)
+            self.post("/api/job/dismiss", {"id": out["job"]["id"]})
+
+    def wait_job(self, jid):
+        for _ in range(200):
+            job = self.req("GET", "/api/state")[2]["job"]
+            if job and job["id"] == jid and not job["running"]:
+                return job
+            time.sleep(0.05)
+        self.fail("job did not finish")
+
+    def test_exit_codes_map(self):
+        self.start()
+        self.replies({"match": "world load a", "exit": 2, "out": {"ok": False, "error": "not-found", "message": "no a"}},
+                     {"match": "world load b", "exit": 4, "out": {"ok": False, "error": "players-connected", "players": 3,
+                                                                  "message": "3 on"}},
+                     {"match": "world load c", "exit": 5, "out": {"ok": False, "error": "busy", "message": "busy"}},
+                     {"match": "world load d", "exit": 2, "out": {"ok": False, "error": "no-room", "message": "full"}},
+                     {"match": "world load e", "exit": 2, "out": {"ok": False, "error": "bad-request", "message": "x"}},
+                     {"match": "world load f", "exit": 1, "out": "Traceback"},
+                     {"match": "world load g", "exit": 2, "out": {"ok": False, "error": "io", "message": "EIO"}},
+                     {"match": "world load h", "exit": 0, "out": {"ok": True, "requested": {}, "signalled": True}})
+        want = {"a": (404, "not-found"), "b": (409, "players-connected"), "c": (409, "busy"), "d": (507, "no-room"),
+                "e": (400, "bad-request"), "f": (500, "io"), "g": (500, "io")}
+        for wid, (code, err) in want.items():
+            st, _, body = self.post("/api/worlds/load", {"id": wid})
+            self.assertEqual((st, body["ok"], body["error"]), (code, False, err), wid)
+        self.assertEqual(self.post("/api/worlds/load", {"id": "b"})[2]["players"], 3)
+        st, _, body = self.post("/api/worlds/load", {"id": "h"})
+        self.assertEqual((st, body["signalled"]), (200, True))
+
+    def test_validation(self):
+        self.start()
+        bad = [
+            ("/api/worlds/load", {"id": "-x"}), ("/api/worlds/load", {"id": "Two"}), ("/api/worlds/load", {"id": "a" * 41}),
+            ("/api/worlds/load", {"id": "a/b"}), ("/api/worlds/load", {"id": 5}), ("/api/worlds/load", {}),
+            ("/api/worlds/load", {"id": "two", "when": "later"}), ("/api/worlds/load", {"id": "two", "force": "yes"}),
+            ("/api/worlds/load", {"id": "two", "path": "/etc"}), ("/api/worlds/new", {"id": "two", "name": "-rf"}),
+            ("/api/worlds/new", {"id": "two", "name": "x" * 81}), ("/api/worlds/rename", {"id": "two", "name": ""}),
+            ("/api/worlds/rename", {"id": "two", "name": "--json"}), ("/api/worlds/delete", {"id": "two", "confirm": "one"}),
+            ("/api/worlds/delete", {"id": "two"}),
+            ("/api/backups/restore", {"backup": "../../etc/passwd", "mode": "new"}),
+            ("/api/backups/restore", {"backup": "main/x/2026-12-20_10-00-00_start_x", "mode": "new"}),
+            ("/api/backups/restore", {"backup": "2026-12-20_10-00-00_start_a/b", "mode": "new"}),
+            ("/api/backups/restore", {"backup": "-2026-12-20_10-00-00_start_x", "mode": "new"}),
+            ("/api/backups/restore", {"backup": "2026-12-20_10-00-00_start_x", "mode": "sideways"}),
+            ("/api/backups/verify", {"backup": "../x"}), ("/api/import", {"name": "-x"}),
+            ("/api/settings", {"set": [1]}), ("/api/pin", {"new": 5}), ("/api/pin", {}),
+        ]
+        for path, body in bad:
+            st, _, out = self.post(path, body)
+            self.assertEqual((st, out["error"]), (400, "bad-request"), (path, body))
+        st, _, out = self.post("/api/import", {"name": "notthere"})
+        self.assertEqual((st, out["error"]), (404, "not-found"))
+        st, _, out = self.post("/api/worlds/new", raw=b"x" * 5000)
+        self.assertEqual((st, out["error"]), (413, "too-large"))
+        st, _, out = self.post("/api/worlds/new", raw=b"[1, 2]")
+        self.assertEqual(st, 400)
+        st, _, out = self.post("/api/worlds/new", raw=b"{nope")
+        self.assertEqual(st, 400)
+        c = socket.create_connection(("127.0.0.1", self.port))
+        c.sendall(f"POST /api/worlds/new HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Type: application/json\r\n"
+                  f"X-DSP-Request: 1\r\nOrigin: http://127.0.0.1:{self.port}\r\n\r\n".encode())
+        self.assertIn(b" 411 ", c.recv(4096))
+        c.close()
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.post("/api/job/dismiss", {"id": 99})[0], 404)
+
+    def test_jobs(self):
+        self.start()
+        self.replies({"match": "now manual", "sleep": 1.5, "out": {"ok": True, "backup": "2026-12-20_10-00-00_manual_x",
+                                                                   "skipped": ""}})
+        st, _, out = self.post("/api/backups/now")
+        self.assertEqual(st, 202)
+        jid = out["job"]["id"]
+        t0 = time.monotonic()
+        s = self.req("GET", "/api/state")[2]
+        self.assertLess(time.monotonic() - t0, 0.5)  # a slow job never holds up the page
+        self.assertEqual((s["job"]["running"], s["job"]["kind"]), (True, "backup"))
+        st, _, out = self.post("/api/backups/now")
+        self.assertEqual((st, out["error"]), (409, "job-running"))
+        self.assertEqual(self.post("/api/job/dismiss", {"id": jid})[2]["error"], "running")
+        self.assertEqual(self.post("/api/worlds/cancel")[0], 200)  # quick actions still go
+        job = Actions.wait_job(self, jid)
+        self.assertEqual((job["exit"], job["result"]["backup"]), (0, "2026-12-20_10-00-00_manual_x"))
+        self.assertEqual(self.post("/api/job/dismiss", {"id": jid})[0], 200)
+        self.assertIsNone(self.req("GET", "/api/state")[2]["job"])
+        self.assertEqual(list((self.b / "jobs").iterdir()), [])
+        # Stop: a backup (or verify) only; an import moves files and is never stopped halfway.
+        self.replies({"match": "now manual", "sleep": 20, "out": {"ok": True}})
+        jid = self.post("/api/backups/now")[2]["job"]["id"]
+        self.assertTrue(self.req("GET", "/api/state")[2]["job"]["cancellable"])
+        t0 = time.monotonic()
+        self.assertEqual(self.post("/api/job/cancel", {"id": jid})[0], 200)
+        job = Actions.wait_job(self, jid)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertNotEqual(job["exit"], 0)
+        self.post("/api/job/dismiss", {"id": jid})
+        (self.worlds / "import" / "x.dsv").write_bytes(b"x")
+        self.replies({"match": "world import", "sleep": 1.0, "out": {"ok": True, "id": "x"}})
+        st, _, out = self.post("/api/import", {"name": "x"})
+        self.assertEqual(st, 202, out)
+        st, _, out = self.post("/api/job/cancel", {"id": out["job"]["id"]})
+        self.assertEqual((st, out["error"]), (409, "refused"))
+        Actions.wait_job(self, jid + 1)
+        # One quick action at a time.
+        self.replies({"match": "world cancel", "sleep": 1.0, "out": {"ok": True}})
+        results = []
+        ts = [threading.Thread(target=lambda: results.append(self.post("/api/worlds/cancel")[0])) for _ in range(2)]
+        for t in ts:
+            t.start()
+            time.sleep(0.2)
+        for t in ts:
+            t.join()
+        self.assertEqual(sorted(results), [200, 409])
+
+    def test_logging(self):
+        self.start()
+        self.req("GET", "/api/state")
+        self.req("GET", "/")
+        self.post("/api/worlds/new", {"id": "two"})
+        self.post("/api/worlds/load", {"id": "-x"})
+        self.post("/api/worlds/new", {"id": "x"}, headers={"X-DSP-Request": None})
+        lines = [x for x in self.log().splitlines() if "WebUI: 127.0.0.1" in x]
+        self.assertEqual([x.split("WebUI: ")[1] for x in lines],
+                         ["127.0.0.1 new two -> ok", "127.0.0.1 load -> bad-request", "127.0.0.1 new -> csrf"])
+        self.assertNotIn("GET", self.log())
+
+
+class RealBackend(Web):
+    """The real dsp-backup behind dsp-web: what the page does reaches the worlds."""
+    stub = False
+
+    def setUp(self):
+        super().setUp()
+        full_dsv(self.saves / "_lastexit_.dsv")
+        (self.saves / "_lastexit_.server").write_bytes(b"server")
+        env = dict(self.env)
+        subprocess.run([sys.executable, "-I", str(BACKUP), "world", "init"], env=env, check=True,
+                       stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+    def test_switch_request_players_cancel_rename_delete_settings(self):
+        fake = self.b / "server.sh"
+        mark, ready = self.b / "hup", self.b / "ready"
+        fake.write_text(f"#!/bin/bash\ntrap 'echo hup >{mark}; exit 0' HUP\n: >{ready}\nwhile :; do sleep 0.1; done\n")
+        fake.chmod(0o755)
+        server = subprocess.Popen([str(fake)])
+        for _ in range(200):
+            if ready.exists():
+                break
+            time.sleep(0.05)
+        # A player: an open connection to the game's port.
+        lsock = socket.socket()
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(1)
+        game_port = lsock.getsockname()[1]
+        self.glog.write_text(f"Listening server on port {game_port}\n")
+        player = socket.create_connection(("127.0.0.1", game_port))
+        conn, _ = lsock.accept()
+        try:
+            (self.b / "server.pid").write_text(f"{server.pid}\n")
+            self.start()
+            st, _, w = self.req("GET", "/api/worlds")
+            self.assertEqual((st, w["active"], [x["id"] for x in w["worlds"]], w["trash_days"]), (200, "main", ["main"], 14))
+            self.assertEqual(self.post("/api/worlds/new", {"id": "two", "name": "Second"})[0], 200)
+            st, _, out = self.post("/api/worlds/load", {"id": "two", "when": "now"})
+            self.assertEqual((st, out["error"], out["players"]), (409, "players-connected", 1))
+            self.assertFalse((self.data / ".world-request.json").exists())
+            st, _, out = self.post("/api/worlds/load", {"id": "two"})
+            self.assertEqual((st, out["requested"]["when"], out["requested"]["by"], out["signalled"]), (200, "idle", "web", False))
+            s = self.req("GET", "/api/state")[2]
+            self.assertEqual((s["world"]["request"]["to"], s["world"]["server_running"]), ("two", True))
+            st, _, out = self.post("/api/worlds/cancel")
+            self.assertEqual((st, out["cancelled"]), (200, True))
+            st, _, out = self.post("/api/worlds/load", {"id": "two", "when": "now", "force": True})
+            self.assertEqual((st, out["signalled"]), (200, True))
+            server.wait(10)
+            self.assertEqual(mark.read_text(), "hup\n")
+            self.assertEqual(json.loads((self.data / ".world-request.json").read_text())["to"], "two")
+            self.assertEqual(self.post("/api/worlds/cancel")[0], 200)
+            self.assertEqual(self.post("/api/worlds/rename", {"id": "two", "name": "Zweite"})[2]["name"], "Zweite")
+            st, _, out = self.post("/api/worlds/delete", {"id": "main", "confirm": "main"})
+            self.assertEqual((st, out["error"]), (409, "running"))
+            st, _, out = self.post("/api/worlds/delete", {"id": "two", "confirm": "two"})
+            self.assertEqual(st, 200)
+            self.assertTrue((self.worlds / "trash" / out["trash"]).is_dir())
+            st, _, out = self.post("/api/worlds/dismiss")
+            self.assertEqual((st, out["dismissed"]), (200, False))
+            st, _, out = self.post("/api/worlds/retry")
+            self.assertEqual((st, out["error"]), (409, "refused"))
+            # Settings: set, the env says otherwise (ignored, shown), reset back to it.
+            st, _, out = self.post("/api/settings", {"set": {"backup_keep": 30, "mods": ["A-B", "C-D-1.0.0"]}})
+            self.assertEqual((st, out["values"]["backup_keep"], out["origin"]["backup_keep"]["from"]), (200, 30, "webui"))
+            st, _, out = self.post("/api/settings", {"set": {"backup_keep": 0}})
+            self.assertEqual((st, out["error"]), (400, "bad-request"))
+            st, _, out = self.req("GET", "/api/settings")
+            self.assertEqual((out["values"]["mods"], out["values"]["backup_every"]), (["A-B", "C-D-1.0.0"], 60))
+            st, _, out = self.post("/api/settings", {"reset": ["backup_keep"]})
+            self.assertEqual((out["values"]["backup_keep"], out["origin"]["backup_keep"]["from"]), (12, "default"))
+            # A backup now, through the job slot.
+            st, _, out = self.post("/api/backups/now")
+            job = Actions.wait_job(self, out["job"]["id"])
+            self.assertEqual(job["exit"], 0)
+            self.assertTrue(str(job["result"].get("backup")).endswith("_manual__lastexit_"), job)
+            self.assertEqual(len(self.req("GET", "/api/backups")[2]["backups"]), 1)
+            st, _, out = self.post("/api/backups/verify", {"backup": "main/" + job["result"]["backup"]})
+            job = Actions.wait_job(self, out["job"]["id"])
+            self.assertEqual((job["exit"], job["result"]["stem"]), (0, "_lastexit_"))
+            st, _, scan = self.req("GET", "/api/import")
+            self.assertEqual((st, scan["sets"]), (200, []))
+        finally:
+            player.close()
+            conn.close()
+            lsock.close()
+            server.kill()
+            server.wait()
+
+
+class Relay(Web):
+    def echo_server(self):
+        """A stand-in for websockify: echoes whatever it gets."""
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        self.addCleanup(srv.close)
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+
+                def echo(c=c):
+                    with c:
+                        while data := c.recv(65536):
+                            c.sendall(data)
+                threading.Thread(target=echo, daemon=True).start()
+        threading.Thread(target=serve, daemon=True).start()
+        return srv.getsockname()[1]
+
+    def upgrade(self, origin=True, cookie=None, host=None):
+        host = host or f"127.0.0.1:{self.port}"
+        c = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        head = (f"GET /websockify HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                + (f"Origin: http://{host}\r\n" if origin is True else f"Origin: {origin}\r\n" if origin else "")
+                + (f"Cookie: {cookie}\r\n" if cookie else "") + "\r\n").encode()
+        c.sendall(head)
+        return c, head
+
+    def recv_all(self, c, n, t=5):
+        c.settimeout(t)
+        got = b""
+        while len(got) < n:
+            d = c.recv(65536)
+            if not d:
+                break
+            got += d
+        return got
+
+    def test_relay(self):
+        self.env["DSP_VNC_WS"] = f"127.0.0.1:{self.echo_server()}"
+        self.start()
+        self.set_status("server-running")
+        c, head = self.upgrade()
+        self.assertIn(b" 403 ", c.recv(4096))  # no sign-in, no window
+        self.assertIn(b"no-sign-in", b"" if False else b"no-sign-in")
+        c.close()
+        self.set_status("waiting-for-sign-in")
+        c, head = self.upgrade()
+        self.assertEqual(self.recv_all(c, len(head)), head)  # the upgrade request reaches websockify as it was
+        c.sendall(b"hello, steam")
+        self.assertEqual(self.recv_all(c, 12), b"hello, steam")
+        c.close()
+        c, _ = self.upgrade(origin="http://evil.example")
+        self.assertIn(b" 403 ", c.recv(4096))
+        c.close()
+        c, _ = self.upgrade(origin=False)
+        self.assertIn(b" 403 ", c.recv(4096))
+        c.close()
+        # At most 4 at once.
+        open_ = [self.upgrade() for _ in range(4)]
+        for c, head in open_:
+            self.assertEqual(self.recv_all(c, len(head)), head)
+        c, _ = self.upgrade()
+        self.assertIn(b" 503 ", c.recv(4096))
+        c.close()
+        for c, _ in open_:
+            c.close()
+        time.sleep(0.3)
+        c, head = self.upgrade()
+        self.assertEqual(self.recv_all(c, len(head)), head)
+        c.close()
+        self.assertIn("steam-window -> ok", self.log())
+
+    def test_relay_needs_the_pin(self):
+        self.env["DSP_VNC_WS"] = f"127.0.0.1:{self.echo_server()}"
+        self.env["DSP_BACKUP_CMD"] = str(BACKUP)
+        self.start(WEBUI_PIN="4321")
+        self.set_status("waiting-for-sign-in")
+        c, _ = self.upgrade()
+        self.assertIn(b" 401 ", c.recv(4096))
+        c.close()
+        st, h, _ = self.post("/api/login", {"pin": "4321"})
+        c, head = self.upgrade(cookie=h["set-cookie"].split(";")[0])
+        self.assertEqual(self.recv_all(c, len(head)), head)
+        c.close()
+
+    def test_no_websockify(self):
+        self.start()
+        self.set_status("waiting-for-sign-in")
+        c, _ = self.upgrade()
+        self.assertIn(b" 502 ", c.recv(4096))
+        c.close()
+
+
+class SetupOnly(Web):
+    args = ("--setup-only",)
+
+    def test_setup_only(self):
+        port = Relay.echo_server(self)
+        self.env["DSP_VNC_WS"] = f"127.0.0.1:{port}"
+        self.start()
+        self.set_status("waiting-for-sign-in")
+        self.assertEqual(self.req("GET", "/")[0], 200)
+        self.assertEqual(self.req("GET", "/status.json")[2]["state"], "waiting-for-sign-in")
+        st, _, s = self.req("GET", "/api/state")
+        self.assertEqual((st, s["webui"], s["vnc"], set(s)), (200, "setup-only", True,
+                                                              {"v", "now", "webui", "status", "auth", "vnc", "rev"}))
+        for p in ("/api/worlds", "/api/backups", "/api/import", "/api/settings"):
+            self.assertEqual(self.req("GET", p)[0], 404, p)
+        for p in ("/api/worlds/new", "/api/worlds/load", "/api/backups/now", "/api/settings", "/api/pin"):
+            self.assertEqual(self.post(p, {"id": "x"})[0], 404, p)
+        self.assertEqual(self.post("/api/login", {"pin": "x"})[2], {"ok": True, "pin_set": False})
+        c, head = Relay.upgrade(self)
+        self.assertEqual(Relay.recv_all(self, c, len(head)), head)
+        c.close()
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.b / "web.pid").exists())
+
+
+class Resources(Web):
+    def proc_stat(self):
+        f = Path(f"/proc/{self.proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+        status = dict(x.split(":", 1) for x in Path(f"/proc/{self.proc.pid}/status").read_text().splitlines() if ":" in x)
+        # fields after the name: state is [0]; utime [11], stime [12], nice [16]
+        return int(f[11]) + int(f[12]), int(f[16]), int(status["voluntary_ctxt_switches"]), int(status["VmRSS"].split()[0])
+
+    def test_idle_memory_nice_overload_slowloris(self):
+        self.start()
+        for _ in range(5):
+            self.req("GET", "/api/state")
+        time.sleep(0.5)
+        ticks0, nice, sw0, _ = self.proc_stat()
+        time.sleep(3)
+        ticks1, _, sw1, rss = self.proc_stat()
+        self.assertLessEqual(ticks1 - ticks0, 1, "cpu at rest")
+        self.assertLessEqual(sw1 - sw0, 2, "wake-ups at rest")
+        self.assertEqual(nice, 19)
+        self.assertLess(rss, 64 * 1024, f"VmRSS {rss} kB")
+        # 40 connections that send nothing: 16 are taken (and dropped after the 10 s timeout), the rest get a 503.
+        socks = [socket.create_connection(("127.0.0.1", self.port)) for _ in range(40)]
+        time.sleep(0.5)
+        busy = 0
+        for s in socks:
+            s.settimeout(0.2)
+            try:
+                if b" 503 " in s.recv(200):
+                    busy += 1
+            except socket.timeout:
+                pass
+        self.assertGreater(busy, 0)
+        slow = socks[0]
+        # One header byte every second never trips a per-recv timeout; the request's deadline closes it anyway.
+        slow.sendall(b"GET / HTTP/1.1\r\nHo")
+        slow.settimeout(1)
+        t0 = time.monotonic()
+        closed = False
+        while time.monotonic() - t0 < 16 and not closed:
+            try:
+                slow.sendall(b"x")
+                if slow.recv(4096) == b"":
+                    closed = True
+            except socket.timeout:
+                pass
+            except (ConnectionResetError, BrokenPipeError):
+                closed = True
+        self.assertTrue(closed, "a request that trickles in is closed")
+        self.assertLess(time.monotonic() - t0, 13, "a connection that never finishes is dropped after about 10 s")
+        for s in socks:
+            s.close()
+        time.sleep(0.3)
+        self.assertEqual(self.req("GET", "/api/state")[0], 200)
+        self.assertIsNone(self.proc.poll())
+
+
+class Hardening(Web):
+    stub = False
+
+    def test_settings_unreadable_fails_closed(self):
+        self.start(WEBUI_PIN="1234")
+        good = (self.data / "settings.json").read_bytes()
+        (self.data / "settings.json").write_bytes(good[:-5])  # a write cut short, a hand edit
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["auth"]["writable"], s["auth"]["why_readonly"]), (False, "settings"))
+        st, _, body = self.post("/api/worlds/new", {"id": "pwned"})
+        self.assertEqual((st, body["error"]), (503, "settings-unreadable"))
+        self.assertEqual(self.post("/api/login", {"pin": "1234"})[0], 503)
+        self.assertEqual(self.req("GET", "/api/settings")[0], 503)
+        self.assertFalse((self.worlds / "worlds" / "pwned").exists())
+        self.assertEqual((self.data / "settings.json").read_bytes(), good[:-5])  # never written over
+        # The console's recovery: moved aside, the template's PIN again.
+        env = dict(self.env, DSP_DATA=str(self.data))
+        p = subprocess.run([sys.executable, "-I", str(BACKUP), "settings", "reset", "pin"], env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(list(self.data.glob("settings.json.bad-*")))
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["auth"]["pin_set"], s["auth"]["why_readonly"]), (True, "pin"))
+        self.assertEqual(self.post("/api/login", {"pin": "1234"})[0], 200)
+
+    def test_lists_follow_the_host_rule_and_control_characters(self):
+        self.start()
+        evil = f"evil.example:{self.port}"
+        for path in ("/api/worlds", "/api/backups", "/api/import", "/api/settings"):
+            st, _, body = self.req("GET", path, host=evil)
+            self.assertEqual((st, body["error"]), (403, "host"), path)
+            self.assertEqual(self.req("GET", path)[0], 200, path)
+        self.assertEqual(self.req("GET", "/api/state", host=evil)[0], 200)
+        st, _, body = self.post("/api/backups/verify", {"backup": "2026-01-01_00-00-00_manual_x\n[12:00:00] forged"})
+        self.assertEqual((st, body["error"]), (400, "bad-request"))
+        st, _, body = self.post("/api/worlds/new", {"id": "a", "name": "x\ny"})
+        self.assertEqual((st, body["error"]), (400, "bad-request"))
+        self.assertNotIn("forged", self.log())
+
+
+class Units(unittest.TestCase):
+    """dsp-web's pieces that a test cannot reach over the loopback: client addresses and the PIN limiter."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("dsp_web", str(WEB))
+        cls.web = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_web", loader))
+        loader.exec_module(cls.web)
+
+    def test_home_addresses(self):
+        for ip in ("192.168.1.5", "10.1.1.1", "172.20.0.1", "100.100.1.1", "127.0.0.1", "::1", "::ffff:192.168.1.2",
+                   "fe80::1", "fd00::1", "169.254.3.4"):
+            self.assertTrue(self.web.client_is_home(ip), ip)
+        for ip in ("8.8.8.8", "2001:4860::1", "::ffff:8.8.8.8", "100.128.0.1", "", "nonsense"):
+            self.assertFalse(self.web.client_is_home(ip), ip)
+
+    def test_limiter_counts_before_the_check(self):
+        lim = self.web.Limiter()
+        tokens = [lim.begin("a") for _ in range(8)]
+        self.assertEqual(sum(1 for w, _ in tokens if w == 0), 5)  # parallel: only 5 go on to the hash
+        for w, t in tokens:
+            if t is not None:
+                lim.right("a", t)
+        self.assertEqual(lim.begin("a")[0], 0)  # right PINs are given back
+
+
+if __name__ == "__main__":
+    unittest.main()

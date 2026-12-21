@@ -1,7 +1,8 @@
 # Dyson Sphere Program (DSP) + Nebula dedicated server. https://github.com/matthewariel/dsp-nebula-server
 #   docker compose up -d && docker compose logs -f
-# First start: open http://localhost:8479/ and sign in to Steam. The game and the mods then download by
-# themselves and the server starts. Later starts go straight to the server.
+# First start: open http://localhost:8479/ (the WebUI) and sign in to Steam. The game and the mods then download by
+# themselves and the server starts. Later starts go straight to the server; the WebUI stays up for worlds, backups
+# and settings.
 
 services:
   dsp-nebula:
@@ -12,19 +13,25 @@ services:
     stop_grace_period: 150s        # the server saves on stop; do not shorten this
     ports:
       - "8469:8469/tcp"            # Nebula. Forward this port for players outside your network.
-      - "127.0.0.1:8479:6080/tcp"  # setup page, this machine only. Not encrypted; only answers during setup or an update.
+      - "127.0.0.1:8479:6080/tcp"  # the WebUI, this machine only. Plain HTTP. For the LAN: "8479:6080/tcp", and
+                                   # set WEBUI_PIN (README, WebUI)
     environment:
       PUID: "1000"                 # owner of the files in ./dsp-nebula (Unraid: 99)
       PGID: "1000"                 # (Unraid: 100)
       LOGIN_URL: "http://localhost:8479/"   # only what the log prints; keep it in step with the port above
-      SAVE: ""                     # normally empty = newest save. A name here is loaded on EVERY start
+      WEBUI: "on"                  # on = the WebUI runs all the time; off = only the Steam sign-in page when needed
+      WEBUI_PIN: ""                # optional PIN for changes in the WebUI (first value; change it in its Settings)
+      SAVE: ""                     # normally empty. A world id switches to that world, once (or a save name in the
+                                   # running world's Save folder loads it once); see README, Saves and worlds
       UPS: ""                      # ticks per second. Empty = 60
       NEBULA_VERSION: ""           # empty = the newest, kept up to date; a version number pins it
-      MODS: ""                     # more Thunderstore mods: "Author-Name" (newest) or "Author-Name-1.2.3" (that version)
+      MODS: ""                     # more Thunderstore mods: "Author-Name" (newest) or "Author-Name-1.2.3"; first value only
       STEAM_OFFLINE: "1"           # 1 = offline mode, meant to leave your account free for your own PC
       AUTO_UPDATE: "on"            # on = Nebula, its mods and the game update by themselves; off = never look
       UPDATE_CHECK_HOURS: "6"      # a running server looks this often; it restarts for an update once nobody is on
-      BACKUP_KEEP: "12"            # save backups to keep; 0 = no backups
+      # The next three and MODS are first values only: after the first start the WebUI's Settings tab wins
+      # (README, Settings). Change them there, or use "Use template value" to take what is written here.
+      BACKUP_KEEP: "12"            # save backups to keep per world; 0 = no backups
       BACKUP_EVERY: "60"           # minutes between backups while it runs (after the game's autosave)
       BACKUP_COMPRESSION: "2"      # 0 = plain copies ... 4 = smallest; see README, Backups
       RESTORE: ""                  # a backup's name: restored once at the next start (then clear it)
@@ -32,7 +39,8 @@ services:
       - ./dsp-nebula:/appdata      # steam/, game/, mods/, data/ and backups/ are created in it
       # Backups on another disk: uncomment and point at a folder there.
       # - /mnt/otherdisk/dsp-backups:/backups
-    # Memory: plan for 12 GB for a new or small game, 18 GB or more for a large late-game save (README,
-    # "Memory"). No limit is safest for the game: at a limit it is ended without saving. If you set one,
-    # leave 4 GB above what the server uses after loading:
+    # Memory: plan for 12 GB for a new or small game, about 18 GB for a save file up to about 2 GB, 40-45 GB for
+    # a late-game save of 8-10 GB and 50-60 GB for 12 GB or more (README, "Memory"). No limit is safest for the
+    # game: at a limit it is ended without saving. If you set one, leave 4 GB above what the server uses after
+    # loading:
     # mem_limit: 12g

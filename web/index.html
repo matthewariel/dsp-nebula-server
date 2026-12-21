@@ -3,24 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DSP server setup</title>
-<!-- Setup page: the one-time Steam sign-in, then the progress of the game and mod download, and of updates at a
-     later start (a game update, or the wait for a Nebula release). Served by websockify
-     inside the container; loads nothing from the internet. The viewer is noVNC (core/ and vendor/ are links to
-     /opt/novnc). status.json is written by the setup (login_status in lib.sh); tracker.js turns it into the list
-     of steps. -->
+<title>DSP server</title>
+<!-- The WebUI, served by bin/dsp-web inside the container; loads nothing from the internet. No inline script (the
+     Content-Security-Policy forbids it): app.js draws the page, views.js says what to show (tested in node),
+     tracker.js turns the setup's status into the list of steps. The Steam window's viewer is noVNC (core/ and
+     vendor/, served from /opt/novnc), loaded only while a sign-in needs it. -->
 <style>
   :root {
     --bg: #14161a; --panel: #1d2026; --line: #2e333c; --text: #e6e8ec; --muted: #a3a9b4;
     --accent: #5aa9ff; --wait: #e0b040; --ok: #4cc38a; --bad: #ef6b6b;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { height: 100%; margin: 0; }
   body {
     background: var(--bg); color: var(--text);
     font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Liberation Sans", Arial, sans-serif;
-    display: grid; grid-template-columns: minmax(300px, 400px) 1fr;
   }
+  #setup-view { display: grid; grid-template-columns: minmax(300px, 400px) 1fr; height: 100%; }
+  #setup-view[hidden], #tabs-view[hidden] { display: none; }
   aside { background: var(--panel); border-right: 1px solid var(--line); padding: 20px 22px; overflow-y: auto; }
   h1 { font-size: 20px; line-height: 1.25; margin: 0 0 14px; }
   h2 { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 20px 0 6px; }
@@ -95,13 +96,86 @@
   #screen { flex: 1; min-height: 0; background: #000; }
 
   @media (max-width: 860px) {
-    body { display: block; }
+    #setup-view { display: block; height: auto; }
     aside { border-right: 0; border-bottom: 1px solid var(--line); }
     main { height: 70vh; }
+  }
+
+  /* The PIN box that takes the Steam window's place until the PIN is entered. */
+  #pin-pane { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px; }
+  #pin-pane form { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 20px; max-width: 360px; }
+
+  /* Tabs view */
+  #tabs-view { max-width: 980px; margin: 0 auto; padding: 16px 16px 40px; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  header h1 { margin: 0; flex: 1; }
+  nav[role=tablist] { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 12px 0 16px; overflow-x: auto; }
+  nav button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); padding: 8px 14px; }
+  nav button[aria-selected=true] { color: var(--text); border-bottom-color: var(--accent); }
+  button { font: inherit; color: var(--text); background: #2a2f38; border: 1px solid var(--line); border-radius: 6px;
+           padding: 6px 12px; cursor: pointer; }
+  button:hover:not([disabled]) { border-color: var(--accent); }
+  button[disabled] { opacity: .45; cursor: not-allowed; }
+  button.primary { background: #1f4b7a; border-color: var(--accent); }
+  button.danger { border-color: #7a3434; }
+  input, select, textarea { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+                            border-radius: 6px; padding: 5px 8px; max-width: 100%; }
+  textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: var(--muted);
+         overflow-wrap: anywhere; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin: 0 0 12px; }
+  .card h2 { margin-top: 0; }
+  .card.state { border-left: 3px solid var(--wait); }
+  .card.ok, .card.state.ok { border-left: 3px solid var(--ok); }
+  .card.bad, .card.state.bad { border-left: 3px solid var(--bad); }
+  .card.state.warn { border-left: 3px solid var(--wait); }
+  .card.state h2 { font-size: 18px; letter-spacing: 0; text-transform: none; color: var(--text); margin-bottom: 4px; }
+  .card.world.running { border-color: var(--ok); }
+  .world-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .badge { font-size: 11.5px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .badge.ok { border-color: var(--ok); color: var(--ok); }
+  .badge.bad { border-color: var(--bad); color: var(--bad); }
+  .badge.warn { border-color: var(--wait); color: var(--wait); }
+  .lines { margin: 6px 0; padding-left: 18px; color: var(--muted); font-size: 14px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .row-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 12px; }
+  .row-head h2 { margin: 0; flex: 1; }
+  .facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
+  .facts dt { color: var(--muted); }
+  .facts dd { margin: 0; overflow-wrap: anywhere; }
+  .banner { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 9px 12px; margin: 0 0 8px;
+            border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; background: var(--panel); font-size: 14px; }
+  .banner.bad { border-left-color: var(--bad); }
+  .banner.warn, .banner.busy { border-left-color: var(--wait); }
+  .banner .actions { margin: 0; }
+  .note-line { padding: 6px 10px; border-radius: 6px; margin: 0 0 10px; font-size: 14px; }
+  .note-line.bad { color: var(--bad); }
+  .note-line.ok { color: var(--ok); }
+  .import-row { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+  .bad-list { color: var(--bad); margin: 4px 0; font-size: 14px; }
+  .warn-list, .warn-text { color: var(--wait); margin: 4px 0; font-size: 14px; }
+  .setting { border-top: 1px solid var(--line); padding: 10px 0 4px; }
+  .setting label { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .setting .label, dialog .label { min-width: 200px; display: inline-block; }
+  .setting p { margin: 4px 0; font-size: 13.5px; }
+  .pin-fields { display: flex; gap: 12px; flex-wrap: wrap; }
+  .track { list-style: none; margin: 10px 0 0; padding: 0; font-size: 14px; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+           padding: 18px 20px; max-width: min(520px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgba(0, 0, 0, .6); }
+  dialog label { display: block; margin: 8px 0; }
+  dialog label.radio { display: flex; gap: 6px; align-items: baseline; }
+  dialog input:not([type=radio]) { width: 100%; }
+  @media (max-width: 600px) {
+    .facts { grid-template-columns: 1fr; }
+    .setting .label, dialog .label { min-width: 0; }
   }
 </style>
 </head>
 <body>
+<!-- The setup view: the one-time Steam sign-in, then the progress of the game and mod download, and of updates at a
+     start. The same layout as 1.0's setup page. -->
+<div id="setup-view" hidden>
 <aside>
   <h1>Set up the server</h1>
 
@@ -121,6 +195,10 @@
      game needs Steam running next to it. Steam runs in offline mode there, which is meant to leave the account
      free for your own PC.</p>
 
+  <p class="muted note"><b>Why a Steam sign-in?</b> Dyson Sphere Program has no separate dedicated-server
+     download, so the server runs the full game, which needs a Steam account that owns it. It uses a real Steam
+     login, the same Steam client you use at home: no Steam emulator, no cracked or patched files.</p>
+
   <details>
     <summary>More details</summary>
     <p>The window is the official Steam client, downloaded from Valve and running inside your server
@@ -135,154 +213,43 @@
 <main style="position:relative">
   <div id="viewer-bar">Steam window: <span id="vnc-state">connecting&hellip;</span></div>
   <div id="screen"></div>
+  <div id="pin-pane" hidden>
+    <form id="pin-form">
+      <h2>PIN needed</h2>
+      <p>This server has a PIN. Enter it to see and use the Steam window.</p>
+      <p><input id="pin-input" type="password" autocomplete="current-password" aria-label="PIN" required></p>
+      <p><button type="submit" class="primary">Continue</button></p>
+      <p id="pin-msg" class="muted" role="status"></p>
+    </form>
+  </div>
   <div id="cover" hidden>
     <div><span id="cover-step"></span><b id="cover-title"></b><br><span id="cover-detail"></span><span id="cover-time"></span></div>
   </div>
 </main>
+</div>
 
-<script type="module">
-  import RFB from './core/rfb.js';
-  import { view, STEP_OF, STICKY } from './tracker.js';
+<!-- The WebUI: Server | Worlds | Backups | Settings. app.js fills the tabs. -->
+<div id="tabs-view" hidden>
+  <header>
+    <h1>Dyson Sphere Program server</h1>
+    <button id="login-btn" type="button" hidden>Enter PIN</button>
+    <button id="logout-btn" type="button" hidden>Sign out</button>
+  </header>
+  <div id="banners"></div>
+  <nav role="tablist" aria-label="Sections">
+    <button id="tabbtn-server" role="tab" type="button" aria-controls="tab-server">Server</button>
+    <button id="tabbtn-worlds" role="tab" type="button" aria-controls="tab-worlds">Worlds</button>
+    <button id="tabbtn-backups" role="tab" type="button" aria-controls="tab-backups">Backups</button>
+    <button id="tabbtn-settings" role="tab" type="button" aria-controls="tab-settings">Settings</button>
+  </nav>
+  <p id="note" class="note-line" role="status" hidden></p>
+  <section id="tab-server" role="tabpanel"></section>
+  <section id="tab-worlds" role="tabpanel" hidden></section>
+  <section id="tab-backups" role="tabpanel" hidden></section>
+  <section id="tab-settings" role="tabpanel" hidden></section>
+</div>
 
-  const $ = (id) => document.getElementById(id);
-
-  // ---- Remote view of the Steam window (noVNC) ----
-  const vncState = $('vnc-state');
-  let rfb = null, retry = null;
-
-  function connect() {
-    retry = null;
-    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-    const dir = location.pathname.replace(/[^/]*$/, '');
-    try {
-      rfb = new RFB($('screen'), `${scheme}://${location.host}${dir}websockify`);
-    } catch (err) {
-      vncState.textContent = 'could not open the remote view (' + err.message + ')';
-      return;
-    }
-    rfb.scaleViewport = true;
-    rfb.background = '#000';
-    rfb.addEventListener('connect', () => {
-      vncState.textContent = 'connected. Click inside it before you type.';
-    });
-    rfb.addEventListener('disconnect', () => {
-      rfb = null;
-      vncState.textContent = 'not connected, trying again…';
-      if (!retry) retry = setTimeout(connect, 3000);
-    });
-  }
-  connect();
-
-  // ---- Setup progress (status.json, written by the container; tracker.js says what to show) ----
-  let last = null;      // the last status the container sent
-  let clockSkew = 0;    // container clock minus this browser's clock, in seconds (from the Date header)
-  let spoken = '', drawn = '';
-
-  function render(status) {
-    const v = view(status, Date.now() / 1000 + clockSkew);
-    const time = [v.elapsed, v.usually].filter(Boolean).join(' \u00b7 ');
-    // Only the clock changed: update its text and leave the rest (and the pulsing mark) alone.
-    const key = JSON.stringify({ ...v, elapsed: !!v.elapsed, state: status.state });
-    if (key === drawn) {
-      for (const el of document.querySelectorAll('#track .t-time')) el.textContent = time;
-      $('cover-time').textContent = v.covered ? time : '';
-      return;
-    }
-    drawn = key;
-    const track = $('track');
-    track.replaceChildren(...v.rows.map((row) => {
-      const li = document.createElement('li');
-      li.className = 't-step ' + row.mark;
-      if (row.mark === 'current') li.setAttribute('aria-current', 'step');
-      const mark = document.createElement('span');
-      mark.className = 'mark';
-      mark.setAttribute('aria-hidden', 'true');
-      const label = document.createElement('span');
-      label.className = 't-label';
-      label.textContent = row.label;
-      li.append(mark, label);
-      const more = (cls, text) => {
-        if (!text) return;
-        const div = document.createElement('div');
-        div.className = 't-more ' + cls;
-        div.textContent = text;
-        li.append(div);
-      };
-      if (row.mark === 'done') more('t-note', row.note);
-      if (row.mark === 'current' || row.mark === 'failed' || row.mark === 'stopped') {
-        if (row.mark !== 'current') more('t-detail', v.title);
-        more('t-detail', v.text);
-        if (row.mark === 'current' && v.percent !== null) {
-          const bar = document.createElement('div');
-          bar.className = 't-bar';
-          bar.setAttribute('aria-hidden', 'true');
-          const fill = document.createElement('span');
-          fill.style.width = v.percent + '%';
-          bar.append(fill);
-          li.append(bar);
-        }
-        more('t-time', time);
-        if (row.mark === 'current') more('t-note', v.slow);
-      }
-      return li;
-    }));
-    // A row-less failure (it came before any step) still needs its message.
-    if (v.stepNo === 0 && !v.final) {
-      const li = document.createElement('li');
-      li.className = 't-step ' + ({ bad: 'failed', lost: 'stopped' }[v.tone] || 'current');
-      li.innerHTML = '<span class="mark" aria-hidden="true"></span><span class="t-label"></span><div class="t-more t-detail"></div>';
-      li.querySelector('.t-label').textContent = v.title;
-      li.querySelector('.t-detail').textContent = v.text;
-      track.prepend(li);
-    }
-    $('notices').replaceChildren(...v.notices.map((n) => {
-      const p = document.createElement('p');
-      p.className = 'notice';
-      const b = document.createElement('b');
-      b.textContent = n.title;
-      p.append(b, document.createTextNode(n.text));
-      return p;
-    }));
-    // Screen readers hear the step and its text when they change, not every second of the clock.
-    const say = `${v.stepNo ? `Step ${v.stepNo} of ${v.total}: ` : ''}${v.title}. ${v.text}`;
-    if (say !== spoken) { spoken = say; $('status').textContent = say; }
-
-    $('cover').style.display = v.covered ? 'flex' : 'none';
-    $('cover').hidden = !v.covered;
-    $('viewer-bar').style.visibility = v.covered ? 'hidden' : 'visible';
-    if (v.covered) {
-      $('cover-step').textContent = v.stepNo && !v.final ? `Step ${v.stepNo} of ${v.total}` : '';
-      $('cover-title').textContent = status.state === 'saving' ? 'Signed in. Nothing more to do here.' : v.title;
-      $('cover-detail').textContent = v.slow ? `${v.text}${/[.!?]$/.test(v.text) ? '' : '.'} ${v.slow}` : v.text;
-      $('cover-time').textContent = time;
-    }
-  }
-
-  let misses = 0;
-  async function poll() {
-    try {
-      const res = await fetch('status.json?t=' + Date.now(), { cache: 'no-store' });
-      if (!res.ok) throw new Error(res.status);
-      const status = await res.json();
-      const date = Date.parse(res.headers.get('Date') || '');
-      if (Number.isFinite(date)) clockSkew = date / 1000 - Date.now() / 1000;
-      misses = 0;
-      last = status;
-      render(status);
-    } catch (err) {
-      // A container that no longer answers: keep a finished or failed state on screen, else say so at the step
-      // it was on.
-      if (++misses >= 3 && !(last && STICKY.includes(last.state))) {
-        render({ state: 'lost', step: last ? last.step || STEP_OF[last.state] : '', last: last && last.last,
-                 storage: last && last.storage, notices: last && last.notices });
-      }
-    }
-    setTimeout(poll, 2000);
-  }
-  render({ state: 'checking' });
-  poll();
-  // The time in the current step counts on between two replies.
-  setInterval(() => { if (last && misses < 3) render(last); }, 1000);
-</script>
+<dialog id="dlg"></dialog>
+<script type="module" src="app.js"></script>
 </body>
 </html>
