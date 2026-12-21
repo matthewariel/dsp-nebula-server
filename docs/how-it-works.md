@@ -428,6 +428,7 @@ at the seed, `setting_from_env` and `setting_env_note`; `EXTRA_ARGS` from a vari
 | `trash_days` | `TRASH_DAYS` | 0-100000 days | `Config` (each `dsp-backup` run, the WebUI) |
 | `steam_wait` | `STEAM_WAIT` | 10-3600 s | `server.sh` at a start |
 | `extra_args` | `EXTRA_ARGS` | up to 1000 characters on one line | `server.sh` at a start |
+| `join_port` | none (WebUI only) | 1-65535, default 8469 | `dsp-web` (`join_port` in `/api/state`: the port the header and the Server tab's join address show; not set, the game's own port) |
 
 ```
 {"version": 1,
@@ -603,6 +604,12 @@ keeps their times. `running_since` is when the game had loaded: the header's *up
 `dsp-web` in memory: the last 24 `ups` values of this run (one per newer autosave pair; emptied when
 `running_since` changes or `dsp-web` restarts), for the trend line. A thread in `dsp-web` looks every 30 s, so the
 line fills while no page is open (one status read and a few `stat()` calls; headers only when an autosave changed).
+
+**Join address** (`join_port` in `/api/state`): the container cannot see Docker's port mapping, so the host port
+players use is a WebUI setting (*Settings > Game > Join port*, `join_port`). Not set, it is `port`, the game's own
+port from the mod loader's log. The page shows the browser's host (`location.hostname`; an IPv6 address in
+brackets) with it, and *Copy* (the clipboard API needs HTTPS: on plain HTTP the text is selected and copied with
+`execCommand`). A page opened as `localhost` shows `<server IP>:port` instead.
 
 **Next backup** (`backup` in `/api/state`, while `server-running`): `{every, due}`, `due` being the last backup's
 time (`last_at` in `data/.backup-state.json`) plus `every` minutes, or null before the first one; the keeper takes

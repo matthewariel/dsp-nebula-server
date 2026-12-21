@@ -5,7 +5,7 @@ import { view, STEP_OF, STICKY } from './tracker.js';
 import {
   mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
-  headerView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
+  headerView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange,
 } from './views.js';
 
@@ -373,8 +373,40 @@ function drawServer() {
       disabledBtn('Cancel', can(state, 'cancel'), () => run(() => post('/api/worlds/cancel', {}), 'Cancelled.'))));
   }
   out.push(jobCard());
+  out.push(joinCard());
   out.push(h('div', { class: 'cards3' }, speedCardEl(v.speedCard), saveCardEl(v), playersCardEl(v.playersCard)));
   return out.filter(Boolean);
+}
+
+// JOIN: the address players type, big, with Copy (views.joinView). The port is Settings > Game, Join port.
+function joinCard() {
+  const j = joinView(state, location.hostname);
+  const addr = h('span', { class: 'join-addr', id: 'join-addr' }, j.address);
+  const btn = j.copyable ? h('button', { type: 'button', onclick: () => copyText(j.address, addr) }, 'Copy') : null;
+  return h('section', { class: 'card join', 'aria-label': 'Join address' },
+    h('p', { class: 'kicker' }, 'Join address'),
+    h('div', { class: 'join-row' }, addr, btn),
+    h('p', { class: 'card-note' }, j.note, ' ',
+      h('a', { href: '#setting-join_port', onclick: (ev) => { ev.preventDefault(); showTab('settings'); } }, 'Other port?')));
+}
+
+// Copies TEXT. The clipboard API needs HTTPS, and this page is plain HTTP on most networks: then the text in EL is
+// selected and copied the old way. Ctrl+C still works when both fail (the text stays selected).
+async function copyText(text, el) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return note('Copied.', 'ok');
+    }
+  } catch (err) { /* the old way below */ }
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+  note(ok ? 'Copied.' : 'Selected: press Ctrl+C to copy.', ok ? 'ok' : '');
 }
 
 // GAME SPEED: the UPS, a trend line of this run's speeds, and per-planet rows when the stats plugin sends them.
@@ -901,8 +933,9 @@ function drawSettings() {
     h('section', { class: 'card' }, h('h2', {}, 'Access'),
       h('p', {}, v.pin.set ? 'A PIN protects every change on this page.'
         : 'No PIN: anyone on your home network can make changes here.'),
-      h('p', { class: 'muted' }, 'The PIN is set here only. Use 6 characters or more. The page is plain HTTP: the PIN '
-        + 'crosses the network unencrypted, so keep it to your home network, or put a reverse proxy with TLS in front.'),
+      h('p', { class: 'muted' }, 'The PIN is set here only: 4 characters or more. It keeps others on your home network '
+        + 'from changing things. The page is plain HTTP, so keep it to your home network, or put a reverse proxy '
+        + 'with TLS in front.'),
       h('div', { class: 'pin-fields' }, v.pin.set ? h('label', {}, 'Current PIN ', pinCur) : null, h('label', {}, 'New PIN ', pinNew)),
       h('div', { class: 'actions' },
         h('button', { type: 'button', disabled: !c.ok, onclick: () => run(() => post('/api/pin', pinBody({ new: pinNew.value })), 'PIN saved.') }, v.pin.set ? 'Change PIN' : 'Set PIN'),
@@ -918,15 +951,21 @@ function drawSettings() {
   ];
 }
 
+// Extra mods: greyed examples in the empty box (not saved), and where to find more.
+const MODS_EXAMPLE = 'For example:\nAuthor-ModName\nAuthor-OtherMod-1.2.3';
+const THUNDERSTORE = 'https://thunderstore.io/c/dyson-sphere-program/';
+
 // Extra mods, inside the Game card: a list of its own with its own Save (mods change when the server builds them).
 function modsPart(v, c) {
-  const mods = h('textarea', { rows: 5, disabled: !c.ok, spellcheck: 'false', 'aria-label': 'Extra mods' });
+  const mods = h('textarea', { rows: 5, disabled: !c.ok, spellcheck: 'false', 'aria-label': 'Extra mods',
+    placeholder: MODS_EXAMPLE });
   mods.value = v.mods.text;
   const saveMods = () => run(() => post('/api/settings', { set: { mods: mods.value.split(/[\s,]+/).filter(Boolean) } }),
     'Saved. The mods change at the next restart.');
   return h('div', { class: 'setting' }, h('h3', {}, 'Extra mods'),
     h('p', { class: 'muted' }, 'One Thunderstore package per line: Author-Name (kept at the newest version) or '
-      + 'Author-Name-1.2.3 (that version). Applies at the next restart. Players need the same mods.'),
+      + 'Author-Name-1.2.3 (that version). Applies at the next restart. Players need the same mods. ',
+    h('a', { href: THUNDERSTORE, target: '_blank', rel: 'noopener noreferrer' }, 'Browse DSP mods on Thunderstore')),
     h('label', {}, mods), h('span', { class: 'badge' }, v.mods.badge),
     v.mods.templateSays ? h('p', { class: 'warn-text' }, v.mods.templateSays, ' ',
       h('button', { type: 'button', disabled: !c.ok, onclick: () => run(() => post('/api/settings', { reset: ['mods'] }), 'Template value applied.') }, 'Use template value')) : null,

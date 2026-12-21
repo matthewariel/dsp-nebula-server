@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline checks of the repository itself: the Unraid template and ca_profile.xml (fields Community Applications
 # needs, links to this repository, the icon), the compose file, the workflow (actions pinned by commit), the
-# Dockerfile's pinned base, the icon (made by scripts/make-icon.py, not animated), and the syntax of every script.
+# Dockerfile's pinned base, the icon (a still square PNG, scripts/check-icon.py), and the syntax of every script.
 # Also: the advice for an appdata folder on an Unraid user share (shfs) is in the template, README, docs, log line and
 # page, and the template's Appdata volume is what the container's check looks at (on and off, with a made-up mountinfo).
 # Usage: tests/test-repo.sh
@@ -72,27 +72,44 @@ check "compose uses the image" 'grep -q "image: $image:latest" docker-compose.ym
 old="$(git ls-files -z --cached --others --exclude-standard 2>/dev/null | xargs -0 grep -l -E 'dsp-nebula-docker|matthewariel/dsp-server|ghcr\.io/[a-z]+/dsp-server' -- 2>/dev/null | grep -v '^tests/test-repo.sh$' || true)"
 check "no old repository or image names (${old//$'\n'/ })" '[[ -z "$old" ]]'
 
-# --- icon: the committed file is what the script draws, a PNG and not animated (no acTL chunk).
-# The pixels are compared, not the file bytes: zlib builds (zlib, zlib-ng) compress the same pixels differently.
+# --- icon: assets/icon.png is the template's icon. It may be a new picture (scripts/set-icon.sh), not only what
+# scripts/make-icon.py draws: a still PNG, square, 256x256 or 512x512, under 200 KB (scripts/check-icon.py).
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-python3 scripts/make-icon.py "$tmp/icon.png" >/dev/null
-same_pixels() {
-  python3 - "$1" "$2" <<'PIXELS'
-import struct, sys, zlib
-def pixels(path):
-    data, pos, idat, head = open(path, "rb").read(), 8, b"", None
-    while pos < len(data):
-        n, kind = struct.unpack(">I4s", data[pos:pos + 8])
-        if kind == b"IHDR": head = data[pos + 8:pos + 8 + n]
-        if kind == b"IDAT": idat += data[pos + 8:pos + 8 + n]
-        pos += 12 + n
-    return head, zlib.decompress(idat)
-sys.exit(0 if pixels(sys.argv[1]) == pixels(sys.argv[2]) else 1)
-PIXELS
-}
-check "assets/icon.png has the pixels scripts/make-icon.py draws" 'same_pixels assets/icon.png "$tmp/icon.png"'
+check "icon: $(python3 scripts/check-icon.py assets/icon.png 2>&1)" 'python3 scripts/check-icon.py assets/icon.png >/dev/null'
 check "icon is a PNG" '[[ "$(head -c 8 assets/icon.png | od -An -tx1 | tr -d " \n")" == 89504e470d0a1a0a ]]'
 check "icon is not animated" '! grep -q acTL assets/icon.png'
+check "icon is under 200 KB" '(( $(stat -c %s assets/icon.png) < 204800 ))'
+check "template and ca_profile point to assets/icon.png on main" 'grep -qF "<Icon>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/assets/icon.png</Icon>" templates/dyson-sphere-program-nebula.xml && grep -qF "<Icon>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/assets/icon.png</Icon>" ca_profile.xml'
+# The original drawing still works (the fallback), and the checker and set-icon.sh do what they say.
+python3 scripts/make-icon.py "$tmp/drawn.png" >/dev/null
+check "scripts/make-icon.py draws a valid icon" 'python3 scripts/check-icon.py "$tmp/drawn.png" >/dev/null'
+python3 - "$tmp" <<'PNGS'
+import struct, sys, zlib
+def png(path, w, h, extra=b"", pad=0):
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    rows = b"".join(b"\0" + b"\0\0\0" * w for _ in range(h))
+    body = chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + extra
+    body += chunk(b"IDAT", zlib.compress(rows)) + (chunk(b"tEXt", b"pad\0" + b"x" * pad) if pad else b"")
+    open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + body + chunk(b"IEND", b""))
+d = sys.argv[1]
+png(f"{d}/ok512.png", 512, 512)
+png(f"{d}/wide.png", 512, 256)
+png(f"{d}/small.png", 128, 128)
+png(f"{d}/big.png", 256, 256, pad=210 * 1024)
+png(f"{d}/anim.png", 256, 256, extra=struct.pack(">I", 8) + b"acTL" + b"\0" * 8 + b"\0\0\0\0")
+open(f"{d}/notpng.png", "wb").write(b"GIF89a" + b"\0" * 40)
+PNGS
+check "check-icon: 512x512 is fine" 'python3 scripts/check-icon.py "$tmp/ok512.png" >/dev/null'
+for bad in wide small big anim notpng; do
+  check "check-icon: refuses $bad.png" '! python3 scripts/check-icon.py "$tmp/$bad.png" >/dev/null'
+done
+mkdir -p "$tmp/repo/scripts" "$tmp/repo/assets"
+cp scripts/set-icon.sh scripts/check-icon.py "$tmp/repo/scripts/"
+cp assets/icon.png "$tmp/repo/assets/icon.png"
+check "set-icon.sh: refuses a bad picture and leaves the icon" '! "$tmp/repo/scripts/set-icon.sh" "$tmp/wide.png" >/dev/null 2>&1 && cmp -s assets/icon.png "$tmp/repo/assets/icon.png"'
+check "set-icon.sh: copies a good one into assets/icon.png" '"$tmp/repo/scripts/set-icon.sh" "$tmp/ok512.png" >/dev/null && cmp -s "$tmp/ok512.png" "$tmp/repo/assets/icon.png"'
+check "README: Credits say a new icon may replace the drawn one" 'grep -qF "scripts/set-icon.sh NEW.png" README.md && [[ -f assets/ICON.md ]]'
 
 # --- licence: one SPDX id for this project, the same in the image label, the templates, README and notices
 spdx="$(sed -n 's/.*org\.opencontainers\.image\.licenses="\([^"]*\)".*/\1/p' Dockerfile)"
@@ -385,7 +402,7 @@ done
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup bin/dsp-web scripts/make-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web scripts/make-icon.py scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse

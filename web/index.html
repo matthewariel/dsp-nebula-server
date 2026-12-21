@@ -225,6 +225,11 @@
   .actions + p { margin-top: 12px; }
 
   /* The Server tab: GAME SPEED (widest), SAVE, PLAYERS; the log under them. */
+  /* The join address: big and easy to copy, at the top of the Server tab. */
+  .card.join { display: flex; flex-direction: column; gap: 6px; border-left: 3px solid var(--accent); }
+  .join-row { display: flex; align-items: center; gap: 12px 16px; flex-wrap: wrap; min-width: 0; }
+  .join-addr { font: 500 30px/1.15 var(--mono); color: var(--bright); overflow-wrap: anywhere; user-select: all;
+               font-variant-numeric: tabular-nums; min-width: 0; }
   .cards3 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px; margin: 0 0 16px; }
   .cards3 .card { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .kicker { font: 500 12px/1.4 var(--body); letter-spacing: .1em; text-transform: uppercase; color: var(--muted2); margin: 0; }
@@ -326,13 +331,11 @@
         by itself.</li>
   </ol>
 
-  <p class="muted note">This is the normal Steam sign-in, done once. Your account downloads the game, and the
-     game needs Steam running next to it. Steam runs in offline mode there, which is meant to leave the account
-     free for your own PC.</p>
-
   <p id="why-steam" class="muted note"><b>Why a Steam sign-in?</b> Dyson Sphere Program has no separate dedicated-server
-     download, so the server runs the full game, which needs a Steam account that owns it. It uses a real Steam
-     login, the same Steam client you use at home: no Steam emulator, no cracked or patched files.</p>
+     download, so the server runs the full game, which needs a Steam account that owns it and Steam running next to
+     it. This is the normal Steam sign-in, done once, in the same Steam client you use at home:
+     no Steam emulator, no cracked or patched files. Steam runs in offline mode there, which is meant to leave the
+     account free for your own PC.</p>
 
   <details>
     <summary>More details</summary>

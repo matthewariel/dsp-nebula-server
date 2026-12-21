@@ -3,8 +3,8 @@
 (the players). Original artwork made only by this script; no game art. Plain Python, no libraries needed.
 
 Usage: python3 scripts/make-icon.py [OUT]   (default assets/icon.png next to this script's folder)
-The pixels are the same on every run, so a changed file in git means the drawing changed. (The file bytes can
-differ between zlib builds; tests/test-repo.sh compares the pixels.)
+The pixels are the same on every run. This is the original icon and the fallback: a new picture may replace
+assets/icon.png (scripts/set-icon.sh; see assets/ICON.md), and tests/test-repo.sh then no longer expects these pixels.
 """
 import math
 import struct

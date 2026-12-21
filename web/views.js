@@ -187,7 +187,7 @@ export function serverView(state, now, list) {
     playTime: save ? fmtPlayTime(save.play_time_h) : '',
     lastSave: save && save.save_time_utc ? save.save_time_utc : '',
     players: playerCount(state),
-    port: (state && state.port) || 8469,
+    port: joinPort(state),
     pending,
     disk,
     versions: [['Image', v.image], ['Game', v.game], ['Nebula', v.nebula]].filter((x) => x[1])
@@ -200,6 +200,31 @@ export function serverView(state, now, list) {
   };
 }
 
+// The port players join on: Settings > Game, Join port (state.join_port), else the game's own port. The container
+// cannot see Docker's port mapping, so a host port other than the game's is set there.
+export function joinPort(state) {
+  const ok = (p) => Number.isInteger(p) && p > 0 && p < 65536;
+  if (state && ok(state.join_port)) return state.join_port;
+  return state && ok(state.port) ? state.port : 8469;
+}
+
+// The join address on the Server tab: this page's host (an IP address or a name, as the browser opened it) and the
+// join port. HOST: location.hostname. A host only this computer knows (localhost) gets a note instead.
+export function joinView(state, host) {
+  const port = joinPort(state);
+  let h = String(host || '').trim();
+  if (h.includes(':') && !h.startsWith('[')) h = `[${h}]`;  // an IPv6 address
+  const local = !h || /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/i.test(h);
+  return {
+    address: local ? `<server IP>:${port}` : `${h}:${port}`,
+    port,
+    copyable: !local,
+    note: local ? 'Open this page by the server\'s address on your network to see the full address.'
+      : 'Players type this in Nebula\'s Join Game. From outside your network they use your public IP, with this '
+        + 'port forwarded on your router.',
+  };
+}
+
 // The header: the line under the brand, the versions on the right, and the status badge.
 const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Needs attention', 'bad'],
   failed: ['Needs attention', 'bad'], 'steam-stopped': ['Needs attention', 'bad'], 'rolled-back': ['Starting', 'warn'],
@@ -209,7 +234,7 @@ export function headerView(state, now, host, lost) {
   const v = (state && state.versions) || {};
   const running = s === 'server-running';
   const facts = [host || ''];
-  facts.push(`port ${(state && state.port) || 8469}`);
+  facts.push(`port ${joinPort(state)}`);
   if (running && state.speed && state.speed.running_since) facts.push(`up ${fmtShort(now - state.speed.running_since)}`);
   const b = running && state.backup;
   if (b) {
@@ -689,9 +714,13 @@ export function multiplayerView(settings, state) {
 const SERVER_CARDS = [
   ['game', 'Game', [
     ['workers', 'Worker threads', 'workers', 'Simulation worker threads. Auto fits them to the CPUs this container '
-      + 'may use (CPU pinning); Game leaves the game\'s own choice; or a number.'],
+      + 'may use (CPU pinning); Game leaves the game\'s own choice; or a number. More workers cost CPU, not speed. '
+      + 'On a server shared with other services, set a small number or pin the container to cores that are free '
+      + '(README, CPU pinning).'],
     ['steam_offline', 'Steam offline mode', 'bool', 'Meant to leave your Steam account free for your own PC. Turn '
       + 'it off only when the server has a Steam account of its own.'],
+    ['join_port', 'Join port', 'number', 'The port players use to join, shown on the Server tab. Set this to the '
+      + 'host port in your template if you changed it (e.g. 8460): the container cannot see it.'],
   ]],
   ['updates', 'Updates', [
     ['auto_update', 'Automatic updates', 'bool', 'Nebula, its mods and the game stay up to date (the game only '
