@@ -151,6 +151,8 @@ TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=u
 STATIC = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/views.js": "views.js",
           "/tracker.js": "tracker.js"}
 SPEED_HISTORY = 24
+# How often dsp-web looks at the autosaves for the trend line, whether or not a page is open (only test runs change it).
+SPEED_SAMPLE_S = float(E.get("DSP_SPEED_SAMPLE_S") or 30)
 # The WebUI's own fonts (web/fonts/: woff2 files and their licences); the page loads nothing from the internet.
 FONT_PATH = re.compile(r"/fonts/[A-Za-z0-9-]+\.(woff2|txt)")
 NOVNC_PATH = re.compile(r"/(core|vendor)/[A-Za-z0-9_./-]+")
@@ -468,6 +470,7 @@ class App:
         self.speed_lock, self.speed_run, self.speed_hist = threading.Lock(), None, []
         if not setup_only:
             self.clean_uploads(0)
+            threading.Thread(target=self.speed_sampler, name="speed", daemon=True).start()
 
     # -- small things
 
@@ -658,6 +661,21 @@ class App:
                 self.speed_hist = (self.speed_hist + [(r["at"], r["ups"])])[-SPEED_HISTORY:]
             hist = [u for _, u in self.speed_hist]
         return dict(r, running_since=since, history=hist)
+
+    def speed_sampler(self):
+        """Every SPEED_SAMPLE_S seconds: the game speed of the newest autosaves into the trend line, so it fills while
+        no page is open (one status read, and a few stat() calls while the game runs; headers only when one changed)."""
+        while True:
+            time.sleep(SPEED_SAMPLE_S)
+            try:
+                self.speed(self.status())
+            except Exception as e:  # never ends the thread; the next round tries again
+                log(f"game speed: {e}")
+
+    def log_tag(self):
+        """An ETag for /api/log: changes when the server log, its older part or the game log changes."""
+        key = (stat_key(LOG_FILE), stat_key(LOG_FILE + ".1"), stat_key(GAME_LOG))
+        return f'"log-{zlib.crc32(repr(key).encode()) & 0xFFFFFFFF:x}"'
 
     def server_log(self):
         """The server log (DSP_LOG_FILE) and the key lines of the game's own log, each read from its end."""
@@ -966,7 +984,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # The log names client addresses, saves and every action: only for those who may change things
                 # (with a PIN set: its session; without one: a home-network Host and client).
                 self.need_writable()
-                return self.send_json(200, {"ok": True, **app.server_log()})
+                tag = app.log_tag()
+                if self.headers.get("If-None-Match") == tag:
+                    return self.send_body(304, b"", "application/json", (("ETag", tag),))
+                return self.send_json(200, {"ok": True, **app.server_log()}, (("ETag", tag),))
             if path == "/api/settings":
                 try:
                     return self.send_json(200, {"ok": True, **app.bk.Settings(app.data).show(MODS_DIR)})

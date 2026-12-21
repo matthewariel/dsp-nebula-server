@@ -986,6 +986,37 @@ class LogAndSpeed(Web):
         self.post("/api/worlds/cancel")
         self.assertIn("WebUI: 127.0.0.1 cancel", slog.read_text())
 
+    def test_game_speed_trend_fills_with_no_page_open(self):
+        # dsp-web samples the autosaves on its own: autosaves made while nobody asks for /api/state still count.
+        self.start(DSP_SPEED_SAMPLE_S="0.1")
+        t = int(time.time()) - 3600
+        self.set_status("server-running", step_since=t)
+        tick, when = 60_000, t + 600
+        os.utime(dsv(self.saves / "_autosave_0.dsv", tick=tick), (when, when))
+        for i in range(4):
+            os.rename(self.saves / "_autosave_0.dsv", self.saves / "_autosave_1.dsv")
+            tick, when = tick + 480 * (60 - i * 10), when + 480
+            os.utime(dsv(self.saves / "_autosave_0.dsv", tick=tick), (when, when))
+            time.sleep(0.5)
+        self.assertEqual(self.req("GET", "/api/state")[2]["speed"]["history"], [60.0, 50.0, 40.0, 30.0])
+
+    def test_log_etag(self):
+        slog = self.b / "logs" / "server.log"
+        slog.parent.mkdir(parents=True, exist_ok=True)
+        slog.write_text("[10:00:00] one\n")
+        self.start(DSP_LOG_FILE=slog)
+        st, hd, body = self.req("GET", "/api/log")
+        tag = hd.get("etag")
+        self.assertEqual((st, body["server"][0]), (200, "[10:00:00] one"))
+        self.assertTrue(tag)
+        st, hd, body = self.req("GET", "/api/log", headers={"If-None-Match": tag})
+        self.assertEqual((st, hd.get("etag"), body), (304, tag, b""))
+        with open(slog, "a") as f:
+            f.write("[10:00:01] two\n")
+        st, hd, body = self.req("GET", "/api/log", headers={"If-None-Match": tag})
+        self.assertEqual((st, body["server"][-1]), (200, "[10:00:01] two"))
+        self.assertNotEqual(hd.get("etag"), tag)
+
     def test_game_speed_from_the_autosaves(self):
         self.start()
         t = int(time.time()) - 3600

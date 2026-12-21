@@ -476,6 +476,8 @@ lists again only when `rev` changes. The Server tab also asks for `/api/log` eve
 
 **Server log** (`GET /api/log`). `{server, game, now}`: the last 150 lines of the server log and the last lines of
 the game's `BepInEx/LogOutput.log`, each read from at most the last 256 KB of the file and cached until it changes.
+It carries an `ETag` made from the three files' stat keys; the page sends it back (`If-None-Match`) and gets a `304`
+with no body while nothing changed.
 The server log is `DSP_LOG_FILE` (`data/logs/server.log`, exported by `entrypoint.sh` in mode server): `log()` in
 `lib.sh`, `dsp-backup` and `dsp-web` append each line there as well as printing it, with one `O_APPEND` write;
 `entrypoint.sh` moves it to `server.log.1` at a start past 1 MiB, `dsp-backup` past 4 MiB (`server.log.1` fills up a
@@ -495,7 +497,8 @@ under 20 s apart, or the ticks went back), `paused` when the ticks did not move 
 is connected). Cached until one of those files changes. The game renames its autosaves (0 to 1 to 2 ...), which
 keeps their times. `running_since` is when the game had loaded: the header's *up* time. `history` is kept by
 `dsp-web` in memory: the last 24 `ups` values of this run (one per newer autosave pair; emptied when
-`running_since` changes or `dsp-web` restarts), for the trend line.
+`running_since` changes or `dsp-web` restarts), for the trend line. A thread in `dsp-web` looks every 30 s, so the
+line fills while no page is open (one status read and a few `stat()` calls; headers only when an autosave changed).
 
 **Next backup** (`backup` in `/api/state`, while `server-running`): `{every, due}`, `due` being the last backup's
 time (`last_at` in `data/.backup-state.json`) plus `every` minutes, or null before the first one; the keeper takes

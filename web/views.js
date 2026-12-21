@@ -245,20 +245,32 @@ const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? (x >= 10 ? Mat
 
 // Extra values of one player or planet row, in a fixed order for the known ones, then any others: the 1.2 stats
 // plugin only adds data, the page shows it as it comes.
-const KNOWN = { ping_ms: (x) => `${Math.round(x)} ms`, ups: (x) => `${num(x)} UPS`, planet: String, status: String };
+const finite = (x) => typeof x === 'number' && Number.isFinite(x);
+const text = (x) => typeof x === 'string' || finite(x);
+const upsText = (x) => (x < 100 ? x.toFixed(1) : String(Math.round(x)));
+// Each known key: [does the value have the right type, how it shows]. A value of the wrong type is left out.
+const KNOWN = {
+  ping_ms: [finite, (x) => `${Math.round(x)} ms`],
+  ups: [finite, (x) => `${upsText(x)} UPS`],
+  planet: [text, String],
+  status: [text, String],
+};
 function rowValues(row) {
   const out = [];
-  for (const [k, f] of Object.entries(KNOWN)) {
-    if (row[k] !== undefined && row[k] !== null && row[k] !== '') out.push(f(row[k]));
+  for (const [k, [ok, f]] of Object.entries(KNOWN)) {
+    if (ok(row[k]) && row[k] !== '') out.push(f(row[k]));
   }
   for (const [k, x] of Object.entries(row).sort(([a], [b]) => a.localeCompare(b))) {
-    if (k === 'name' || k in KNOWN || x === null || x === undefined || x === '') continue;
-    if (typeof x === 'string' || typeof x === 'number' || typeof x === 'boolean') out.push(String(x));
+    if (k === 'name' || k in KNOWN) continue;
+    const label = k.replace(/_/g, ' ');
+    // Other keys show with their name: "deaths 3", "afk" (a true flag; false shows nothing).
+    if (x === true) out.push(label);
+    else if ((typeof x === 'string' && x !== '') || finite(x)) out.push(`${label} ${x}`);
   }
   return out;
 }
 const rows = (list) => (Array.isArray(list) ? list : []).filter((x) => x && typeof x === 'object')
-  .map((x) => ({ name: String(x.name ?? ''), values: rowValues(x) }));
+  .map((x) => ({ name: text(x.name) ? String(x.name) : '', values: rowValues(x) }));
 
 // The GAME SPEED card: state.speed is { ups, paused, at, history: [ups, ...] (this run, oldest first),
 // planets?: [{ name, ups?, ... }] }. RUNNING false: the game does not run.

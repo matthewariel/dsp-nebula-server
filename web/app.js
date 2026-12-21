@@ -417,7 +417,7 @@ function playersCardEl(c) {
 // scroll place and focus), filled by logPoll every 5 s while the Server tab is open and the page visible. Read-only.
 // It opens at the newest lines, and follows them while it is scrolled to the end.
 let logWhich = 'server', logData = null, logTimer = null, logEl = null, logPre = null, logEmpty = null, logJump = true;
-let logPaused = false, pauseBtn = null, backupBtn = null;
+let logPaused = false, pauseBtn = null, backupBtn = null, logTag = null;
 try { if (localStorage.getItem('dsp-log') === 'game') logWhich = 'game'; } catch (err) { /* no storage */ }
 function logCard() {
   if (!logEl) {
@@ -465,8 +465,21 @@ async function logPoll() {
   clearTimeout(logTimer);
   logTimer = null;
   if (tab !== 'server' || document.hidden || $('tabs-view').hidden) return;
-  const r = await getJSON('/api/log').catch(() => null);
-  if (r && (r.ok || r.error !== 'network')) {
+  // Sent with the last answer's ETag: a 304 (nothing new) keeps the lines as they are.
+  let r = null;
+  try {
+    const res = await fetch('/api/log', { cache: 'no-store', credentials: 'same-origin',
+      headers: logTag && logData && logData.ok ? { 'If-None-Match': logTag } : {} });
+    if (res.status === 304) r = 'same';
+    else {
+      r = await res.json().catch(() => ({ ok: false, error: 'network' }));
+      if (!res.ok && r.ok !== false) r = { ok: false, error: 'network' };
+      logTag = r.ok ? res.headers.get('ETag') : null;
+    }
+  } catch (err) { r = null; }
+  if (r === 'same') {
+    drawLog(false);
+  } else if (r && (r.ok || r.error !== 'network')) {
     logData = r;
     drawLog(logJump);
     if (r.ok) logJump = false;
@@ -858,7 +871,7 @@ function drawSettings() {
       h('p', {}, 'A template variable only gives a setting its first value; after that this page wins. "Use template value" '
         + 'goes back to what the template says. The backup settings are on the Backups tab.'),
       h('p', { class: 'muted' }, serverView(state, now(), null).versions || ''),
-      h('p', {}, h('a', { href: 'https://github.com/matthewariel/dsp-nebula-server#readme', target: '_blank', rel: 'noopener noreferrer' }, 'README and help'))),
+      h('p', {}, h('a', { class: 'touch', href: 'https://github.com/matthewariel/dsp-nebula-server#readme', target: '_blank', rel: 'noopener noreferrer' }, 'README and help'))),
   ];
 }
 

@@ -279,13 +279,29 @@ eq('players card: count only (1.1)', { count: '2', rows: [], note: 'Names come w
 eq('players card: nobody', 'Nobody connected.', V.playersCard({ count: 0, source: 'connections' }).note);
 eq('players card: not running', { count: '–', rows: [], note: 'Shown while the server runs.', source: '' }, V.playersCard(null));
 eq('players card: a list from the plugin, known values first, then any others',
-  { count: '2', rows: [{ name: 'Matt', values: ['18 ms', 'Eta Lupi III', 'building', 'mecha 3'] }, { name: 'Sam', values: ['42 ms', 'in space'] }], note: '', source: 'plugin' },
+  { count: '2', rows: [{ name: 'Matt', values: ['18 ms', 'Eta Lupi III', 'building', 'zz mecha 3'] }, { name: 'Sam', values: ['42 ms', 'in space'] }], note: '', source: 'plugin' },
   V.playersCard({ count: 2, source: 'plugin', list: [{ name: 'Matt', ping_ms: 18.2, planet: 'Eta Lupi III', status: 'building', zz: 'mecha 3', nested: { x: 1 } }, { name: 'Sam', ping_ms: 42, planet: 'in space' }] }));
+eq('players card: other keys show with their name, a true flag as its name',
+  [{ name: 'Ann', values: ['afk', 'deaths 3', 'last planet Lupus II'] }],
+  V.playersCard({ count: 1, source: 'plugin', list: [{ name: 'Ann', deaths: 3, afk: true, muted: false, last_planet: 'Lupus II' }] }).rows);
+{
+  const odd = { toString: 1, valueOf: 1 };
+  let out = null, err = null;
+  try {
+    out = [V.playersCard({ count: 1, source: 'plugin', list: [{ name: odd, planet: { a: 1 }, ping_ms: 'x', status: odd, ups: NaN, x: odd }, { name: 42, ping_ms: NaN }] }),
+      V.speedCard({ ups: 60, at: now, history: [], planets: [{ name: { a: 1 }, ups: 'z' }, { name: 'P', ups: null }] }, 1, now, true)];
+  } catch (e) { err = String(e); }
+  eq('rows: values of the wrong type do not break the view', null, err);
+  const shown = JSON.stringify(out);
+  eq('rows: no NaN, null or [object Object] shown', false, /NaN|null UPS|object Object/.test(shown));
+  eq('rows: wrong types are left out', [{ name: '', values: [] }, { name: '42', values: [] }], out && out[0].rows);
+  eq('planets: wrong types are left out', [{ name: '', values: [] }, { name: 'P', values: [] }], out && out[1].planets);
+}
 eq('players card: junk in the list is skipped', [], V.playersCard({ count: 1, list: [null, 5, 'x'] }).rows);
 const sc = V.speedCard({ ups: 59.94, paused: false, at: now, history: [60, 59.8, 'x', 59.9] }, 2, now, true);
 eq('speed card: one decimal, the line, the history', ['59.9', 'UPS', `Full speed is 60 · from the last two autosaves, ${hhmm}`, [60, 59.8, 59.9], []],
   [sc.value, sc.unit, sc.line, sc.history, sc.planets]);
-eq('speed card: planets from the plugin', [{ name: 'Eta Lupi III', values: ['58 UPS', 'factory'] }, { name: 'Lupus II', values: ['60 UPS'] }],
+eq('speed card: planets from the plugin', [{ name: 'Eta Lupi III', values: ['57.8 UPS', 'load factory'] }, { name: 'Lupus II', values: ['60.0 UPS'] }],
   V.speedCard({ ups: 60, at: now, history: [], planets: [{ name: 'Eta Lupi III', ups: 57.8, load: 'factory' }, { name: 'Lupus II', ups: 60 }] }, 1, now, true).planets);
 eq('speed card: nobody connected', ['Paused', true, `Nebula pauses the game while nobody is connected · last measured 57 UPS, ${hhmm}`],
   ((c) => [c.value, c.dim, c.line])(V.speedCard({ ups: 57, at: now }, 0, now, true)));
