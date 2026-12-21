@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline checks of the repository itself: the Unraid template and ca_profile.xml (fields Community Applications
 # needs, links to this repository, the icon), the compose file, the workflow (actions pinned by commit), the
-# Dockerfile's pinned base, the icon (made by scripts/make-icon.py, not animated), and the syntax of every script.
+# Dockerfile's pinned base, the icon (a square PNG of a sensible size, not animated), and the syntax of every script.
 # Also: the advice for an appdata folder on an Unraid user share (shfs) is in the template, README, docs, log line and
 # page, and the template's Appdata volume is what the container's check looks at (on and off, with a made-up mountinfo).
 # Usage: tests/test-repo.sh
@@ -72,25 +72,12 @@ check "compose uses the image" 'grep -q "image: $image:latest" docker-compose.ym
 old="$(git ls-files -z --cached --others --exclude-standard 2>/dev/null | xargs -0 grep -l -E 'dsp-nebula-docker|matthewariel/dsp-server|ghcr\.io/[a-z]+/dsp-server' -- 2>/dev/null | grep -v '^tests/test-repo.sh$' || true)"
 check "no old repository or image names (${old//$'\n'/ })" '[[ -z "$old" ]]'
 
-# --- icon: the committed file is what the script draws, a PNG and not animated (no acTL chunk).
-# The pixels are compared, not the file bytes: zlib builds (zlib, zlib-ng) compress the same pixels differently.
+# --- icon: assets/icon.png (see assets/ICON.md): a PNG, square, 256x256, small, not animated (no acTL chunk).
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-python3 scripts/make-icon.py "$tmp/icon.png" >/dev/null
-same_pixels() {
-  python3 - "$1" "$2" <<'PIXELS'
-import struct, sys, zlib
-def pixels(path):
-    data, pos, idat, head = open(path, "rb").read(), 8, b"", None
-    while pos < len(data):
-        n, kind = struct.unpack(">I4s", data[pos:pos + 8])
-        if kind == b"IHDR": head = data[pos + 8:pos + 8 + n]
-        if kind == b"IDAT": idat += data[pos + 8:pos + 8 + n]
-        pos += 12 + n
-    return head, zlib.decompress(idat)
-sys.exit(0 if pixels(sys.argv[1]) == pixels(sys.argv[2]) else 1)
-PIXELS
-}
-check "assets/icon.png has the pixels scripts/make-icon.py draws" 'same_pixels assets/icon.png "$tmp/icon.png"'
+icon_size() { python3 -c 'import struct, sys; d = open(sys.argv[1], "rb").read(24); print("%dx%d" % struct.unpack(">II", d[16:24]))' "$1"; }
+check "icon is 256x256 ($(icon_size assets/icon.png))" '[[ "$(icon_size assets/icon.png)" == 256x256 ]]'
+check "icon is under 200 KB" '[[ "$(stat -c %s assets/icon.png)" -lt 204800 ]]'
+check "icon has its source note" 'grep -q "Nano Banana" assets/ICON.md'
 check "icon is a PNG" '[[ "$(head -c 8 assets/icon.png | od -An -tx1 | tr -d " \n")" == 89504e470d0a1a0a ]]'
 check "icon is not animated" '! grep -q acTL assets/icon.png'
 
@@ -385,7 +372,7 @@ done
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup bin/dsp-web scripts/make-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web tests/test_mods.py tests/test_backup.py tests/test_web.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse
