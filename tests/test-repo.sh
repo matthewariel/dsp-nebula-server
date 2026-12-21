@@ -241,6 +241,11 @@ for what in "migrated_at" "previous.restore/" "ionice -c2 -n7" "world apply --fi
 done
 check "template: SAVE also names a save in the Save folder" '[[ "$(tpl_attr SAVE Description)" == *"save name in the running world"* ]]'
 check "compose: the WebUI stays on this machine by default" 'grep -qE "^      - \"127\.0\.0\.1:8479:6080/tcp\"" docker-compose.yml'
+check "README: other hosts say it is tested on Unraid" 'grep -q "^\*\*Tested on Unraid.\*\* " README.md'
+check "README: docker run gives the stop the same 150 s as Compose" 'grep -q -- "--stop-timeout 150" README.md && grep -q "stop_grace_period: 150s" docker-compose.yml'
+check "README: docker run keeps the WebUI on this machine" 'grep -q -- "-p 127.0.0.1:8479:6080/tcp" README.md'
+check "README: amd64 only is said" 'grep -q "64-bit x86 CPU (amd64)" README.md'
+check "compose memory comment matches the README plan" 'grep -q "40-45 GB for a late-game save of 8-10 GB" README.md && grep -q "40-45 GB for" docker-compose.yml && grep -q "50-60 GB for 12 GB or more" docker-compose.yml'
 check "compose has WEBUI and WEBUI_PIN" 'grep -qE "^      WEBUI: \"on\" " docker-compose.yml && grep -qE "^      WEBUI_PIN: \"\" " docker-compose.yml'
 check "template: ExtraParams keeps --stop-timeout=150" 'grep -qF "<ExtraParams>--init --stop-timeout=150</ExtraParams>" "$tpl"'
 check "template: Requires does not list the time-outs" 'python3 -c "import sys, xml.etree.ElementTree as E; sys.exit(\"timeout\" in E.parse(sys.argv[1]).getroot().findtext(\"Requires\").lower())" "$tpl"'

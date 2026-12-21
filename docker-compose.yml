@@ -39,7 +39,8 @@ services:
       - ./dsp-nebula:/appdata      # steam/, game/, mods/, data/ and backups/ are created in it
       # Backups on another disk: uncomment and point at a folder there.
       # - /mnt/otherdisk/dsp-backups:/backups
-    # Memory: plan for 12 GB for a new or small game, 18 GB or more for a large late-game save (README,
-    # "Memory"). No limit is safest for the game: at a limit it is ended without saving. If you set one,
-    # leave 4 GB above what the server uses after loading:
+    # Memory: plan for 12 GB for a new or small game, about 18 GB for a save file up to about 2 GB, 40-45 GB for
+    # a late-game save of 8-10 GB and 50-60 GB for 12 GB or more (README, "Memory"). No limit is safest for the
+    # game: at a limit it is ended without saving. If you set one, leave 4 GB above what the server uses after
+    # loading:
     # mem_limit: 12g

@@ -2,7 +2,8 @@
 
 A headless multiplayer server for [Dyson Sphere Program](https://store.steampowered.com/app/1366540/),
 using the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula). It runs the Windows game
-under Wine, next to a real Steam client. Made for Unraid, works with plain Docker too.
+under Wine, next to a real Steam client. Made and tested on Unraid; the same image runs on other Linux
+Docker hosts (see [Other Docker hosts](#other-docker-hosts)).
 
 Image: `ghcr.io/matthewariel/dsp-nebula-server` (tag `latest`; each release also has a version tag like `1.0.0`,
 see [Releases](#releases)).
@@ -59,7 +60,17 @@ the whole time: see [WebUI](#webui).
 
 The server runs Steam in offline mode, which is meant to leave your account free for your own PC.
 
-## Quick start with Docker Compose
+## Other Docker hosts
+
+**Tested on Unraid.** The image is the same everywhere, so Docker Compose and other Linux Docker hosts should
+work the same way, but they have not been tested there yet. If you run it somewhere else, a report in the
+[issue tracker](https://github.com/matthewariel/dsp-nebula-server/issues) is welcome, working or not.
+
+- The host needs a 64-bit x86 CPU (amd64). The image does not run on ARM: no Raspberry Pi, no ARM NAS, and no
+  Apple Silicon Mac without emulation.
+- The same needs as on Unraid apply: see [What you need](#what-you-need) and [Memory](#memory-ram).
+
+### Docker Compose
 
 ```
 curl -O https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/docker-compose.yml
@@ -67,10 +78,42 @@ docker compose up -d
 docker compose logs -f      # open http://localhost:8479/ when the log asks for the sign-in
 ```
 
-The WebUI is only reachable from the same machine. For a server without a screen, run
-`ssh -L 8479:localhost:8479 yourserver` on your PC first, then open the same address there. To open it to your
-home network instead, change the port line to `"8479:6080/tcp"` and set a PIN (see [PIN](#pin)).
-Everything is kept in `./dsp-nebula/`.
+Everything is kept in `./dsp-nebula/`. The compose file lists every setting with its default; see
+[Settings](#settings).
+
+### docker run
+
+The same as the compose file, without it:
+
+```
+mkdir -p dsp-nebula
+docker run -d --name dsp-nebula --init --restart unless-stopped --stop-timeout 150 \
+  -p 8469:8469/tcp -p 127.0.0.1:8479:6080/tcp \
+  -e PUID="$(id -u)" -e PGID="$(id -g)" -e LOGIN_URL=http://localhost:8479/ \
+  -v "$PWD/dsp-nebula:/appdata" \
+  ghcr.io/matthewariel/dsp-nebula-server:latest
+docker logs -f dsp-nebula   # open http://localhost:8479/ when the log asks for the sign-in
+```
+
+Other settings go in as more `-e NAME=value` lines (see [Settings](#settings)). Portainer and the container
+apps of NAS systems ask for the same things in their own forms: the image, the two ports, one folder mounted at
+`/appdata`, `PUID` and `PGID`, and a stop timeout of 150 seconds if the form has one.
+
+### What is different from Unraid
+
+- **The WebUI is only reachable from the same machine.** For a server without a screen, run
+  `ssh -L 8479:localhost:8479 yourserver` on your PC first, then open the same address there. To open it to your
+  home network instead, change the port to `8479:6080/tcp` and set a PIN (see [PIN](#pin)).
+- **Who owns the files.** `PUID` and `PGID` are the user and group that own the data folder. Unraid uses 99 and
+  100; on most Linux systems your own user is 1000 (`id -u` and `id -g` show it).
+- **Time to stop.** The server saves the game when it stops, and a big save takes a minute or more. The compose
+  file (`stop_grace_period: 150s`) and `--stop-timeout 150` above give it that time for `docker stop` and
+  `docker compose down`. Without them, Docker waits only 10 seconds and the exit save can be cut short (the
+  previous saves are kept; see [Stopping](#stopping-and-unraids-time-outs)). Before you shut the host itself
+  down, stop the container first, unless you know your system gives Docker that long.
+- **Players outside your network** need TCP port 8469 forwarded to the host on your router, as on Unraid.
+- **Memory limits.** None is safest: at a limit the game is ended without saving. If you set one, leave 4 GB
+  above what the server uses after loading (see [Memory](#memory-ram)).
 
 ## WebUI
 
