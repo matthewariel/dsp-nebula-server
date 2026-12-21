@@ -145,7 +145,7 @@ print(c[0].get(sys.argv[3]) if c else "MISSING")' "$tpl" "$1" "$2"
 }
 # Settings live in the WebUI (data/settings.json); a variable only seeds the first value. Each one: a commented example
 # in the compose file with the code's default, a row in the README's variables table, and not in the template.
-for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 NEBULA_VERSION: MODS: UPS: WORKERS:auto STEAM_OFFLINE:1 \
+for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 NEBULA_VERSION: MODS: WORKERS:auto STEAM_OFFLINE:1 \
             BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 STOP_WAIT:90 STEAM_WAIT:180 WORLD_LOAD_TIMEOUT_MIN:30 \
             TRASH_DAYS:14 EXTRA_ARGS: SAVE: RESTORE:; do
   var="${pair%%:*}"; def="${pair#*:}"
@@ -153,9 +153,17 @@ for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 NEBULA_VERSION: MODS: UPS: WORKE
   check "compose has $var: \"$def\" as a commented example" 'grep -qE "^      # $var: \"$def\" " docker-compose.yml && ! grep -qE "^      $var:" docker-compose.yml'
   check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'
 done
-for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS UPS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS; do
+for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS; do
   check "README: $var sets the first value only" 'grep -qE "^\| \`$var\` \| First value only" README.md'
 done
+# UPS is gone (Nebula's -ups never holds on a dedicated server): nowhere offered as settable, only named as ignored.
+check "template has no UPS" '[[ "$(tpl_attr UPS Default)" == MISSING ]] && ! grep -q "\bUPS\b" "$tpl"'
+check "compose has no UPS, not even as an example" '! grep -q "\bUPS\b" docker-compose.yml'
+check "README: UPS is not used and is ignored" 'grep -qE "^\| \`UPS\` \| Not used any more\..*is ignored, with one line in the log" README.md'
+check "README: no setting for ticks per second" '! grep -qiE "ticks per second, worker|\"ups\"|settings reset ups|Settings > Game\*\)\. Simulation speed" README.md'
+check "the template names no game speed setting" '! grep -qi "the game.s speed" "$tpl"'
+check "how-it-works: says why there is no ticks per second setting" 'grep -qF "Ticks per second: not a setting" docs/how-it-works.md && grep -qF "1.2 stats plugin" docs/how-it-works.md && ! grep -qF "| \`ups\` | \`UPS\` |" docs/how-it-works.md'
+check "code: no ups setting" '! grep -qE "\"ups\": (\"UPS\"|\()|\"nebula_version\": \"\", \"ups\"|key == \"ups\"" bin/dsp-backup && grep -qF "SETTINGS_RETIRED = (\"ups\",)" bin/dsp-backup'
 for var in SAVE RESTORE; do check "README: $var is a one-shot action, not a setting" 'grep -qE "^\| \`$var\` \| Not a setting: a one-shot action" README.md'; done
 check "README: SAVE and RESTORE are covered by the WebUI's buttons" 'grep -qF "\`SAVE\` and \`RESTORE\` are for Compose and \`docker run\`" README.md && grep -qF "buttons do the same without a restart" README.md'
 check "README: Environment variables (Compose / docker run)" 'grep -qF "### Environment variables (Compose / docker run)" README.md'
@@ -163,7 +171,7 @@ check "README: Settings are set in the WebUI" 'grep -qF "Every setting is set in
 check "compose: points to the README's variables table" 'grep -qF "README, \"Environment variables" docker-compose.yml'
 check "compose: only PUID, PGID, LOGIN_URL and WEBUI are set" '[[ "$(sed -n "/^    environment:/,/^    volumes:/p" docker-compose.yml | grep -cE "^      [A-Z_]+:")" == 4 ]]'
 # The code's defaults, the same as the compose examples and the README.
-for pair in auto_update:True update_check_hours:6 nebula_version:'""' ups:None workers:'"auto"' steam_offline:True stop_wait:90 world_load_timeout_min:30 trash_days:14 steam_wait:180 extra_args:'""'; do
+for pair in auto_update:True update_check_hours:6 nebula_version:'""' workers:'"auto"' steam_offline:True stop_wait:90 world_load_timeout_min:30 trash_days:14 steam_wait:180 extra_args:'""'; do
   key="${pair%%:*}"; def="${pair#*:}"
   check "code default $key $def" 'grep -qF "\"$key\": $def" bin/dsp-backup'
 done
@@ -238,7 +246,7 @@ check "template: Appdata and Backups default to /mnt/user/appdata/dsp-nebula" '[
 check "template: the shown values match the defaults" 'python3 -c "import sys, xml.etree.ElementTree as E
 sys.exit(any((c.text or \"\") != (c.get(\"Default\") if \"|\" not in c.get(\"Default\") else c.get(\"Default\").split(\"|\")[0]) for c in E.parse(sys.argv[1]).getroot().findall(\"Config\")))" "$tpl"'
 check "entrypoint: stops on a folder in RAM before the WebUI and any mode but shell" '[[ "$(grep -n "storage_ram" bin/entrypoint.sh | head -n1 | cut -d: -f1)" -lt "$(grep -n "DSP_WEBUI=on" bin/entrypoint.sh | cut -d: -f1)" ]] && grep -qF "[[ -n \"\$ram\" && \"\$mode\" != shell ]]" bin/entrypoint.sh'
-for what in "is in the server's memory (RAM)" "in place of cache" "/mnt/user/appdata/dsp-nebula"; do
+for what in "is in the server's memory (RAM)" "Fix the pool's name" "/mnt/user/appdata/dsp-nebula"; do
   check "entrypoint: the RAM stop says '$what'" 'grep -qF -- "$what" bin/entrypoint.sh'
 done
 for what in "works on every server" "in the server's memory (RAM)" "The container stops at once"; do

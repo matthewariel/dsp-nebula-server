@@ -14,7 +14,7 @@
 # Settings (the WebUI's Settings tab; data/settings.json, see dsp-backup's Settings): in mode server the WebUI's
 #   values win and an environment variable only seeds a setting's first value. settings_load (lib.sh) reads them at
 #   each start into DSP_CFG_* shell variables, leaving the environment as it came in (the next seed reads it):
-#   UPS, EXTRA_ARGS, WORKERS (simulation worker threads: auto, game or a number; see "Worker threads" below),
+#   EXTRA_ARGS, WORKERS (simulation worker threads: auto, game or a number; see "Worker threads" below),
 #   STEAM_OFFLINE (default 1), STEAM_WAIT (seconds, default 180), STOP_WAIT (default 90; read again at the stop),
 #   AUTO_UPDATE (update.sh), NEBULA_VERSION and MODS (firstrun.sh). The keeper reads AUTO_UPDATE, UPDATE_CHECK_HOURS,
 #   WORLD_LOAD_TIMEOUT_MIN and the backup settings itself; dsp-backup reads TRASH_DAYS. Other modes keep plain
@@ -118,6 +118,13 @@ fi
 if [[ -n "${WEBUI_PIN:-}" ]]; then
   log "WebUI: WEBUI_PIN in the template is no longer used; set the PIN in the WebUI (Settings, Access) and remove the variable"
 fi
+# 1.0 and the first 1.1 builds passed UPS to the game as -ups. Nebula sets it right after the game starts, but the
+# game puts it back to 0 (its own 60) while it loads, so on a dedicated server it never held (docs/how-it-works.md,
+# Settings, "Ticks per second"). It is not passed any more; a UPS still set (an old template, Compose) gets this
+# one line.
+if [[ -n "${UPS:-}" ]]; then
+  log "Settings: UPS=$UPS is ignored: Nebula's -ups does not hold on a dedicated server (the game always runs at 60 ticks per second)."
+fi
 unset WEBUI_PIN
 if [[ "$worlds" != off ]]; then
   printf '%s\n' "$$" >/tmp/dsp-server.pid
@@ -200,8 +207,6 @@ elif compgen -G "$saves/*.dsv" >/dev/null; then
   args+=(-load "$loaded_stem"); loading="Loading the save $loaded_stem"
 else log "No save yet: creating a new game from nebulaGameDescSettings.cfg"; args+=(-newgame-cfg); loading="Creating a new game"
 fi
-ups="${DSP_CFG_UPS-${UPS:-}}"
-[[ -n "$ups" ]] && args+=(-ups "$ups")
 read -ra extra <<<"${DSP_CFG_EXTRA_ARGS-${EXTRA_ARGS:-}}"; args+=("${extra[@]}")
 
 # Stage: links to the read-only game files, real copies of everything that gets written.

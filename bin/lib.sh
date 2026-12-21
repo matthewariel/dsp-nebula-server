@@ -19,9 +19,9 @@ die() { log "ERROR: $*" >&2; exit 1; }
 
 # --- Settings (the WebUI's Settings tab; data/settings.json, kept by dsp-backup)
 # settings_load [--started]: the values server.sh uses (`dsp-backup settings shell`) into the shell variables
-# DSP_CFG_AUTO_UPDATE, DSP_CFG_NEBULA_VERSION, DSP_CFG_UPS, DSP_CFG_WORKERS, DSP_CFG_STEAM_OFFLINE, DSP_CFG_STOP_WAIT,
+# DSP_CFG_AUTO_UPDATE, DSP_CFG_NEBULA_VERSION, DSP_CFG_WORKERS, DSP_CFG_STEAM_OFFLINE, DSP_CFG_STOP_WAIT,
 # DSP_CFG_STEAM_WAIT, DSP_CFG_EXTRA_ARGS and DSP_CFG_MODS. They are not exported, and the environment variables of the
-# same names (UPS, MODS, ...) stay as the template gave them: the next start seeds from those, and a value written
+# same names (MODS, WORKERS, ...) stay as the template gave them: the next start seeds from those, and a value written
 # over them would come back as "the template's" after a restart. Each reader takes DSP_CFG_X when it is set (also
 # when empty) and the environment's X otherwise: `${DSP_CFG_X-${X:-default}}`. When dsp-backup cannot answer at all,
 # nothing is set, so the environment applies, as before 1.1.

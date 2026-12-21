@@ -968,7 +968,7 @@ function settingInput(r, c) {
   }
   const attrs = r.type === 'text'
     ? { type: 'text', maxlength: 1000, spellcheck: 'false', class: 'wide' }
-    : { type: 'number', min: r.min, max: r.max, step: r.step, class: 'short', placeholder: r.type === 'ups' ? '60' : null };
+    : { type: 'number', min: r.min, max: r.max, step: r.step, class: 'short' };
   const val = d !== undefined ? d : (r.value === null || r.value === undefined ? '' : r.value);
   const el = h('input', { ...attrs, value: val, disabled: off, 'aria-label': r.label });
   const get = () => el.value;

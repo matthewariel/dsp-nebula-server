@@ -418,46 +418,52 @@ eq('mp: cannot remove the commands password while on', true, !!V.multiplayerChan
 eq('mp: off and removed together', { set: { commands_on: false, commands_password: '' } }, V.multiplayerChange(mv, { commands_on: false, commands_password_remove: true }));
 
 // --- Settings > Game, Updates, Advanced (the settings that moved from the template)
-const SRV_DEFAULTS = { auto_update: true, update_check_hours: 6, nebula_version: '', ups: null, workers: 'auto',
+const SRV_DEFAULTS = { auto_update: true, update_check_hours: 6, nebula_version: '', workers: 'auto',
   steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, extra_args: '' };
 const SRV = (x = {}) => {
   const values = { ...SRV_DEFAULTS, ...(x.values || {}) };
   const origin = Object.fromEntries(Object.keys(SRV_DEFAULTS).map((k) => [k, { from: 'default', stored: false }]));
   const env = Object.fromEntries(Object.keys(SRV_DEFAULTS).map((k) => [k, { var: k.toUpperCase(), raw: '', valid: false, differs: false }]));
   return { values, origin: { ...origin, ...(x.origin || {}) }, env: { ...env, ...(x.env || {}) },
-    ranges: { update_check_hours: [0, 720], ups: [1, 1000], stop_wait: [5, 3600], world_load_timeout_min: [0, 1440],
+    ranges: { update_check_hours: [0, 720], stop_wait: [5, 3600], world_load_timeout_min: [0, 1440],
       trash_days: [0, 100000], steam_wait: [10, 3600] },
-    restart_keys: ['nebula_version', 'ups', 'workers', 'steam_offline', 'extra_args'],
+    restart_keys: ['nebula_version', 'workers', 'steam_offline', 'extra_args'],
     pending_restart: x.pending || [], restart: x.restart || null, ...(x.extra || {}) };
 };
 eq('server settings: not loaded', null, V.serverSettingsView(null, S('server-running')));
 let scards = V.serverSettingsView(SRV(), S('server-running', { players: { count: 0 } }));
 eq('server settings: three scards', ['game', 'updates', 'advanced'], scards.map((c) => c.id));
-eq('server settings: game rows', ['ups', 'workers', 'steam_offline'], scards[0].rows.map((r) => r.key));
+eq('server settings: game rows', ['workers', 'steam_offline'], scards[0].rows.map((r) => r.key));
+// Ticks per second is gone (Nebula's -ups never holds on a dedicated server): no field for it on any card.
+eq('server settings: no ticks per second field', [false, false, 'ups'],
+  [scards.some((c) => c.rows.some((r) => r.key === 'ups' || r.type === 'ups')), scards.some((c) => c.rows.some((r) => /tick/i.test(r.label + r.help))),
+    V.settingLabel('ups')]);
+eq('server settings: an old ups in the values shows nothing', ['workers', 'steam_offline'],
+  V.serverSettingsView(SRV({ values: { ups: 90 } }), S('server-running'))[0].rows.map((r) => r.key));
 eq('server settings: updates rows', ['auto_update', 'update_check_hours', 'nebula_version'], scards[1].rows.map((r) => r.key));
 eq('server settings: advanced rows', ['stop_wait', 'world_load_timeout_min', 'trash_days', 'steam_wait', 'extra_args'], scards[2].rows.map((r) => r.key));
 eq('server settings: every row has a one-line help', true, scards.every((c) => c.rows.every((r) => r.help && !r.help.includes('\n'))));
-eq('server settings: restart rows say so', ['ups', 'workers', 'steam_offline', 'nebula_version', 'extra_args'],
+eq('server settings: restart rows say so', ['workers', 'steam_offline', 'nebula_version', 'extra_args'],
   scards.flatMap((c) => c.rows.filter((r) => r.help.endsWith('Applies at the next restart.')).map((r) => r.key)));
 eq('server settings: badges default', true, scards.every((c) => c.rows.every((r) => r.badge === 'default')));
-eq('server settings: field values', [null, { mode: 'auto', number: '' }, true, { mode: 'newest', version: '' }],
-  [scards[0].rows[0].value, scards[0].rows[1].value, scards[0].rows[2].value, scards[1].rows[2].value]);
-eq('server settings: limits and steps', [1, 1000, 1, 'any', 0, 720], [scards[0].rows[0].min, scards[0].rows[0].max, scards[0].rows[0].step,
+eq('server settings: field values', [{ mode: 'auto', number: '' }, true, { mode: 'newest', version: '' }],
+  [scards[0].rows[0].value, scards[0].rows[1].value, scards[1].rows[2].value]);
+eq('server settings: limits and steps', [5, 3600, 1, 'any', 0, 720], [scards[2].rows[0].min, scards[2].rows[0].max, scards[2].rows[0].step,
   scards[1].rows[1].step, scards[1].rows[1].min, scards[1].rows[1].max]);
 eq('server settings: nothing waits', [false, false, false, ''], [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow, scards[0].status]);
-scards = V.serverSettingsView(SRV({ values: { ups: 90, workers: '6', nebula_version: '0.9.27', update_check_hours: 0.5 },
-  origin: { ups: { from: 'webui', stored: true }, workers: { from: 'template', stored: true } },
-  env: { ups: { var: 'UPS', raw: '40', valid: true, value: 40, differs: true } }, pending: ['ups', 'workers'] }),
+scards = V.serverSettingsView(SRV({ values: { workers: '6', nebula_version: '0.9.27', update_check_hours: 0.5 },
+  origin: { workers: { from: 'webui', stored: true }, steam_offline: { from: 'template', stored: true } },
+  env: { workers: { var: 'WORKERS', raw: '4', valid: true, value: '4', differs: true } }, pending: ['workers', 'steam_offline'] }),
 S('server-running', { players: { count: 0 } }));
-eq('server settings: origin chips', ['set here', 'seeded from template', 'default'], scards[0].rows.map((r) => r.badge));
-eq('server settings: template says, use template value', ['Template says UPS=40 (ignored)', true, false],
+eq('server settings: origin chips', ['set here', 'seeded from template', 'default'], [...scards[0].rows, scards[1].rows[0]].map((r) => r.badge));
+eq('server settings: template says, use template value', ['Template says WORKERS=4 (ignored)', true, false],
   [scards[0].rows[0].templateSays, scards[0].rows[0].useTemplate, scards[0].rows[1].useTemplate]);
-eq('server settings: stored values in the fields', [90, { mode: 'number', number: '6' }, { mode: 'pin', version: '0.9.27' }, 0.5],
-  [scards[0].rows[0].value, scards[0].rows[1].value, scards[1].rows[2].value, scards[1].rows[1].value]);
+eq('server settings: stored values in the fields', [{ mode: 'number', number: '6' }, { mode: 'pin', version: '0.9.27' }, 0.5],
+  [scards[0].rows[0].value, scards[1].rows[2].value, scards[1].rows[1].value]);
 eq('server settings: a change waits for the restart (game card only)', [true, true, true, false],
   [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow, scards[1].restartNeeded]);
-eq('server settings: status names what waits', 'Changed since the server started: Ticks per second, Worker threads. Applies at the next restart.', scards[0].status);
-scards = V.serverSettingsView(SRV({ pending: ['ups'], restart: { when: 'idle' } }), S('server-running', { players: { count: 2 } }));
+eq('server settings: status names what waits', 'Changed since the server started: Worker threads, Steam offline mode. Applies at the next restart.', scards[0].status);
+scards = V.serverSettingsView(SRV({ pending: ['workers'], restart: { when: 'idle' } }), S('server-running', { players: { count: 2 } }));
 eq('server settings: restart requested, players on', [false, false, 'idle', '2 players are connected.'],
   [scards[0].canRestartIdle, scards[0].canRestartNow, scards[0].restart.when, scards[0].nowWhy]);
 eq('server settings: the request shows where it is needed', [true, false, false], scards.map((c) => c.showRequest));
@@ -474,23 +480,23 @@ scards = V.serverSettingsView(SRV({ extra: { restart_needed: true } }), S('serve
 eq('server settings: changed mods wait for a restart on the Game card', [true, true, true, false],
   [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow, scards[1].restartNeeded]);
 eq('server settings: status names Extra mods', 'Changed since the server started: Extra mods. Applies at the next restart.', scards[0].status);
-scards = V.serverSettingsView(SRV({ pending: ['ups'] }), S('server-starting'));
+scards = V.serverSettingsView(SRV({ pending: ['workers'] }), S('server-starting'));
 eq('server settings: no restart buttons while it is not running', [true, false, false], [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow]);
 // What a card saves: only what changed, checked as dsp-backup checks it.
 scards = V.serverSettingsView(SRV(), S('server-running'));
 const [game, upd, adv] = scards;
-const same = { ups: '', workers: { mode: 'auto', number: '' }, steam_offline: true };
+const same = { workers: { mode: 'auto', number: '' }, steam_offline: true };
 eq('change: nothing', { error: '' }, V.serverSettingsChange(game, same));
-eq('change: ups and workers', { set: { ups: 120, workers: '8' } }, V.serverSettingsChange(game, { ...same, ups: ' 120 ', workers: { mode: 'number', number: '08' } }));
+eq('change: workers', { set: { workers: '8' } }, V.serverSettingsChange(game, { ...same, workers: { mode: 'number', number: '08' } }));
+eq('change: a stray ups field is not sent', { error: '' }, V.serverSettingsChange(game, { ...same, ups: '90' }));
 eq('change: workers game', { set: { workers: 'game' } }, V.serverSettingsChange(game, { ...same, workers: { mode: 'game', number: '5' } }));
 eq('change: steam online', { set: { steam_offline: false } }, V.serverSettingsChange(game, { ...same, steam_offline: false }));
-for (const [name, f, key] of [['ups 0', { ups: '0' }, 'ups'], ['ups 1001', { ups: '1001' }, 'ups'], ['ups 59.5', { ups: '59.5' }, 'ups'],
-  ['ups text', { ups: 'fast' }, 'ups'], ['workers 1000', { workers: { mode: 'number', number: '1000' } }, 'workers'],
+for (const [name, f, key] of [['workers 1000', { workers: { mode: 'number', number: '1000' } }, 'workers'],
   ['workers empty', { workers: { mode: 'number', number: '' } }, 'workers'], ['workers -1', { workers: { mode: 'number', number: '-1' } }, 'workers']]) {
   eq(`change refused: ${name}`, key, V.serverSettingsChange(game, { ...same, ...f }).key);
 }
-eq('change refused: the message names the setting and the limits', 'Ticks per second: a whole number from 1 to 1000, or empty for 60',
-  V.serverSettingsChange(game, { ...same, ups: '0' }).error);
+eq('change refused: the message names the setting and the limits', 'Stop wait (seconds): a whole number from 5 to 3600',
+  V.serverSettingsChange(adv, { stop_wait: '4' }).error);
 const usame = { auto_update: true, update_check_hours: '6', nebula_version: { mode: 'newest', version: '' } };
 eq('change: updates off, half-hourly, pinned', { set: { auto_update: false, update_check_hours: 0.5, nebula_version: '0.9.28' } },
   V.serverSettingsChange(upd, { auto_update: false, update_check_hours: '0.5', nebula_version: { mode: 'pin', version: ' 0.9.28 ' } }));

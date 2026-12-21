@@ -728,7 +728,16 @@ eq "settings: read (settings_load --started) after the seed and before the setup
 # The template's variables stay as they came in (the next start seeds from them): server.sh never writes them.
 eq "settings: server.sh never writes a template variable" "" "$(grep -nE '^[[:space:]]*(export[[:space:]]+)?(MODS|UPS|EXTRA_ARGS|WORKERS|STEAM_OFFLINE|STEAM_WAIT|STOP_WAIT|AUTO_UPDATE|UPDATE_CHECK_HOURS|NEBULA_VERSION|TRASH_DAYS|WORLD_LOAD_TIMEOUT_MIN)=' "$srv" "$here/../bin/lib.sh" "$here/../bin/update.sh" "$here/../bin/firstrun.sh")"
 eq "settings: the keeper gets no AUTO_UPDATE of its own (it reads the settings)" 0 "$(grep -c 'AUTO_UPDATE=' "$srv")"
-eq "settings: UPS, extra arguments and workers from the settings" 3 "$(grep -cE '^ups="\$\{DSP_CFG_UPS-\$\{UPS:-\}\}"$|^read -ra extra <<<"\$\{DSP_CFG_EXTRA_ARGS-\$\{EXTRA_ARGS:-\}\}"; args\+=|^workers="\$\{DSP_CFG_WORKERS-\$\{WORKERS:-\}\}"; workers="\$\{workers:-\$WORKERS_DEFAULT\}"$' "$srv")"
+eq "settings: extra arguments and workers from the settings" 2 "$(grep -cE '^read -ra extra <<<"\$\{DSP_CFG_EXTRA_ARGS-\$\{EXTRA_ARGS:-\}\}"; args\+=|^workers="\$\{DSP_CFG_WORKERS-\$\{WORKERS:-\}\}"; workers="\$\{workers:-\$WORKERS_DEFAULT\}"$' "$srv")"
+# Ticks per second is gone (Nebula's -ups never holds on a dedicated server): no -ups in the game's arguments, no
+# DSP_CFG_UPS, and a UPS that is still set gets exactly one log line.
+eq "ups: the game gets no -ups" 0 "$(grep -vE '^[[:space:]]*(#|log )' "$srv" | grep -c -- '-ups')"
+eq "ups: no DSP_CFG_UPS anywhere" 0 "$(cat "$here"/../bin/*.sh "$here"/../bin/dsp-backup "$here"/../bin/dsp-web | grep -c DSP_CFG_UPS)"
+ups_note="$(sed -n '/^if \[\[ -n "\${UPS:-}" \]\]; then$/,/^fi$/p' "$srv")"
+eq "ups: a set UPS is named as ignored in the log" "Settings: UPS=90 is ignored: Nebula's -ups does not hold on a dedicated server (the game always runs at 60 ticks per second)." \
+  "$(UPS=90 bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
+eq "ups: no line when UPS is not set" "" "$(UPS='' bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
+eq "ups: the line comes in mode server too, before the setup" yes "$(before 'if [[ -n "${UPS:-}" ]]; then' '  first_run')"
 eq "settings: the stop wait is read at the stop" 1 "$(grep -cF 'for _ in $(seq "$(stop_wait_now)"); do' "$srv")"
 # settings_load against the real dsp-backup, in a data folder of its own: the variable seeds the first value, a
 # change in the WebUI wins, "Use template value" takes the variable again; the environment is never written.
@@ -742,18 +751,22 @@ sl_run() {  # sl_run CODE: in a bash of its own, lib.sh, firstrun.sh and update.
     eval "$1" ) 2>/dev/null
 }
 web_set() { printf '%s' "$1" | PATH="$sl/bin:$PATH" DSP_DATA="$sl/data" DSP_BACKUP_AS_ROOT=1 dsp-backup settings set --json >/dev/null 2>&1; }
-eq "settings_load: seeded from the variables" "40|4|0|-x|on|0.9.20|nebula-NebulaMultiplayerMod-0.9.20 A-B|1|40" \
-  "$(UPS=40 WORKERS=4 STEAM_OFFLINE=0 EXTRA_ARGS=-x NEBULA_VERSION=0.9.20 MODS=A-B sl_run 'dsp-backup settings seed; settings_load --started; echo "$DSP_CFG_UPS|$DSP_CFG_WORKERS|$DSP_CFG_STEAM_OFFLINE|$DSP_CFG_EXTRA_ARGS|$DSP_CFG_AUTO_UPDATE|$DSP_CFG_NEBULA_VERSION|$(mods_spec)|$(updates_on && echo 1)|$UPS"')"
-web_set '{"set": {"ups": 90, "workers": "game", "steam_offline": true, "extra_args": "", "auto_update": false, "nebula_version": "", "mods": []}}'
-eq "settings_load: the WebUI wins over the variables" "90|game|1||off||nebula-NebulaMultiplayerMod|0|40|0.9.20" \
-  "$(UPS=40 WORKERS=4 STEAM_OFFLINE=0 EXTRA_ARGS=-x NEBULA_VERSION=0.9.20 MODS=A-B sl_run 'dsp-backup settings seed; settings_load; echo "$DSP_CFG_UPS|$DSP_CFG_WORKERS|$(steam_offline_want)|$DSP_CFG_EXTRA_ARGS|$DSP_CFG_AUTO_UPDATE|$DSP_CFG_NEBULA_VERSION|$(mods_spec)|$(updates_on && echo 1 || echo 0)|$UPS|$NEBULA_VERSION"')"
+eq "settings_load: seeded from the variables (UPS is not one)" "unset|4|0|-x|on|0.9.20|nebula-NebulaMultiplayerMod-0.9.20 A-B|1|40" \
+  "$(UPS=40 WORKERS=4 STEAM_OFFLINE=0 EXTRA_ARGS=-x NEBULA_VERSION=0.9.20 MODS=A-B sl_run 'dsp-backup settings seed; settings_load --started; echo "${DSP_CFG_UPS-unset}|$DSP_CFG_WORKERS|$DSP_CFG_STEAM_OFFLINE|$DSP_CFG_EXTRA_ARGS|$DSP_CFG_AUTO_UPDATE|$DSP_CFG_NEBULA_VERSION|$(mods_spec)|$(updates_on && echo 1)|$UPS"')"
+web_set '{"set": {"workers": "game", "steam_offline": true, "extra_args": "", "auto_update": false, "nebula_version": "", "mods": []}}'
+eq "settings_load: the WebUI wins over the variables" "game|1||off||nebula-NebulaMultiplayerMod|0|40|0.9.20" \
+  "$(UPS=40 WORKERS=4 STEAM_OFFLINE=0 EXTRA_ARGS=-x NEBULA_VERSION=0.9.20 MODS=A-B sl_run 'dsp-backup settings seed; settings_load; echo "$DSP_CFG_WORKERS|$(steam_offline_want)|$DSP_CFG_EXTRA_ARGS|$DSP_CFG_AUTO_UPDATE|$DSP_CFG_NEBULA_VERSION|$(mods_spec)|$(updates_on && echo 1 || echo 0)|$UPS|$NEBULA_VERSION"')"
 eq "settings_load: not exported (the next start reads the variables as they came in)" "" \
   "$(UPS=40 sl_run 'settings_load; env | grep "^DSP_CFG_" || true')"
-web_set '{"reset": ["ups", "workers"]}'
-eq "settings_load: Use template value takes the variable again" "40|4" "$(UPS=40 WORKERS=4 sl_run 'settings_load; echo "$DSP_CFG_UPS|$DSP_CFG_WORKERS"')"
+web_set '{"reset": ["workers"]}'
+eq "settings_load: Use template value takes the variable again" "4" "$(UPS=40 WORKERS=4 sl_run 'settings_load; echo "$DSP_CFG_WORKERS"')"
+# A settings.json from a 1.1 test build with a stored ups: the seed drops it, nothing reads it, nothing fails.
+python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); d["values"]["ups"] = 90; d["origin"]["ups"] = {"from": "webui", "at": 1}; json.dump(d, open(p, "w"))' "$sl/data/settings.json"
+eq "settings_load: an old stored ups does no harm and is dropped" "unset|default|no ups" \
+  "$(sl_run 'dsp-backup settings seed; settings_load --started; dsp-backup settings show >/dev/null; echo "${DSP_CFG_UPS-unset}|${DSP_CFG_WORKERS:-default}|$(grep -q "\"ups\"" "$DSP_DATA/settings.json" "$DSP_DATA/.settings-started.json" && echo ups || echo no ups)"')"
 eq "settings_load: workers left at the default give the hook's default" "|auto" "$(sl_run 'settings_load; workers="${DSP_CFG_WORKERS-${WORKERS:-}}"; echo "$DSP_CFG_WORKERS|${workers:-auto}"')"
 eq "settings_load: without dsp-backup the variables apply" "unset|33|0" \
-  "$(UPS=33 AUTO_UPDATE=off sl_run 'dsp-backup() { return 2; }; log() { :; }; settings_load; echo "${DSP_CFG_UPS-unset}|${DSP_CFG_UPS-${UPS:-}}|$(updates_on && echo 1 || echo 0)"')"
+  "$(WORKERS=33 AUTO_UPDATE=off sl_run 'dsp-backup() { return 2; }; log() { :; }; settings_load; echo "${DSP_CFG_WORKERS-unset}|${DSP_CFG_WORKERS-${WORKERS:-}}|$(updates_on && echo 1 || echo 0)"')"
 # Other modes (no settings_load): the environment, as before.
 eq "no settings: the variables" "nebula-NebulaMultiplayerMod-0.9.1 X-Y|0|1" \
   "$(NEBULA_VERSION=0.9.1 MODS=X-Y AUTO_UPDATE=OFF STEAM_OFFLINE=1 sl_run 'echo "$(mods_spec)|$(updates_on && echo 1 || echo 0)|$(steam_offline_want)"')"

@@ -412,8 +412,7 @@ is under way), `switch_failed` and `needs_attention` (texts, empty when none), a
 (the backup settings on its Backups tab, the rest on Settings), each with its `origin` (`from`: `template` or
 `webui`, `at`), and the PIN. The keys, their variables and the values the WebUI may send (`setting_check`; a
 variable's number out of range is moved into it and a fraction rounded, a value above 0 never to 0, with a log line
-at the seed, `setting_from_env` and `setting_env_note`; a `UPS` outside 1-1000 is not valid, so the game's 60 applies;
-`EXTRA_ARGS` from a variable is split on any white space):
+at the seed, `setting_from_env` and `setting_env_note`; `EXTRA_ARGS` from a variable is split on any white space):
 
 | Key | Variable | Values | Read by |
 |---|---|---|---|
@@ -422,7 +421,6 @@ at the seed, `setting_from_env` and `setting_env_note`; a `UPS` outside 1-1000 i
 | `auto_update` | `AUTO_UPDATE` | on/off (a variable: anything but off, 0, false, no is on) | `update.sh` at a start, the keeper (live) |
 | `update_check_hours` | `UPDATE_CHECK_HOURS` | 0-720, fractions allowed | the keeper (live) |
 | `nebula_version` | `NEBULA_VERSION` | `""` (newest; `latest` too) or `X.Y.Z` | `firstrun.sh`, `update.sh` at a start |
-| `ups` | `UPS` | null (the game's 60) or 1-1000 | `server.sh` at a start |
 | `workers` | `WORKERS` | `auto`, `game` or 0-999 (as text) | `server.sh` at a start |
 | `steam_offline` | `STEAM_OFFLINE` | on/off (a variable: 1/0, on/off, true/false, yes/no) | `server.sh` at a start |
 | `stop_wait` | `STOP_WAIT` | 5-3600 s | `server.sh` at the stop |
@@ -450,9 +448,9 @@ environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turn
 - The keeper re-reads the backup settings when the file changes (one `stat` per 15 s round), so they apply live;
   the worker it starts reads them itself. Compression applies from the next backup.
 - `server.sh` (mode server) runs `settings_load --started` (`bin/lib.sh`) right after the seed, before the setup:
-  `dsp-backup settings shell --started` prints `DSP_CFG_<KEY>=VALUE` lines for `auto_update`, `nebula_version`, `ups`,
+  `dsp-backup settings shell --started` prints `DSP_CFG_<KEY>=VALUE` lines for `auto_update`, `nebula_version`,
   `workers`, `steam_offline`, `stop_wait`, `steam_wait`, `extra_args` and `mods`, which become shell variables of
-  that name, not exported. The variables of the template (`UPS`, `MODS`, ...) are never written: `server.sh` starts
+  that name, not exported. The variables of the template (`MODS`, `WORKERS`, ...) are never written: `server.sh` starts
   itself again for a restart (`exec`), and a value written over them would come back at the next seed as the
   template's. Every reader takes `${DSP_CFG_X-${X:-default}}`: the setting when it is set (also when empty, such as
   the newest Nebula over a pinned `NEBULA_VERSION`), else the variable, so other modes (no `settings_load`) and a
@@ -460,7 +458,7 @@ environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turn
   hook's `WORKERS_DEFAULT` still applies. A `MODS` this version cannot read (not stored) is passed on as it is, as
   in 1.0, and `dsp-mods` reports it.
 - `--started` also writes `data/.settings-started.json`: the values of the settings read only at a start
-  (`SETTINGS_RESTART`: `nebula_version`, `ups`, `workers`, `steam_offline`, `extra_args`) this run uses. `settings
+  (`SETTINGS_RESTART`: `nebula_version`, `workers`, `steam_offline`, `extra_args`) this run uses. `settings
   show` lists those that differ now as `pending_restart`; the WebUI then says *Applies at the next restart* on that
   card and offers the same restart as *Multiplayer* (`dsp-backup restart`, the keeper's `step_restart`), which runs
   `server.sh` again and so reads them. `stop_wait` is read again at the stop (`stop_wait_now`, 5 s at most, else the
@@ -470,6 +468,12 @@ environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turn
   `server.sh` builds them again at its start (`mods_needed`). A restart request is shown, with *Cancel*, on each
   card that needs it, and on the Game card when none does any more (`views.restartBits`, `showRequest`), so a
   request whose setting was put back can still be cancelled.
+- Ticks per second: not a setting (1.0 and the first 1.1 builds had `UPS`, passed as Nebula's `-ups`). Nebula sets
+  the game's tick target right after the game starts, but the game puts it back to its own 60 while it loads, so on a
+  dedicated server it never held (measured: the target was 0, the game's default, in every window). Holding one
+  needs a plugin, which is planned with the 1.2 stats plugin. A stored `ups` is dropped at the next seed
+  (`SETTINGS_RETIRED`) and never read; a `UPS` still set gets one line at each start from `server.sh`
+  (`Settings: UPS=... is ignored: ...`), and the game gets no `-ups`.
 - `SAVE` and `RESTORE` stay variables only (one-shot actions, applied once per value); they are not settings, not in
   the template, and the WebUI's *Load* and *Restore* do the same.
 - The PIN: pbkdf2-sha256, 200 000 rounds, 16-byte salt. It is set in the WebUI only (*Settings > Access*, `settings

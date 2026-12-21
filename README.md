@@ -131,10 +131,9 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
   the page, or copy them into the import folder).
 - **Backups:** the backup settings (on or off, how often, how many, compression), and the backups of each save,
   newest first, with *Restore as new save*, *Restore over <save>* and *Verify*.
-- **Settings:** every other setting, in cards: *Game* (ticks per second, worker threads, Steam offline mode, extra
-  mods), *Multiplayer* (join password, player commands; see
-  [Player commands and passwords](#player-commands-and-passwords)), *Updates*, *Advanced*, *Access* (the PIN), and
-  the versions. See [Settings](#settings).
+- **Settings:** every other setting, in cards: *Game* (worker threads, Steam offline mode, extra mods),
+  *Multiplayer* (join password, player commands; see [Player commands and passwords](#player-commands-and-passwords)),
+  *Updates*, *Advanced*, *Access* (the PIN), and the versions. See [Settings](#settings).
 
 The header shows the address, the game port, how long the game has run and when the next backup is due on the
 left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game versions, and the status:
@@ -147,7 +146,8 @@ only; names come with a stats plugin planned for 1.2.
 **Game speed** on the Server tab is worked out from the game's last two autosaves: about 60 ticks per second is
 full speed. It says *not known yet* until there are two autosaves since the start (the game autosaves every few
 minutes while someone plays). With nobody connected, Nebula pauses the game and the line says so; the number next
-to it is from the last time someone played.
+to it is from the last time someone played. The speed itself cannot be set: the game always runs at its own 60
+(an older template's `UPS` is ignored; see the variables table).
 
 The **Server log** on the Server tab needs the same right as changes: the PIN when one is set, and without one the
 home network. *Download logs* saves one file to attach when you ask for help: the server log, the game's log,
@@ -212,8 +212,8 @@ A variable only gives a setting its first value, so to change one later use the 
 *Console*), then restart the container:
 
 - `dsp-backup settings show` lists every setting, its value and where it comes from.
-- `echo '{"set":{"ups":90}}' | dsp-backup settings set` sets one (the names are the ones `show` lists).
-- `dsp-backup settings reset ups` goes back to the variable's value (or the default).
+- `echo '{"set":{"workers":"8"}}' | dsp-backup settings set` sets one (the names are the ones `show` lists).
+- `dsp-backup settings reset workers` goes back to the variable's value (or the default).
 
 ## Folders
 
@@ -260,7 +260,7 @@ When the container finds its folders on the share layer, the log says so in one 
 
 Every setting is set in the WebUI:
 
-- *Settings > Game*: ticks per second, worker threads, Steam offline mode, extra mods.
+- *Settings > Game*: worker threads, Steam offline mode, extra mods.
 - *Settings > Multiplayer*: join password, player commands, pause, invincibility (see
   [Player commands and passwords](#player-commands-and-passwords)).
 - *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned).
@@ -288,8 +288,7 @@ and shown as *seeded from template*. Change it in the WebUI afterwards (*set her
 is then ignored, and the log says so at the next start. To take the variable's value again, press *Use template
 value* next to the setting (the WebUI shows *Template says ... (ignored)* there). A number out of range is moved
 into it (a value above 0 never becomes 0) and a fraction is rounded, with a line in the log. Any other value that
-is not valid is ignored with a line in the log, and the default applies (for `UPS`, a value outside 1 to 1000 too:
-the game's 60).
+is not valid is ignored with a line in the log, and the default applies.
 
 | Variable | What it does |
 |---|---|
@@ -300,7 +299,7 @@ the game's 60).
 | `UPDATE_CHECK_HOURS` | First value only. How often a running server looks for updates, default `6`. `0`: only at a start. |
 | `NEBULA_VERSION` | First value only. Empty (default): the newest Nebula, kept up to date. A version number such as `0.9.27` pins it; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
 | `MODS` | First value only (*Settings > Game > Extra mods*). More mods from Thunderstore, as `Author-Name` (kept at the newest version) or `Author-Name-1.2.3` (that version), separated by spaces. Their dependencies are added too. |
-| `UPS` | First value only (*Settings > Game*). Simulation speed in ticks per second, 1 to 1000. Empty (default): the game's 60. |
+| `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
 | `WORKERS` | First value only. Simulation worker threads: `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or a number from 0 to 999. |
 | `STEAM_OFFLINE` | First value only. `1` (default) runs Steam offline, which is meant to leave your account free for your own PC. `0`: online, only for a server with its own Steam account. |
 | `BACKUP_KEEP` | First value only (*Backups > Backup settings*). Backups to keep per save, default `12`. `0`: no backups. See [Backups](#backups). |

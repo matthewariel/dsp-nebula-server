@@ -267,29 +267,33 @@ def write_json(path, data, sync=True, mode=None):
 
 SETTINGS_DEFAULTS = {"backups_on": True, "backup_keep": 12, "backup_every": 60, "backup_compression": DEFAULT_STEP,
                      "mods": [],
-                     # The server settings (Settings tab: Updates, Game, Advanced). ups None: the game's own 60;
-                     # nebula_version "": the newest; workers "auto", "game" or a number as text.
-                     "auto_update": True, "update_check_hours": 6, "nebula_version": "", "ups": None,
-                     "workers": "auto", "steam_offline": True, "stop_wait": 90, "world_load_timeout_min": 30,
-                     "trash_days": 14, "steam_wait": 180, "extra_args": ""}
+                     # The server settings (Settings tab: Updates, Game, Advanced). nebula_version "": the
+                     # newest; workers "auto", "game" or a number as text.
+                     "auto_update": True, "update_check_hours": 6, "nebula_version": "", "workers": "auto",
+                     "steam_offline": True, "stop_wait": 90, "world_load_timeout_min": 30, "trash_days": 14,
+                     "steam_wait": 180, "extra_args": ""}
 SETTINGS_ENV = {"backups_on": "BACKUP_KEEP", "backup_keep": "BACKUP_KEEP", "backup_every": "BACKUP_EVERY",
                 "backup_compression": "BACKUP_COMPRESSION", "mods": "MODS", "auto_update": "AUTO_UPDATE",
-                "update_check_hours": "UPDATE_CHECK_HOURS", "nebula_version": "NEBULA_VERSION", "ups": "UPS",
+                "update_check_hours": "UPDATE_CHECK_HOURS", "nebula_version": "NEBULA_VERSION",
                 "workers": "WORKERS", "steam_offline": "STEAM_OFFLINE", "stop_wait": "STOP_WAIT",
                 "world_load_timeout_min": "WORLD_LOAD_TIMEOUT_MIN", "trash_days": "TRASH_DAYS",
                 "steam_wait": "STEAM_WAIT", "extra_args": "EXTRA_ARGS"}
 SETTINGS_RANGE = {"backup_keep": (1, 1000), "backup_every": (0, 100000), "backup_compression": (0, 4),
-                  "update_check_hours": (0, 720), "ups": (1, 1000), "stop_wait": (5, 3600),
+                  "update_check_hours": (0, 720), "stop_wait": (5, 3600),
                   "world_load_timeout_min": (0, 1440), "trash_days": (0, 100000), "steam_wait": (10, 3600)}
 SETTINGS_BOOL = ("backups_on", "auto_update", "steam_offline")
 # Numbers that may have a fraction (hours: 0.5 is half an hour); the others are whole numbers.
 SETTINGS_FRACTION = ("update_check_hours",)
 # Read once when the game starts (server.sh): a change waits for the next restart of the server. The others apply
 # at once (the keeper re-reads them, STOP_WAIT is read at the stop, STEAM_WAIT only matters at a start anyway).
-SETTINGS_RESTART = ("nebula_version", "ups", "workers", "steam_offline", "extra_args")
+SETTINGS_RESTART = ("nebula_version", "workers", "steam_offline", "extra_args")
 # What server.sh reads from `settings shell`, as DSP_CFG_<KEY>.
-SETTINGS_SHELL = ("auto_update", "nebula_version", "ups", "workers", "steam_offline", "stop_wait", "steam_wait",
-                  "extra_args", "mods")
+SETTINGS_SHELL = ("auto_update", "nebula_version", "workers", "steam_offline", "stop_wait", "steam_wait", "extra_args",
+                  "mods")
+# Settings that are gone. 1.1's first builds had "ups" (ticks per second, the game's -ups): Nebula's -ups does not
+# hold on a dedicated server (the game always runs at 60), so it was removed. A stored value is dropped at the next
+# seed and never read; server.sh logs one line when the UPS variable is still set.
+SETTINGS_RETIRED = ("ups",)
 NEBULA_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 WORKERS_RE = re.compile(r"\d{1,3}")
 EXTRA_ARGS_MAX = 1000
@@ -313,15 +317,13 @@ def setting_check(key, value):
     """A value as the WebUI sends it: (True, clean value) or (False, why)."""
     if key in SETTINGS_BOOL:
         return (True, value) if isinstance(value, bool) else (False, "on or off")
-    if key == "ups" and value in (None, ""):
-        return True, None  # empty: the game's own 60
     if key in SETTINGS_RANGE:
         lo, hi = SETTINGS_RANGE[key]
         whole = isinstance(value, int) or (isinstance(value, float) and value.is_integer())
         number = whole or (key in SETTINGS_FRACTION and isinstance(value, float) and value == value)
         if isinstance(value, bool) or not number or not lo <= value <= hi:
             what = "a number" if key in SETTINGS_FRACTION else "a whole number"
-            return False, f"{what} from {lo} to {hi}" + (", or empty for 60" if key == "ups" else "")
+            return False, f"{what} from {lo} to {hi}"
         return True, int(value) if whole else value
     if key == "nebula_version":
         if not isinstance(value, str):
@@ -389,8 +391,6 @@ def setting_from_env(key, raw):
         return True, min(max(n, 0), 100000)
     if key == "backup_compression":
         return (True, n) if n in LEVELS else (False, None)
-    if key == "ups" and not 1 <= n <= 1000:  # 0 or 5000 ticks per second is no speed to run at: the game's 60
-        return False, None
     if key in SETTINGS_RANGE:
         lo, hi = SETTINGS_RANGE[key]
         n = min(max(n, lo), hi)
@@ -423,8 +423,6 @@ def setting_text(key, value):
         return "on" if value else "off"
     if key == "mods":
         return " ".join(value) or "none"
-    if key == "ups":
-        return "60 (the game's own)" if value is None else str(value)
     if key == "nebula_version":
         return value or "newest"
     if key == "extra_args":
@@ -587,6 +585,9 @@ class Settings:
 
         def go(d):
             now = int(time.time())
+            for key in SETTINGS_RETIRED:  # a setting that is gone (see SETTINGS_RETIRED): its stored value goes too
+                d["values"].pop(key, None)
+                d["origin"].pop(key, None)
             for key in SETTINGS_DEFAULTS:
                 var = SETTINGS_ENV[key]
                 raw = (self.env.get(var) or "").strip()

@@ -26,7 +26,7 @@
   <ExtraParams>--init --stop-timeout=150</ExtraParams>
 
   <!-- Only the core settings: the four shown below, and WebUI on/off, PUID and PGID under "Show more settings".
-       Everything else (updates, the game's speed and worker threads, Steam, backups, mods, time-outs) is set in the
+       Everything else (updates, worker threads, Steam, backups, mods, time-outs) is set in the
        WebUI: its Settings and Backups tabs (README, Settings). -->
   <Config Name="Game port" Target="8469" Default="8469" Mode="tcp" Description="Port players connect to; forward it on your router for players outside your network." Type="Port" Display="always" Required="true" Mask="false">8469</Config>
   <Config Name="WebUI port" Target="6080" Default="8479" Mode="tcp" Description="The WebUI: server status, saves, backups, settings and the Steam sign-in. Plain HTTP: home network only." Type="Port" Display="always" Required="true" Mask="false">8479</Config>

@@ -1960,7 +1960,6 @@ class ServerSettings(Base):
         "auto_update": ("AUTO_UPDATE", "off", False, True),
         "update_check_hours": ("UPDATE_CHECK_HOURS", "12", 12, 0.5),
         "nebula_version": ("NEBULA_VERSION", "0.9.20", "0.9.20", ""),
-        "ups": ("UPS", "30", 30, None),
         "workers": ("WORKERS", "4", "4", "game"),
         "steam_offline": ("STEAM_OFFLINE", "0", False, True),
         "stop_wait": ("STOP_WAIT", "120", 120, 60),
@@ -2011,13 +2010,13 @@ class ServerSettings(Base):
         show = self.s().show(mods_dir=str(Path(self.tmp.name) / "nomods"))
         for key in self.CASES:
             self.assertEqual((show["values"][key], show["origin"][key]["from"]), (bk.SETTINGS_DEFAULTS[key], "default"))
-        self.assertEqual(show["restart_keys"], ["nebula_version", "ups", "workers", "steam_offline", "extra_args"])
+        self.assertEqual(show["restart_keys"], ["nebula_version", "workers", "steam_offline", "extra_args"])
         self.assertEqual((show["pending_restart"], show["restart"]), ([], None))
 
     def test_webui_values_are_checked(self):
         bad = {"auto_update": ["on", 1, None], "steam_offline": ["1", 0],
                "update_check_hours": [-1, 721, "6", True, float("nan")],
-               "ups": [0, 1001, 59.5, "60", False], "stop_wait": [4, 3601, 1.5, None],
+               "stop_wait": [4, 3601, 1.5, None],
                "world_load_timeout_min": [-1, 1441, 0.5], "trash_days": [-1, 100001, "14"],
                "steam_wait": [9, 3601], "workers": ["1000", "-1", "lots", 2.5, True, None, ""],
                "nebula_version": ["0.9", "v0.9.27", "0.9.27-beta", 927, None],
@@ -2028,12 +2027,17 @@ class ServerSettings(Base):
                     self.s().change({"set": {key: v}})
                 self.assertEqual((f.exception.code, f.exception.extra.get("key")), ("bad-request", key))
         self.assertFalse((self.data / "settings.json").exists())
-        good = {"update_check_hours": (0.25, 0.25), "ups": (None, None), "nebula_version": ("latest", ""),
+        good = {"update_check_hours": (0.25, 0.25), "nebula_version": ("latest", ""),
                 "workers": (12, "12"), "extra_args": ("  -x   y ", "-x y"), "stop_wait": (90.0, 90)}
         for key, (sent, want) in good.items():
             r, _ = quiet(self.s().change, {"set": {key: sent}})
             self.assertEqual(r["values"][key], want, key)
-        self.assertEqual(bk.setting_check("ups", "")[1], None)
+        # Ticks per second is gone (Nebula's -ups never holds on a dedicated server): not a setting any more.
+        self.assertEqual(bk.setting_check("ups", 90), (False, "not a setting"))
+        for payload in ({"set": {"ups": 90}}, {"set": {"ups": None}}, {"reset": ["ups"]}):
+            with self.subTest(payload=payload), self.assertRaises(bk.Fail) as f:
+                self.s().change(payload)
+            self.assertEqual(f.exception.code, "bad-request")
 
     def test_variable_values_as_the_scripts_took_them(self):
         f = bk.setting_from_env
@@ -2050,19 +2054,14 @@ class ServerSettings(Base):
         self.assertEqual(f("stop_wait", "100000"), (True, 3600))
         self.assertEqual(f("update_check_hours", "0.5"), (True, 0.5))
         self.assertEqual(f("world_load_timeout_min", "2.4"), (True, 2))
-        self.assertEqual(f("ups", "soon"), (False, None))
-        self.assertEqual(f("ups", ""), (False, None))
         os.environ.update(UPS="fast", STOP_WAIT="later")
         lines, err = quiet(self.s().seed)
-        self.assertIn("UPS='fast' in the template is not valid; using 60 (the game's own)", err)
+        self.assertNotIn("UPS", err)  # not a setting: server.sh says it is ignored, the seed does not look at it
         self.assertIn("STOP_WAIT='later' in the template is not valid; using 90", err)
         self.assertNotIn("ups", self.stored()["values"])
 
     def test_variable_numbers_moved_into_range_say_so(self):
         f = bk.setting_from_env
-        # UPS outside 1 to 1000 is no speed to run at: not valid, so the game's 60 applies (never 1 tick per second).
-        self.assertEqual([f("ups", v) for v in ("0", "-5", "1001", "1", "1000", "59.6")],
-                         [(False, None)] * 3 + [(True, 1), (True, 1000), (True, 60)])
         # A value above 0 never becomes 0 (0 turns the time-out off); 0 stays 0.
         self.assertEqual([f("world_load_timeout_min", v) for v in ("0.4", "0.5", "0", "1.5")],
                          [(True, 1), (True, 1), (True, 0), (True, 2)])
@@ -2075,11 +2074,11 @@ class ServerSettings(Base):
         self.assertEqual(n("steam_wait", "99999"), "Settings: STEAM_WAIT=99999 is outside 10 to 3600; using 3600")
         self.assertEqual(n("world_load_timeout_min", "0.4"),
                          "Settings: WORLD_LOAD_TIMEOUT_MIN=0.4 is not a whole number; using 1")
-        self.assertEqual([n("stop_wait", "90"), n("ups", "0"), n("update_check_hours", "0.5"), n("auto_update", "on"),
-                          n("extra_args", "-a"), n("stop_wait", "")], [""] * 6)
+        self.assertEqual([n("stop_wait", "90"), n("update_check_hours", "0.5"), n("auto_update", "on"),
+                          n("extra_args", "-a"), n("stop_wait", "")], [""] * 5)
         os.environ.update(UPS="0", STOP_WAIT="2", WORLD_LOAD_TIMEOUT_MIN="0.5", BACKUP_KEEP="5000")
         _, err = quiet(self.s().seed)
-        self.assertIn("UPS='0' in the template is not valid; using 60 (the game's own)", err)
+        self.assertNotIn("UPS", err)
         self.assertIn("STOP_WAIT=2 is outside 5 to 3600; using 5", err)
         self.assertIn("WORLD_LOAD_TIMEOUT_MIN=0.5 is not a whole number; using 1", err)
         self.assertIn("BACKUP_KEEP=5000 is outside 1 to 1000; using 1000", err)
@@ -2088,29 +2087,30 @@ class ServerSettings(Base):
         # Said once, at the seed: a later start (the value is stored) does not repeat it.
         _, err = quiet(self.s().seed)
         self.assertNotIn("is outside", err)
-        self.assertEqual(self.shell()["DSP_CFG_UPS"], "")
+        self.assertNotIn("DSP_CFG_UPS", self.shell())
 
     def test_shell_for_server_sh_and_the_restart_marks(self):
         os.environ.update(UPS="40", WORKERS="", MODS="A-B", STEAM_OFFLINE="1")
         quiet(self.s().seed)
         sh = self.shell("--started")
-        self.assertEqual(sh, {"DSP_CFG_AUTO_UPDATE": "on", "DSP_CFG_NEBULA_VERSION": "", "DSP_CFG_UPS": "40",
-                              "DSP_CFG_WORKERS": "", "DSP_CFG_STEAM_OFFLINE": "1", "DSP_CFG_STOP_WAIT": "90",
-                              "DSP_CFG_STEAM_WAIT": "180", "DSP_CFG_EXTRA_ARGS": "", "DSP_CFG_MODS": "A-B"})
+        self.assertEqual(sh, {"DSP_CFG_AUTO_UPDATE": "on", "DSP_CFG_NEBULA_VERSION": "", "DSP_CFG_WORKERS": "",
+                              "DSP_CFG_STEAM_OFFLINE": "1", "DSP_CFG_STOP_WAIT": "90", "DSP_CFG_STEAM_WAIT": "180",
+                              "DSP_CFG_EXTRA_ARGS": "", "DSP_CFG_MODS": "A-B"})
         started = json.loads((self.data / ".settings-started.json").read_text())["values"]
-        self.assertEqual(started, {"nebula_version": "", "ups": 40, "workers": "auto", "steam_offline": True,
+        self.assertEqual(started, {"nebula_version": "", "workers": "auto", "steam_offline": True,
                                    "extra_args": ""})
         mods = str(Path(self.tmp.name) / "nomods")
         self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], [])
         # Changed in the WebUI: the ones read only at a start wait for a restart; the others do not.
-        quiet(self.s().change, {"set": {"ups": 90, "auto_update": False, "stop_wait": 30, "workers": "6"}})
-        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["ups", "workers"])
+        quiet(self.s().change, {"set": {"nebula_version": "0.9.27", "auto_update": False, "stop_wait": 30,
+                                        "workers": "6"}})
+        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["nebula_version", "workers"])
         sh = self.shell()  # without --started: the marks stay
-        self.assertEqual((sh["DSP_CFG_UPS"], sh["DSP_CFG_AUTO_UPDATE"], sh["DSP_CFG_STOP_WAIT"], sh["DSP_CFG_WORKERS"]),
-                         ("90", "off", "30", "6"))
-        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["ups", "workers"])
+        self.assertEqual((sh["DSP_CFG_NEBULA_VERSION"], sh["DSP_CFG_AUTO_UPDATE"], sh["DSP_CFG_STOP_WAIT"],
+                          sh["DSP_CFG_WORKERS"]), ("0.9.27", "off", "30", "6"))
+        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["nebula_version", "workers"])
         # Changed back: nothing waits. A restart (server.sh runs shell --started again) clears it too.
-        quiet(self.s().change, {"set": {"ups": 40}})
+        quiet(self.s().change, {"set": {"nebula_version": ""}})
         self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["workers"])
         self.shell("--started")
         self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], [])
@@ -2121,7 +2121,7 @@ class ServerSettings(Base):
         quiet(self.s().change, {"set": {"extra_args": "-x  1", "steam_offline": False}})
         sh = self.shell()
         self.assertEqual((sh["DSP_CFG_EXTRA_ARGS"], sh["DSP_CFG_STEAM_OFFLINE"]), ("-x 1", "0"))
-        for key, want in (("stop_wait", "30"), ("steam_offline", "0"), ("auto_update", "off"), ("ups", "40")):
+        for key, want in (("stop_wait", "30"), ("steam_offline", "0"), ("auto_update", "off"), ("workers", "6")):
             p = subprocess.run([sys.executable, "-I", PATH, "settings", "get", key], capture_output=True, text=True,
                                env=dict(os.environ))
             self.assertEqual(p.stdout, want + "\n", key)
@@ -2130,9 +2130,40 @@ class ServerSettings(Base):
         sh = self.shell(MODS="Bad Mod!")
         self.assertEqual(sh["DSP_CFG_MODS"], "Bad Mod!")
         (self.data / "settings.json").write_text("{not json")
-        sh = self.shell(UPS="25", MODS="")
-        self.assertEqual(sh["DSP_CFG_UPS"], "25")  # the template's values and the defaults, as for the backups
+        sh = self.shell(WORKERS="5", MODS="")
+        self.assertEqual(sh["DSP_CFG_WORKERS"], "5")  # the template's values and the defaults, as for the backups
         self.assertEqual((self.data / "settings.json").read_text(), "{not json")
+
+    def test_an_old_stored_ups_does_no_harm(self):
+        # A settings.json and a started file from a 1.1 test build that still had ticks per second.
+        (self.data / "settings.json").write_text(json.dumps({
+            "version": 1, "values": {"ups": 90, "workers": "6"},
+            "origin": {"ups": {"from": "webui", "at": 1}, "workers": {"from": "webui", "at": 1}}}))
+        (self.data / ".settings-started.json").write_text(json.dumps({"values": {"ups": 40, "workers": "6"}, "at": 1}))
+        mods = str(Path(self.tmp.name) / "nomods")
+        show = self.s().show(mods_dir=mods)
+        self.assertNotIn("ups", show["values"])
+        self.assertNotIn("ups", show["env"])
+        self.assertEqual((show["values"]["workers"], show["pending_restart"]), ("6", []))
+        sh = self.shell("--started", UPS="40")
+        self.assertNotIn("DSP_CFG_UPS", sh)
+        self.assertEqual(sh["DSP_CFG_WORKERS"], "6")
+        self.assertNotIn("ups", json.loads((self.data / ".settings-started.json").read_text())["values"])
+        # Other changes keep working; the next seed drops it from the file, without a word about UPS.
+        quiet(self.s().change, {"set": {"stop_wait": 60}})
+        os.environ["UPS"] = "40"
+        try:
+            _, err = quiet(self.s().seed)
+        finally:
+            del os.environ["UPS"]
+        self.assertNotIn("UPS", err)
+        d = self.stored()
+        self.assertEqual(("ups" in d["values"], "ups" in d["origin"], d["values"]["workers"], d["values"]["stop_wait"]),
+                         (False, False, "6", 60))
+        p = subprocess.run([sys.executable, "-I", PATH, "settings", "show"], capture_output=True, text=True,
+                           env=dict(os.environ))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("ups", [line.split()[0] for line in p.stdout.splitlines()])
 
     def test_trash_days_from_the_settings(self):
         os.environ["TRASH_DAYS"] = "5"

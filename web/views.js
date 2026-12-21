@@ -684,11 +684,10 @@ export function multiplayerView(settings, state) {
 }
 
 // Settings > Game, Updates and Advanced: the server settings (GET /api/settings). [key, label, type, help].
-// Types: bool, number, ups (a number or empty), workers (auto | game | a number), version (newest | a pinned
-// version), text. dsp-backup checks every value again (setting_check); the limits here are the same.
+// Types: bool, number, workers (auto | game | a number), version (newest | a pinned version), text. dsp-backup
+// checks every value again (setting_check); the limits here are the same.
 const SERVER_CARDS = [
   ['game', 'Game', [
-    ['ups', 'Ticks per second', 'ups', 'Simulation speed. Empty: the game\'s own 60.'],
     ['workers', 'Worker threads', 'workers', 'Simulation worker threads. Auto fits them to the CPUs this container '
       + 'may use (CPU pinning); Game leaves the game\'s own choice; or a number.'],
     ['steam_offline', 'Steam offline mode', 'bool', 'Meant to leave your Steam account free for your own PC. Turn '
@@ -733,8 +732,6 @@ function settingRow(settings, [key, label, type, help], restartKeys) {
     value = w === 'auto' || w === 'game' ? { mode: w, number: '' } : { mode: 'number', number: w };
   } else if (type === 'version') {
     value = value ? { mode: 'pin', version: String(value) } : { mode: 'newest', version: '' };
-  } else if (type === 'ups') {
-    value = typeof value === 'number' ? value : null;
   }
   return {
     key, label, type, value, restart,
@@ -777,21 +774,19 @@ export function serverSettingsView(settings, state) {
 // types; workers { mode, number }, version { mode, version }, numbers as the input's text).
 export function settingValue(row, raw) {
   const bad = (why) => ({ error: `${row.label}: ${why}` });
-  const number = (text, empty) => {
+  const number = (text) => {
     const t = String(text == null ? '' : text).trim();
-    if (t === '' && empty) return { value: null };
     const n = Number(t);
     const whole = Number.isInteger(n);
     const what = row.step === 'any' ? 'a number' : 'a whole number';
     if (t === '' || !Number.isFinite(n) || (!whole && row.step !== 'any') || n < row.min || n > row.max) {
-      return bad(`${what} from ${row.min} to ${row.max}${empty ? ', or empty for 60' : ''}`);
+      return bad(`${what} from ${row.min} to ${row.max}`);
     }
     return { value: n };
   };
   switch (row.type) {
     case 'bool': return { value: !!raw };
-    case 'number': return number(raw, false);
-    case 'ups': return number(raw, true);
+    case 'number': return number(raw);
     case 'workers': {
       const m = raw && raw.mode;
       if (m === 'auto' || m === 'game') return { value: m };
@@ -823,7 +818,7 @@ export function serverSettingsChange(card, fields) {
     if (!(row.key in fields)) continue;
     const got = settingValue(row, fields[row.key]);
     if (got.error) return { error: got.error, key: row.key };
-    const now = settingValue(row, row.type === 'ups' && row.value == null ? '' : row.value).value;
+    const now = settingValue(row, row.value).value;
     if (got.value !== now) set[row.key] = got.value;
   }
   if (!Object.keys(set).length) return { error: '' };

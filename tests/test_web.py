@@ -685,21 +685,26 @@ class RealBackend(Web):
             st, _, out = self.post("/api/settings", {"reset": ["backup_keep"]})
             self.assertEqual((out["values"]["backup_keep"], out["origin"]["backup_keep"]["from"]), (12, "default"))
             # The server settings (Settings > Game, Updates, Advanced): set, checked, and which wait for a restart.
+            # The started file is from a 1.1 test build that still had ups (ticks per second): it does no harm.
             (self.data / ".settings-started.json").write_text(json.dumps({"values": {
                 "nebula_version": "", "ups": None, "workers": "auto", "steam_offline": True, "extra_args": ""}}))
-            st, _, out = self.post("/api/settings", {"set": {"ups": 90, "workers": "game", "stop_wait": 120,
+            st, _, out = self.post("/api/settings", {"set": {"workers": "game", "stop_wait": 120,
                                                              "auto_update": False, "nebula_version": "0.9.27"}})
-            self.assertEqual((st, out["values"]["ups"], out["values"]["stop_wait"], out["origin"]["ups"]["from"]),
-                             (200, 90, 120, "webui"))
-            self.assertEqual(out["pending_restart"], ["nebula_version", "ups", "workers"])
-            st, _, out = self.post("/api/settings", {"set": {"ups": 0, "stop_wait": 60}})
-            self.assertEqual((st, out["error"], out.get("key")), (400, "bad-request", "ups"))
+            self.assertEqual((st, out["values"]["workers"], out["values"]["stop_wait"],
+                              out["origin"]["workers"]["from"]), (200, "game", 120, "webui"))
+            self.assertEqual(out["pending_restart"], ["nebula_version", "workers"])
+            self.assertNotIn("ups", out["values"])
+            # Ticks per second is not a setting any more (Nebula's -ups never holds on a dedicated server).
+            st, _, out = self.post("/api/settings", {"set": {"ups": 90, "stop_wait": 60}})
+            self.assertEqual((st, out["error"]), (400, "bad-request"))
+            st, _, out = self.post("/api/settings", {"reset": ["ups"]})
+            self.assertEqual((st, out["error"]), (400, "bad-request"))
             st, _, out = self.req("GET", "/api/settings")
-            self.assertEqual((out["values"]["stop_wait"], out["restart_keys"][:2], out["restart"]),
-                             (120, ["nebula_version", "ups"], None))
-            st, _, out = self.post("/api/settings", {"reset": ["ups", "workers", "nebula_version"]})
-            self.assertEqual((out["values"]["ups"], out["origin"]["ups"]["from"], out["pending_restart"]),
-                             (None, "default", []))
+            self.assertEqual((out["values"]["stop_wait"], out["restart_keys"][:2], out["restart"],
+                              "ups" in out["values"]), (120, ["nebula_version", "workers"], None, False))
+            st, _, out = self.post("/api/settings", {"reset": ["workers", "nebula_version"]})
+            self.assertEqual((out["values"]["workers"], out["origin"]["workers"]["from"], out["pending_restart"]),
+                             ("auto", "default", []))
             # A backup now, through the job slot.
             st, _, out = self.post("/api/backups/now")
             job = Actions.wait_job(self, out["job"]["id"])
