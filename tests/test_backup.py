@@ -2466,7 +2466,8 @@ class MultiplayerCfg(Base):
         self.assertTrue(text.startswith("[Nebula - Settings]\n\nNickname = Host\n\n# Setting type: Boolean\n"
                                         "# Default value: false\nEnableInvincibleMode = true\n\n# Setting type: String\n"
                                         "# Default value: \nServerPassword = pw\n\n[Later]\nX = 1\n"), text)
-        # No section at all: added at the end.
+        # No section at all: added at the end (after a start, so nothing is still waiting to be applied).
+        quiet(self.mp().apply)
         self.path.write_text("[Other]\nA = 1\n")
         quiet(self.mp().change, {"set": {"auto_pause": False}})
         self.assertEqual(self.path.read_text(), "[Other]\nA = 1\n\n[Nebula - Settings]\n\n# Setting type: Boolean\n"
@@ -2514,6 +2515,83 @@ class MultiplayerCfg(Base):
         self.path.write_text(NEBULA_CFG)
         quiet(self.mp().change, {"set": {"invincible": True}})
         self.assertEqual(self.path.read_text(), NEBULA_CFG.replace("EnableInvincibleMode = false", "EnableInvincibleMode = true"))
+
+    def test_files_are_private(self):
+        # nebula.cfg and its .bak hold the passwords: 0600 whatever the old file had; a link as .bak is replaced.
+        self.path.write_text(NEBULA_CFG)
+        self.path.chmod(0o644)
+        target = Path(self.tmp.name) / "elsewhere"
+        target.write_text("keep\n")
+        bak = self.path.parent / "nebula.cfg.bak"
+        bak.symlink_to(target)
+        quiet(self.mp().change, {"set": {"join_password": "pw1"}})
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(bak.is_symlink())
+        self.assertEqual((bak.stat().st_mode & 0o777, bak.read_text()), (0o600, NEBULA_CFG))
+        self.assertEqual(target.read_text(), "keep\n")
+        # A file made by apply before the first start, and the wanted values: never wider than 0600, not even the
+        # temporary file before its rename.
+        self.path.unlink()
+        modes, real = [], os.replace
+
+        def replace(src, dst):
+            modes.append((Path(dst).name, os.stat(src).st_mode & 0o777))
+            return real(src, dst)
+        with mock.patch.object(bk.os, "replace", replace):
+            quiet(self.mp().change, {"set": {"join_password": "pw2"}})
+            quiet(self.mp().apply)
+        self.assertEqual(modes, [(".multiplayer-pending.json", 0o600), ("nebula.cfg", 0o600)])
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_white_space_password_in_the_file_is_none(self):
+        # Nebula treats a password that is empty or white space after BepInEx's unescaping as none.
+        self.path.write_text(NEBULA_CFG.replace("RemoteAccessPassword = \n", "RemoteAccessPassword = \\t\n")
+                             .replace("ServerPassword=old-join\n", "ServerPassword = \\n \\r\n"))
+        r = self.mp().show()
+        self.assertEqual(r["passwords"], {"join_password": False, "commands_password": False})
+        with self.assertRaises(bk.Fail) as cm:
+            quiet(self.mp().change, {"set": {"commands_on": True}})
+        self.assertEqual(cm.exception.extra.get("field"), "commands_password")
+        # BepInEx's unescaping: unknown escapes keep their backslash, a Windows path is taken as it is.
+        self.assertEqual(bk.cfg_unescape(r"x\q\0\v"), "x\\q\0\v")
+        self.assertEqual(bk.cfg_unescape(r"C:\games\dsp"), r"C:\games\dsp")
+        self.assertEqual(bk.cfg_unescape(bk.cfg_escape(r"C:\x")), r"C:\x")
+
+    def test_newer_change_wins_over_waiting_values(self):
+        # Saved before the file exists, then the game makes the file, then a newer change: the newer one is shown,
+        # written and applied at the next start; the older one never comes back.
+        quiet(self.mp().change, {"set": {"auto_pause": False, "commands_on": True, "commands_password": "pw"}})
+        self.path.write_text(NEBULA_CFG)  # the first start's file, without the values above
+        r, _ = quiet(self.mp().change, {"set": {"auto_pause": True, "commands_on": False}})
+        self.assertEqual((r["values"]["auto_pause"], r["values"]["commands_on"]), (True, False))
+        found = bk.cfg_read(self.path.read_text())
+        self.assertEqual((found[(bk.NEBULA_SECTION, "AutoPauseEnabled")], found[(bk.NEBULA_SECTION, "RemoteAccessEnabled")],
+                          found[(bk.NEBULA_SECTION, "RemoteAccessPassword")]), ("true", "false", "pw"))
+        quiet(self.mp().apply)
+        found = bk.cfg_read(self.path.read_text())
+        self.assertEqual((found[(bk.NEBULA_SECTION, "AutoPauseEnabled")], found[(bk.NEBULA_SECTION, "RemoteAccessEnabled")]),
+                         ("true", "false"))
+        self.assertEqual(self.mp().show()["values"]["auto_pause"], True)
+        # A change lost to BepInEx rewriting the file while the game starts comes back at the next start.
+        quiet(self.mp().change, {"set": {"invincible": True}})
+        self.path.write_text(NEBULA_CFG)  # BepInEx's save from what it read before the change
+        r = self.mp().show()
+        self.assertEqual((r["values"]["invincible"], r["restart_needed"]), (True, True))
+        quiet(self.mp().apply)
+        self.assertEqual(bk.cfg_read(self.path.read_text())[(bk.NEBULA_SECTION, "EnableInvincibleMode")], "true")
+        self.assertFalse((self.data / ".multiplayer-pending.json").exists())
+
+    def test_apply_that_fails_still_uses_up_the_restart_request(self):
+        self.path.write_text(NEBULA_CFG)
+        quiet(self.mp().change, {"set": {"invincible": True}})
+        (self.data / ".restart-request.json").write_text('{"when": "now"}')
+        mp = self.mp()
+        with mock.patch.object(bk.Multiplayer, "write_cfg", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(OSError):
+                quiet(mp.apply)
+        self.assertFalse((self.data / ".restart-request.json").exists())  # no restart again and again
+        self.assertTrue((self.data / ".multiplayer-pending.json").exists())  # tried again at the next start
+        self.assertTrue(self.mp().show()["restart_needed"])
 
     def test_cli_and_restart(self):
         self.path.write_text(NEBULA_CFG)

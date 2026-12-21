@@ -286,17 +286,22 @@ Multiplayer*):
 - **Join password.** Players type it when they join. Without one, anyone who can reach the game port can join.
 - **Player server commands** (`/server login`, `list`, `save`, `load`, `info` in the game chat). Off by default.
   Turn them on only with a **password for commands** (the WebUI refuses one without the other). Anyone who knows
-  that password gets the commands; a player types `/server login <password>` first.
+  that password gets the commands; a player types `/server login <password>` first. Nebula does not lock anyone
+  out after wrong tries, so use a long password.
   - `load` can only rewind the running save to one of its own saves (its autosaves, the last exit save, or a save
     made with `/server save NAME`). It never reaches the other saves on the Saves tab. Before it loads, the game
     writes its exit save, and the server's backups go on as before.
+  - `save NAME` writes a save under that name in the same folder and can write over an existing one (autosaves
+    included). The backups are not touched, so a backup brings it back.
   - There is no stop or restart from the chat.
 - **Pause when nobody is on** (on by default) and **Players can't be hurt** (off by default).
 
 The game reads these when it starts, so a change applies at the next restart: the card offers *Restart when
 nobody is on* (after 5 minutes with nobody connected) and *Restart now* (only while nobody is connected).
-Passwords are never shown again or written to the log; the card says *set* or *not set*. Before the first start
-the card keeps your values and they apply at that start. Per-player admins are planned with a later plugin.
+Passwords are never shown again or written to the log; the card says *set* or *not set*. They are kept in
+plain text in `data/game/BepInEx/config/nebula.cfg` (readable only by the server's user), and `nebula.cfg.bak`
+next to it keeps the ones from before the last change. Before the first start the card keeps your values and
+they apply at that start. Per-player admins are planned with a later plugin.
 
 ## Mods
 

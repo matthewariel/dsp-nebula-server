@@ -233,12 +233,19 @@ def read_json(path):
     return data
 
 
-def write_json(path, data, sync=True):
+def write_json(path, data, sync=True, mode=None):
     """Writes PATH whole or not at all: a temporary file, synced, renamed over PATH, then the folder synced, so a
-    power cut leaves the old file or the new one, never an empty one (the switch's journal relies on it)."""
+    power cut leaves the old file or the new one, never an empty one (the switch's journal relies on it). MODE: the
+    file is made with that mode (never wider at any moment), else with the umask's."""
     path = Path(path)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(tmp, "w") as f:
+    if mode is not None:
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        os.fchmod(fd, mode)
+    else:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+    with os.fdopen(fd, "w") as f:
         f.write(json.dumps(data, indent=1) + "\n")
         if sync:
             f.flush()
@@ -3721,11 +3728,14 @@ def cmd_now(cfg, reason, as_json=False):
 # "Key = Value" lines, "#" comments. Nebula reads it once, when the game starts, and writes it whole at that start
 # (BepInEx's save on load), so a change here applies at the next start. Only the keys below are ever changed, in
 # place: every other line, comment, blank line and line ending stays byte for byte. The file is written whole
-# (a temporary file renamed over it) after a copy of the old one to nebula.cfg.bak.
-# Before the first start there is no file: the wanted values wait in data/.multiplayer-pending.json (mode 0600) and
-# `multiplayer apply` (server.sh, before the game starts) writes them, into a new file when there is still none
-# (BepInEx takes the keys it finds and adds the rest with their defaults). The passwords are never logged and never
-# leave this module: show() says only whether one is set.
+# (a temporary file renamed over it, mode 0600: it holds the passwords) after a copy of the old one to
+# nebula.cfg.bak (also 0600; it keeps the previous passwords).
+# Every change is also kept in data/.multiplayer-pending.json (mode 0600), the wanted values, until the next start:
+# `multiplayer apply` (server.sh, before the game starts) writes them into the file (into a new one before the
+# first start; BepInEx takes the keys it finds and adds the rest with their defaults) and only then drops them. So a
+# change saved before the file exists, or lost to BepInEx rewriting the file while the game starts, still applies at
+# the next start, and an older wanted value never comes back over a newer one. The passwords are never logged and
+# never leave this module: show() says only whether one is set (as Nebula sees it: not empty or only white space).
 # data/.multiplayer-restart: a change made since the game last started (apply removes it); data/.restart-request.json:
 # a restart asked for in the WebUI (`restart`), carried out by the keeper once nobody has been connected for 5
 # minutes, or at once (SIGHUP to server.sh) for "now" with nobody connected. Every start removes it.
@@ -3748,17 +3758,32 @@ def cfg_escape(text):
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
+CFG_UNESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
+                 "'": "'", '"': '"', "\\": "\\"}
+CFG_WINDOWS_PATH = re.compile(r'^"?\w:\\(?!\\)(?!.+\\\\)')
+
+
 def cfg_unescape(text):
+    """A string value as BepInEx reads it (TomlTypeConverter): a Windows path is taken as it is, else the escapes
+    are undone; an unknown escape keeps its backslash."""
+    if CFG_WINDOWS_PATH.match(text):
+        return text
     out, i = [], 0
     while i < len(text):
         c = text[i]
         if c == "\\" and i + 1 < len(text):
-            out.append({"n": "\n", "t": "\t", "r": "\r"}.get(text[i + 1], text[i + 1]))
+            n = text[i + 1]
+            out.append(CFG_UNESCAPES.get(n, "\\" + n))
             i += 2
             continue
         out.append(c)
         i += 1
     return "".join(out)
+
+
+def mp_password_set(value):
+    """Nebula uses a password only when it is not empty or white space (string.IsNullOrWhiteSpace)."""
+    return bool(value.strip())
 
 
 def cfg_lines(text):
@@ -3888,30 +3913,36 @@ class Multiplayer:
         text = self.read_text()
         v = self.values(text)
         return {"values": {k: v[k] for k in MP_KEYS if k not in MP_PASSWORDS},
-                "passwords": {k: bool(v[k]) for k in MP_PASSWORDS},
+                "passwords": {k: mp_password_set(v[k]) for k in MP_PASSWORDS},
                 "file": text is not None, "pending": bool(self.pending()),
                 "restart_needed": self.changed_path.exists(), "restart": self.restart_request()}
 
     def write_cfg(self, text, changes):
+        """CHANGES into the file (TEXT: what it holds now, None when there is none). True when it was written."""
         new = cfg_set(text or "", NEBULA_SECTION, {MP_KEYS[k][0]: cfg_value(MP_KEYS[k][1], v) for k, v in changes.items()},
                       {MP_KEYS[k][0]: ("Boolean" if MP_KEYS[k][1] == "bool" else "String",
                                        cfg_value(MP_KEYS[k][1], MP_KEYS[k][2])) for k in changes})
         if text is not None and new == text:
-            return
+            return False
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        mode = 0o644
-        if text is not None:
-            mode = self.path.stat().st_mode & 0o777
-            shutil.copy2(self.path, self.path.with_name(self.path.name + ".bak"))
+        if text is not None:  # the old file, as read under the lock; a link in its place is replaced, not followed
+            self.write_private(self.path.with_name(self.path.name + ".bak"), text)
         tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(new.encode("utf-8", "surrogateescape"))
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, mode)
+        self.write_private(tmp, new)
         os.replace(tmp, self.path)
         fsync_dir(self.path.parent)
+        return True
+
+    @staticmethod
+    def write_private(path, text):
+        """A new file at PATH, mode 0600 from the start (it holds passwords), synced."""
+        path.unlink(missing_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(text.encode("utf-8", "surrogateescape"))
+            f.flush()
+            os.fsync(f.fileno())
 
     def change(self, payload):
         """{"set": {name: value}}: all or nothing. A password "" removes it. Player commands on need a password."""
@@ -3929,16 +3960,16 @@ class Multiplayer:
         try:
             text = self.read_text()
             after = dict(self.values(text), **clean)
-            if after["commands_on"] and not after["commands_password"]:
+            if after["commands_on"] and not mp_password_set(after["commands_password"]):
                 raise Fail("bad-request", "Set a password for player commands, or leave them off.",
                            field="commands_password")
-            if text is None:
-                pend = dict(self.pending(), **clean)
-                write_json(self.pending_path, {"values": pend, "at": int(time.time())})
-                os.chmod(self.pending_path, 0o600)
-            else:
-                self.write_cfg(text, clean)
             if clean:
+                # The wanted values: the older ones still waiting and this change on top. Into the file now when
+                # there is one, and kept for the next start's apply either way (see the top of this section).
+                pend = dict(self.pending(), **clean)
+                if text is not None:
+                    self.write_cfg(text, pend)
+                write_json(self.pending_path, {"values": pend, "at": int(time.time())}, mode=0o600)
                 self.changed_path.write_text(f"{int(time.time())}\n")
         finally:
             os.close(fd)
@@ -3948,17 +3979,18 @@ class Multiplayer:
         return self.show()
 
     def apply(self):
-        """server.sh, before the game starts: pending values into the file (made when there is none), and the
-        restart marks cleared (the game now reads what the WebUI shows)."""
+        """server.sh, before the game starts: the wanted values into the file (made when there is none), then they
+        and the mark "applies at the next restart" are dropped (the game now reads what the WebUI shows). The
+        restart request is used up first, so a file that cannot be written never restarts the server again and
+        again; the wanted values then stay for the next start."""
         fd = self.lock()
         try:
+            self.restart_path.unlink(missing_ok=True)
             pend = self.pending()
-            if pend:
-                self.write_cfg(self.read_text(), pend)
+            if pend and self.write_cfg(self.read_text(), pend):
                 log("Multiplayer: applied " + ", ".join(mp_text(k, v) for k, v in pend.items()))
             self.pending_path.unlink(missing_ok=True)
             self.changed_path.unlink(missing_ok=True)
-            self.restart_path.unlink(missing_ok=True)
         finally:
             os.close(fd)
 
@@ -4005,7 +4037,7 @@ def mp_text(key, value):
 MULTIPLAYER_USAGE = """dsp-backup multiplayer COMMAND [--json]   (Nebula's nebula.cfg; the WebUI's Settings > Multiplayer)
   show                 the values (passwords: set or not), whether a restart is needed
   set                  stdin: {"set": {NAME: VALUE}}; NAME: """ + ", ".join(MP_KEYS) + """
-  apply                (server.sh, before the game starts) values saved before the first start into nebula.cfg
+  apply                (server.sh, before the game starts) the values saved since the last start into nebula.cfg
 dsp-backup restart [--by web] [--now|--cancel] [--json]   restart the server once nobody has been connected for 5 minutes
                        (--now: at once, only with nobody connected)"""
 
