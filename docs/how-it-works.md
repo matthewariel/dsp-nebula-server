@@ -110,9 +110,9 @@ the Steam window appeared; our test server, writing to `/mnt/cache` directly, do
 1 min (other hardware). After that server switched to `/mnt/cache/...`, a restart took 47 s from container start
 to `Game load completed`, with the game and Steam already in place, so not like-for-like either.
 
-The template's default is the pool path `/mnt/cache/appdata/dsp-nebula` (1.1.0; 1.0 had `/mnt/user/...`). Not
-every server has a pool called `cache`, so the Appdata description and the README say to put the pool's name in
-its place, or to use `/mnt/user/...` without a pool. Two checks in the container cover the rest:
+The template's default is `/mnt/user/appdata/dsp-nebula`, which exists on every server. The pool path
+(`/mnt/cache/...`, the pool's name in place of `cache`) is much faster on the first start; the Appdata description,
+the README and the setup page's note point to it. Two checks in the container:
 
 - `storage_ram` (`bin/lib.sh`), run by `entrypoint.sh` before any mode but `shell`: when `/appdata`, `/backups`,
   `/steam`, `/game`, `/mods` or `/data` is mounted from the host's memory (`rootfs`, `tmpfs` or `ramfs` in

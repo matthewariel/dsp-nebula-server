@@ -33,10 +33,9 @@ Nebula team.**
 1. **Install.** In *Apps*, search for `Dyson Sphere Program` and install *dsp-nebula*.
    It starts by itself.
 
-   *Appdata* defaults to `/mnt/cache/appdata/dsp-nebula` (and *Backups* to its `backups` folder), on the pool
-   called `cache`.
-   If your pool has another name, put it in place of `cache` before you click *Apply*. With no pool, use
-   `/mnt/user/appdata/dsp-nebula` (it works, only the first start is much slower).
+   *Appdata* defaults to `/mnt/user/appdata/dsp-nebula` (and *Backups* to its `backups` folder), which works on
+   every server. For a much faster first start (about 1 minute instead of 23), set both to the pool path,
+   `/mnt/cache/appdata/dsp-nebula` with your pool's name in place of `cache`, before you click *Apply*.
    See [Storage on Unraid](#storage-on-unraid).
 
 2. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
@@ -218,7 +217,7 @@ A variable only gives a setting its first value, so to change one later use the 
 
 ## Folders
 
-One folder holds everything (`/mnt/cache/appdata/dsp-nebula` on Unraid, `./dsp-nebula` with
+One folder holds everything (`/mnt/user/appdata/dsp-nebula` on Unraid, `./dsp-nebula` with
 Compose; mounted at `/appdata`):
 
 | Folder | What is in it |
@@ -232,17 +231,8 @@ Compose; mounted at `/appdata`):
 
 ### Storage on Unraid
 
-The template's default is `/mnt/cache/appdata/dsp-nebula`: the pool called `cache`, written to directly. If your
-pool has another name, put it in place of `cache`. Keep the appdata share on that pool only (*Shares > appdata*:
-*Secondary storage* is *None*; on older Unraid, *Use cache pool* is *Only*), or the mover can move files away from
-that path. That is how Unraid sets up appdata by itself, so on most servers there is nothing to do.
-
-A path whose pool does not exist would be made in the server's memory (RAM) by Docker, and Steam and the game
-(about 17 GB) would fill it. The container stops at once then, with a log line starting with `Storage:` that says
-so. Set *Appdata* and *Backups* to your pool's path, or to `/mnt/user/appdata/dsp-nebula`, and start it again.
-
-`/mnt/user/appdata/dsp-nebula` (the usual Unraid path, and the one to use without a pool) works too, only slower.
-Everything under `/mnt/user` goes through Unraid's share layer (a FUSE file system called shfs), and the first
+The template's default is `/mnt/user/appdata/dsp-nebula`, the usual Unraid path: it works on every server, with or
+without a pool. It is only slower on the first start. Everything under `/mnt/user` goes through Unraid's share layer (a FUSE file system called shfs), and the first
 start writes tens of thousands of small files (Wine and the Steam client; the `steam` folder ends up at about
 2.6 GB). That is much slower there. Measured:
 
@@ -253,9 +243,15 @@ start writes tens of thousands of small files (Wine and the Steam client; the `s
 - The first server after switching to `/mnt/cache/...`: a restart took 47 s from container start to
   `Game load completed`. The game and Steam were already in place then, so that is not like-for-like either.
 
-To move an existing server from `/mnt/user/...` to the pool path, set *Appdata* to
-`/mnt/cache/appdata/dsp-nebula` (your pool's name in place of `cache`), when the appdata share is kept on that pool
-only. It is the same folder then, so nothing needs to be moved.
+For the fast path, set *Appdata* (and *Backups*) to `/mnt/cache/appdata/dsp-nebula`, your pool's name in place of
+`cache`, when the appdata share is kept on that pool only (*Shares > appdata*: *Secondary storage* is *None*; on
+older Unraid, *Use cache pool* is *Only*), or the mover can move files away from that path. That is how Unraid sets
+up appdata by itself, so on most servers there is nothing else to do. On a server already running from
+`/mnt/user/...` it is the same folder, so nothing needs to be moved.
+
+A pool path whose pool does not exist would be made in the server's memory (RAM) by Docker, and Steam and the game
+(about 17 GB) would fill it. The container stops at once then, with a log line starting with `Storage:` that says
+so. Fix the pool's name, or go back to `/mnt/user/appdata/dsp-nebula`, and start it again.
 
 When the container finds its folders on the share layer, the log says so in one line starting with
 `Storage:`, and the setup page shows a short note. It is not an error; the server works either way.
@@ -490,7 +486,7 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
 `BACKUP_*` variables only give the first values, see [Settings](#settings)); *Back up now* on the
 *Server* or *Backups* tab makes one at once.
 
-- **Where:** the *Backups* path (`/mnt/cache/appdata/dsp-nebula/backups` by default; with Compose
+- **Where:** the *Backups* path (`/mnt/user/appdata/dsp-nebula/backups` by default; with Compose
   `./dsp-nebula/backups`). Backups on the same disk protect against mistakes, a broken save or a bad update,
   not against a failed disk. For that, point *Backups* at a share on another disk (for example on the array).
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
@@ -649,7 +645,7 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 |---|---|
 | `Setup: open ... and sign in to Steam` | Open the WebUI and sign in. This is the first start, or the saved sign-in has run out (after some months, or after a password change). |
 | The first start takes a long time before the Steam window appears, and the log has a line starting with `Storage:` | The appdata folder is on `/mnt/user` and goes through Unraid's share layer: about 23 min instead of about 1 min on our servers. It works; to make it faster, see [Storage on Unraid](#storage-on-unraid). |
-| The container stops at once with `Storage: ... is in the server's memory (RAM)` | The *Appdata* or *Backups* path names a pool this server does not have. Put your pool's name in place of `cache`, or use `/mnt/user/appdata/dsp-nebula`; see [Storage on Unraid](#storage-on-unraid). |
+| The container stops at once with `Storage: ... is in the server's memory (RAM)` | The *Appdata* or *Backups* path names a pool this server does not have. Fix the pool's name, or use `/mnt/user/appdata/dsp-nebula`; see [Storage on Unraid](#storage-on-unraid). |
 | `Steam is not downloading the game` | Check the internet connection, and that the account you signed in with owns the game. Then start the container again. |
 | Signed in with the wrong Steam account | Stop the container, delete the `steam` folder, start it again and sign in. |
 | `Could not download the mods from Thunderstore` | Check the internet connection and start again. |
