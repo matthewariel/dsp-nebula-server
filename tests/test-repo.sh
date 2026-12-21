@@ -78,8 +78,39 @@ icon_size() { python3 -c 'import struct, sys; d = open(sys.argv[1], "rb").read(2
 check "icon is 256x256 ($(icon_size assets/icon.png))" '[[ "$(icon_size assets/icon.png)" == 256x256 ]]'
 check "icon is under 200 KB" '[[ "$(stat -c %s assets/icon.png)" -lt 204800 ]]'
 check "icon has its source note" 'grep -q "Nano Banana" assets/ICON.md'
+check "README: Credits name the icon's source" 'grep -qF "was made by Matthew with Nano" README.md'
+check "icon: $(python3 scripts/check-icon.py assets/icon.png 2>&1)" 'python3 scripts/check-icon.py assets/icon.png >/dev/null'
 check "icon is a PNG" '[[ "$(head -c 8 assets/icon.png | od -An -tx1 | tr -d " \n")" == 89504e470d0a1a0a ]]'
 check "icon is not animated" '! grep -q acTL assets/icon.png'
+check "icon is under 200 KB" '(( $(stat -c %s assets/icon.png) < 204800 ))'
+check "template and ca_profile point to assets/icon.png on main" 'grep -qF "<Icon>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/assets/icon.png</Icon>" templates/dyson-sphere-program-nebula.xml && grep -qF "<Icon>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/assets/icon.png</Icon>" ca_profile.xml'
+# The original drawing still works (the fallback), and the checker and set-icon.sh do what they say.
+python3 - "$tmp" <<'PNGS'
+import struct, sys, zlib
+def png(path, w, h, extra=b"", pad=0):
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    rows = b"".join(b"\0" + b"\0\0\0" * w for _ in range(h))
+    body = chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + extra
+    body += chunk(b"IDAT", zlib.compress(rows)) + (chunk(b"tEXt", b"pad\0" + b"x" * pad) if pad else b"")
+    open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + body + chunk(b"IEND", b""))
+d = sys.argv[1]
+png(f"{d}/ok512.png", 512, 512)
+png(f"{d}/wide.png", 512, 256)
+png(f"{d}/small.png", 128, 128)
+png(f"{d}/big.png", 256, 256, pad=210 * 1024)
+png(f"{d}/anim.png", 256, 256, extra=struct.pack(">I", 8) + b"acTL" + b"\0" * 8 + b"\0\0\0\0")
+open(f"{d}/notpng.png", "wb").write(b"GIF89a" + b"\0" * 40)
+PNGS
+check "check-icon: 512x512 is fine" 'python3 scripts/check-icon.py "$tmp/ok512.png" >/dev/null'
+for bad in wide small big anim notpng; do
+  check "check-icon: refuses $bad.png" '! python3 scripts/check-icon.py "$tmp/$bad.png" >/dev/null'
+done
+mkdir -p "$tmp/repo/scripts" "$tmp/repo/assets"
+cp scripts/set-icon.sh scripts/check-icon.py "$tmp/repo/scripts/"
+cp assets/icon.png "$tmp/repo/assets/icon.png"
+check "set-icon.sh: refuses a bad picture and leaves the icon" '! "$tmp/repo/scripts/set-icon.sh" "$tmp/wide.png" >/dev/null 2>&1 && cmp -s assets/icon.png "$tmp/repo/assets/icon.png"'
+check "set-icon.sh: copies a good one into assets/icon.png" '"$tmp/repo/scripts/set-icon.sh" "$tmp/ok512.png" >/dev/null && cmp -s "$tmp/ok512.png" "$tmp/repo/assets/icon.png"'
 
 # --- licence: one SPDX id for this project, the same in the image label, the templates, README and notices
 spdx="$(sed -n 's/.*org\.opencontainers\.image\.licenses="\([^"]*\)".*/\1/p' Dockerfile)"
@@ -346,6 +377,7 @@ check "page: the Server log sits outside the redrawn tab" 'grep -qF "<div id=\"s
 check "page: Download logs in the Server log panel" 'grep -qF "dlBtn, backupBtn)" web/app.js && grep -qF "fetch('"'"'/api/logs.tar.gz'"'"'" web/app.js && grep -qF "\"/api/logs.tar.gz\"" bin/dsp-web'
 check "README: support asks for the logs download" 'grep -qF "WebUI > Server > *Download logs*, and attach the file" README.md'
 check "page: the redraw key leaves out the clock" 'grep -qF "const key = tabKey(tab, state" web/app.js'
+check "page: Other port? scrolls to and focuses the Join port row" 'grep -qF "jumpTo = '"'"'join_port'"'"'; showTab" web/app.js && grep -qF "getElementById(\`setting-\${jumpTo}\`)" web/app.js'
 check "page: links in the theme color" 'grep -qF "a, a:visited { color: var(--accent); }" web/index.html'
 check "README: the import folder is not called a drop zone" '! grep -q "drop zone" README.md && grep -qF "uploads from the WebUI land here too" README.md'
 check "README: the upload names .dsv.<mod> files and the room it needs" 'grep -qF "\`.moddsv\` and \`.dsv.<mod>\` files on the page" README.md && grep -qF "the upload, then its copy when it is imported" README.md'
@@ -374,7 +406,7 @@ done
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup bin/dsp-web tests/test_mods.py tests/test_backup.py tests/test_web.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse

@@ -48,8 +48,10 @@ Nebula team.**
    has loaded.
 
 4. **Join.** The log says `Listening server on port 8469` when the server is ready. In the game:
-   *Multiplayer* > *Join Game*, then your server's address and port `8469`.
-   For friends outside your home, forward TCP port 8469 on your router.
+   *Multiplayer* > *Join Game*, then your server's address and port `8469`. The WebUI's Server tab shows the
+   address to type, with *Copy*. If you mapped the game port to another host port in the template (say `8460`),
+   set *Settings > Game > Join port* to it, so the page shows the right one: the container cannot see the mapping.
+   For friends outside your home, forward that TCP port on your router.
 
 5. **Strongly recommended: give it time to save when it stops.** Unraid gives every container 10 seconds by
    default, which can cut the server's exit save short. Set *Settings > Docker > Docker stop timeout* to `150`,
@@ -122,7 +124,7 @@ apps of NAS systems ask for the same things in their own forms: the image, the t
 
 The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has four tabs:
 
-- **Server:** three cards: *Game speed* (with a small trend line of this run), *Save* (the running save, its seed,
+- **Server:** the join address (the address and port players type, big, with *Copy*), then three cards: *Game speed* (with a small trend line of this run), *Save* (the running save, its seed,
   stars, size and last autosave, free disk space) and *Players* (how many are connected). Under them the server
   log (the newest lines, read-only, with *Pause*, *Download logs* and *Back up now*). A pending switch or restore shows above the
   cards, with *Cancel*.
@@ -131,11 +133,11 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
   the page, or copy them into the import folder).
 - **Backups:** the backup settings (on or off, how often, how many, compression), and the backups of each save,
   newest first, with *Restore as new save*, *Restore over <save>* and *Verify*.
-- **Settings:** every other setting, in cards: *Game* (worker threads, Steam offline mode, extra mods),
+- **Settings:** every other setting, in cards: *Game* (worker threads, join port, Steam offline mode, extra mods),
   *Multiplayer* (join password, player commands; see [Player commands and passwords](#player-commands-and-passwords)),
   *Updates*, *Advanced*, *Access* (the PIN), and the versions. See [Settings](#settings).
 
-The header shows the address, the game port, how long the game has run and when the next backup is due on the
+The header shows the address, the join port (*Settings > Game > Join port*), how long the game has run and when the next backup is due on the
 left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game versions, and the status:
 *Running*, *Starting*, *Switching*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
 nothing from the internet.
@@ -186,7 +188,8 @@ the browser tab is hidden.
 
 ### PIN
 
-Optional, 4 to 64 characters (6 or more recommended).
+Optional, 4 to 64 characters. It keeps others on your home network from changing things: anyone who can open the
+WebUI is on your network already, so a short PIN is enough.
 
 - **Set it:** *Settings > Access > New PIN > Set PIN*. The PIN lives in the WebUI only; there is no template
   variable for it.
@@ -260,7 +263,9 @@ When the container finds its folders on the share layer, the log says so in one 
 
 Every setting is set in the WebUI:
 
-- *Settings > Game*: worker threads, Steam offline mode, extra mods.
+- *Settings > Game*: worker threads, join port, Steam offline mode, extra mods. *Join port* is the port players
+  use, as the Server tab shows it: set it to the host port in your template if you changed it (e.g. `8460`). It
+  changes only what the page shows; it is a WebUI setting with no variable.
 - *Settings > Multiplayer*: join password, player commands, pause, invincibility (see
   [Player commands and passwords](#player-commands-and-passwords)).
 - *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned).
@@ -300,7 +305,7 @@ is not valid is ignored with a line in the log, and the default applies.
 | `NEBULA_VERSION` | First value only. Empty (default): the newest Nebula, kept up to date. A version number such as `0.9.27` pins it; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
 | `MODS` | First value only (*Settings > Game > Extra mods*). More mods from Thunderstore, as `Author-Name` (kept at the newest version) or `Author-Name-1.2.3` (that version), separated by spaces. Their dependencies are added too. |
 | `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
-| `WORKERS` | First value only. Simulation worker threads: `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or a number from 0 to 999. |
+| `WORKERS` | First value only. Simulation worker threads: `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or a number from 0 to 999. See [CPU](#cpu-worker-threads-and-pinning). |
 | `STEAM_OFFLINE` | First value only. `1` (default) runs Steam offline, which is meant to leave your account free for your own PC. `0`: online, only for a server with its own Steam account. |
 | `BACKUP_KEEP` | First value only (*Backups > Backup settings*). Backups to keep per save, default `12`. `0`: no backups. See [Backups](#backups). |
 | `BACKUP_EVERY` | First value only. Minutes between backups while the server runs, default `60`. `0`: only at start and before updates. |
@@ -612,6 +617,20 @@ process, which may be a VM or another container.
 If you want a limit anyway, take what your server uses after loading and add at least 4 GB: the *Plan for*
 column above. Check again as your factory grows.
 
+## CPU (worker threads and pinning)
+
+*Settings > Game > Worker threads* is *Auto* by default: the game gets as many simulation workers as the CPUs the
+container may use. More workers cost CPU, not speed: on a 16-core Ryzen 9 5900XT, going from 7 to 15 workers
+used 55-90% more CPU without a faster game. With the whole CPU, one save used 8.6 cores' worth of CPU and another
+20.9 (of 32 threads).
+
+On a server that also runs other things (VMs, other containers), keep the game off their cores:
+
+- **Pin the container** to cores that are free (Unraid: *Edit* the container > *CPU Pinning*, or *Settings > CPU
+  Pinning*; Compose: `cpuset: "8-15"`; `docker run --cpuset-cpus=8-15`). *Auto* then fits the workers to those
+  cores. Cores that are busy with something else cost the game about 6-8% of its speed.
+- **Or set a number** of workers (for example `4`) when you cannot pin: the game then uses fewer cores.
+
 ## Updating
 
 The server keeps the game, Nebula and the mods up to date by itself. You do not need to do anything when the
@@ -735,6 +754,8 @@ How the scripts work, and how to build an image on top of this one: [docs/how-it
   Dyson Sphere Program with Nebula, for showing that it can be done in a container. No code from it is used here.
 - [BepInEx](https://github.com/BepInEx/BepInEx), [Wine](https://www.winehq.org/), [noVNC](https://novnc.com/)
   and the mod authors on [Thunderstore](https://thunderstore.io/c/dyson-sphere-program/).
+- The app icon (`assets/icon.png`, and the colour versions in `assets/icons/`) was made by Matthew with Nano
+  Banana; see `assets/ICON.md`.
 
 ## Licence
 

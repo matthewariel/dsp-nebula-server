@@ -748,6 +748,19 @@ class App:
         read: the caller fails closed."""
         return self.cached("pin", stat_key(self.settings_path), lambda: self.bk.Settings(self.data).pin())
 
+    def join_port(self, port):
+        """The port players join on (Settings > Game, Join port): the stored value, else the game's own port. The
+        container cannot see Docker's port mapping, so a different host port has to be set there."""
+        def read():
+            try:
+                s = self.bk.Settings(self.data)
+                d = s.read()
+                return s.stored(d, "join_port")
+            except Exception:  # noqa: BLE001 - the header falls back to the game's port
+                return False, None
+        ok, v = self.cached("join_port", stat_key(self.settings_path), read)
+        return v if ok and isinstance(v, int) else port
+
     def status(self):
         def read():
             try:
@@ -850,7 +863,9 @@ class App:
         if self.mode == "setup-only":
             st["rev"] = self.counter
             return st
-        st.update(world=self.world_status(), players=self.players(status), port=self.port(), disk=self.disk(),
+        port = self.port()
+        st.update(world=self.world_status(), players=self.players(status), port=port, join_port=self.join_port(port),
+                  disk=self.disk(),
                   versions=self.versions(), job=self.job, rev=self.rev(), speed=self.speed(status),
                   backup=self.backup_next(status))
         return st

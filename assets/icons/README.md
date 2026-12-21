@@ -8,16 +8,17 @@ corners, made from Matthew's Nano Banana artwork (see ../ICON.md).
 |---|---|---|
 | `dsp-nebula-blue-release.png` | blue | The public release (`:latest`, version tags). Same as `../icon.png`, the one the template and Community Apps use. |
 | `dsp-nebula-gold-dev.png` | gold | Development builds (`:dev`, `:dev-<commit>`): the newest code and release candidates, for testing. |
-| `dsp-nebula-red-lab.png` | red | The private test lab's containers (dsp-lab benchmarks and test runs). |
+| `dsp-nebula-white-lab.png` | white | The private test lab's containers (dsp-lab benchmarks and test runs). |
 | `dsp-nebula-magenta-pr-research.png` | magenta | Lab containers testing a fix, a pull request, a forked build, or researching an issue. |
+| `dsp-nebula-red-reserved.png` | red | Reserved: made and ready, not used yet. |
 | `dsp-nebula-green-reserved.png` | green | Reserved: made and ready, not used yet. |
 
-Kept free for later: green (made, in this folder), white or silver for release candidates (`rc` tags), grey for
+Kept free for later: red and green (made, in this folder), silver for release candidates (`rc` tags), grey for
 retired test containers.
 
 Magenta replaced green for pull request and research containers because red and green look alike to people with
-red-green colour blindness, and Unraid already uses green and red for started and stopped. If green gets a job,
-give it one that never sits next to red.
+red-green colour blindness, and Unraid already uses green and red for started and stopped. If red or green gets a
+job, give it one where the two never sit side by side.
 
 To give an Unraid container one of these: Docker tab > the container > *Edit* > *Advanced view* > *Icon URL*, and
 paste the raw link, e.g.

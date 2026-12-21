@@ -247,10 +247,10 @@ class State(Web):
         self.start()
         st, h, s = self.req("GET", "/api/state")
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
-        self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "disk", "versions", "job",
-                                  "auth", "vnc", "rev", "speed", "backup"})
-        self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["job"]),
-                         ("on", None, False, None, 8469, None))
+        self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "join_port", "disk",
+                                  "versions", "job", "auth", "vnc", "rev", "speed", "backup"})
+        self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["join_port"], s["job"]),
+                         ("on", None, False, None, 8469, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
         self.assertEqual(s["versions"]["image"], "1.1.0")
         self.assertIn("free", s["disk"]["saves"])
@@ -263,6 +263,14 @@ class State(Web):
         self.glog.write_text("[Info] Listening server on port 8471\n")
         s = self.req("GET", "/api/state")[2]
         self.assertEqual((s["vnc"], s["port"], s["players"]), (False, 8471, {"count": 0, "source": "connections"}))
+        # Not set: players join on the game's own port. Set (Settings > Game, Join port): that port, at once.
+        self.assertEqual(s["join_port"], 8471)
+        p = subprocess.run([sys.executable, "-I", str(BACKUP), "settings", "set", "--json"],
+                           input=json.dumps({"set": {"join_port": 8460}}), env=dict(self.env, DSP_DATA=str(self.data)),
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["port"], s["join_port"]), (8471, 8460))
         # The next scheduled backup: the default (every 60 min) after the last one; none yet: at the next autosave.
         self.assertEqual(s["backup"], {"every": 60, "due": None})
         (self.data / ".backup-state.json").write_text(json.dumps({"last_at": 1_800_000_000}))

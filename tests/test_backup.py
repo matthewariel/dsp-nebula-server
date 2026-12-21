@@ -2190,9 +2190,10 @@ class ServerSettings(Base):
         return dict(line.split("=", 1) for line in p.stdout.splitlines())
 
     def test_every_key_is_in_the_tables(self):
-        self.assertEqual(set(self.CASES) | {"backups_on", "backup_keep", "backup_every", "backup_compression", "mods"},
-                         set(bk.SETTINGS_DEFAULTS))
-        self.assertEqual(set(bk.SETTINGS_ENV), set(bk.SETTINGS_DEFAULTS))
+        self.assertEqual(set(self.CASES) | {"backups_on", "backup_keep", "backup_every", "backup_compression", "mods",
+                                            "join_port"}, set(bk.SETTINGS_DEFAULTS))
+        # Every setting has a variable that seeds it, except the WebUI-only ones.
+        self.assertEqual(set(bk.SETTINGS_ENV) | {"join_port"}, set(bk.SETTINGS_DEFAULTS))
         for key, (var, *_rest) in self.CASES.items():
             self.assertEqual(bk.SETTINGS_ENV[key], var)
 
@@ -2252,6 +2253,33 @@ class ServerSettings(Base):
             with self.subTest(payload=payload), self.assertRaises(bk.Fail) as f:
                 self.s().change(payload)
             self.assertEqual(f.exception.code, "bad-request")
+
+    def test_join_port_is_webui_only(self):
+        """The port players join on (the container cannot see Docker's mapping): WebUI only, 1 to 65535, default
+        8469; no variable seeds it, and it is not passed to server.sh."""
+        os.environ["JOIN_PORT"] = "9000"
+        try:
+            quiet(self.s().seed)
+            self.assertNotIn("join_port", self.stored()["values"])
+            show = self.s().show(mods_dir=str(Path(self.tmp.name) / "nomods"))
+            self.assertEqual((show["values"]["join_port"], show["origin"]["join_port"]["from"]), (8469, "default"))
+            self.assertEqual(show["env"]["join_port"], {"var": "", "raw": "", "valid": False, "value": None,
+                                                        "differs": False})
+            self.assertEqual(show["ranges"]["join_port"], [1, 65535])
+        finally:
+            del os.environ["JOIN_PORT"]
+        for v in (0, 65536, "8460", 84.5, True, None):
+            with self.subTest(value=v), self.assertRaises(bk.Fail) as f:
+                self.s().change({"set": {"join_port": v}})
+            self.assertEqual(f.exception.extra.get("key"), "join_port")
+        r, err = quiet(self.s().change, {"set": {"join_port": 8460}})
+        self.assertEqual((r["values"]["join_port"], r["origin"]["join_port"]["from"]), (8460, "webui"))
+        self.assertIn("join_port = 8460", err)
+        quiet(self.s().seed)  # a later start keeps it
+        self.assertEqual(self.s().effective("join_port")[0], 8460)
+        self.assertNotIn("DSP_CFG_JOIN_PORT", self.shell())
+        r, _ = quiet(self.s().change, {"reset": ["join_port"]})
+        self.assertEqual((r["values"]["join_port"], r["origin"]["join_port"]["from"]), (8469, "default"))
 
     def test_variable_values_as_the_scripts_took_them(self):
         f = bk.setting_from_env

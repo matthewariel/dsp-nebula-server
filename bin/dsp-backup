@@ -284,7 +284,10 @@ SETTINGS_DEFAULTS = {"backups_on": True, "backup_keep": 12, "backup_every": 60, 
                      # newest; workers "auto", "game" or a number as text.
                      "auto_update": True, "update_check_hours": 6, "nebula_version": "", "workers": "auto",
                      "steam_offline": True, "stop_wait": 90, "world_load_timeout_min": 30, "trash_days": 14,
-                     "steam_wait": 180, "extra_args": ""}
+                     "steam_wait": 180, "extra_args": "",
+                     # The port players join on, as the header and the Server tab show it. The container cannot see
+                     # Docker's port mapping, so a host port other than 8469 is set here. WebUI only: no variable.
+                     "join_port": 8469}
 SETTINGS_ENV = {"backups_on": "BACKUP_KEEP", "backup_keep": "BACKUP_KEEP", "backup_every": "BACKUP_EVERY",
                 "backup_compression": "BACKUP_COMPRESSION", "backup_activity": "BACKUP_ACTIVITY", "mods": "MODS",
                 "auto_update": "AUTO_UPDATE", "update_check_hours": "UPDATE_CHECK_HOURS", "nebula_version": "NEBULA_VERSION",
@@ -293,7 +296,8 @@ SETTINGS_ENV = {"backups_on": "BACKUP_KEEP", "backup_keep": "BACKUP_KEEP", "back
                 "steam_wait": "STEAM_WAIT", "extra_args": "EXTRA_ARGS"}
 SETTINGS_RANGE = {"backup_keep": (1, 1000), "backup_every": (0, 100000), "backup_compression": (0, 4),
                   "update_check_hours": (0, 720), "stop_wait": (5, 3600),
-                  "world_load_timeout_min": (0, 1440), "trash_days": (0, 100000), "steam_wait": (10, 3600)}
+                  "world_load_timeout_min": (0, 1440), "trash_days": (0, 100000), "steam_wait": (10, 3600),
+                  "join_port": (1, 65535)}
 SETTINGS_BOOL = ("backups_on", "auto_update", "steam_offline", "backup_activity")
 # Numbers that may have a fraction (hours: 0.5 is half an hour); the others are whole numbers.
 SETTINGS_FRACTION = ("update_check_hours",)
@@ -372,9 +376,10 @@ ENV_TRUE, ENV_FALSE = ("on", "1", "true", "yes"), ("off", "0", "false", "no")
 
 def setting_from_env(key, raw):
     """A template (environment) value: (True, value) when it is set and valid, else (False, None). Numbers out of
-    range are moved into it, as the scripts did before these settings moved to the WebUI."""
+    range are moved into it, as the scripts did before these settings moved to the WebUI. A setting without a
+    variable (SETTINGS_ENV) never has one."""
     raw = (raw or "").strip()
-    if not raw:
+    if not raw or key not in SETTINGS_ENV:
         return False, None
     if key == "mods":
         got = mods_list(raw)
@@ -521,7 +526,7 @@ class Settings:
         ok, v = self.stored(d, key)
         if ok:
             return v, str((d["origin"].get(key) or {}).get("from") or "webui")
-        raw = (self.env.get(SETTINGS_ENV[key]) or "").strip()
+        raw = (self.env.get(SETTINGS_ENV.get(key, "")) or "").strip()
         ok, v = setting_from_env(key, raw)
         if ok:
             if warn and setting_env_note(key, raw):
@@ -578,10 +583,10 @@ class Settings:
                     "template's values")
                 d = {"values": {}, "origin": {}}
                 for key in SETTINGS_DEFAULTS:  # the template's values, as at a first start
-                    ok, v = setting_from_env(key, self.env.get(SETTINGS_ENV[key]))
+                    ok, v = setting_from_env(key, self.env.get(SETTINGS_ENV.get(key, "")))
                     if ok:
                         d["values"][key] = v
-                        d["origin"][key] = {"from": "template", "raw": str(self.env.get(SETTINGS_ENV[key])).strip(),
+                        d["origin"][key] = {"from": "template", "raw": str(self.env.get(SETTINGS_ENV.get(key, ""))).strip(),
                                             "at": int(time.time())}
             r = change(d)
             d.pop("_unreadable", None)
@@ -602,7 +607,7 @@ class Settings:
                 d["values"].pop(key, None)
                 d["origin"].pop(key, None)
             for key in SETTINGS_DEFAULTS:
-                var = SETTINGS_ENV[key]
+                var = SETTINGS_ENV.get(key, "")
                 raw = (self.env.get(var) or "").strip()
                 ok, v = setting_from_env(key, raw)
                 present, cur = self.stored(d, key)
@@ -638,9 +643,9 @@ class Settings:
             if present and isinstance(d["origin"].get(key), dict) and d["origin"][key].get("at"):
                 o["at"] = d["origin"][key]["at"]
             origin[key] = o
-            raw = (self.env.get(SETTINGS_ENV[key]) or "").strip()
+            raw = (self.env.get(SETTINGS_ENV.get(key, "")) or "").strip()
             ok, ev = setting_from_env(key, raw)
-            env[key] = {"var": SETTINGS_ENV[key], "raw": raw, "valid": ok, "value": ev,
+            env[key] = {"var": SETTINGS_ENV.get(key, ""), "raw": raw, "valid": ok, "value": ev,
                         "differs": bool(present and ok and ev != v)}
         # The PIN is set in the WebUI only (Settings, Access); no template variable gives one.
         rec = d.get("pin") if isinstance(d.get("pin"), dict) else None

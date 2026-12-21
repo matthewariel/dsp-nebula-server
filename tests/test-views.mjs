@@ -325,6 +325,23 @@ eq('save card: none', 'No save is running.', V.saveCard('', null, null, now).fac
 const hv = V.headerView(S('server-running', { versions: { image: '1.1.0', game: '0.10.35.29659', nebula: '0.9.27' },
   speed: { running_since: now - 3 * 3600 - 12 * 60 }, backup: { every: 60, due: now + 22 * 60 } }), now, 'tower');
 eq('header: facts, versions, badge', { facts: 'tower · port 8469 · up 3h 12m · next backup in 22 min', image: 'dsp-nebula 1.1.0', nebula: 'Nebula 0.9.27 · for DSP 0.10.35.29659', badge: { label: 'Running', tone: 'ok' } }, hv);
+// The join port: the setting (state.join_port) wins over the game's own port; the header and the Server tab use it.
+eq('header: the join port', 'tower · port 8460', V.headerView(S('server-starting', { port: 8469, join_port: 8460 }), now, 'tower').facts);
+eq('join port: setting, game port, default', [8460, 8470, 8469, 8469],
+  [V.joinPort({ port: 8469, join_port: 8460 }), V.joinPort({ port: 8470 }), V.joinPort(null), V.joinPort({ port: 0, join_port: 'x' })]);
+eq('server: the card port is the join port', 8460, V.serverView(S('server-running', { join_port: 8460 }), now, null).port);
+eq('join: address, copyable', { address: '192.168.1.10:8460', port: 8460, copyable: true },
+  ((j) => ({ address: j.address, port: j.port, copyable: j.copyable }))(V.joinView({ port: 8469, join_port: 8460 }, '192.168.1.10')));
+eq('join: a host name', 'tower.local:8469', V.joinView({ port: 8469 }, 'tower.local').address);
+eq('join: IPv6 in brackets', '[fd00::5]:8469', V.joinView({ port: 8469 }, 'fd00::5').address);
+eq('join: localhost is not an address for players', [false, '<server IP>:8469'],
+  ((j) => [j.copyable, j.address])(V.joinView({ port: 8469 }, 'localhost')));
+eq('join: 127.0.0.1 and [::1] too', [false, false],
+  [V.joinView(null, '127.0.0.1').copyable, V.joinView(null, '[::1]').copyable]);
+eq('join: a name gets the proxy hint, an IP does not', [true, false, false],
+  [/proxy/.test(V.joinView(null, 'dsp.example.com').note), /proxy/.test(V.joinView(null, '192.168.1.10').note),
+    /proxy/.test(V.joinView(null, 'fd00::5').note)]);
+eq('join: note says Join Game', true, /Join Game/.test(V.joinView(null, '10.0.0.2').note));
 eq('header: backup due', 'next backup at the next autosave', V.headerView(S('server-running', { backup: { every: 60, due: null } }), now, 'h').facts.split(' · ').pop());
 eq('header: badges', ['Starting', 'Switching', 'Needs attention', 'Stopped', 'Stopped', 'Needs attention'],
   [S('server-loading'), S('switching'), S('needs-attention'), S('waiting-for-nebula'), null, S('failed')].map((x) => V.headerView(x, now, 'h').badge.label));
@@ -424,26 +441,42 @@ eq('mp: off and removed together', { set: { commands_on: false, commands_passwor
 
 // --- Settings > Game, Updates, Advanced (the settings that moved from the template)
 const SRV_DEFAULTS = { auto_update: true, update_check_hours: 6, nebula_version: '', workers: 'auto',
-  steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, extra_args: '' };
+  steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, extra_args: '',
+  join_port: 8469 };
 const SRV = (x = {}) => {
   const values = { ...SRV_DEFAULTS, ...(x.values || {}) };
   const origin = Object.fromEntries(Object.keys(SRV_DEFAULTS).map((k) => [k, { from: 'default', stored: false }]));
   const env = Object.fromEntries(Object.keys(SRV_DEFAULTS).map((k) => [k, { var: k.toUpperCase(), raw: '', valid: false, differs: false }]));
   return { values, origin: { ...origin, ...(x.origin || {}) }, env: { ...env, ...(x.env || {}) },
     ranges: { update_check_hours: [0, 720], stop_wait: [5, 3600], world_load_timeout_min: [0, 1440],
-      trash_days: [0, 100000], steam_wait: [10, 3600] },
+      trash_days: [0, 100000], steam_wait: [10, 3600], join_port: [1, 65535] },
     restart_keys: ['nebula_version', 'workers', 'steam_offline', 'extra_args'],
     pending_restart: x.pending || [], restart: x.restart || null, ...(x.extra || {}) };
 };
 eq('server settings: not loaded', null, V.serverSettingsView(null, S('server-running')));
 let scards = V.serverSettingsView(SRV(), S('server-running', { players: { count: 0 } }));
 eq('server settings: three scards', ['game', 'updates', 'advanced'], scards.map((c) => c.id));
-eq('server settings: game rows', ['workers', 'steam_offline'], scards[0].rows.map((r) => r.key));
+eq('server settings: game rows', ['workers', 'steam_offline', 'join_port'], scards[0].rows.map((r) => r.key));
+eq('server settings: join port is a number from 1 to 65535, no restart', [8469, 1, 65535, 1, false],
+  ((r) => [r.value, r.min, r.max, r.step, r.restart])(scards[0].rows[2]));
+eq('server settings: join port help names the host port', true, /host port in your template/.test(scards[0].rows[2].help));
+eq('server settings: join port change', { set: { join_port: 8460 } }, V.serverSettingsChange(scards[0], { join_port: '8460' }));
+eq('server settings: join port out of range', 'join_port', V.serverSettingsChange(scards[0], { join_port: '70000' }).key);
+// Join port not set: the row shows the same port as the Server tab (the game's own, from the log); a stored one wins.
+eq('server settings: join port default follows the game port', [8471, 8471],
+  [V.serverSettingsView(SRV(), S('server-running', { port: 8471 }))[0].rows[2].value,
+    V.joinView(S('server-running', { port: 8471 }), '10.0.0.2').port]);
+eq('server settings: a stored join port wins over the game port', 8460,
+  V.serverSettingsView(SRV({ values: { join_port: 8460 }, origin: { join_port: { from: 'webui', stored: true } } }),
+    S('server-running', { port: 8471 }))[0].rows[2].value);
+eq('server settings: join port default unchanged is no change', { error: '' },
+  ((c) => V.serverSettingsChange(c, { join_port: '8471' }))(V.serverSettingsView(SRV(), S('server-running', { port: 8471 }))[0]));
+eq('server settings: workers help says more workers cost CPU', true, /cost CPU, not speed/.test(scards[0].rows[0].help));
 // Ticks per second is gone (Nebula's -ups never holds on a dedicated server): no field for it on any card.
 eq('server settings: no ticks per second field', [false, false, 'ups'],
   [scards.some((c) => c.rows.some((r) => r.key === 'ups' || r.type === 'ups')), scards.some((c) => c.rows.some((r) => /tick/i.test(r.label + r.help))),
     V.settingLabel('ups')]);
-eq('server settings: an old ups in the values shows nothing', ['workers', 'steam_offline'],
+eq('server settings: an old ups in the values shows nothing', ['workers', 'steam_offline', 'join_port'],
   V.serverSettingsView(SRV({ values: { ups: 90 } }), S('server-running'))[0].rows.map((r) => r.key));
 eq('server settings: updates rows', ['auto_update', 'update_check_hours', 'nebula_version'], scards[1].rows.map((r) => r.key));
 eq('server settings: advanced rows', ['stop_wait', 'world_load_timeout_min', 'trash_days', 'steam_wait', 'extra_args'], scards[2].rows.map((r) => r.key));
@@ -460,7 +493,7 @@ scards = V.serverSettingsView(SRV({ values: { workers: '6', nebula_version: '0.9
   origin: { workers: { from: 'webui', stored: true }, steam_offline: { from: 'template', stored: true } },
   env: { workers: { var: 'WORKERS', raw: '4', valid: true, value: '4', differs: true } }, pending: ['workers', 'steam_offline'] }),
 S('server-running', { players: { count: 0 } }));
-eq('server settings: origin chips', ['set here', 'seeded from template', 'default'], [...scards[0].rows, scards[1].rows[0]].map((r) => r.badge));
+eq('server settings: origin chips', ['set here', 'seeded from template', 'default'], [scards[0].rows[0], scards[0].rows[1], scards[1].rows[0]].map((r) => r.badge));
 eq('server settings: template says, use template value', ['Template says WORKERS=4 (ignored)', true, false],
   [scards[0].rows[0].templateSays, scards[0].rows[0].useTemplate, scards[0].rows[1].useTemplate]);
 eq('server settings: stored values in the fields', [{ mode: 'number', number: '6' }, { mode: 'pin', version: '0.9.27' }, 0.5],
