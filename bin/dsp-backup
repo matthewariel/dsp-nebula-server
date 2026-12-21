@@ -43,17 +43,20 @@ backup), so the game writing it over again later cannot spoil a long compression
 A backup opens all files of a set at once and reads them through those open files, so a rename or delete by the
 game does not change what it reads. Before and after reading, the size and time of each file are compared; a file
 that changed (_lastexit_ is rewritten in place at a stop, or by a save command) discards that backup.
-The worker runs with nice 19, the idle CPU class and the idle disk class, on one thread; it reads at most
-READ_MB_S MB/s, drops what it read from the page cache, and pauses while the game writes a save.
+The worker runs with nice 19, the idle CPU class and the idle disk class, all its threads too. It compresses on
+backup_threads threads (auto: a quarter of the CPU threads this container may use, see threads_for), reads at most
+READ_MB_S MB/s per thread (READ_MAX_MB_S in all), drops what it read from the page cache, and pauses while the game
+writes a save.
 
 Environment: BACKUP_KEEP (12; 0 = no backups), BACKUP_EVERY (minutes, 60; 0 = only at start and before updates),
-  BACKUP_COMPRESSION (0-4, default 2: see LEVELS); these three only when data/settings.json has no value of its own
+  BACKUP_COMPRESSION (0-4, default 2: see LEVELS), BACKUP_THREADS (auto, or 1 to 64); these four only when data/settings.json has no value of its own
   (Settings: the WebUI wins), DSP_BACKUPS_OFF=1 (no backups in this mode), DSP_BACKUPS (the folder; default /backups when it is mounted, else
   /appdata/backups, else /data/backups), DSP_SAVES (the Save folder), DSP_WORLDS (saves/: /appdata/saves, else
   /data/saves), DSP_WORLD (the running world; default: data/.world-state.json), DSP_DATA (/data), TRASH_DAYS (14).
   For the keeper (set by server.sh): DSP_SERVER_PID, DSP_GAME_LOG, DSP_LOADED_SAVE, AUTO_UPDATE, UPDATE_CHECK_HOURS,
-  DSP_UPDATE_SPEC, DSP_UPDATE_RECORD, DSP_GAME_DIR, WORLD_LOAD_TIMEOUT_MIN (30).
+  DSP_LOAD_STARTED (when the game was started), DSP_UPDATE_SPEC, DSP_UPDATE_RECORD, DSP_GAME_DIR, WORLD_LOAD_TIMEOUT_MIN (30).
 """
+import concurrent.futures
 import datetime
 import errno
 import fcntl
@@ -87,6 +90,13 @@ NAME = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_(start|hourly|activity|upd
 CHUNK = 4 << 20
 SYNC_EVERY = 64 << 20
 READ_MB_S = 100
+# Compression threads (backup_threads): auto is a quarter of the CPU threads this container may use, 1 to
+# THREADS_AUTO_MAX. A backup reads READ_MB_S per thread, READ_MAX_MB_S at most: 100 MB/s would hold several threads
+# back at the fast levels. At the strongest level each thread needs much more memory, so fewer run there (THREADS_AT_STEP).
+THREADS_MAX = 64
+THREADS_AUTO_MAX = 8
+THREADS_AT_STEP = {4: 4}
+READ_MAX_MB_S = 400
 GB = 1e9
 # The game's own saves need room: a backup is skipped when it would leave less than this on the save disk.
 SAVE_DISK_MIN = 5 * GB
@@ -96,6 +106,7 @@ WARN_FREE = 10 * GB
 WORST_RATIO = 0.65
 IDLE_PLAYERS_S = 300
 POLL_S = 15
+LOAD_POLL_S = 3
 # The game's autosaves, the hourly backup's candidates (the newer one is backed up). _autosave_errored is written
 # over in place (see the top), so it is copied before it is compressed.
 AUTOSAVES = ("_autosave_0", "_autosave_errored")
@@ -216,10 +227,74 @@ class Config:
         if LEVELS[step] is not None and zstd is None:
             step = 0
         self.step, self.level = step, LEVELS[step]
+        self.threads = threads_for(self.settings.effective("backup_threads", d, warn)[0], cpus_allowed(self.env), step)
+
+    @property
+    def rate(self):
+        """Bytes/s a backup may read while the game may run."""
+        return min(READ_MB_S * (self.threads if self.level is not None else 1), READ_MAX_MB_S) * 1e6
+
+    @property
+    def threads_text(self):
+        return f"{self.threads} thread{'' if self.threads == 1 else 's'}"
 
     @property
     def on(self):
         return self.keep > 0
+
+
+# --- The CPU threads this container may use: the same rules as cpus_allowed, cpus_host and workers_pick in bin/lib.sh
+# (tests/test_backup.py checks that both give the same numbers).
+
+def cpu_list_count(text):
+    """How many cpus a list like "0-3,8,10-11" names."""
+    n = 0
+    for part in re.sub(r"\s", "", text).split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if m:
+            n += max(0, int(m[2] or m[1]) - int(m[1]) + 1)
+    return n
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text()
+    except (OSError, ValueError):
+        return None
+
+
+def cpus_allowed(env=None):
+    """The smaller of the container's cpu set and its cpu quota (rounded up). Cgroup v2, then v1."""
+    root = Path((os.environ if env is None else env).get("DSP_CGROUP_ROOT") or "/sys/fs/cgroup")
+    cpus = 0
+    for f in ("cpuset.cpus.effective", "cpuset/cpuset.effective_cpus"):
+        text = read_text(root / f)
+        if text is not None:
+            cpus = cpu_list_count(text)
+            break
+    cpus = cpus or len(os.sched_getaffinity(0))
+    text = read_text(root / "cpu.max")
+    if text is None:
+        text = f"{read_text(root / 'cpu/cpu.cfs_quota_us') or ''} {read_text(root / 'cpu/cpu.cfs_period_us') or ''}"
+    m = re.match(r"\s*([1-9]\d*)\s+([1-9]\d*)\s*$", text)
+    return min(cpus, -(-int(m[1]) // int(m[2]))) if m else cpus
+
+
+def cpus_host(env=None):
+    env = os.environ if env is None else env
+    return cpu_list_count(read_text(env.get("DSP_CPU_ONLINE") or "/sys/devices/system/cpu/online") or "") \
+        or os.cpu_count() or 1
+
+
+def workers_auto(cpus, host):
+    """What worker threads "auto" gives the game (1: no workers, the main thread only)."""
+    return min(cpus - 1 if cpus >= 3 else 2 if cpus == 2 else 1, host - 1 if host > 1 else 0)
+
+
+def threads_for(setting, cpus, step=DEFAULT_STEP):
+    """The compression threads of a backup for the setting backup_threads ("auto" or a number as text)."""
+    n = min(cpus // 4, THREADS_AUTO_MAX) if setting == "auto" else min(int(setting), cpus)
+    return max(1, min(n, THREADS_AT_STEP.get(step, THREADS_MAX)))
 
 
 def read_json_checked(path):
@@ -279,7 +354,7 @@ def write_json(path, data, sync=True, mode=None):
 # The file is mode 0600 (it holds the PIN's hash) and written whole under the flock data/.settings.lock.
 
 SETTINGS_DEFAULTS = {"backups_on": True, "backup_keep": 12, "backup_every": 60, "backup_compression": DEFAULT_STEP,
-                     "backup_activity": True, "mods": [],
+                     "backup_threads": "auto", "backup_activity": True, "mods": [],
                      # The server settings (Settings tab: Updates, Game, Advanced). nebula_version "": the
                      # newest; workers "auto", "game" or a number as text.
                      "auto_update": True, "update_check_hours": 6, "nebula_version": "", "workers": "auto",
@@ -289,7 +364,8 @@ SETTINGS_DEFAULTS = {"backups_on": True, "backup_keep": 12, "backup_every": 60, 
                      # Docker's port mapping, so a host port other than 8469 is set here. WebUI only: no variable.
                      "join_port": 8469}
 SETTINGS_ENV = {"backups_on": "BACKUP_KEEP", "backup_keep": "BACKUP_KEEP", "backup_every": "BACKUP_EVERY",
-                "backup_compression": "BACKUP_COMPRESSION", "backup_activity": "BACKUP_ACTIVITY", "mods": "MODS",
+                "backup_compression": "BACKUP_COMPRESSION", "backup_threads": "BACKUP_THREADS",
+                "backup_activity": "BACKUP_ACTIVITY", "mods": "MODS",
                 "auto_update": "AUTO_UPDATE", "update_check_hours": "UPDATE_CHECK_HOURS", "nebula_version": "NEBULA_VERSION",
                 "workers": "WORKERS", "steam_offline": "STEAM_OFFLINE", "stop_wait": "STOP_WAIT",
                 "world_load_timeout_min": "WORLD_LOAD_TIMEOUT_MIN", "trash_days": "TRASH_DAYS",
@@ -356,6 +432,11 @@ def setting_check(key, value):
         if v in ("auto", "game") or (v is not None and WORKERS_RE.fullmatch(v)):
             return True, v if v in ("auto", "game") else str(int(v))
         return False, "auto, game or a whole number from 0 to 999"
+    if key == "backup_threads":
+        v = str(value).strip().lower() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+        if v == "auto" or (WORKERS_RE.fullmatch(v) and 1 <= int(v) <= THREADS_MAX):
+            return True, v if v == "auto" else str(int(v))
+        return False, f"auto or a whole number from 1 to {THREADS_MAX}"
     if key == "extra_args":
         if not isinstance(value, str) or len(value) > EXTRA_ARGS_MAX or not value.isprintable():
             return False, f"up to {EXTRA_ARGS_MAX} characters on one line"
@@ -391,7 +472,7 @@ def setting_from_env(key, raw):
         return (True, low in ENV_TRUE) if low in ENV_TRUE + ENV_FALSE else (False, None)
     if key == "extra_args":  # tabs and line breaks split arguments too, as the scripts split them before
         raw = " ".join(raw.split())
-    if key in ("nebula_version", "workers", "extra_args"):
+    if key in ("nebula_version", "workers", "backup_threads", "extra_args"):
         ok, v = setting_check(key, raw)
         return (True, v) if ok else (False, None)
     try:
@@ -657,9 +738,13 @@ class Settings:
         started = started if isinstance(started, dict) else {}
         pending = [k for k in SETTINGS_RESTART if k in started and started[k] != values[k]]
         restart = read_json(self.data / ".restart-request.json") or None
+        # The CPU threads this container may use and the host has, and what the two "auto" settings give with them.
+        allowed, host = cpus_allowed(self.env), cpus_host(self.env)
+        cpus = {"allowed": allowed, "host": host, "workers_auto": workers_auto(allowed, host),
+                "backup_threads_auto": threads_for("auto", allowed, values["backup_compression"])}
         return {"values": values, "origin": origin, "env": env,
                 "defaults": {k: (list(v) if isinstance(v, list) else v) for k, v in SETTINGS_DEFAULTS.items()},
-                "ranges": {k: list(v) for k, v in SETTINGS_RANGE.items()}, "pin": pin,
+                "ranges": {k: list(v) for k, v in SETTINGS_RANGE.items()}, "cpus": cpus, "pin": pin,
                 "mods_installed": installed or [],
                 "restart_needed": installed is not None and sorted(installed) != sorted(values["mods"]),
                 "restart_keys": list(SETTINGS_RESTART), "pending_restart": pending, "restart": restart}
@@ -1262,6 +1347,56 @@ class Sink(io.RawIOBase):
         self.synced = self.n
 
 
+LEFT = []  # compressors given up halfway: their threads may still be at work, so the process ends at once (finish)
+
+
+class Packer:
+    """The zstd stream of an archive, compressed on THREADS threads and written to SINK. zstd's own calls run on a
+    thread of ours: one can take many seconds (strong levels, several threads), and Python only acts on a stop
+    request between two calls, so the main thread has to be free for it. Every thread is started by the worker after
+    lower_priority, so all of them have its priority."""
+
+    def __init__(self, sink, level, threads=1):
+        P = zstd.CompressionParameter
+        options = {P.compression_level: level, P.checksum_flag: 1}
+        threads = min(threads, P.nb_workers.bounds()[1])  # 0 when this zstd was built without threads
+        if threads > 1:
+            options[P.nb_workers] = threads
+        self.sink, self.z = sink, zstd.ZstdCompressor(options=options)
+        self.pool = concurrent.futures.ThreadPoolExecutor(1)
+        self.given_up = False
+
+    def write(self, b):
+        if self.given_up:  # tarfile hands over its last piece also when the backup failed
+            return len(b)
+        self.sink.write(self.pool.submit(self.z.compress, b).result())
+        return len(b)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, *_):
+        LEFT.append(self)  # until the end is written: a stop may come during these last pieces too
+        if kind is None:
+            self.sink.write(self.pool.submit(self.z.flush).result())
+            LEFT.remove(self)
+        self.pool.shutdown(wait=False)
+        return False
+
+
+def finish(code):
+    """Ends the process with CODE. After a backup that was stopped: at once, without waiting for the pieces its
+    threads still compress (freeing the compressor would)."""
+    if LEFT:
+        for f in (sys.stdout, sys.stderr):
+            try:
+                f.flush()
+            except (OSError, ValueError):
+                pass
+        os._exit(code or 0)
+    sys.exit(code)
+
+
 def open_set(files):
     """Opens every file of a set at once; [(name, file, stat)]."""
     out = []
@@ -1326,22 +1461,27 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
         else:
             with open(partial, "wb") as out:
                 sink = Sink(out)
-                P = zstd.CompressionParameter
-                with zstd.ZstdFile(sink, "w", options={P.compression_level: cfg.level, P.checksum_flag: 1}) as z:
-                    with tarfile.open(fileobj=z, mode="w|", format=tarfile.PAX_FORMAT, copybufsize=CHUNK) as tar:
-                        for n, f, st in opened:
-                            info = tarfile.TarInfo(n)
-                            info.size, info.mtime, info.mode = st.st_size, int(st.st_mtime), 0o644
-                            src = Source(f, st.st_size, rate, pause, st)
-                            tar.addfile(info, src)
-                            meta["files"][n] = {"size": st.st_size, "sha256": src.sha.hexdigest()}
-                        changed = unchanged(opened)
-                        if changed:
-                            raise Stop(f"{changed} changed while it was read")
-                        data = (json.dumps(meta, indent=1) + "\n").encode()
-                        info = tarfile.TarInfo("backup.json")
-                        info.size, info.mtime, info.mode = len(data), int(time.time()), 0o644
-                        tar.addfile(info, io.BytesIO(data))
+                with Packer(sink, cfg.level, cfg.threads) as z:
+                    # bufsize: with tarfile's own 10 kB pieces every chunk is copied hundreds of times.
+                    with tarfile.open(fileobj=z, mode="w|", format=tarfile.PAX_FORMAT, bufsize=CHUNK,
+                                      copybufsize=CHUNK) as tar:
+                        try:
+                            for n, f, st in opened:
+                                info = tarfile.TarInfo(n)
+                                info.size, info.mtime, info.mode = st.st_size, int(st.st_mtime), 0o644
+                                src = Source(f, st.st_size, rate, pause, st)
+                                tar.addfile(info, src)
+                                meta["files"][n] = {"size": st.st_size, "sha256": src.sha.hexdigest()}
+                            changed = unchanged(opened)
+                            if changed:
+                                raise Stop(f"{changed} changed while it was read")
+                            data = (json.dumps(meta, indent=1) + "\n").encode()
+                            info = tarfile.TarInfo("backup.json")
+                            info.size, info.mtime, info.mode = len(data), int(time.time()), 0o644
+                            tar.addfile(info, io.BytesIO(data))
+                        except BaseException:
+                            z.given_up = True
+                            raise
                 sink.sync()
         os.replace(partial, final)
         try:
@@ -1634,7 +1774,7 @@ def status_line(cfg):
     if not cfg.on:
         off = f"Backups: off ({cfg.off_why or 'BACKUP_KEEP=0'})"
         return f"{off}; {len(have)} older ones in {cfg.backups}" if have else off
-    level = f"compression {cfg.step}" + (f" (zstd {cfg.level})" if cfg.level is not None else " (plain copies)")
+    level = f"compression {cfg.step}" + (f" (zstd {cfg.level}), {cfg.threads_text}" if cfg.level is not None else " (plain copies)")
     every = f"every {cfg.every} min while the server runs" if cfg.every else "at start and before updates only"
     if not have:
         return f"Backups: none yet in {cfg.backups}; keeping {cfg.keep}, {every}, {level}"
@@ -1731,7 +1871,7 @@ def worker(cfg, job_path):
     # A stop request: the partial file is removed on the way out (write_backup), at once.
     signal.signal(signal.SIGTERM, term)
     try:
-        backup_set(cfg, job["reason"], job["stem"], rate=READ_MB_S * 1e6, pause=lambda: saving_now(cfg.saves),
+        backup_set(cfg, job["reason"], job["stem"], rate=cfg.rate, pause=lambda: saving_now(cfg.saves),
                    expect=job.get("identity"), stage=job["stem"] in IN_PLACE)
     except Stop:
         return 1
@@ -1838,7 +1978,12 @@ class Keeper:
         self.activity_seen = None
         self.worker = None
         self.loaded = False
+        self.load_told = False
         now = clock()
+        try:
+            self.load_started = float(e.get("DSP_LOAD_STARTED") or now)
+        except ValueError:
+            self.load_started = now
         st = state_read(cfg)
         # last_at: the last backup of any kind (the 15 minutes between extra ones); last_timed_at: the last one that
         # was not an activity backup (the BACKUP_EVERY timer), so extra backups never push the timed one back.
@@ -1895,12 +2040,13 @@ class Keeper:
             return False
         self.settings_key = key
         c = self.cfg
-        before = (c.on, c.keep, c.every, c.step, c.activity)
+        before = (c.on, c.keep, c.every, c.step, c.threads, c.activity)
         c.apply_settings()
-        if (c.on, c.keep, c.every, c.step, c.activity) != before:
-            log(f"Backups: settings changed: " + (f"keeping {c.keep}, every {c.every} min, compression {c.step}, "
-                                                   f"extra after big changes {'on' if c.activity else 'off'}"
-                                                   if c.on else f"off ({c.off_why})"))
+        if (c.on, c.keep, c.every, c.step, c.threads, c.activity) != before:
+            log("Backups: settings changed: "
+                + (f"keeping {c.keep}, every {c.every} min, compression {c.step}, "
+                   + (f"{c.threads_text}, " if c.level is not None else "")
+                   + f"extra after big changes {'on' if c.activity else 'off'}" if c.on else f"off ({c.off_why})"))
         updates, check_s, self.load_timeout = self.live_settings()
         if (updates, check_s) != (self.updates, self.check_s):
             now = self.clock()
@@ -1923,6 +2069,14 @@ class Keeper:
 
     def log_loaded(self):
         return log_says_loaded(self.game_log)
+
+    def step_loaded(self):
+        """One log line once the game has loaded its save, with backups and saves off too."""
+        if self.load_told or not self.game_loaded():
+            return
+        self.load_told = True
+        log(f"Saves: {self.cfg.world or self.loaded_stem or 'the new game'} is loaded "
+            f"({max(0, self.clock() - self.load_started):.0f} s); players can join")
 
     def spawn(self, reason, stem, ident):
         job = self.cfg.state.with_name(f".backup-job-{reason}-{int(self.clock())}.json")
@@ -1947,7 +2101,14 @@ class Keeper:
                 self.worker.wait(5)
             except subprocess.TimeoutExpired:
                 self.worker.kill()
+                self.worker.wait()
+                self.clear_partials()
         self.worker = None
+
+    def clear_partials(self):
+        """What a backup that was killed left behind."""
+        for p in self.cfg.backups.glob(".*.partial") if self.cfg.backups.is_dir() else []:
+            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 
     def step_backup(self):
         if not self.cfg.on or self.busy():
@@ -2149,8 +2310,7 @@ class Keeper:
             sys.exit(0)
         signal.signal(signal.SIGTERM, end)
         signal.signal(signal.SIGINT, end)
-        for p in self.cfg.backups.glob(".*.partial") if self.cfg.backups.is_dir() else []:
-            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+        self.clear_partials()
         while True:
             if self.server_pid:
                 try:
@@ -2158,11 +2318,13 @@ class Keeper:
                 except ProcessLookupError:
                     end()
             self.reload_settings()
+            self.step_loaded()
             self.step_backup()
             self.step_reload()
             if self.step_world() or self.step_restart() or self.step_update():
                 return
-            time.sleep(min(POLL_S, max(1.0, self.idle_s / 5)))
+            # While the save loads: a look at the game's log every LOAD_POLL_S, so "is loaded" comes in time.
+            time.sleep(min(POLL_S if self.load_seen or self.load_given_up else LOAD_POLL_S, max(1.0, self.idle_s / 5)))
 
 
 # --- Save details: the whole header, for the world list and the import checks
@@ -2899,6 +3061,8 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         if e["status"] == "needs-confirm" and not allow_mismatch:
             raise Fail("needs-confirm", f"{name}.server may belong to another save; confirm to import it anyway",
                        check=e)
+        # An id the user chose is what the save is called from then on; with the suggested one, the in-game name.
+        display = display or (wid if wid and wid != e["suggested_id"] else None)
         wid = wid or e["suggested_id"]
         why = id_problem(wid)
         if why:
@@ -3485,6 +3649,9 @@ Backups are in the backups folder, one subfolder per save. Never change anything
     def restore_new(self, backup, wid=None, display=None):
         """A backup becomes a new world (default id <world>-restored-<time>); nothing running is touched."""
         world, legacy, entry = find_entry(self.cfg, backup)
+        # As for an import: an id the user chose is also the name, one like the default below is not.
+        if wid and not re.search(r"-restored-\d{8}-\d{4}(-\d+)?$", wid):
+            display = display or wid
         if not wid:
             stamp = time.strftime("%Y%m%d-%H%M")
             base = (world or "world")[:40 - len("-restored-") - len(stamp)]
@@ -3964,7 +4131,7 @@ def cmd_now(cfg, reason, as_json=False):
     signal.signal(signal.SIGTERM, term)  # Cancel in the WebUI: the partial file is removed (write_backup)
     try:
         if reason == "manual":  # "Back up now" while the game may run: read as the keeper's worker does
-            name = backup_set(cfg, "manual", stem, rate=READ_MB_S * 1e6, pause=lambda: saving_now(cfg.saves),
+            name = backup_set(cfg, "manual", stem, rate=cfg.rate, pause=lambda: saving_now(cfg.saves),
                               stage=stem in IN_PLACE)
         else:
             name = backup_set(cfg, reason, stem)
@@ -4501,4 +4668,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    finish(main(sys.argv[1:]))

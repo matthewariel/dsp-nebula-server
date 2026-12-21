@@ -380,6 +380,16 @@ game_progress() {
   pct=$((used_kb * 1024 * 100 / stage)); ((pct <= 99)) || pct=99
   echo "$pct% of $(bytes_gb "$dl") GB"
 }
+# bytes_text BYTES: "1.2 GB", "130 MB" or "40 kB", as dsp-backup writes sizes.
+bytes_text() { awk -v b="$1" 'BEGIN { if (b >= 1e9) printf "%.1f GB", b / 1e9; else if (b >= 1e6) printf "%.0f MB", b / 1e6; else printf "%.0f kB", b / 1e3 }'; }
+# load_text SAVE FILE BYTES: the save that loads now, in words: "golden-lantern (_lastexit_, 130 MB)". FILE is left out
+# when it is empty or named like the save, the size when it is not known.
+load_text() {
+  local name="${1:-$2}" facts=""
+  if [[ -n "$2" && "$2" != "$name" ]]; then facts="$2"; fi
+  if [[ -n "${3:-}" ]]; then facts+="${facts:+, }$(bytes_text "$3")"; fi
+  printf '%s' "$name${facts:+ ($facts)}"
+}
 bytes_gb() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1e9 }'; }
 # What Steam is doing with the app right now, from the same log: Downloading, Verifying, Committing, ... or empty.
 game_phase() {
