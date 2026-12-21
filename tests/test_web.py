@@ -706,6 +706,12 @@ class RealBackend(Web):
             self.assertEqual((st, out["error"]), (400, "bad-request"))
             st, _, out = self.req("GET", "/api/settings")
             self.assertEqual((out["values"]["mods"], out["values"]["backup_every"]), (["A-B", "C-D-1.0.0"], 60))
+            # The CPU threads here, and what the two "auto" settings give with them (bin/lib.sh's rules).
+            self.assertEqual(set(out["cpus"]), {"allowed", "host", "workers_auto", "backup_threads_auto"})
+            self.assertTrue(all(isinstance(n, int) for n in out["cpus"].values()) and out["cpus"]["allowed"] >= 1)
+            self.assertEqual(out["values"]["backup_threads"], "auto")
+            st, _, out = self.post("/api/settings", {"set": {"backup_threads": "65"}})
+            self.assertEqual((st, out["error"], out["key"]), (400, "bad-request", "backup_threads"))
             st, _, out = self.post("/api/settings", {"reset": ["backup_keep"]})
             self.assertEqual((out["values"]["backup_keep"], out["origin"]["backup_keep"]["from"]), (12, "default"))
             # The server settings (Settings > Game, Updates, Advanced): set, checked, and which wait for a restart.

@@ -312,6 +312,7 @@ is not valid is ignored with a line in the log, and the default applies.
 | `BACKUP_KEEP` | First value only (*Backups > Backup settings*). Backups to keep per save, default `12`. `0`: no backups. See [Backups](#backups). |
 | `BACKUP_EVERY` | First value only. Minutes between backups while the server runs, default `60`. `0`: only at start and before updates. |
 | `BACKUP_COMPRESSION` | First value only. `0` to `4`, default `2`. See [Backups](#backups). |
+| `BACKUP_THREADS` | First value only. CPU threads that compress a backup: `auto` (default), a quarter of those the container may use (1 to 8), or a number from 1 to 64. See [Backups](#backups). |
 | `BACKUP_ACTIVITY` | First value only. `on` (default): an extra backup after big changes, between the timed ones. `off`: only the timed ones. See [Backups](#backups). |
 | `STOP_WAIT` | First value only (*Settings > Advanced*). Seconds a stop waits for the exit save, default `90`; keep it at least 45 below the container's stop timeout. See [Stopping](#stopping-and-unraids-time-outs). |
 | `WORLD_LOAD_TIMEOUT_MIN` | First value only. Minutes a save may take to load after a switch before the server switches back to the save before, default `30`. `0`: no limit. |
@@ -514,10 +515,10 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
   made (`start`, `hourly`, `activity`, `update`, `restore`, `manual`) and the save's name. It holds the save, Nebula's `.server` file
   for the players, and any file a mod keeps next to the save.
-- **The game does not wait for it.** A backup only starts after the game has finished an autosave, reads files
-  the game no longer writes, and runs on one CPU core at the lowest priority, with its disk reads limited and
-  paused while the game saves. An idle server does not autosave, so it makes no new backups either. After the
-  game has shown an error it names its autosaves `_autosave_errored`; those are backed up too.
+- **The game does not wait for it.** A backup only starts after the game has finished an autosave, reads files the
+  game no longer writes, and runs at the lowest priority, with its disk reads limited and paused while the game
+  saves. An idle server does not autosave, so it makes no new backups either. After the game has shown an error it
+  names its autosaves `_autosave_errored`; those are backed up too.
 - **Extra backup after big changes.** On by default (*Backups > Backup settings*). Between the timed backups,
   the server takes one more right after an autosave when, since the last backup, the game has run for 15 minutes
   or more and the save grew or shrank by 5 % or more (at least 1 MB): a lot of building, or tearing down. It is
@@ -527,10 +528,16 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   again. At most one every 15 minutes, and none while timed backups are off (`0`). It costs nothing you would
   notice: the check only reads the first 64 bytes of the autosave the game just wrote (its play time) and its
   size, once per autosave; it never watches the game itself. A paused or empty server does not count as play.
-- **What it costs the game.** Measured with a 760 MB save: with 16 threads the game kept its 60 ticks per second
-  while a backup ran, at `2` and at `4` (each tick took about 1 ms longer while compressing). With only 4 cores,
-  which the game already kept busy, it ran about 6 % slower while a backup compressed at `2` (34.2 to 32.0 ticks
-  per second; 0.7 % over the whole run). At `4` each backup keeps a core busy about 15 times as long as at `2`.
+- **Compression threads.** *Auto* uses a quarter of the CPU threads the container may use (CPU pinning and limits
+  count), at least 1 and at most 8: 2 of 8, 4 of 16, 8 of 32. All of them run at the lowest priority, so the game goes
+  first. More threads finish a big save sooner. A fixed number works too, up to the threads the container has. At
+  compression `4` at most 4 threads run, because each needs a lot of memory there. A backup reads at most 100 MB/s per
+  thread, 400 MB/s in all (plain copies, compression `0`: 100 MB/s). A change applies from the next backup.
+- **What it costs the game.** Measured with a 760 MB save and one compression thread: with 16 threads the game kept
+  its 60 ticks per second while a backup ran, at `2` and at `4` (each tick took about 1 ms longer while compressing).
+  With only 4 cores, which the game already kept busy, it ran about 6 % slower while a backup compressed at `2` (34.2
+  to 32.0 ticks per second; 0.7 % over the whole run). At `4` each backup keeps a core busy about 15 times as long as
+  at `2`.
 - **Size:** how much smaller a backup is depends far more on the save than on the setting. Measured on five
   saves of 0.3-0.86 GB, one core of a recent desktop CPU (older or low-power CPUs take 2-3 times longer):
 
@@ -546,10 +553,23 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   6.5 GB. Next to a running game, a 760 MB save took about 30 s at `2` (434 MB, 51 % smaller) and about 8 minutes
   at `4` (374 MB, 58 % smaller).
 
+  More compression threads, measured on five saves of 0.3-0.86 GB on a desktop CPU with 6 cores (12 threads), with no
+  game running, so a busy server takes longer. Seconds per GB of save, and the most memory a backup used
+  (`4` on the 0.31 GB save only):
+
+  | `BACKUP_COMPRESSION` | 1 thread | 2 threads | 4 threads | 8 threads |
+  |---|---|---|---|---|
+  | `1` | 10 s, 50 MB | 5.1 s, 90 MB | 2.7 s, 90 MB | 2.8 s, 130 MB |
+  | `2` | 10 s, 50 MB | 5.2 s, 120 MB | 3.2 s, 160 MB | 3.1 s, 230 MB |
+  | `3` | 21 s, 60 MB | 12 s, 230 MB | 9.6 s, 310 MB | 9.1 s, 560 MB |
+  | `4` | 148 s, 140 MB | 100 s, 410 MB | 76 s, 710 MB | (4 threads) |
+
+  Several threads make a backup about as small as one does (within 1-2 %).
+
   Keep `2` unless the saves are small or the server has cores to spare. `4` saves another 5-10 % of disk, but
   on a large save one backup can take longer than the hour between backups. Not measured on a 12.5 GB save; from
   the ratios above, an estimate: about 6-8 GB per backup at `2` (12 backups: about 75-95 GB), and at `4` about
-  5 GB but more than 2 hours of one core per backup.
+  5 GB but more than 2 hours of CPU time per backup, shared by the compression threads.
 
   The log says at every start how many backups there are, and warns (also on the WebUI) when the kept ones
   would not fit on the disk. A backup is skipped rather than fill the disk the game saves to.
