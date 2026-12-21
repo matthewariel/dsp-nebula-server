@@ -121,7 +121,7 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
 
 - **Server:** three cards: *Game speed* (with a small trend line of this run), *Save* (the running save, its seed,
   stars, size and last autosave, free disk space) and *Players* (how many are connected). Under them the server
-  log (the newest lines, read-only, with *Pause* and *Back up now*). A pending switch or restore shows above the
+  log (the newest lines, read-only, with *Pause*, *Download logs* and *Back up now*). A pending switch or restore shows above the
   cards, with *Cancel*.
 - **Saves:** one card per save (in-game name, seed, stars, Dark Fog, play time, size, mods with data in the save)
   with *Load*, *Rename* and *Delete*, *New save*, and the import panel for saves from your PC (drop the files on
@@ -144,7 +144,9 @@ minutes while someone plays). With nobody connected, Nebula pauses the game and 
 to it is from the last time someone played.
 
 The **Server log** on the Server tab needs the same right as changes: the PIN when one is set, and without one the
-home network.
+home network. *Download logs* saves one file to attach when you ask for help: the server log, the game's log,
+the versions, a short summary (save, players, disk, memory) and the settings, with every password, PIN and
+token removed.
 
 During the first start, a Steam sign-in or a game download, the setup view takes the whole page as before: the
 list of steps and the Steam window.
@@ -587,15 +589,16 @@ When a setup step fails, the message is in the log and on the setup page. The co
 before it stops (with Compose it then tries again).
 
 Logs are in `data/logs/` (`server.log` is what the Server tab shows), and the game's own log is
-`data/game/BepInEx/LogOutput.log`.
+`data/game/BepInEx/LogOutput.log`. To share them all at once: WebUI > Server > *Download logs*, and attach the file.
 
 The WebUI is not encrypted. Use it on your home network only, set a [PIN](#pin) if others share that network,
 and prefer the QR code for the Steam sign-in.
 
 ## Support
 
-Open an issue at https://github.com/matthewariel/dsp-nebula-server/issues. Add the image tag, the
-`Versions:` line from the log, and the last lines of the log. Please do not ask the Nebula team about
+Open an issue at https://github.com/matthewariel/dsp-nebula-server/issues. Add the logs: WebUI > Server >
+*Download logs*, and attach the file (passwords and the PIN are removed from it). Without the WebUI: the image
+tag, the `Versions:` line from the log, and the last lines of the log. Please do not ask the Nebula team about
 this container.
 
 ## Releases

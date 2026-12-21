@@ -474,6 +474,22 @@ and a thread that only waits for the process records the result in `/api/state`'
 `/api/state` every 2 s while something changes and every 10 s otherwise, not while its tab is hidden, and reads the
 lists again only when `rev` changes. The Server tab also asks for `/api/log` every 5 s while it is open and visible.
 
+**Support bundle** (`GET /api/logs.tar.gz`, *Download logs* on the Server tab). One `.tar.gz`,
+`dsp-nebula-logs-<host>-<UTC time>.tar.gz`, with one folder of that name holding `server.log` and `server.log.1`,
+the game's `LogOutput.log` (and `LogOutput.log.1` if there is one), `versions.txt` (image, Nebula, game, Wine,
+Python, kernel, `profile.lock`, the own mods in `/mods/user`, the extra mods), `summary.txt` (state, running save,
+players, game port, free disk for saves and backups, memory and the container's limit, cpus allowed, uptime),
+`settings.json` and `nebula.cfg` when there, and `README.txt` (what was left out). Same right as `/api/log`; it
+changes nothing. Secrets: in `settings.json` every value under a name that says password, PIN, token, secret,
+hash, salt, credential or key (`ServerPassword`, `RemoteAccessPassword`, the PIN record...) becomes `(removed)`
+(empty ones stay empty; the PIN record keeps its `state`), in `nebula.cfg` every such `Name = value` line, and in
+the game's log every line that mentions one, as on the Server tab. A `settings.json` that is not valid JSON is
+left out. Each log is its last 20 MB (whole lines), the logs 60 MB in all, the newest first
+(`DSP_LOGS_FILE_MAX`, `DSP_LOGS_TOTAL_MAX`: tests only). It is made while it is sent: each log is copied through a
+temporary file in `DSP_WEB_JOBS` (its size goes first in the tar header), never the whole bundle in memory, on a
+thread in the idle cpu and disk classes, one at a time (else `409 busy`). One line is logged: `WebUI: logs
+downloaded by <ip>`.
+
 **Server log** (`GET /api/log`). `{server, game, now}`: the last 150 lines of the server log and the last lines of
 the game's `BepInEx/LogOutput.log`, each read from at most the last 256 KB of the file and cached until it changes.
 It carries an `ETag` made from the three files' stat keys; the page sends it back (`If-None-Match`) and gets a `304`
@@ -592,6 +608,7 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 | `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed}` |
 | `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups`, `world scan`, `settings show`, in-process |
 | `GET /api/log` | | the server log and the game's key lines (see Server log) |
+| `GET /api/logs.tar.gz` | | the support bundle, streamed (see Support bundle) |
 | `POST /api/upload?name=NAME&mtime=MS` | the file's bytes | into `saves/import/` (see Uploads) |
 | `POST /api/login`, `/api/logout` | `{pin}`, `{}` | the session cookie |
 | `POST /api/worlds/load` | `{id, when: idle\|now, force?}` | `world load ID --by web [--now [--force]]` |
