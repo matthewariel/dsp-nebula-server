@@ -6,7 +6,7 @@ import {
   mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
   headerView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
-  serverSettingsChange,
+  serverSettingsChange, labView, PAGE_TITLE,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -99,6 +99,27 @@ function render() {
   if (setup) renderSetup(m);
   else { stopVnc(); renderTabs(m); }
   if (!setup) drawHeader(m === 'lost');
+  drawLab();
+}
+
+// A test-lab container: the white DSP-LAB badge in both headers and the title. Made only when state.lab is there, so a
+// normal server's page has none of it.
+let labKey = '';
+function drawLab() {
+  const v = labView(state);
+  const key = v ? JSON.stringify(v) : '';
+  if (key === labKey) return;
+  labKey = key;
+  document.querySelectorAll('.lab-badge').forEach((el) => el.remove());
+  document.title = v ? v.title : PAGE_TITLE;
+  if (!v) return;
+  const badge = () => h('span', { class: 'lab-badge', title: 'A test-lab container, not for live games' },
+    svg('svg', { width: 14, height: 14, viewBox: '0 0 24 24', 'aria-hidden': 'true', focusable: 'false' },
+      svg('path', { d: 'M9 3h6M10 3v6.5L4.6 18.4A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.4-2.6L14 9.5V3M7.5 15h9',
+        fill: 'none', stroke: 'currentColor', 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' })),
+    h('b', {}, v.label), v.text ? h('span', { class: 'lab-name' }, v.text) : null);
+  document.querySelector('#setup-view .brand').after(badge());
+  document.querySelector('#tabs-view .brand-name').after(badge());
 }
 
 // ---- setup view (the steps and the Steam window), as the page of version 1.0
@@ -1094,7 +1115,7 @@ function multiplayerCard(c) {
     const input = h('input', { type: 'checkbox', checked: r.value, disabled: !c.ok });
     els[r.key] = input;
     return h('div', { class: 'setting' }, h('label', {}, h('span', { class: 'label' }, r.label), input),
-      h('p', { class: 'muted' }, r.help));
+      h('p', { class: 'muted' }, r.help), r.advice ? h('p', { class: 'muted small' }, r.advice) : null);
   });
   const save = () => {
     const fields = {};

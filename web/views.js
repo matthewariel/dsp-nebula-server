@@ -227,6 +227,19 @@ export function joinView(state, host) {
   };
 }
 
+// A test-lab container (DSP_LAB_INSTANCE set; state.lab from /api/state): the white DSP-LAB badge on every view, with
+// the lab's name for the container and the running save's name, and the page title. null for every normal server.
+const labText = (x) => (typeof x === 'string' ? x : '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, '').trim().slice(0, 48).trim();
+export const PAGE_TITLE = 'DSP server';
+export function labView(state) {
+  const l = state && state.lab;
+  const instance = l && labText(l.instance);
+  if (!instance) return null;
+  const save = labText(l.save);
+  return { label: 'DSP-LAB', instance, save, text: [instance, save].filter(Boolean).join(' · '),
+    title: `DSP-LAB · ${instance} · ${PAGE_TITLE}` };
+}
+
 // The header: the line under the brand, the versions on the right, and the status badge.
 const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Needs attention', 'bad'],
   failed: ['Needs attention', 'bad'], 'steam-stopped': ['Needs attention', 'bad'], 'rolled-back': ['Starting', 'warn'],
@@ -680,7 +693,9 @@ export function settingsView(settings) {
 // passwords come only as set or not set. Returns null while it is not loaded, { error } when the file cannot be read.
 const MP_SWITCHES = [
   ['commands_on', 'Player server commands', 'The /server commands in the game chat: login, list, save, load, info. '
-    + 'Anyone with the password below gets them. load can rewind the running save to one of its own saves.'],
+    + 'Anyone with the password below gets them. load can rewind the running save to one of its own saves.',
+  'Advice: Nebula has no per-player admins, so anyone with the commands password gets /server save, load, list and '
+    + 'info. Keep player commands off and use this WebUI as the admin panel. Per-player admins are planned.'],
   ['auto_pause', 'Pause when nobody is on', 'The game stops while no player is connected.'],
   ['invincible', "Players can't be hurt", 'Mechas take no damage.'],
 ];
@@ -716,7 +731,7 @@ export function multiplayerView(settings, state) {
   if (!m.file) status = 'The server has not started yet. These settings are kept and apply at its first start.';
   else if (m.restart_needed) status = 'Your changes apply at the next restart.';
   return {
-    switches: MP_SWITCHES.map(([key, label, help]) => ({ key, label, help, value: !!v[key] })),
+    switches: MP_SWITCHES.map(([key, label, help, advice]) => ({ key, label, help, advice: advice || '', value: !!v[key] })),
     passwords: MP_PASSWORD_ROWS.map(([key, label, help, unset]) => ({ key, label, help,
       set: !!pw[key], badge: pw[key] ? 'set' : 'not set', unsetText: pw[key] ? '' : unset })),
     status,

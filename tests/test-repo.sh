@@ -280,6 +280,11 @@ check "template: the WebUI port is the WebUI" '[[ "$(tpl_attr 6080 Default)" == 
 over="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().findtext("Overview"))' "$tpl")"
 check "template: Overview mentions the WebUI" '[[ "$over" == *WebUI* ]]'
 for var in WEBUI TRASH_DAYS WORLD_LOAD_TIMEOUT_MIN; do check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'; done
+# The test lab's badge: a README row that says normal servers leave it unset; the admin advice for player commands.
+check "README lists DSP_LAB_INSTANCE for the test lab only" 'grep -qE "^\| \`DSP_LAB_INSTANCE\` \| For the test lab only; normal servers leave it unset\." README.md'
+check "README: advice to keep player commands off" 'grep -qF "Keep player commands off and use the WebUI as the admin panel" README.md && grep -qF "no per-player admins" README.md'
+check "template: no DSP_LAB_INSTANCE (the lab sets it itself)" '! grep -q DSP_LAB_INSTANCE "$tpl"'
+check "docs name the lab field" 'grep -qF "WebUI: lab instance <name>" docs/how-it-works.md'
 for what in "## WebUI" "### PIN" "WEBUI=off" "seeded from template" "Use template value" "saves/import" "dsp-backup settings reset pin" "Back up now" "Host"; do
   check "README names '$what'" 'grep -qF -- "$what" README.md'
 done

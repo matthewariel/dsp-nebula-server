@@ -617,6 +617,13 @@ time (`last_timed_at` in `data/.backup-state.json`, else `last_at`; an `activity
 `every` minutes, or null before the first one; the keeper takes
 the backup at the first finished autosave after it. Null while backups are off or only at start and updates.
 
+**Lab instance** (`lab` in `/api/state`, only when the container has `DSP_LAB_INSTANCE`): `{instance, save}`,
+`instance` being that name (printable characters only, at most 48) and `save` the active save's display name (from
+its `world.json`; not in the setup-only page). The page then shows a white *DSP-LAB* badge with both in the setup
+page's and the tabs' header, and the title starts with `DSP-LAB · `. Without the variable there is no `lab` field
+and the page is the same as before. `dsp-web` writes one line at its start, `WebUI: lab instance <name>`. The test
+lab sets it on its containers; normal servers leave it unset.
+
 ### Players and game speed (for the stats plugin)
 
 The Server tab is drawn from two fields of `/api/state` that a stats plugin (planned for 1.2) can fill with more
