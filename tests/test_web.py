@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline checks for bin/dsp-web, the WebUI: static files and path tricks, security headers and ETags, /api/state,
-the CSRF rules, the Host rule (DNS rebinding), the PIN (seeded from WEBUI_PIN, sessions, rate limits, a change
-ending old sessions), every action's exact dsp-backup command line and the mapping of its answer, input checks,
+the CSRF rules, the Host rule (DNS rebinding), the PIN (set in the WebUI only, sessions, rate limits, a change
+ending old sessions), the server log, the support bundle (logs download) and the game speed, uploads of saves (auth, names, limits, cut short), every action's exact dsp-backup command line and the mapping of its answer, input checks,
 long jobs, the real dsp-backup end to end (a switch request and SIGHUP to a stand-in server.sh, players connected,
 cancel, rename, delete, settings), the relay to the Steam window, --setup-only, and what it costs at rest (cpu,
 wake-ups, memory, nice 19, too many connections, a connection that never sends).
@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -31,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "bin" / "dsp-web"
 BACKUP = ROOT / "bin" / "dsp-backup"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_backup import full_dsv  # noqa: E402  (a save with every header field)
+from test_backup import dsv, full_dsv  # noqa: E402  (a save with every header field)
 
 STUB = r'''#!/usr/bin/env python3
 import json, os, sys, time
@@ -177,6 +178,13 @@ class Web(unittest.TestCase):
     def replies(self, *rules):
         (self.stub_dir / "replies.json").write_text(json.dumps(list(rules)))
 
+    def set_pin(self, pin):
+        """A PIN as the WebUI's Settings set it (dsp-backup settings pin), before dsp-web starts."""
+        env = dict(self.env, DSP_DATA=str(self.data))
+        p = subprocess.run([sys.executable, "-I", str(BACKUP), "settings", "pin", "--json"], input=json.dumps({"new": pin}),
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
     def set_status(self, state, **extra):
         self.status.write_text(json.dumps({"state": state, "detail": "", "since": int(time.time()), "step": "",
                                            "step_since": int(time.time()), "notices": [], **extra}) + "\n")
@@ -210,6 +218,20 @@ class Static(Web):
             self.assertEqual(st, 404, p)
             self.assertNotIn(b"not for you", body if isinstance(body, bytes) else json.dumps(body).encode())
 
+    def test_fonts(self):
+        self.start()
+        for name in ("inter", "exo-2", "jetbrains-mono"):
+            st, h, body = self.req("GET", f"/fonts/{name}.woff2")
+            self.assertEqual((st, h["content-type"], h["cache-control"], body[:4]), (200, "font/woff2", "max-age=86400", b"wOF2"))
+            st, h, body = self.req("GET", f"/fonts/{name}-OFL.txt")
+            self.assertEqual(st, 200)
+            self.assertIn(b"SIL Open Font License", body)
+        for p in ("/fonts/../index.html", "/fonts/x.js", "/fonts/", "/fonts/%2e%2e/app.js", "/fonts/Inter.woff2"):
+            self.assertEqual(self.req("GET", p)[0], 404, p)
+        html = self.req("GET", "/")[2].decode()
+        self.assertNotIn("fonts.googleapis", html)
+        self.assertIn("url(fonts/inter.woff2)", html)
+
     def test_methods(self):
         self.start()
         for m in ("PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"):
@@ -226,7 +248,7 @@ class State(Web):
         st, h, s = self.req("GET", "/api/state")
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
         self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "disk", "versions", "job",
-                                  "auth", "vnc", "rev"})
+                                  "auth", "vnc", "rev", "speed", "backup"})
         self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["job"]),
                          ("on", None, False, None, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
@@ -240,7 +262,11 @@ class State(Web):
         self.set_status("server-running")
         self.glog.write_text("[Info] Listening server on port 8471\n")
         s = self.req("GET", "/api/state")[2]
-        self.assertEqual((s["vnc"], s["port"], s["players"]), (False, 8471, 0))
+        self.assertEqual((s["vnc"], s["port"], s["players"]), (False, 8471, {"count": 0, "source": "connections"}))
+        # The next scheduled backup: the default (every 60 min) after the last one; none yet: at the next autosave.
+        self.assertEqual(s["backup"], {"every": 60, "due": None})
+        (self.data / ".backup-state.json").write_text(json.dumps({"last_at": 1_800_000_000}))
+        self.assertEqual(self.req("GET", "/api/state")[2]["backup"], {"every": 60, "due": 1_800_003_600})
         rev = s["rev"]
         self.post("/api/worlds/cancel")
         self.assertNotEqual(self.req("GET", "/api/state")[2]["rev"], rev)
@@ -295,7 +321,6 @@ class HostRule(Web):
 
 class Pin(Web):
     stub = False
-    env_extra = {"WEBUI_PIN": "246810"}
 
     def login(self, pin, **kw):
         return self.post("/api/login", {"pin": pin}, **kw)
@@ -303,10 +328,17 @@ class Pin(Web):
     def cookie_of(self, headers):
         return headers["set-cookie"].split(";")[0]
 
-    def test_seeded_login_cookie_change_and_never_logged(self):
+    def test_no_pin_from_the_environment(self):
+        self.start(WEBUI_PIN="246810")  # the variable of the first 1.1 builds: not read any more
+        self.assertFalse(self.req("GET", "/api/state")[2]["auth"]["pin_set"])
+        self.assertFalse((self.data / "settings.json").exists())
+        self.assertEqual(self.post("/api/worlds/new", {"id": "two"})[0], 200)
+
+    def test_login_cookie_change_and_never_logged(self):
+        self.set_pin("246810")
         self.start()
         settings = json.loads((self.data / "settings.json").read_text())
-        self.assertEqual((settings["pin"]["state"], settings["pin"]["from"]), ("set", "template"))
+        self.assertEqual((settings["pin"]["state"], settings["pin"]["from"]), ("set", "webui"))
         self.assertEqual(oct((self.data / "settings.json").stat().st_mode & 0o777), "0o600")
         st, _, body = self.post("/api/worlds/new", {"id": "two"})
         self.assertEqual((st, body["error"]), (401, "pin-required"))
@@ -361,6 +393,7 @@ class Pin(Web):
         return base64.urlsafe_b64encode(raw + mac).decode().rstrip("=")
 
     def test_rate_limits(self):
+        self.set_pin("246810")
         self.start()
         for left in (4, 3, 2, 1, 0):
             st, _, body = self.login("999999")
@@ -385,6 +418,7 @@ class Pin(Web):
 
     def test_parallel_tries_count_before_the_hash(self):
         """16 wrong PINs sent at once from one address: only 5 are checked, the rest wait (429)."""
+        self.set_pin("246810")
         self.start()
         out = []
         threads = [threading.Thread(target=lambda: out.append(self.login("999999", source="127.0.0.6")[0]))
@@ -409,10 +443,15 @@ class Actions(Web):
             ("/api/worlds/cancel", {}, ["world", "cancel", "--json"]),
             ("/api/worlds/new", {"id": "two"}, ["world", "new", "two", "--json"]),
             ("/api/worlds/new", {"id": "two", "name": "My world"}, ["world", "new", "two", "--json", "--name=My world"]),
+            ("/api/worlds/new", {}, ["world", "new", "--json"]),  # no id: dsp-backup picks a galaxy name
             ("/api/worlds/rename", {"id": "two", "name": "Zweite Welt"}, ["world", "rename", "two", "Zweite Welt", "--json"]),
             ("/api/worlds/delete", {"id": "two", "confirm": "two"}, ["world", "delete", "two", "--confirm=two", "--json"]),
             ("/api/worlds/dismiss", {}, ["world", "dismiss", "--json"]),
             ("/api/worlds/retry", {}, ["world", "retry", "--json"]),
+            ("/api/restart", {}, ["restart", "--by", "web", "--json"]),
+            ("/api/restart", {"when": "now"}, ["restart", "--by", "web", "--now", "--json"]),
+            ("/api/restart", {"when": "cancel"}, ["restart", "--by", "web", "--cancel", "--json"]),
+            ("/api/multiplayer", {"set": {"join_password": "pw-x"}}, ["multiplayer", "set", "--json"]),
             ("/api/settings", {"set": {"backup_keep": 5}}, ["settings", "set", "--json"]),
         ]
         for path, body, argv in cases:
@@ -420,6 +459,8 @@ class Actions(Web):
             self.assertEqual(st, 200, (path, body, out))
             self.assertEqual(self.calls()[-1]["argv"], argv, path)
         self.assertEqual(json.loads(self.calls()[-1]["stdin"]), {"set": {"backup_keep": 5}, "reset": []})
+        self.assertEqual(json.loads(self.calls()[-2]["stdin"]), {"set": {"join_password": "pw-x"}})  # stdin, not argv
+        self.assertNotIn("pw-x", self.log())
         jobs = [
             ("/api/import", {"name": "mysave"}, ["world", "import", "mysave", "--source=import", "--by", "web", "--json"]),
             ("/api/import", {"name": "mysave", "source": "import", "id": "iron", "display": "Iron", "allow_server_mismatch": True,
@@ -481,7 +522,7 @@ class Actions(Web):
             ("/api/worlds/load", {"id": "-x"}), ("/api/worlds/load", {"id": "Two"}), ("/api/worlds/load", {"id": "a" * 41}),
             ("/api/worlds/load", {"id": "a/b"}), ("/api/worlds/load", {"id": 5}), ("/api/worlds/load", {}),
             ("/api/worlds/load", {"id": "two", "when": "later"}), ("/api/worlds/load", {"id": "two", "force": "yes"}),
-            ("/api/worlds/load", {"id": "two", "path": "/etc"}), ("/api/worlds/new", {"id": "two", "name": "-rf"}),
+            ("/api/worlds/load", {"id": "two", "path": "/etc"}), ("/api/worlds/new", {"id": "two", "name": "-rf"}), ("/api/worlds/new", {"id": "Two Words"}),
             ("/api/worlds/new", {"id": "two", "name": "x" * 81}), ("/api/worlds/rename", {"id": "two", "name": ""}),
             ("/api/worlds/rename", {"id": "two", "name": "--json"}), ("/api/worlds/delete", {"id": "two", "confirm": "one"}),
             ("/api/worlds/delete", {"id": "two"}),
@@ -662,6 +703,66 @@ class RealBackend(Web):
             server.wait()
 
 
+class MultiplayerSettings(Web):
+    """Settings > Multiplayer: nebula.cfg through the real dsp-backup; the passwords never come back."""
+    stub = False
+
+    def cfg_path(self):
+        return self.data / "game" / "BepInEx" / "config" / "nebula.cfg"
+
+    def test_set_show_and_never_echo(self):
+        p = self.cfg_path()
+        p.parent.mkdir(parents=True)
+        p.write_text("[Nebula - Settings]\nServerPassword = \nRemoteAccessEnabled = false\nRemoteAccessPassword = \n"
+                     "AutoPauseEnabled = true\nEnableInvincibleMode = false\n")
+        self.start()
+        st, _, out = self.req("GET", "/api/settings")
+        m = out["multiplayer"]
+        self.assertEqual((m["file"], m["values"], m["passwords"], m["restart_needed"]),
+                         (True, {"commands_on": False, "auto_pause": True, "invincible": False},
+                          {"join_password": False, "commands_password": False}, False))
+        rev = self.req("GET", "/api/state")[2]["rev"]
+        st, _, out = self.post("/api/multiplayer", {"set": {"commands_on": True}})
+        self.assertEqual((st, out["error"], out["field"]), (400, "bad-request", "commands_password"))
+        st, _, out = self.post("/api/multiplayer", {"set": {"join_password": "Joinme-77", "commands_on": True,
+                                                            "commands_password": "Cmd-secret-88", "invincible": True}})
+        self.assertEqual((st, out["passwords"], out["values"]["commands_on"], out["restart_needed"]),
+                         (200, {"join_password": True, "commands_password": True}, True, True))
+        self.assertIn("ServerPassword = Joinme-77", p.read_text())
+        self.assertNotEqual(self.req("GET", "/api/state")[2]["rev"], rev)  # the page reads the list again
+        bodies = [out, self.req("GET", "/api/settings")[2], self.req("GET", "/api/state")[2]]
+        logs = self.log() + "".join(x.read_text() for x in self.b.rglob("*.log") if x.is_file())
+        for secret in ("Joinme-77", "Cmd-secret-88"):
+            self.assertNotIn(secret, json.dumps(bodies))
+            self.assertNotIn(secret, logs)
+        self.assertIn("multiplayer commands_on,commands_password,invincible,join_password -> ok", self.log())
+        # A restart: the server is not running here.
+        st, _, out = self.post("/api/restart", {"when": "idle"})
+        self.assertEqual((st, out["error"]), (409, "refused"))
+        st, _, out = self.post("/api/restart", {"when": "cancel"})
+        self.assertEqual((st, out["cancelled"]), (200, False))
+        self.assertEqual(self.post("/api/restart", {"when": "later"})[0], 400)
+        self.assertEqual(self.post("/api/multiplayer", {"set": {"Nickname": "x"}})[0], 400)
+        self.assertEqual(self.post("/api/multiplayer", {"set": {}})[0], 400)
+
+    def test_before_the_first_start(self):
+        self.start()
+        st, _, out = self.post("/api/multiplayer", {"set": {"join_password": "first-pw"}})
+        self.assertEqual((st, out["file"], out["pending"], out["passwords"]["join_password"]), (200, False, True, True))
+        self.assertFalse(self.cfg_path().exists())
+        self.assertNotIn("first-pw", json.dumps(self.req("GET", "/api/settings")[2]))
+
+    def test_same_auth_as_other_changes(self):
+        self.set_pin("4321abcd")
+        self.start()
+        st, _, out = self.post("/api/multiplayer", {"set": {"invincible": True}})
+        self.assertEqual((st, out["error"]), (401, "pin-required"))
+        self.assertEqual(self.post("/api/restart", {"when": "now"})[0], 401)
+        self.assertEqual(self.post("/api/multiplayer", {"set": {"invincible": True}}, origin=False)[0], 403)
+        self.assertFalse(self.cfg_path().exists())
+        self.assertFalse((self.data / ".multiplayer-pending.json").exists())
+
+
 class Relay(Web):
     def echo_server(self):
         """A stand-in for websockify: echoes whatever it gets."""
@@ -743,7 +844,8 @@ class Relay(Web):
     def test_relay_needs_the_pin(self):
         self.env["DSP_VNC_WS"] = f"127.0.0.1:{self.echo_server()}"
         self.env["DSP_BACKUP_CMD"] = str(BACKUP)
-        self.start(WEBUI_PIN="4321")
+        self.set_pin("4321")
+        self.start()
         self.set_status("waiting-for-sign-in")
         c, _ = self.upgrade()
         self.assertIn(b" 401 ", c.recv(4096))
@@ -845,7 +947,8 @@ class Hardening(Web):
     stub = False
 
     def test_settings_unreadable_fails_closed(self):
-        self.start(WEBUI_PIN="1234")
+        self.set_pin("1234")
+        self.start()
         good = (self.data / "settings.json").read_bytes()
         (self.data / "settings.json").write_bytes(good[:-5])  # a write cut short, a hand edit
         s = self.req("GET", "/api/state")[2]
@@ -856,15 +959,16 @@ class Hardening(Web):
         self.assertEqual(self.req("GET", "/api/settings")[0], 503)
         self.assertFalse((self.worlds / "worlds" / "pwned").exists())
         self.assertEqual((self.data / "settings.json").read_bytes(), good[:-5])  # never written over
-        # The console's recovery: moved aside, the template's PIN again.
+        # The console's recovery: moved aside, and no PIN until one is set in the WebUI again.
         env = dict(self.env, DSP_DATA=str(self.data))
         p = subprocess.run([sys.executable, "-I", str(BACKUP), "settings", "reset", "pin"], env=env,
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(list(self.data.glob("settings.json.bad-*")))
         s = self.req("GET", "/api/state")[2]
-        self.assertEqual((s["auth"]["pin_set"], s["auth"]["why_readonly"]), (True, "pin"))
-        self.assertEqual(self.post("/api/login", {"pin": "1234"})[0], 200)
+        self.assertEqual((s["auth"]["pin_set"], s["auth"]["writable"]), (False, True))
+        self.assertEqual(self.post("/api/pin", {"new": "5678"})[0], 200)
+        self.assertTrue(self.req("GET", "/api/state")[2]["auth"]["pin_set"])
 
     def test_lists_follow_the_host_rule_and_control_characters(self):
         self.start()
@@ -879,6 +983,658 @@ class Hardening(Web):
         st, _, body = self.post("/api/worlds/new", {"id": "a", "name": "x\ny"})
         self.assertEqual((st, body["error"]), (400, "bad-request"))
         self.assertNotIn("forged", self.log())
+
+    def test_starts_with_a_broken_settings_file(self):
+        (self.data / "settings.json").write_text("{not json")
+        self.start()
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["auth"]["writable"], s["auth"]["why_readonly"]), (False, "settings"))
+        self.assertIn("the settings file cannot be read", self.log())
+
+
+class LogAndSpeed(Web):
+    def test_log_needs_write_access(self):
+        # The log names client addresses and every action: with a PIN set, only a session reads it, also by IP.
+        self.set_pin("8642")
+        self.start()
+        for host in (f"127.0.0.1:{self.port}", f"203.0.113.7:{self.port}", f"dsp.local:{self.port}"):
+            st, _, body = self.req("GET", "/api/log", host=host)
+            self.assertEqual((st, body["error"]), (401, "pin-required"), host)
+        _, h, _ = self.post("/api/login", {"pin": "8642"})
+        st, _, body = self.req("GET", "/api/log", headers={"Cookie": h["set-cookie"].split(";")[0]})
+        self.assertEqual((st, body["ok"]), (200, True))
+
+    def test_log_moves_aside_and_refusals_are_counted(self):
+        slog = self.b / "logs" / "server.log"
+        slog.parent.mkdir()
+        slog.write_bytes(b"x" * ((4 << 20) + 10))
+        self.start(DSP_LOG_FILE=slog)
+        self.assertEqual(slog.with_name("server.log.1").stat().st_size, (4 << 20) + 10)
+        self.assertLess(slog.stat().st_size, 1000)
+        for _ in range(60):  # refused before any check of who it is: at most 20 lines a minute from one address
+            self.post("/api/worlds/new", {"id": "x"}, headers={"X-DSP-Request": None})
+        self.assertEqual(slog.read_text().count("new -> csrf"), 20)
+        # An upload's name is not logged before it passes the checks.
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", "/api/upload?name=INJECTED%20TEXT.dsv", body=b"VFSAVE",
+                  headers={"Content-Type": "application/octet-stream", "Origin": "http://evil.example"})
+        self.assertEqual(c.getresponse().status, 403)
+        c.close()
+        self.assertNotIn("INJECTED", self.log())
+
+    def test_server_log_tail_noise_and_secrets(self):
+        slog = self.b / "logs" / "server.log"
+        slog.parent.mkdir()
+        self.start(DSP_LOG_FILE=slog)
+        self.assertEqual(len(self.req("GET", "/api/log")[2]["server"]), 1)  # only "listening on port"
+        big = "".join(f"[10:00:00] Backups: line {i} {'x' * 60}\n" for i in range(80000))  # about 6 MB
+        slog.write_text(big + "[10:01:00] Saves: main is the running save now\n")
+        self.glog.write_text("[Info   :   BepInEx] Loading [Nebula 0.9.27]\n"
+                             + "".join(f"[Info   : Nebula] Registering {i}PacketProcessor\n" for i in range(300))
+                             + "[Info   : Nebula] Server password: hunter2\n\n[Message: Nebula] Listening server on port 8469\n")
+        t0 = time.monotonic()
+        st, _, body = self.req("GET", "/api/log")
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(body["server"]), 150)
+        self.assertEqual(body["server"][-1], "[10:01:00] Saves: main is the running save now")
+        self.assertEqual(body["game"], ["[Info   :   BepInEx] Loading [Nebula 0.9.27]",
+                                        "(a line about a password or key, not shown here)",
+                                        "[Message: Nebula] Listening server on port 8469"])
+        self.assertNotIn("hunter2", json.dumps(body))
+        # A short log: the one before (server.log.1) fills it up.
+        slog.with_name("server.log.1").write_text("[09:00:00] older\n")
+        slog.write_text("[10:02:00] newer\n")
+        self.assertEqual(self.req("GET", "/api/log")[2]["server"], ["[09:00:00] older", "[10:02:00] newer"])
+        # The lists' Host rule.
+        self.assertEqual(self.req("GET", "/api/log", host=f"evil.example:{self.port}")[0], 403)
+        # dsp-web's own lines land in it too.
+        self.post("/api/worlds/cancel")
+        self.assertIn("WebUI: 127.0.0.1 cancel", slog.read_text())
+
+    def test_game_speed_trend_fills_with_no_page_open(self):
+        # dsp-web samples the autosaves on its own: autosaves made while nobody asks for /api/state still count.
+        self.start(DSP_SPEED_SAMPLE_S="0.1")
+        t = int(time.time()) - 3600
+        self.set_status("server-running", step_since=t)
+        tick, when = 60_000, t + 600
+        os.utime(dsv(self.saves / "_autosave_0.dsv", tick=tick), (when, when))
+        for i in range(4):
+            os.rename(self.saves / "_autosave_0.dsv", self.saves / "_autosave_1.dsv")
+            tick, when = tick + 480 * (60 - i * 10), when + 480
+            os.utime(dsv(self.saves / "_autosave_0.dsv", tick=tick), (when, when))
+            time.sleep(0.5)
+        self.assertEqual(self.req("GET", "/api/state")[2]["speed"]["history"], [60.0, 50.0, 40.0, 30.0])
+
+    def test_log_etag(self):
+        slog = self.b / "logs" / "server.log"
+        slog.parent.mkdir(parents=True, exist_ok=True)
+        slog.write_text("[10:00:00] one\n")
+        self.start(DSP_LOG_FILE=slog)
+        st, hd, body = self.req("GET", "/api/log")
+        tag = hd.get("etag")
+        self.assertEqual((st, body["server"][0]), (200, "[10:00:00] one"))
+        self.assertTrue(tag)
+        st, hd, body = self.req("GET", "/api/log", headers={"If-None-Match": tag})
+        self.assertEqual((st, hd.get("etag"), body), (304, tag, b""))
+        with open(slog, "a") as f:
+            f.write("[10:00:01] two\n")
+        st, hd, body = self.req("GET", "/api/log", headers={"If-None-Match": tag})
+        self.assertEqual((st, body["server"][-1]), (200, "[10:00:01] two"))
+        self.assertNotEqual(hd.get("etag"), tag)
+
+    def test_game_speed_from_the_autosaves(self):
+        self.start()
+        t = int(time.time()) - 3600
+        self.set_status("server-running", step_since=t)
+        self.assertEqual(self.req("GET", "/api/state")[2]["speed"],
+                         {"ups": None, "paused": False, "at": None, "from": [], "running_since": t, "history": []})
+        for name, tick, when in (("_autosave_1", 60_000, t + 600), ("_autosave_0", 60_000 + 480 * 60, t + 1080),
+                                 ("_autosave_2", 10, t - 600)):
+            os.utime(dsv(self.saves / f"{name}.dsv", tick=tick), (when, when))
+        sp = self.req("GET", "/api/state")[2]["speed"]
+        self.assertEqual((sp["ups"], sp["paused"], sp["at"], sp["from"]), (60.0, False, t + 1080, ["_autosave_0", "_autosave_1"]))
+        self.assertEqual(sp["history"], [60.0])
+        self.assertEqual(self.req("GET", "/api/state")[2]["speed"]["history"], [60.0])  # one value per autosave
+        # The next autosave: a second value; the trend keeps the last 24.
+        tick, when = 60_000 + 480 * 60, t + 1080
+        for i in range(30):
+            os.rename(self.saves / "_autosave_0.dsv", self.saves / "_autosave_1.dsv")
+            tick, when = tick + 480 * 30, when + 480
+            os.utime(dsv(self.saves / "_autosave_0.dsv", tick=tick), (when, when))
+            sp = self.req("GET", "/api/state")[2]["speed"]
+        self.assertEqual((len(sp["history"]), sp["history"][0], sp["history"][-1]), (24, 30.0, 30.0))
+        # A save loaded again in the running game (/server load: the keeper writes loaded_at): the speed and its
+        # trend start over from there; the uptime stays.
+        self.set_status("server-running", step_since=t, loaded_at=when + 10)
+        sp = self.req("GET", "/api/state")[2]["speed"]
+        self.assertEqual((sp["ups"], sp["history"], sp["running_since"]), (None, [], t))
+        os.rename(self.saves / "_autosave_0.dsv", self.saves / "_autosave_1.dsv")
+        os.utime(self.saves / "_autosave_1.dsv", (when + 500, when + 500))
+        os.utime(dsv(self.saves / "_autosave_0.dsv", tick=tick + 480 * 45), (when + 980, when + 980))
+        sp = self.req("GET", "/api/state")[2]["speed"]
+        self.assertEqual((sp["ups"], sp["history"]), (45.0, [45.0]))
+        # A new run of the game starts a new trend.
+        self.set_status("server-running", step_since=t + 50000)
+        self.assertEqual(self.req("GET", "/api/state")[2]["speed"]["history"], [])
+        self.set_status("server-loading")
+        self.assertIsNone(self.req("GET", "/api/state")[2]["speed"])
+        self.assertIsNone(self.req("GET", "/api/state")[2]["backup"])
+
+
+class Upload(Web):
+    env_extra = {"DSP_UPLOAD_MARGIN": str(1 << 20)}  # the 5 GB that stay free: 1 MiB here (a test disk is small)
+
+    def up(self, name, data, headers=None, host=None, mtime=None, step=1 << 20, gap=0.0, stop_after=None, length=None):
+        """POST /api/upload as the page sends it: (status, JSON). STOP_AFTER bytes: the connection is closed there
+        (a cancel); then (None, None)."""
+        host = host or f"127.0.0.1:{self.port}"
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        path = f"/api/upload?name={urllib.parse.quote(name)}" + (f"&mtime={mtime}" if mtime else "")
+        c.putrequest("POST", path, skip_host=True, skip_accept_encoding=True)
+        h = {"Host": host, "Origin": f"http://{host}", "X-DSP-Request": "1", "Content-Type": "application/octet-stream",
+             "Content-Length": str(len(data) if length is None else length)}
+        h.update(headers or {})
+        for k, v in h.items():
+            if v is not None:
+                c.putheader(k, v)
+        c.endheaders()
+        try:
+            for i in range(0, len(data), step):
+                if stop_after is not None and i >= stop_after:
+                    c.close()
+                    return None, None
+                c.send(data[i:i + step])
+                if gap:
+                    time.sleep(gap)
+        except OSError:
+            pass
+        try:
+            r = c.getresponse()
+            out = r.read()
+        except OSError:
+            return None, None
+        finally:
+            c.close()
+        return r.status, (json.loads(out) if out else None)
+
+    def save_bytes(self, size=3 << 20):
+        return full_dsv(self.b / "src.dsv", size=size).read_bytes()
+
+    def imp(self):
+        return sorted(p.name for p in (self.worlds / "import").iterdir())
+
+    def test_upload_lands_whole_in_the_import_list(self):
+        (self.worlds / "import" / ".uploading-old").mkdir()  # left by a dsp-web that ended mid-upload
+        self.start()
+        self.assertNotIn(".uploading-old", self.imp())
+        data = self.save_bytes()
+        mtime = 1_700_000_000_123
+        st, body = self.up("My Save.server", b"players' mechas", mtime=mtime)
+        self.assertEqual((st, body), (200, {"ok": True, "name": "My Save.server", "size": 15}))
+        st, body = self.up("My Save.dsv", data, mtime=mtime)
+        self.assertEqual((st, body["ok"], body["size"]), (200, True, len(data)), body)
+        self.assertEqual(self.imp(), ["My Save.dsv", "My Save.server"])
+        self.assertEqual((self.worlds / "import" / "My Save.dsv").read_bytes(), data)
+        self.assertEqual(int((self.worlds / "import" / "My Save.dsv").stat().st_mtime), mtime // 1000)
+        sets = self.req("GET", "/api/import")[2]["sets"]
+        self.assertEqual([(x["name"], x["status"]) for x in sets], [("My Save", "ok")])
+        st, body = self.up("My Save.dsv", data)
+        self.assertEqual((st, body["error"]), (409, "exists"))
+        self.assertIn(f"upload My Save.dsv (3 MB", self.log())
+
+    def test_refusals(self):
+        self.start()
+        data = self.save_bytes(4096)
+        for name in ("../x.dsv", "a/b.dsv", ".x.dsv", "-x.dsv", "x.txt", "x", "x.dsv\x01", "a\\b.dsv", "x" * 201 + ".dsv"):
+            st, body = self.up(name, data)
+            self.assertEqual((st, body["error"]), (400, "bad-request"), name)
+        st, body = self.up("x.dsv", b"PK\x03\x04" + b"\0" * 5000)
+        self.assertEqual((st, body["error"]), (415, "not-a-save"))
+        st, body = self.up("x.dsv", b"", length=(64 << 30) + 1)
+        self.assertEqual((st, body["error"]), (413, "too-large"))
+        st, body = self.up("x.dsv", b"")
+        self.assertEqual((st, body["error"]), (400, "bad-request"))
+        # The page's headers: X-DSP-Request, Origin, the content type; Content-Length.
+        for h in ({"X-DSP-Request": None}, {"Origin": "http://evil.example"}, {"Origin": None},
+                  {"Content-Type": "application/json"}, {"Sec-Fetch-Site": "cross-site"}):
+            st, body = self.up("x.dsv", data, headers=h)
+            self.assertEqual((st, body["error"]), (403, "csrf"), h)
+        st, body = self.up("x.dsv", data, headers={"Content-Length": None, "Transfer-Encoding": "chunked"})
+        self.assertEqual(st, 411)
+        # Who may change things: a Host that is not a home-network name, or a PIN without its session.
+        st, body = self.up("x.dsv", data, host=f"dsp.example.com:{self.port}")
+        self.assertEqual((st, body["error"]), (403, "host"))
+        self.assertEqual([p for p in self.imp() if p not in ("done", "rejected")], [])
+        self.assertEqual(self.req("GET", "/api/state")[2]["auth"]["writable"], True)
+
+    def test_needs_the_pin(self):
+        self.set_pin("97531")
+        self.start()
+        st, body = self.up("x.dsv", self.save_bytes(4096))
+        self.assertEqual((st, body["error"]), (401, "pin-required"))
+        _, h, _ = self.post("/api/login", {"pin": "97531"})
+        st, body = self.up("x.dsv", self.save_bytes(4096), headers={"Cookie": h["set-cookie"].split(";")[0]})
+        self.assertEqual(st, 200)
+
+    def test_no_room(self):
+        self.start(DSP_UPLOAD_MARGIN=10 ** 18)
+        st, body = self.up("x.dsv", self.save_bytes(4096))
+        self.assertEqual((st, body["error"]), (507, "no-room"))
+        self.assertEqual(self.imp(), [])
+
+    def test_room_for_the_import_too(self):
+        # The import copies the save into saves/worlds (same disk here): the upload needs twice its size, plus the
+        # room that stays free. 1 GiB announced, with room for 1.5 GiB: refused before any byte is read.
+        (self.worlds / "worlds").mkdir()
+        st = os.statvfs(self.worlds / "import")
+        free = st.f_bavail * st.f_frsize
+        if free < 2 << 30:
+            self.skipTest("needs 2 GiB free on the test disk")
+        self.start(DSP_UPLOAD_MARGIN=free - (3 << 29))
+        st, body = self.up("big.dsv", b"", length=1 << 30)
+        self.assertEqual((st, body["error"]), (507, "no-room"), body)
+        self.assertIn("its copy when it is imported", body["message"])
+        # The files next to a save are capped lower than the .dsv.
+        self.stop()
+        self.start()
+        st, body = self.up("big.server", b"", length=(2 << 30) + 1)
+        self.assertEqual((st, body["error"]), (413, "too-large"))
+
+    def test_refusal_reaches_a_sender_still_sending(self):
+        (self.worlds / "import" / "dup.dsv").write_bytes(b"mine")
+        self.start()
+        data = self.save_bytes(64 << 20)
+        # As a browser sends: the whole body first (a send that fails is what the page sees), then the answer.
+        c = socket.create_connection(("127.0.0.1", self.port))
+        c.sendall(f"POST /api/upload?name=dup.dsv HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://127.0.0.1:"
+                  f"{self.port}\r\nX-DSP-Request: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+                  f"{len(data)}\r\n\r\n".encode())
+        c.settimeout(15)
+        c.sendall(data)  # raised ConnectionResetError / BrokenPipeError when the rest was not read
+        answer = b""
+        while chunk := c.recv(65536):
+            answer += chunk
+        c.close()
+        self.assertTrue(answer.startswith(b"HTTP/1.1 409"), answer[:100])
+        self.assertIn(b'"error":"exists"', answer)
+        self.assertEqual((self.worlds / "import" / "dup.dsv").read_bytes(), b"mine")
+
+    def test_time_from_the_browser_is_clamped(self):
+        self.start()
+        data = self.save_bytes(4096)
+        ahead = int((time.time() + 5 * 3600) * 1000)
+        self.assertEqual(self.up("a.dsv", data, mtime=ahead)[0], 200)
+        self.assertLessEqual((self.worlds / "import" / "a.dsv").stat().st_mtime, time.time() + 1)
+        self.assertEqual(self.up("b.dsv", data, mtime=1000)[0], 200)  # 1970: not a real time, the upload's own
+        self.assertGreater((self.worlds / "import" / "b.dsv").stat().st_mtime, time.time() - 60)
+
+    def test_a_dripping_sender_is_dropped(self):
+        self.start(DSP_UPLOAD_IDLE_S=3, DSP_UPLOAD_GRACE_S=2, DSP_UPLOAD_MIN_RATE=65536)
+        c = socket.create_connection(("127.0.0.1", self.port))
+        c.sendall(f"POST /api/upload?name=drip.dsv HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://127.0.0.1:"
+                  f"{self.port}\r\nX-DSP-Request: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000"
+                  "\r\n\r\nVFSAVE".encode())
+        c.setblocking(False)
+        t0, answer = time.monotonic(), b""
+        while time.monotonic() - t0 < 12 and b"cut-short" not in answer:
+            try:
+                c.send(b"x")
+            except OSError:
+                pass
+            time.sleep(0.5)
+            try:
+                answer += c.recv(4096)
+            except BlockingIOError:
+                pass
+            except OSError:
+                break
+        c.close()
+        self.assertIn(b"cut-short", answer)
+        self.assertLess(time.monotonic() - t0, 8)
+        self.assertEqual(self.up("next.dsv", self.save_bytes(4096))[0], 200)  # the slot is free again
+
+    def test_cancel_one_at_a_time_and_slow_bodies(self):
+        # Only the headers have the request time-out (here 2 s); the body may take longer, with pauses under the
+        # idle time-out (here 3 s).
+        self.start(DSP_WEB_REQUEST_S=2, DSP_UPLOAD_IDLE_S=3)
+        data = self.save_bytes(2 << 20)
+        results = {}
+        t = threading.Thread(target=lambda: results.update(slow=self.up("slow.dsv", data, step=256 << 10, gap=0.6)))
+        t.start()
+        time.sleep(0.8)
+        st, body = self.up("other.dsv", data)
+        self.assertEqual((st, body["error"]), (409, "busy"))
+        t.join(30)
+        self.assertEqual(results["slow"][0], 200, results)  # about 5 s for the body
+        self.assertIn("slow.dsv", self.imp())
+        # Cancelled halfway: nothing is left, and the next upload goes.
+        self.assertEqual(self.up("cut.dsv", data, step=256 << 10, stop_after=512 << 10), (None, None))
+        for _ in range(50):
+            if "upload cut.dsv -> " in self.log():
+                break
+            time.sleep(0.1)
+        self.assertIn("upload cut.dsv -> cut-short", self.log())
+        self.assertEqual([p for p in self.imp() if p.startswith(".uploading") or p == "cut.dsv"], [])
+        # A body that stops without closing: dropped after the idle time-out, nothing left.
+        c = socket.create_connection(("127.0.0.1", self.port))
+        c.sendall(f"POST /api/upload?name=idle.dsv HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://127.0.0.1:"
+                  f"{self.port}\r\nX-DSP-Request: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000"
+                  "\r\n\r\n".encode() + data[:1000])
+        c.settimeout(10)
+        t0 = time.monotonic()
+        answer = b""
+        while True:  # the headers and the body may come in two reads (the answer ends with the connection)
+            part = c.recv(4096)
+            if not part:
+                break
+            answer += part
+        c.close()
+        self.assertTrue(2.5 < time.monotonic() - t0 < 8, time.monotonic() - t0)
+        self.assertIn(b"cut-short", answer)
+        self.assertEqual([p for p in self.imp() if p.startswith(".uploading") or p == "idle.dsv"], [])
+        # Headers that do not arrive whole in time are still cut at 2 s.
+        c = socket.create_connection(("127.0.0.1", self.port))
+        c.sendall(b"POST /api/upload?name=h.dsv HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        c.settimeout(10)
+        t0 = time.monotonic()
+        self.assertEqual(c.recv(4096), b"")
+        self.assertLess(time.monotonic() - t0, 4)
+        c.close()
+
+    def test_setup_only_has_no_upload(self):
+        self.start("--setup-only")
+        st, body = self.up("x.dsv", self.save_bytes(4096))
+        self.assertEqual(st, 404)
+
+
+class LogBundle(Web):
+    """GET /api/logs.tar.gz: the support bundle (logs, versions, summary, settings and nebula.cfg without secrets)."""
+
+    def bundle(self, **kw):
+        st, hd, body = self.req("GET", "/api/logs.tar.gz", **kw)
+        if st != 200:
+            return st, hd, body, None
+        import io
+        import tarfile
+        files = {}
+        with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as t:
+            for m in t.getmembers():
+                files[m.name] = t.extractfile(m).read()
+        return st, hd, body, files
+
+    def fill(self):
+        logs = self.data / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "server.log.1").write_text("[09:00:00] older part\n")
+        (logs / "server.log").write_text("[10:00:00] Saves: main is the running save now\n")
+        self.glog.write_text("[Info   :   BepInEx] Loading [Nebula 0.9.27]\n"
+                             "[Info   : Nebula] Server password: hunter2\n"
+                             "[Message: Nebula] Listening server on port 8469\n")
+        cfg = self.glog.parent / "config"
+        cfg.mkdir()
+        (cfg / "nebula.cfg").write_text("[Server]\n\n## The password\n# Setting type: String\n"
+                                        "ServerPassword = sw0rdfish\nRemoteAccessPassword = r3mote\n"
+                                        "Port = 8469\nEnableUPnp = false\n")
+        mods = self.b / "mods"
+        (mods / "user").mkdir(parents=True)
+        (mods / "profile.lock").write_text("xiaoye97-BepInEx-5.4.17\nnebula-NebulaMultiplayerMod-0.9.27\n")
+        (mods / "user" / "MyMod.dll").write_bytes(b"MZ")
+
+    def test_contents_and_redaction(self):
+        self.fill()
+        self.set_pin("13579")
+        # Values a future version may add (the Multiplayer settings): every secret name goes, whatever its place.
+        s = json.loads((self.data / "settings.json").read_text())
+        pin_rec = s["pin"]
+        s.setdefault("values", {}).update({"server_password": "letmein", "remote_access_password": "adm1n",
+                                           "ServerPassword": "letmein2", "api_token": "tok3n", "empty_password": "",
+                                           "backup_keep": 7})
+        s["extra"] = {"nested": [{"RemoteAccessPassword": "deep-secret", "webuiPin": "2468", "Ping": 42}]}
+        (self.data / "settings.json").write_text(json.dumps(s))
+        self.start(DSP_LOG_FILE=self.data / "logs" / "server.log")
+        st, _, body = self.req("GET", "/api/logs.tar.gz")
+        self.assertEqual((st, body["error"]), (401, "pin-required"))
+        _, h, _ = self.post("/api/login", {"pin": "13579"})
+        cookie = {"Cookie": h["set-cookie"].split(";")[0]}
+        st, hd, raw, files = self.bundle(headers=cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(hd["content-type"], "application/gzip")
+        self.assertRegex(hd["content-disposition"],
+                         r'^attachment; filename="dsp-nebula-logs-[A-Za-z0-9_.-]+-\d{8}-\d{6}Z\.tar\.gz"$')
+        top = hd["content-disposition"].split('"')[1][:-len(".tar.gz")]
+        names = sorted(n.split("/", 1)[1] for n in files)
+        self.assertTrue(all(n.startswith(top + "/") for n in files))
+        self.assertEqual(names, ["LogOutput.log", "README.txt", "nebula.cfg", "server.log", "server.log.1",
+                                 "settings.json", "summary.txt", "versions.txt"])
+        f = {n.split("/", 1)[1]: v.decode() for n, v in files.items()}
+        self.assertEqual(f["server.log.1"], "[09:00:00] older part\n")
+        self.assertIn("[10:00:00] Saves: main is the running save now", f["server.log"])
+        self.assertIn("Listening server on port 8469", f["LogOutput.log"])
+        self.assertIn("(a line about a password or key, removed)", f["LogOutput.log"])
+        # No secret anywhere in the bundle.
+        blob = raw.decode("latin-1") + "".join(f.values())
+        for secret in ("hunter2", "sw0rdfish", "r3mote", "letmein", "adm1n", "tok3n", "deep-secret", "2468",
+                       pin_rec["hash"], pin_rec["salt"]):
+            self.assertNotIn(secret, blob, secret)
+        self.assertIn("ServerPassword = (removed)", f["nebula.cfg"])
+        self.assertIn("RemoteAccessPassword = (removed)", f["nebula.cfg"])
+        self.assertIn("Port = 8469", f["nebula.cfg"])
+        js = json.loads(f["settings.json"])
+        self.assertEqual(js["pin"]["state"], "set")
+        self.assertTrue(all(v == "(removed)" for k, v in js["pin"].items() if k != "state"), js["pin"])
+        for k in ("server_password", "remote_access_password", "ServerPassword", "api_token"):
+            self.assertEqual(js["values"][k], "(removed)", k)
+        self.assertEqual((js["values"]["empty_password"], js["values"]["backup_keep"]), ("", 7))
+        self.assertEqual(js["extra"]["nested"][0], {"RemoteAccessPassword": "(removed)", "webuiPin": "(removed)",
+                                                    "Ping": 42})
+        # versions.txt and summary.txt.
+        for want in ("image: dsp-nebula 1.1.0", "nebula: 0.9.27", "wine: ", "nebula-NebulaMultiplayerMod-0.9.27",
+                     "MyMod.dll"):
+            self.assertIn(want, f["versions.txt"])
+        for want in ("running save: ", "players: ", "free disk, saves: ", "free disk, backups: ", "memory: ",
+                     "cpus: ", "uptime: "):
+            self.assertIn(want, f["summary.txt"])
+        self.assertIn("available", f["summary.txt"])
+        # One line in the server log, with the address (written once the last byte is sent).
+        for _ in range(50):
+            if "WebUI: logs downloaded by 127.0.0.1" in (self.data / "logs" / "server.log").read_text():
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("no log line")
+
+    def test_home_network_rule_without_a_pin(self):
+        self.fill()
+        self.start()
+        self.assertEqual(self.bundle()[0], 200)
+        for host in (f"evil.example:{self.port}", f"dsp.example.com:{self.port}"):
+            st, _, body, _ = self.bundle(host=host)
+            self.assertEqual((st, body["error"]), (403, "host"), host)
+        # Only GET.
+        self.assertEqual(self.post("/api/logs.tar.gz")[0], 404)
+
+    def test_broken_settings_and_missing_files(self):
+        (self.data / "settings.json").write_text('{"pin": {"state": "set", "hash": "abc"')
+        self.start()
+        # A settings file that cannot be read makes everything read-only, the bundle too.
+        self.assertEqual(self.bundle()[0], 503)
+        self.stop()
+        (self.data / "settings.json").unlink()
+        self.start()
+        st, _, _, files = self.bundle()
+        names = sorted(n.split("/", 1)[1] for n in files)
+        self.assertEqual(names, ["README.txt", "summary.txt", "versions.txt"])
+        readme = next(v for n, v in files.items() if n.endswith("README.txt")).decode()
+        self.assertIn("settings.json: not there", readme)
+
+    def test_caps(self):
+        self.fill()
+        logs = self.data / "logs"
+        line = "[10:00:00] Backups: " + "x" * 80 + "\n"
+        (logs / "server.log").write_text("FIRST LINE\n" + line * 30000 + "[10:00:01] the last line\n")  # about 3 MB
+        self.glog.write_text("[Info] game start\n" + line * 30000 + "[Info] game end\n")
+        (logs / "server.log.1").write_text(line * 30000)
+        self.start(DSP_LOGS_FILE_MAX=1 << 20, DSP_LOGS_TOTAL_MAX=(2 << 20) + (512 << 10))
+        st, _, raw, files = self.bundle()
+        f = {n.split("/", 1)[1]: v for n, v in files.items()}
+        self.assertLessEqual(len(f["server.log"]), 1 << 20)
+        self.assertGreater(len(f["server.log"]), 1000 << 10)
+        s = f["server.log"].decode()
+        self.assertTrue(s.startswith("(the start of this log is left out"))
+        self.assertNotIn("FIRST LINE", s)
+        self.assertTrue(s.endswith("[10:00:01] the last line\n"))
+        self.assertTrue(all(x == "" or x.startswith("[10:00:0") or x.startswith("(the start") for x in s.split("\n")))
+        self.assertTrue(f["LogOutput.log"].decode().endswith("[Info] game end\n"))
+        # The whole bundle is capped: the oldest part gets what is left.
+        logs_total = sum(len(f[n]) for n in f if ".log" in n)
+        self.assertLessEqual(logs_total, (2 << 20) + (512 << 10))
+        self.assertLess(len(f.get("server.log.1", b"")), 600 << 10)
+        self.assertLess(len(raw), 1 << 20)  # it is compressed
+
+    def test_one_at_a_time_and_streamed(self):
+        self.fill()
+        (self.data / "logs" / "server.log").write_bytes(os.urandom(3 << 20).hex().encode()[:6 << 20])
+        self.start(DSP_LOGS_FILE_MAX=6 << 20)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        c.putrequest("GET", "/api/logs.tar.gz", skip_host=True, skip_accept_encoding=True)
+        c.putheader("Host", f"127.0.0.1:{self.port}")
+        c.endheaders()
+        r = c.getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertIsNone(r.getheader("Content-Length"))  # streamed, no size up front
+        self.assertEqual(r.getheader("Transfer-Encoding"), "chunked")
+        r.read(1000)
+        st, _, body = self.req("GET", "/api/logs.tar.gz")
+        self.assertEqual((st, body["error"]), (409, "busy"))
+        r.read()
+        c.close()
+        for _ in range(50):
+            if self.bundle()[0] == 200:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the second download was refused")
+
+
+    def files_of(self, files):
+        return {n.split("/", 1)[1]: v.decode("utf-8", "replace") for n, v in files.items()}
+
+    def test_server_log_secrets(self):
+        """The server's own logs: a line with a secret name and a value goes, and a configured secret value goes
+        from every log, wherever it shows; other lines about the PIN stay (they help)."""
+        self.fill()
+        s = {"values": {}}
+        s["values"].update({"server_password": "letmein-77", "remote_access_password": "adm1n-88",
+                                           "pin": "2468"})
+        (self.data / "settings.json").write_text(json.dumps(s))
+        logs = self.data / "logs"
+        (logs / "server.log").write_text("[10:00:00] WebUI: 3 wrong PINs from 10.0.0.5\n"
+                                         "[10:00:01] Settings: ServerPassword=hunter3 saved\n"
+                                         "[10:00:02] Settings: remote_access_password: 'x9y8z7'\n"
+                                         "[10:00:03] Nebula: joined with letmein-77 by mistake\n"
+                                         "[10:00:04] Nebula: admin adm1n-88\n"
+                                         "[10:00:05] Saves: main is the running save now\n")
+        (logs / "server.log.1").write_text("[09:00:00] api_token = abcdef\n[09:00:01] older part\n")
+        self.glog.write_text("[Info   : Nebula] remote: adm1n-88\n[Message: Nebula] Listening server on port 8469\n")
+        self.start(DSP_LOG_FILE=logs / "server.log")
+        _, _, raw, files = self.bundle()
+        f = self.files_of(files)
+        blob = raw.decode("latin-1") + "".join(f.values())
+        for secret in ("hunter3", "x9y8z7", "letmein-77", "adm1n-88", "abcdef", "sw0rdfish", "r3mote"):
+            self.assertNotIn(secret, blob, secret)
+        self.assertIn("WebUI: 3 wrong PINs from 10.0.0.5", f["server.log"])
+        self.assertIn("Nebula: joined with (removed) by mistake", f["server.log"])
+        self.assertIn("Saves: main is the running save now", f["server.log"])
+        self.assertEqual(f["server.log"].count("(a line about a password or key, removed)"), 2)
+        self.assertEqual(f["server.log.1"], "(a line about a password or key, removed)\n[09:00:01] older part\n")
+        self.assertIn("Listening server on port 8469", f["LogOutput.log"])
+
+    def test_links_and_odd_files_are_left_out(self):
+        """A symbolic link (or a FIFO) where a log or nebula.cfg should be is left out, never followed."""
+        self.fill()
+        steam = self.b / "config.vdf"
+        steam.write_text('"ConnectCache" { "1" "SteamSecretToken123" }\n')
+        logs = self.data / "logs"
+        (logs / "server.log.1").unlink()
+        os.symlink(steam, logs / "server.log.1")
+        cfg = self.glog.parent / "config" / "nebula.cfg"
+        cfg.unlink()
+        os.symlink(steam, cfg)
+        os.mkfifo(str(self.glog) + ".1")
+        self.start(DSP_LOG_FILE=logs / "server.log")
+        t0 = time.monotonic()
+        st, _, raw, files = self.bundle()
+        self.assertEqual(st, 200)
+        self.assertLess(time.monotonic() - t0, 10)  # the FIFO is not waited on
+        f = self.files_of(files)
+        self.assertNotIn("SteamSecretToken123", raw.decode("latin-1") + "".join(f.values()))
+        self.assertNotIn("server.log.1", f)
+        self.assertNotIn("LogOutput.log.1", f)
+        self.assertIn("server.log.1: cannot be read (a symbolic link, left out)", f["README.txt"])
+        self.assertIn("LogOutput.log.1: cannot be read (not a regular file, left out)", f["README.txt"])
+        self.assertIn("a symbolic link, left out", f["nebula.cfg"])
+
+    def test_full_bundle_keeps_the_readme_and_newest_lines(self):
+        self.fill()
+        logs = self.data / "logs"
+        # Short lines that grow when replaced: the cut still comes at the start, the newest line stays.
+        (logs / "server.log").write_text("FIRST\n" + "[10:00:00] token=a\n" * 20000 + "[10:00:01] the last line\n")
+        self.glog.write_text("[Info] g\n" * 2000)
+        self.start(DSP_LOGS_FILE_MAX=64 << 10)
+        _, _, _, files = self.bundle()
+        f = self.files_of(files)
+        sl = f["server.log"]
+        self.assertLessEqual(len(sl.encode()), 64 << 10)
+        self.assertTrue(sl.startswith("(the start of this log is left out"), sl[:80])
+        self.assertTrue(sl.endswith("[10:00:01] the last line\n"))
+        self.assertNotIn("token=a", sl)
+        # The budget is used up: the logs are left out, and README.txt (outside the budget) still says so.
+        self.stop()
+        self.start(DSP_LOGS_TOTAL_MAX=500)
+        _, _, _, files = self.bundle()
+        f = self.files_of(files)
+        for n in ("server.log", "server.log.1", "LogOutput.log"):
+            self.assertIn(f"{n}: left out (the bundle is full)", f["README.txt"])
+        self.assertIn("player names and IP addresses", f["README.txt"])
+        self.assertLessEqual(sum(len(v.encode()) for n, v in f.items() if n != "README.txt"), 500)
+
+    def test_stalled_client_loses_the_slot(self):
+        """A client that stops reading is cut off at the deadline; the last chunk never comes, so it cannot take
+        the cut file for a whole one."""
+        self.fill()
+        hexed = os.urandom(12 << 20).hex()  # about 12 MB compressed: more than the socket buffers hold
+        self.glog.write_text("\n".join(hexed[i:i + 100] for i in range(0, len(hexed), 100)) + "\n")
+        self.start(DSP_LOGS_FILE_MAX=24 << 20, DSP_LOGS_TOTAL_MAX=30 << 20, DSP_LOGS_DEADLINE_S=2)
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.settimeout(20)
+        c.connect(("127.0.0.1", self.port))
+        c.sendall(f"GET /api/logs.tar.gz HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode())
+        head = c.recv(1024)
+        self.assertIn(b"200 OK", head)
+        self.assertIn(b"Transfer-Encoding: chunked", head)
+        t0 = time.monotonic()
+        for _ in range(100):
+            if "cut short" in self.log():
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("not cut off")
+        self.assertLess(time.monotonic() - t0, 9)
+        data = b""
+        while True:
+            try:
+                b = c.recv(1 << 20)
+            except (ConnectionResetError, TimeoutError):
+                break
+            if not b:
+                break
+            data += b
+        c.close()
+        self.assertFalse(data.endswith(b"\r\n0\r\n\r\n"))  # no last chunk
+        self.glog.write_text("[Info] small\n")
+        self.assertEqual(self.bundle()[0], 200)  # the slot is free again
 
 
 class Units(unittest.TestCase):
@@ -897,6 +1653,18 @@ class Units(unittest.TestCase):
         for ip in ("8.8.8.8", "2001:4860::1", "::ffff:8.8.8.8", "100.128.0.1", "", "nonsense"):
             self.assertFalse(self.web.client_is_home(ip), ip)
 
+    def test_move_never_replaces(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, dest = Path(d) / "a", Path(d) / "b"
+            src.write_text("upload")
+            dest.write_text("copied in meanwhile")
+            with self.assertRaises(FileExistsError):
+                self.web.move_no_replace(src, dest)
+            self.assertEqual((dest.read_text(), src.exists()), ("copied in meanwhile", True))
+            dest.unlink()
+            self.web.move_no_replace(src, dest)
+            self.assertEqual((dest.read_text(), src.exists()), ("upload", False))
+
     def test_limiter_counts_before_the_check(self):
         lim = self.web.Limiter()
         tokens = [lim.begin("a") for _ in range(8)]
@@ -905,6 +1673,97 @@ class Units(unittest.TestCase):
             if t is not None:
                 lim.right("a", t)
         self.assertEqual(lim.begin("a")[0], 0)  # right PINs are given back
+
+    def test_secret_names(self):
+        for n in ("ServerPassword", "RemoteAccessPassword", "NgrokAuthtoken", "join_password", "commands_password",
+                  "pin", "hash", "salt", "pwd", "Pwd", "pincode", "webpin", "webuipin", "WEBUIPIN", "WEB_PIN",
+                  "webuiPin", "key", "Key", "AuthKey", "license_key", "auth", "otp", "GuardCode", "SteamLoginSecure",
+                  "api_key", "token", "secret", "cookie", "passphrase", "pass"):
+            self.assertTrue(self.web.secret_name(n), n)
+        for n in ("Ping", "Shipping", "Passive", "Compass", "Bypass", "hashrate", "Salty", "Port", "EnableUPnp",
+                  "backup_keep", "state", "Pinned", "players", "SaveName"):
+            self.assertFalse(self.web.secret_name(n), n)
+
+    def test_redact_json(self):
+        r = self.web.redact_json({
+            "pin": {"state": "set", "hash": "h1", "salt": "s1"},
+            "password": {"state": "hunter2"},
+            "values": {"pin": {"state": "x1"}, "args": ["--password", "pw1", "--port", "8469", "--token=t1"],
+                       "url": "https://u:pw2@host/x?token=t2&n=1", "cmd": "run --pwd pw3 --name y", "Ping": 42,
+                       "empty_password": ""}})
+        self.assertEqual(r["pin"], {"state": "set", "hash": "(removed)", "salt": "(removed)"})
+        self.assertEqual(r["password"], {"state": "(removed)"})
+        v = r["values"]
+        self.assertEqual(v["pin"], {"state": "(removed)"})
+        self.assertEqual(v["args"], ["--password", "(removed)", "--port", "8469", "--token=(removed)"])
+        self.assertEqual(v["url"], "https://u:(removed)@host/x?token=(removed)&n=1")
+        self.assertEqual(v["cmd"], "run --pwd (removed) --name y")
+        self.assertEqual((v["Ping"], v["empty_password"]), (42, ""))
+        cfg = self.web.redact_cfg("[S]\nServerPassword = a\nUrl = http://h/?api_key=k1&p=2\nPort = 8469\n")
+        self.assertEqual(cfg, "[S]\nServerPassword = (removed)\nUrl = http://h/?api_key=(removed)&p=2\nPort = 8469\n")
+
+    def test_bundle_thread_keeps_its_cpu_class(self):
+        """Not SCHED_IDLE: the thread would hold the GIL while it waits for cpu, and the whole WebUI with it."""
+        got = []
+
+        def run():
+            self.web.lower_thread_priority()
+            got.append(os.sched_getscheduler(0))
+        t = threading.Thread(target=run)
+        t.start()
+        t.join()
+        self.assertEqual(got, [os.sched_getscheduler(0)])
+        self.assertNotIn("SCHED_IDLE", WEB.read_text().split("def lower_thread_priority", 1)[1].split("def ", 1)[0]
+                         .split('"""', 2)[2])
+
+    def test_tar_out_chunks_and_deadline(self):
+        import io
+        buf = io.BytesIO()
+        out = self.web.TarOut(buf, time.monotonic() + 60)
+        self.assertEqual((out.write(b"abc"), out.write(b""), out.write(b"x" * 20)), (3, 0, 20))
+        out.end()
+        self.assertEqual(buf.getvalue(), b"3\r\nabc\r\n14\r\n" + b"x" * 20 + b"\r\n0\r\n\r\n")
+        self.assertEqual(out.sent, 23)
+        late = self.web.TarOut(io.BytesIO(), time.monotonic() - 1)
+        with self.assertRaises(TimeoutError):
+            late.write(b"abc")
+
+    def test_bundle_error_is_logged_and_never_whole(self):
+        """Any error once the headers are out (not only OSError): a log line, no last chunk, the slot freed."""
+        import io
+        web, lines = self.web, []
+
+        class FakeApp:
+            bundle_lock = threading.Lock()
+            deadlines = web.Deadlines()
+
+            def bundle_name(self):
+                return "dsp-nebula-logs-x"
+
+            def support_bundle(self, out, name):
+                out.write(b"part")
+                raise RuntimeError("boom")
+
+        class H:
+            pass
+        h = H()
+        a, b = socket.socketpair()
+        h.app, h.ip, h.connection, h.wfile, h.close_connection = FakeApp(), "10.0.0.9", a, io.BytesIO(), False
+        h.send_response = lambda code: h.wfile.write(b"HTTP/1.1 %d\r\n" % code)
+        h.send_header = lambda k, v: h.wfile.write(f"{k}: {v}\r\n".encode())
+        h.end_headers = lambda: h.wfile.write(b"\r\n")
+        old = web.log
+        web.log = lines.append
+        try:
+            web.Handler.send_bundle(h)
+        finally:
+            web.log = old
+            a.close()
+            b.close()
+        self.assertEqual(lines, ["logs download by 10.0.0.9 cut short (RuntimeError)"])
+        self.assertTrue(h.close_connection)
+        self.assertTrue(h.wfile.getvalue().endswith(b"4\r\npart\r\n"))
+        self.assertFalse(FakeApp.bundle_lock.locked())
 
 
 if __name__ == "__main__":

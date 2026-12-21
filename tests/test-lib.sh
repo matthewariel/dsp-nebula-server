@@ -208,7 +208,7 @@ mi="$tmp/mountinfo"
 # What a container sees: its own root, /proc, and the volumes. Unraid's /mnt/user is fuse.shfs; /mnt/cache is the
 # pool's own file system (btrfs, xfs or zfs).
 mi_line() {  # mi_line MOUNTPOINT FSTYPE SOURCE [OPTIONAL FIELDS]
-  echo "$((RANDOM % 900 + 100)) 600 0:52 /appdata/dyson-sphere-program-nebula $1 rw,noatime ${4:+$4 }- $2 $3 rw"
+  echo "$((RANDOM % 900 + 100)) 600 0:52 /appdata/dsp-nebula $1 rw,noatime ${4:+$4 }- $2 $3 rw"
 }
 mi_base() {
   echo "600 500 0:61 / / rw,relatime - overlay overlay rw,lowerdir=/x,upperdir=/y,workdir=/z"
@@ -250,7 +250,7 @@ eq "check on: the page gets it" path=/mnt/cache/appdata/dsp-nebula-test "$(tail 
 out="$(DSP_MOUNTINFO="$mi"; storage_check; echo "storage=$DSP_STORAGE")"
 eq "check on: one line" 2 "$(wc -l <<<"$out")"
 eq "check on: storage" storage=shfs "$(tail -n 1 <<<"$out")"
-eq "check on: the line" "Storage: /appdata is on an Unraid user share (/mnt/user, through shfs). That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache), when the appdata share is kept on that pool only. It is the same folder, so nothing is lost or downloaded again." "$(head -n 1 <<<"$out" | cut -d' ' -f2-)"
+eq "check on: the line" "Storage: /appdata is on an Unraid user share (/mnt/user, through shfs). That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dsp-nebula (your pool's name in place of cache), when the appdata share is kept on that pool only. It is the same folder, so nothing is lost or downloaded again." "$(head -n 1 <<<"$out" | cut -d' ' -f2-)"
 eq "check on: not an error" no "$(grep -qiE 'error|warning' <<<"$out" && echo yes || echo no)"
 { mi_base; mi_line /steam fuse.shfs shfs; mi_line /data fuse.shfs shfs; } >"$mi"
 eq "check on: both folders named" yes "$(DSP_MOUNTINFO="$mi"; storage_check | grep -q '^\[[0-9:]*\] Storage: /steam, /data is on' && echo yes || echo no)"
@@ -710,7 +710,7 @@ sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone a
 eq "setup page: WebUI on" "websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case on | paste -sd'|')"
 eq "setup page: WebUI off" "dsp-web --setup-only|websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case "" | paste -sd'|')"
 rs_calls="$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$here/../bin/server.sh" | grep -E '\brestart_self "' )"
-eq "setup page: every restart passes both pids on" "7 7" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
+eq "setup page: every restart passes both pids on" "8 8" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
 # The WebUI's loop is a child of server.sh (the same process as entrypoint.sh): a bare wait would wait for it forever.
 bare="$(python3 - "$here/../bin/server.sh" "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" <<'PY'
 import re, sys
@@ -734,7 +734,9 @@ eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply
 eq "worlds: a pending request is applied before SAVE" yes "$(before '  if [[ -f /data/.world-request.json ]]; then world_apply; fi' 'dsp-backup world save-var "$SAVE"')"
 eq "worlds: the final apply comes after SAVE" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply --final')"
 eq "worlds: world_apply passes its flag on" 1 "$(grep -cF 'out="$(dsp-backup world apply --json "$@")"' "$srv")"
-eq "settings: WEBUI_PIN leaves the environment after the seed" yes "$(before 'dsp-backup settings seed' '  unset WEBUI_PIN')"
+eq "settings: WEBUI_PIN is only warned about and unset (the PIN is set in the WebUI only)" 3 "$(cat "$here"/../bin/*.sh "$here"/../bin/dsp-backup "$here"/../bin/dsp-web | grep -c WEBUI_PIN)"
+eq "settings: WEBUI_PIN leaves the environment before the game starts" yes "$(before 'unset WEBUI_PIN' '  first_run')"
+eq "settings: a set WEBUI_PIN is named in the log" 1 "$(grep -cF 'log "WebUI: WEBUI_PIN in the template is no longer used' "$srv")"
 eq "every restart keeps the setup page's pids" "$(grep -c 'DSP_RESTART=' "$srv")" "$(grep -A1 'DSP_RESTART=' "$srv" | grep -c 'SETUP_WEB_PID=')"
 eq "health check: needs-attention is healthy" 1 "$(grep -cE '^ *needs-attention\).*exit 0 ;;$' "$here/../bin/entrypoint.sh")"
 
@@ -877,6 +879,18 @@ rc=0; out="$(isolated '
   start_steam() { STEAM_LOG_MARK=0:0; }; steam_set_offline() { :; }; steam_running() { return 1; }; sleep() { :; }
   r=0; GAME_STALL=30 game_download update || r=$?; echo "rc=$r"' 2>&1)" || rc=$?
 eq "update download stalls: dropped, not a setup failure" "0 yes rc=1" "$rc $(grep -q 'Steam is not downloading the game update; staying on the game that is installed' <<<"$out" && echo yes) $(tail -n 1 <<<"$out")"
+
+# --- the server log the WebUI shows: log() also appends to DSP_LOG_FILE when set, and never fails for it
+out="$(log "one line")"
+eq "log: the line on the output" yes "$([[ "$out" =~ ^\[[0-9]{2}:[0-9]{2}:[0-9]{2}\]\ one\ line$ ]] && echo yes)"
+out="$(DSP_LOG_FILE="$tmp/server.log" log "to the file")"
+eq "log: and in DSP_LOG_FILE" "$out" "$(cat "$tmp/server.log")"
+out="$(DSP_LOG_FILE="$tmp/no/such/dir/server.log" bash -c 'set -euo pipefail; source "$1"; log "still goes"; echo rc=$?' _ "$here/../bin/lib.sh" 2>&1)"
+eq "log: a file that cannot be written is left out, nothing else" "rc=0" "$(tail -n 1 <<<"$out")"
+eq "log: no error text for it" "2 0" "$(wc -l <<<"$out" | tr -d ' ') $(grep -c 'No such' <<<"$out" || true)"
+head -c 4194400 /dev/zero >"$tmp/server.log"
+DSP_LOG_FILE="$tmp/server.log" log "after the move" >/dev/null
+eq "log: past 4 MiB the file moves to .1" "4194400 1" "$(stat -c %s "$tmp/server.log.1") $(wc -l <"$tmp/server.log" | tr -d ' ')"
 
 if ((fails)); then echo "$fails of $checks checks failed"; exit 1; fi
 echo "All $checks checks passed"

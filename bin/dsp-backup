@@ -7,6 +7,9 @@
                                 WebUI's "Back up now" is `now manual --json`, see cmd_now)
   dsp-backup settings ...       the WebUI's settings (data/settings.json): show, get, set, pin, reset, seed; see
                                 SETTINGS_USAGE and the Settings section below
+  dsp-backup multiplayer ...    Nebula's own settings in nebula.cfg (join password, player commands, ...): show, set,
+                                apply; see MULTIPLAYER_USAGE and the Multiplayer section below
+  dsp-backup restart [--now|--cancel]  restart the server for new settings once nobody is connected
   dsp-backup status             one line about the backups folder, plus a warning line when they would not fit
                                 (exit code 3 with the warning)
   dsp-backup list               the backups, newest first
@@ -57,6 +60,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -96,8 +100,33 @@ AUTOSAVES = ("_autosave_0", "_autosave_errored")
 IN_PLACE = ("_autosave_errored",)
 
 
+LOG_MAX = 4 << 20  # the server log (DSP_LOG_FILE) moves to .1 past this
+
+
+def log_to_file(line, path=None):
+    """Appends LINE to the server log that the WebUI shows (DSP_LOG_FILE, set by entrypoint.sh in mode server;
+    nothing without it). One write with O_APPEND, so lines of several processes do not mix. Never fails."""
+    path = path if path is not None else os.environ.get("DSP_LOG_FILE")
+    if not path:
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        if os.fstat(fd).st_size > LOG_MAX:
+            os.close(fd)
+            os.replace(path, path + ".1")
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, (line.rstrip("\n") + "\n").encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def log(msg):
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line, file=sys.stderr, flush=True)
+    log_to_file(line)
 
 
 def human(n):
@@ -168,7 +197,7 @@ class Config:
         if self.env.get("DSP_BACKUPS_OFF") == "1":
             on, on_from = False, "mode"
         self.off_why = "" if on else {"template": "BACKUP_KEEP=0", "mode": "not in this mode"}.get(
-            on_from, "turned off in the WebUI's Settings")
+            on_from, "turned off in the WebUI (Backups tab)")
         self.keep = self.keep_setting if on else 0
         if LEVELS[step] is not None and zstd is None:
             step = 0
@@ -204,12 +233,19 @@ def read_json(path):
     return data
 
 
-def write_json(path, data, sync=True):
+def write_json(path, data, sync=True, mode=None):
     """Writes PATH whole or not at all: a temporary file, synced, renamed over PATH, then the folder synced, so a
-    power cut leaves the old file or the new one, never an empty one (the switch's journal relies on it)."""
+    power cut leaves the old file or the new one, never an empty one (the switch's journal relies on it). MODE: the
+    file is made with that mode (never wider at any moment), else with the umask's."""
     path = Path(path)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(tmp, "w") as f:
+    if mode is not None:
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        os.fchmod(fd, mode)
+    else:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+    with os.fdopen(fd, "w") as f:
         f.write(json.dumps(data, indent=1) + "\n")
         if sync:
             f.flush()
@@ -432,46 +468,30 @@ class Settings:
         finally:
             os.close(fd)
 
-    def seed_pin(self, d, lines):
-        """WEBUI_PIN seeds the PIN once, when the file has no pin at all (not even "off")."""
-        if "pin" in d:
-            return
-        raw = self.env.get("WEBUI_PIN") or ""
-        if not raw:
-            return
-        if not pin_valid(raw):
-            lines.append(f"Settings: WEBUI_PIN in the template is not {PIN_LEN[0]} to {PIN_LEN[1]} printable "
-                         "characters; no PIN is set")
-            return
-        d["pin"] = pin_record(raw, "template", 1)
-        lines.append("Settings: the WebUI PIN was set from the template (WEBUI_PIN); change it in the WebUI's "
-                     "Settings")
-
-    def seed(self, pin_only=False):
+    def seed(self):
         """Stores the template's value of every setting the file does not have yet (from: template). A stored value
         that the template now contradicts stays, with one log line saying so."""
         lines = []
 
         def go(d):
             now = int(time.time())
-            if not pin_only:
-                for key in SETTINGS_DEFAULTS:
-                    var = SETTINGS_ENV[key]
-                    raw = (self.env.get(var) or "").strip()
-                    ok, v = setting_from_env(key, raw)
-                    present, cur = self.stored(d, key)
-                    if not present:
-                        d["values"].pop(key, None)
-                        if ok:
-                            d["values"][key] = v
-                            d["origin"][key] = {"from": "template", "raw": raw, "at": now}
-                        elif raw and key != "backup_keep":
-                            lines.append(f"Settings: {var}={raw!r} in the template is not valid; using "
-                                         f"{setting_text(key, self.effective(key, d)[0])}")
-                    elif ok and v != cur:
-                        lines.append(f"Settings: {var}={raw} in the template is ignored; the WebUI's value "
-                                     f"{setting_text(key, cur)} is used (Settings, Use template value)")
-            self.seed_pin(d, lines)
+            for key in SETTINGS_DEFAULTS:
+                var = SETTINGS_ENV[key]
+                raw = (self.env.get(var) or "").strip()
+                ok, v = setting_from_env(key, raw)
+                present, cur = self.stored(d, key)
+                if not present:
+                    d["values"].pop(key, None)
+                    if ok:
+                        d["values"][key] = v
+                        d["origin"][key] = {"from": "template", "raw": raw, "at": now}
+                    elif raw and key != "backup_keep":
+                        lines.append(f"Settings: {var}={raw!r} in the template is not valid; using "
+                                     f"{setting_text(key, self.effective(key, d)[0])}")
+                elif ok and v != cur:
+                    where = "Backups" if key.startswith("backup") else "Settings"
+                    lines.append(f"Settings: {var}={raw} in the template is ignored; the WebUI's value "
+                                 f"{setting_text(key, cur)} is used ({where} tab, Use template value)")
         self.update(go)
         for line in dict.fromkeys(lines):
             log(line)
@@ -494,11 +514,9 @@ class Settings:
             ok, ev = setting_from_env(key, raw)
             env[key] = {"var": SETTINGS_ENV[key], "raw": raw, "valid": ok, "value": ev,
                         "differs": bool(present and ok and ev != v)}
+        # The PIN is set in the WebUI only (Settings, Access); no template variable gives one.
         rec = d.get("pin") if isinstance(d.get("pin"), dict) else None
-        if rec is None and pin_valid(self.env.get("WEBUI_PIN") or ""):
-            pin = {"state": "set", "from": "template"}  # stored at the next seed (dsp-web seeds it when it starts)
-        else:
-            pin = {"state": "set" if (rec or {}).get("state") == "set" else "off", "from": (rec or {}).get("from")}
+        pin = {"state": "set" if (rec or {}).get("state") == "set" else "off", "from": (rec or {}).get("from")}
         installed = mods_installed(mods_dir)
         return {"values": values, "origin": origin, "env": env,
                 "defaults": {k: (list(v) if isinstance(v, list) else v) for k, v in SETTINGS_DEFAULTS.items()},
@@ -563,21 +581,13 @@ class Settings:
         return {"pin": {"state": "off" if "remove" in payload else "set", "from": "webui"}}
 
     def reset_pin(self):
-        """Console recovery for a forgotten PIN: the stored PIN goes, and the template's WEBUI_PIN (if any) applies."""
-        lines = []
-
+        """Console recovery for a forgotten PIN: the stored PIN goes; the WebUI has none until one is set there."""
         def go(d):
-            old = d.pop("pin", None)
-            self.seed_pin(d, lines)
-            if isinstance(d.get("pin"), dict) and isinstance(old, dict):
-                d["pin"]["ver"] = int(old.get("ver") or 0) + 1
+            old = d.get("pin") if isinstance(d.get("pin"), dict) else {}
+            d["pin"] = {"state": "off", "from": "console", "at": int(time.time()), "ver": int(old.get("ver") or 0) + 1}
         self.update(go, repair=True)
-        for line in lines:
-            log(line)
-        state = "set" if self.pin() else "off"
-        log("Settings: the WebUI PIN was reset" + (" to the template's WEBUI_PIN" if state == "set" else
-                                                    "; the WebUI has no PIN now"))
-        return {"pin": {"state": state}}
+        log("Settings: the WebUI PIN was removed (dsp-backup settings reset pin); the WebUI has no PIN now")
+        return {"pin": {"state": "off"}}
 
 
 def mods_installed(mods_dir=None):
@@ -618,6 +628,45 @@ def read_header(path):
     version = ".".join(str(x) for x in struct.unpack_from(f"<{n}i", head, pos))
     tick, utc = struct.unpack_from("<qq", head, pos + 4 * n)
     return {"complete": length == size and size > 0, "version": version, "tick": tick, "utc": utc, "size": size}
+
+
+SPEED_STEMS = ("_autosave_0", "_autosave_1", "_autosave_2", "_autosave_3", "_autosave_errored")
+
+
+def game_speed(saves, since=None):
+    """The game's speed from its own saves: the ticks between the two newest complete autosaves of this run (their
+    headers, 64 bytes each), over the time between them (their modification times; the game renames autosaves, which
+    keeps them). SINCE (the time the game had loaded): older files belong to an earlier run and are left out; with it,
+    the exit save _lastexit_ counts too (it is only newer than SINCE when the game wrote it in this run). Returns
+    {"ups": ticks per second or None (not known yet), "paused": the ticks did not move, "at": the newer save's time,
+    "from": [the two save names]}."""
+    found = []
+    for stem in SPEED_STEMS + ((LAST_EXIT,) if since is not None else ()):
+        p = Path(saves) / f"{stem}.dsv"
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+            m = p.stat().st_mtime
+        except OSError:
+            continue
+        if since is not None and m < since:
+            continue
+        h = read_header(p)
+        if h and h["complete"]:
+            found.append((m, h["tick"], stem))
+    found.sort(reverse=True)
+    out = {"ups": None, "paused": False, "at": int(found[0][0]) if found else None, "from": []}
+    if len(found) < 2:
+        return out
+    (m1, t1, s1), (m0, t0, s0) = found[0], found[1]
+    out["from"] = [s1, s0]
+    if m1 - m0 < 20 or t1 < t0:  # too close to tell, or an older save loaded in between
+        return out
+    if t1 == t0:
+        out.update(ups=0.0, paused=True)
+    else:
+        out["ups"] = round((t1 - t0) / (m1 - m0), 1)
+    return out
 
 
 def identity(header):
@@ -926,7 +975,7 @@ def space_warning(cfg, dsv_size, free=None):
     free = free_bytes(cfg.backups) if free is None else free
     if free + ours - total >= min(WARN_FREE, (free + ours) / 2):
         return ""
-    return (f"Backups: {cfg.keep} backups of about {human(one)}" + (f" plus {human(others)} of other worlds" if others else "")
+    return (f"Backups: {cfg.keep} backups of about {human(one)}" + (f" plus {human(others)} of other saves" if others else "")
             + f" need about {human(total)}; the backups disk has "
             f"{human(free)} free. Keep fewer, or point Backups at a bigger disk.")
 
@@ -1401,11 +1450,11 @@ def restore(cfg, name):
     world, legacy, entry = find_entry(cfg, name)
     path = entry[1]
     if cfg.world and world and world != cfg.world:
-        raise SystemExit(f"Backups: {entry[0]} is a backup of world {world}, and {cfg.world} is running. "
-                         f"`dsp-backup world restore {world}/{entry[0]} --new` makes it a world of its own.")
+        raise SystemExit(f"Backups: {entry[0]} is a backup of the save {world}, and {cfg.world} is running. "
+                         f"`dsp-backup world restore {world}/{entry[0]} --new` makes it a save of its own.")
     if cfg.world and legacy and not world:
-        raise SystemExit(f"Backups: {entry[0]} belongs to no known world (it was written outside the worlds, by an "
-                         f"older version). `dsp-backup world restore {entry[0]} --new` makes it a world of its own.")
+        raise SystemExit(f"Backups: {entry[0]} belongs to no known save (it was written by an "
+                         f"older version). `dsp-backup world restore {entry[0]} --new` makes it a save of its own.")
     newest = newest_save(cfg.saves)
     if newest and cfg.on:
         try:
@@ -1502,11 +1551,14 @@ def game_version(game_dir):
     return max(found, key=lambda v: tuple(int(x) for x in v.split(".")), default="")
 
 
+LOAD_MARK = "==== Game load completed ===="
+
+
 def log_says_loaded(game_log):
     """The game's log (of the run going on, or of the last one until the next start) says its world loaded."""
     try:
         with open(game_log, errors="replace") as f:
-            return "==== Game load completed ====" in f.read()
+            return LOAD_MARK in f.read()
     except OSError:
         return False
 
@@ -1605,6 +1657,13 @@ class Keeper:
         self.switch_idle_since = None
         self.switch_logged = None
         self.settings_key = self.settings_stat()
+        # A restart asked for in the WebUI (Settings > Multiplayer): data/.restart-request.json.
+        self.mp = Multiplayer(cfg)
+        self.restart_idle_since = None
+        self.restart_logged = None
+        # Loads in this run of the game: Nebula's /server load loads another save in the running game, with a new
+        # "Game load completed" line. Read from the log a piece at a time (only what is new).
+        self.log_pos, self.log_tail, self.loads, self.loads_known = 0, b"", 0, 1
 
     def settings_stat(self):
         try:
@@ -1744,20 +1803,20 @@ class Keeper:
                 self.load_given_up = True
                 why = f"it had not finished loading after {self.load_timeout / 60:.0f} minutes"
                 if w.failed(why) == 0:
-                    return self.hup("Worlds: restarting to switch back")
+                    return self.hup("Saves: restarting to switch back")
         req = w.request()
         if not req or req.get("journal"):
             self.switch_idle_since = None
             return False
         what = f"switch to {req.get('to')}" if req.get("action") == "switch" else "restore"
         if req.get("when") == "now":
-            return self.hup(f"Worlds: saving and restarting for the {what}")
+            return self.hup(f"Saves: saving and restarting for the {what}")
         if not self.load_seen:
             return False
         count = players(listen_port(self.game_log))
         if self.switch_logged != req.get("created"):
             self.switch_logged = req.get("created")
-            log(f"Worlds: the {what} happens once nobody has been connected for 5 minutes")
+            log(f"Saves: the {what} happens once nobody has been connected for 5 minutes")
         if count is None or count > 0:
             self.switch_idle_since = None
             return False
@@ -1767,7 +1826,68 @@ class Keeper:
             return False
         if self.busy() and now - self.last_at < 1800:
             return False  # a backup under way finishes first
-        return self.hup(f"Worlds: nobody has been connected for 5 minutes: saving and restarting for the {what}")
+        return self.hup(f"Saves: nobody has been connected for 5 minutes: saving and restarting for the {what}")
+
+    def count_loads(self):
+        """How often the game's log says "Game load completed", reading only the bytes added since the last call."""
+        mark = LOAD_MARK.encode()
+        try:
+            with open(self.game_log, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                if size < self.log_pos:  # emptied (a new start): from the top
+                    self.log_pos, self.log_tail, self.loads = 0, b"", 0
+                f.seek(self.log_pos)
+                data = f.read(min(size - self.log_pos, 64 << 20))
+        except OSError:
+            return self.loads
+        buf = self.log_tail + data
+        self.loads += buf.count(mark)
+        self.log_tail = buf[-(len(mark) - 1):]
+        self.log_pos += len(data)
+        return self.loads
+
+    def step_reload(self):
+        """A save loaded again inside the running game (Nebula's /server load: the game goes to its menu, writes
+        _lastexit_ and loads the save). status.json gets loaded_at, so the game speed and its trend line start over
+        from there (the saves before it belong to the other timeline). The backups go on as before: the save is the
+        same world's, and its autosaves are backed up as usual."""
+        if not self.load_seen:
+            return False
+        n = self.count_loads()
+        if n <= self.loads_known:
+            return False
+        self.loads_known = n
+        log("Game: a save was loaded again in the running game (/server load); the game speed starts over")
+        status_reloaded()
+        return True
+
+    def step_restart(self):
+        """A restart asked for in the WebUI: once the game has loaded and nobody has been connected for 5 minutes
+        ("now": at once; the WebUI has signalled server.sh already, this is the fallback). Returns True when
+        server.sh was asked to restart (SIGHUP; with no switch request it is a plain restart)."""
+        req = self.mp.restart_request()
+        if not req:
+            self.restart_idle_since = None
+            return False
+        if req.get("when") == "now":
+            return self.hup("Settings: restarting for the new settings")
+        if not self.load_seen:
+            return False
+        if self.restart_logged != req.get("created"):
+            self.restart_logged = req.get("created")
+            log("Settings: the restart happens once nobody has been connected for 5 minutes")
+        count = players(listen_port(self.game_log))
+        if count is None or count > 0:
+            self.restart_idle_since = None
+            return False
+        now = self.clock()
+        if self.restart_idle_since is None:
+            self.restart_idle_since = now
+        if now - self.restart_idle_since < self.idle_s:
+            return False
+        if self.busy() and now - self.last_at < 1800:
+            return False  # a backup under way finishes first
+        return self.hup("Settings: nobody has been connected for 5 minutes: saving and restarting for the new settings")
 
     def run(self):
         def end(*_):
@@ -1785,7 +1905,8 @@ class Keeper:
                     end()
             self.reload_settings()
             self.step_backup()
-            if self.step_world() or self.step_update():
+            self.step_reload()
+            if self.step_world() or self.step_restart() or self.step_update():
                 return
             time.sleep(min(POLL_S, max(1.0, self.idle_s / 5)))
 
@@ -1966,7 +2087,7 @@ class Attention(Exception):
 def id_problem(wid):
     """Why WID cannot be a world id, or ""."""
     if not isinstance(wid, str) or not WORLD_ID.fullmatch(wid):
-        return ("a world id is 1 to 40 characters: lower-case letters, digits, - and _, starting with a letter or "
+        return ("a save's id is 1 to 40 characters: lower-case letters, digits, - and _, starting with a letter or "
                 "digit")
     if wid in RESERVED_IDS or wid.startswith("restored-"):
         return f"{wid} is a reserved name"
@@ -1976,6 +2097,72 @@ def id_problem(wid):
 def slug(text):
     s = re.sub(r"[^a-z0-9_-]+", "-", str(text).lower()).strip("-_")
     return s[:40].strip("-_")
+
+
+# Names for new saves, written like a container name (lower case, words joined by hyphens): cygnus-drift,
+# pale-orion-reach. Our own lists of plain sky words: star and constellation names (IAU names, nobody's brand), a few
+# adjectives and nouns, nothing that reads badly next to another word.
+NAME_ADJ = ("amber", "ancient", "ashen", "azure", "bright", "cobalt", "cold", "crimson", "distant", "drifting", "dusky",
+            "early", "endless", "faint", "far", "first", "frozen", "gilded", "glowing", "golden", "hidden", "high",
+            "iron", "jade", "last", "lone", "lucid", "misty", "northern", "outer", "pale", "quiet", "radiant",
+            "silent", "silver", "slow", "southern", "still", "swift", "twin", "velvet", "violet", "wandering",
+            "western", "white", "wide")
+NAME_STAR = ("achernar", "aldebaran", "altair", "andromeda", "antares", "aquila", "arcturus", "auriga", "bellatrix",
+             "canopus", "capella", "carina", "cassiopeia", "castor", "centauri", "cepheus", "corvus", "crux", "cygnus",
+             "deneb", "draco", "eridanus", "fomalhaut", "hydra", "lacerta", "lupus", "lyra", "mira", "orion", "pavo",
+             "perseus", "phoenix", "polaris", "pollux", "procyon", "puppis", "regulus", "rigel", "sirius", "spica",
+             "tucana", "vega", "vela")
+NAME_NOUN = ("arc", "arm", "belt", "cascade", "cloud", "cluster", "corona", "cradle", "crossing", "current", "drift",
+             "expanse", "field", "frontier", "gate", "halo", "harbor", "haven", "horizon", "lantern", "light", "march",
+             "meridian", "mist", "orbit", "passage", "reach", "rift", "shoal", "spiral", "spur", "tide", "veil",
+             "verge", "wake", "wells")
+
+
+def galaxy_name(rng=None):
+    """A random galaxy-style name: star-noun, adjective-noun or adjective-star-noun."""
+    r = rng or random.SystemRandom()
+    form = r.randrange(3)
+    if form == 0:
+        words = (r.choice(NAME_STAR), r.choice(NAME_NOUN))
+    elif form == 1:
+        words = (r.choice(NAME_ADJ), r.choice(NAME_NOUN))
+    else:
+        words = (r.choice(NAME_ADJ), r.choice(NAME_STAR), r.choice(NAME_NOUN))
+    return "-".join(words)
+
+
+def new_save_id(taken, rng=None, tries=200):
+    """A galaxy name that is not in TAKEN (a function: name -> bool) and is a valid save id. After TRIES names in use
+    (thousands of saves), a number goes on the end."""
+    r = rng or random.SystemRandom()
+    name = ""
+    for _ in range(tries):
+        name = galaxy_name(r)
+        if not id_problem(name) and not taken(name):
+            return name
+    n = 2
+    while True:
+        cand = f"{name[:36]}-{n}"
+        if not id_problem(cand) and not taken(cand):
+            return cand
+        n += 1
+
+
+# The line Nebula writes when it makes a new game (NebulaModel/CommandLineOptions.cs): seed, stars, resources.
+NEW_GAME_LINE = re.compile(r">> Creating new game \((-?\d+), (\d+), ([0-9.]+)\)")
+
+
+def new_game_desc(game_log):
+    """{galaxy_seed, star_count, resource_multiplier} of the new game this run made, from the game's log, or {}."""
+    try:
+        with open(game_log, errors="replace") as f:
+            m = NEW_GAME_LINE.search(f.read(8 << 20))
+    except OSError:
+        return {}
+    if not m:
+        return {}
+    return {"galaxy_seed": int(m.group(1)), "star_count": int(m.group(2)),
+            "resource_multiplier": float(m.group(3))}
 
 
 def clean_text(text, limit=80):
@@ -2092,7 +2279,7 @@ class Worlds:
             except BlockingIOError:
                 if time.monotonic() - t0 >= wait:
                     os.close(fd)
-                    raise Fail("busy", "Another change to the worlds is under way; try again in a moment.")
+                    raise Fail("busy", "Another change to the saves is under way; try again in a moment.")
                 time.sleep(0.2)
         self.lock_fd = fd
         return self
@@ -2169,11 +2356,25 @@ class Worlds:
             wid = base[:40 - len(tail)] + tail
         return wid
 
+    def galaxy_id(self):
+        """A new save's id when none is given: a galaxy name no save, trash entry or backup folder uses."""
+        taken = set(self.ids()) | {self.active()}
+
+        try:
+            trashed = {re.sub(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_", "", p.name) for p in self.trash.iterdir()}
+        except OSError:
+            trashed = set()
+
+        def used(name):
+            return (name in taken or name in trashed or (self.dir / name).exists()
+                    or (self.cfg.backup_root / name).exists())
+        return new_save_id(used)
+
     def mark_running(self, wid):
         (self.dir / wid).mkdir(parents=True, exist_ok=True)
         (self.dir / wid / "RUNNING.txt").write_text(
-            f"{wid} is the running world. Its live files are in data/docs/Dyson Sphere Program/Save (the game's own "
-            "folder), not here. Leave them alone while the server runs: a switch to another world files them back "
+            f"{wid} is the running save. Its live files are in data/docs/Dyson Sphere Program/Save (the game's own "
+            "folder), not here. Leave them alone while the server runs: a switch to another save files them back "
             "into this folder.\n")
 
     def server_pid(self):
@@ -2219,22 +2420,22 @@ class Worlds:
         name = self.info(a).get("name", a) if a else ""
         running = (f"Running now: {a}" + (f" ({name})" if name and name != a else "") + ".\n"
                    "Its live files are in data/docs/Dyson Sphere Program/Save. Leave them alone while the server runs."
-                   if a else "No world is running yet.")
-        text = f"""Your Dyson Sphere Program worlds
+                   if a else "No save is running yet.")
+        text = f"""Your Dyson Sphere Program saves
 {running}
 
-import/     To bring in a save from your PC, copy every file with its name here: <name>.dsv, plus <name>.server,
-            <name>.moddsv and <name>.dsv.<mod> when they exist. On the PC they are in
-            Documents\\Dyson Sphere Program\\Save; recent progress is often in _lastexit_ or _autosave_0.
-            Then use Worlds in the WebUI, or restart the container: each good save becomes a world of its own.
-            The files you copied move to import/done/. Refused ones move to import/rejected/ with a .why.txt.
-worlds/     One folder per world. The folder name is the world's id. A world that is not running keeps its save
+import/     To bring in a save from your PC, drop its files on the WebUI's Saves tab, or copy every file with its
+            name here: <name>.dsv, plus <name>.server, <name>.moddsv and <name>.dsv.<mod> when they exist. On the
+            PC they are in Documents\\Dyson Sphere Program\\Save; recent progress is often in _lastexit_ or
+            _autosave_0. Then use Saves in the WebUI, or restart the container: each good save becomes a save of its
+            own. The files you copied move to import/done/. Refused ones move to import/rejected/ with a .why.txt.
+worlds/     One folder per save. The folder name is the save's id. A save that is not running keeps its file
             here as <id>.dsv; previous/ holds the autosaves from its last time running.
-trash/      Deleted worlds. They are removed for good after {self.cfg.trash_days} days (TRASH_DAYS).
+trash/      Deleted saves. They are removed for good after {self.cfg.trash_days} days (TRASH_DAYS).
 
-To switch worlds: WebUI, Worlds tab, Load. Or set the template variable SAVE to a world id (it is applied once;
+To switch saves: WebUI, Saves tab, Load. Or set the template variable SAVE to a save's id (it is applied once;
 later restarts carry on from the newest progress). Or in the container's console: dsp-backup world load <id>
-Backups are in the backups folder, one subfolder per world. Never change anything in data/ by hand.
+Backups are in the backups folder, one subfolder per save. Never change anything in data/ by hand.
 """
         try:
             tmp = self.root / ".README.txt.tmp"
@@ -2262,7 +2463,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                 shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
                 gone.append(p.name)
         if gone:
-            log(f"Worlds: removed {len(gone)} deleted world(s) from trash/ after {self.cfg.trash_days} days")
+            log(f"Saves: removed {len(gone)} deleted save(s) from trash/ after {self.cfg.trash_days} days")
         return gone
 
     def clean_staging(self):
@@ -2304,30 +2505,31 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         stem, _ = pick_save(self.saves)
         name = save_details(self.saves / f"{stem}.dsv").get("game_name", "") if stem else ""
         wid = self.free_id("main")
-        self.make_world(wid, name or "Main world", "the Save folder of version 1.0")
+        self.make_world(wid, name or "Main save", "the Save folder of version 1.0")
         self.mark_running(wid)
         # migrated_at: backups in the root of the backups folder newer than this are not this world's (an older
         # version run again after a switch backs up whatever world is in the Save folder): see root_world.
         now = int(time.time())
         self.set_state(active=wid, since=now, legacy_world=wid, migrated_at=now)
         self.cfg.legacy_world, self.cfg.migrated_at = wid, now
-        log(f"Worlds: the saves in the Save folder are now world {wid} (nothing was moved). Backups from version "
-            f"1.0 are listed under it. New worlds go in {self.root}/import/.")
+        log(f"Saves: the files in the Save folder are now the save {wid} (nothing was moved). Backups from version "
+            f"1.0 are listed under it. New saves go in {self.root}/import/.")
         return wid
 
     def pick_first(self, imported):
         """No world runs yet (a new install, or the state file is gone): the first imported world, else an existing
-        one, else a new empty world main (the server makes a new game in it)."""
+        one, else a new empty world with a galaxy name (the server makes a new game in it)."""
         candidates = list(imported) or sorted(self.ids(), key=lambda w: (self.dir / w).stat().st_mtime, reverse=True)
         for wid in candidates:
             if (self.dir / wid / f"{wid}.dsv").is_file():
                 self.put_request({"action": "switch", "to": wid, "when": "now", "by": "start",
                                   "created": int(time.time())})
-                log(f"Worlds: no world was running; starting with {wid}")
+                log(f"Saves: no save was running; starting with {wid}")
                 return wid
-        wid = candidates[0] if candidates else "main"
+        wid = candidates[0] if candidates else self.galaxy_id()
         if not (self.dir / wid).is_dir():
-            self.make_world(wid, "Main world", "new")
+            self.make_world(wid, wid, "new")
+            log(f"Saves: no save yet; the new game is the save {wid}")
         self.mark_running(wid)
         self.set_state(active=wid, since=int(time.time()))
         return wid
@@ -2376,7 +2578,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         if mods:
             e["mod_files"] = mods
             e["warnings"].append({"code": "mods", "text": "mods saved data in it (" + ", ".join(mods) + "). Mods are "
-                                  "the same for every world (MODS); without those mods their part of the save is "
+                                  "the same for every save (MODS); without those mods their part of the save is "
                                   "lost when it loads"})
         e["suggested_id"] = self.free_id(slug(d.get("game_name") or "") or slug(stem) or "save")
         if e["refused"]:
@@ -2432,7 +2634,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         if dsv.is_symlink() or not dsv.is_file():
             raise Fail("not-found", f"there is no {name}.dsv in {folder}")
         if source == "save-folder" and (name.startswith("_") or name == self.active()):
-            raise Fail("refused", f"{name} is the running world's own save")
+            raise Fail("refused", f"{name} is the running save's own file")
         e = self.check_set(folder, name, game_version(self.cfg.game_dir), source)
         if e["status"] == "copying":
             raise Fail("copying", f"{name}.dsv changed in the last minute; it may still be being copied")
@@ -2448,7 +2650,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         if why:
             raise Fail("bad-request", why)
         if (self.dir / wid).exists() or wid == self.active():
-            raise Fail("exists", f"there is a world {wid} already")
+            raise Fail("exists", f"there is a save {wid} already")
         files = save_set(folder, name)
         need = sum(p.stat().st_size for p in files)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -2469,7 +2671,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                             folder=stage)
             with self.lock():
                 if (self.dir / wid).exists():
-                    raise Fail("exists", f"there is a world {wid} already")
+                    raise Fail("exists", f"there is a save {wid} already")
                 os.rename(stage, self.dir / wid)
                 fsync_dir(self.dir)
         except BaseException:
@@ -2481,7 +2683,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             for p in files:
                 dst = self.done / p.name
                 os.replace(p, dst if not dst.exists() else self.done / f"{stamp}_{p.name}")
-        log(f"Worlds: imported {name}.dsv as world {wid} ({human(need)}, {time.monotonic() - t0:.0f} s)"
+        log(f"Saves: imported {name}.dsv as save {wid} ({human(need)}, {time.monotonic() - t0:.0f} s)"
             + "".join(f"; note: {w['text']}" for w in e["warnings"]))
         return {"id": wid, "name": self.info(wid).get("name", wid), "warnings": e["warnings"]}
 
@@ -2493,7 +2695,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             return []
         done = []
         for item in got["ignored"]:
-            log(f"Worlds: import/{item['name']} is {item['why']}; left alone")
+            log(f"Saves: import/{item['name']} is {item['why']}; left alone")
         for e in got["sets"]:
             if e["source"] != "import":
                 continue
@@ -2501,15 +2703,15 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                 done.append(self.import_set(e["name"])["id"])
             except Fail as f:
                 if f.code == "copying":
-                    log(f"Worlds: import/{e['name']}.dsv is still being copied; it is imported at the next start "
+                    log(f"Saves: import/{e['name']}.dsv is still being copied; it is imported at the next start "
                         "(or from the WebUI)")
                 elif f.code == "needs-confirm":
-                    log(f"Worlds: import/{e['name']}.dsv is left there: {f.message} (WebUI, or `dsp-backup world "
+                    log(f"Saves: import/{e['name']}.dsv is left there: {f.message} (WebUI, or `dsp-backup world "
                         f"import {e['name']} --allow-server-mismatch`)")
                 else:
-                    log(f"Worlds: {f.message}" + (" (moved to import/rejected/)" if f.code == "refused" else ""))
+                    log(f"Saves: {f.message}" + (" (moved to import/rejected/)" if f.code == "refused" else ""))
             except OSError as err:
-                log(f"Worlds: could not import {e['name']}.dsv: {err.strerror or err}")
+                log(f"Saves: could not import {e['name']}.dsv: {err.strerror or err}")
         return done
 
     # -- switching
@@ -2518,7 +2720,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         to = req.get("to", "")
         self.set_state(switch_failed={"world": to, "back_to": self.active(), "error": why, "at": int(time.time())})
         self.drop_request()
-        log(f"Worlds: ERROR: did not switch to {to}: {why}. {self.active() or 'The world'} keeps running.")
+        log(f"Saves: ERROR: did not switch to {to}: {why}. {self.active() or 'The save'} keeps running.")
         return {"applied": False, "error": why}
 
     def journal(self, req, step):
@@ -2540,16 +2742,16 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                 if final and na:
                     if st.get("retry"):
                         self.set_state(retry=None)
-                        log(f"Worlds: trying {self.active() or 'the world'} again")
+                        log(f"Saves: trying {self.active() or 'the save'} again")
                     else:
-                        return {"applied": False, "needs_attention": na.get("error") or "no world could be loaded"}
+                        return {"applied": False, "needs_attention": na.get("error") or "no save could be loaded"}
                 return {"applied": False}
             if req.get("action") == "restore":
                 return self.apply_restore(req)
             to = req.get("to")
             if req.get("action") != "switch" or id_problem(to):
                 self.drop_request()
-                log("Worlds: dropped a request that is not a switch to a valid world id")
+                log("Saves: dropped a request that is not a switch to a valid save id")
                 return {"applied": False, "error": "bad request"}
             if not req.get("journal"):
                 started = self.switch_begin(req)
@@ -2565,7 +2767,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             return {"applied": False, "note": f"{to} is running already"}
         tdir = self.dir / to
         if not tdir.is_dir() or tdir.is_symlink():
-            return self.refuse_switch(req, f"there is no world {to}")
+            return self.refuse_switch(req, f"there is no save {to}")
         tdsv = tdir / f"{to}.dsv"
         if tdsv.exists():
             why = why_not(read_header(tdsv))
@@ -2573,8 +2775,8 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                 return self.refuse_switch(req, f"{to}.dsv is {why}")
         half = self.half_swapped(frm)
         if half:
-            raise Attention(f"the Save folder holds {half}.dsv, the save of world {half}, while {frm or 'no world'} is "
-                            f"the running world: a switch was cut short and its record is lost. Nothing was moved. "
+            raise Attention(f"the Save folder holds {half}.dsv, the file of save {half}, while {frm or 'no save'} is "
+                            f"the running save: a switch was cut short and its record is lost. Nothing was moved. "
                             f"Move {half}'s files ({half}.*) from the Save folder back into saves/worlds/{half}/, then "
                             "Try again")
         stem, suffixes, kept = "", [], []
@@ -2594,7 +2796,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             else:
                 stem = newest_complete(self.saves)
             if not stem and by_time(self.saves, tmp=True):
-                return self.refuse_switch(req, f"the running world {frm} has no complete save to file away; nothing "
+                return self.refuse_switch(req, f"the running save {frm} has no complete save file to put away; nothing "
                                                "was changed")
             suffixes = [p.name[len(stem):] for p in save_set(self.saves, stem)] if stem else []
             # Other named saves (a 1.0 Save folder often has several: SAVE chose among them) are not this world's
@@ -2612,7 +2814,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         req["journal"] = {"from": frm, "set": stem, "files": suffixes, "step": "picked", "kept": kept,
                           "keep_previous": unconfirmed, "aside": f"failed-{time.strftime('%Y-%m-%d_%H-%M-%S')}"}
         self.put_request(req)
-        log(f"Worlds: switching from {frm or 'no world'} to {to}"
+        log(f"Saves: switching from {frm or 'no save'} to {to}"
             + (f" (filing {stem} as {frm}.dsv)" if stem else ""))
         return None
 
@@ -2644,7 +2846,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         for p in sorted(own, key=lambda p: p.name == f"{a}.dsv"):
             move_file(p, self.saves / p.name)
         fsync_dir(self.saves)
-        log(f"Worlds: the Save folder was empty while {a}'s save was in saves/worlds/{a}/ (a switch cut short); moved "
+        log(f"Saves: the Save folder was empty while {a}'s save was in saves/worlds/{a}/ (a switch cut short); moved "
             "it back")
         return True
 
@@ -2677,8 +2879,8 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                         move_file(p, dst)
                     moved.append(ks)
                 if moved:
-                    log(f"Worlds: kept the other named save(s) {', '.join(moved)} in saves/worlds/{frm}/kept/ (copy "
-                        "one into saves/import/ to make a world of it)")
+                    log(f"Saves: kept the other named save(s) {', '.join(moved)} in saves/worlds/{frm}/kept/ (copy "
+                        "one into saves/import/ to make a save of its own from it)")
                 new = adir / "previous.new"
                 new.mkdir(exist_ok=True)
                 for p in list(self.saves.iterdir()):
@@ -2723,7 +2925,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         self.drop_request()
         self.write_readme()
         new_game = not (self.saves / f"{to}.dsv").exists()
-        log(f"Worlds: {to} is the running world now" + (" (a new game: it has no save yet)" if new_game else ""))
+        log(f"Saves: {to} is the running save now" + (" (a new game: it has no save yet)" if new_game else ""))
         return {"applied": True, "from": frm, "to": to, "new_game": new_game}
 
     def apply_restore(self, req):
@@ -2736,7 +2938,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             why = str(err.code if err.code is not None else "")
             self.set_state(switch_failed={"world": self.active(), "back_to": self.active(), "error": why,
                                           "at": int(time.time())})
-            log(f"Worlds: ERROR: the restore did not happen: {why}")
+            log(f"Saves: ERROR: the restore did not happen: {why}")
             return {"applied": False, "error": why}
         return {"applied": True, "restored": new, "to": self.active()}
 
@@ -2757,7 +2959,8 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                 fields["pending_load"] = None
             self.set_state(**fields)
             if (self.dir / a).is_dir():
-                self.set_info(a, last_played=int(time.time()))
+                # A new game made in this run: its seed and stars, for the WebUI until the first autosave.
+                self.set_info(a, last_played=int(time.time()), **new_game_desc(self.game_log))
             return True
         finally:
             self.unlock()
@@ -2774,7 +2977,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                 # It needed attention before (and was tried again): it still does, never a restart loop.
                 self.set_state(retry=None, needs_attention={"world": a, "error": f"{a} did not load: {why}",
                                                             "at": int(time.time())})
-                log(f"Worlds: ERROR: {a} did not load again ({why}). Pick another world (WebUI, or `dsp-backup "
+                log(f"Saves: ERROR: {a} did not load again ({why}). Pick another save (WebUI, or `dsp-backup "
                     "world load <id>` in the console).")
                 return 3
             if not a or pl.get("world") != a:
@@ -2786,11 +2989,11 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                                   "failed_world": a, "error": f"{a} did not load: {why}", "created": now})
                 self.set_state(pending_load=None, switch_failed={"world": a, "back_to": frm,
                                                                  "error": f"{a} did not load: {why}", "at": now})
-                log(f"Worlds: ERROR: {a} did not load ({why}). Switching back to {frm}.")
+                log(f"Saves: ERROR: {a} did not load ({why}). Switching back to {frm}.")
                 return 0
             self.set_state(pending_load=None, needs_attention={"world": a, "error": f"{a} did not load: {why}",
                                                                "at": now})
-            log(f"Worlds: ERROR: {a} did not load ({why}). Pick another world (WebUI, or `dsp-backup world load "
+            log(f"Saves: ERROR: {a} did not load ({why}). Pick another save (WebUI, or `dsp-backup world load "
                 "<id>` in the console).")
             return 3
 
@@ -2803,14 +3006,14 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         req = self.request()
         if req:
             # Never over a pending request (a switch under way has its journal there): SAVE waits for the next start.
-            log(f"Worlds: SAVE={value} waits: a {req.get('action', 'switch')} is pending; SAVE is applied at the next "
+            log(f"Saves: SAVE={value} waits: a {req.get('action', 'switch')} is pending; SAVE is applied at the next "
                 "start")
             return 1, ""
         done = read_json(self.applied_path)
         if not id_problem(stem) and (self.dir / stem).is_dir():
             ident = ["world", self.info(stem).get("created")]
             if done.get("value") == value and done.get("identity") == ident:
-                log(f"Worlds: SAVE={value} was applied at an earlier start; carrying on from the newest progress")
+                log(f"Saves: SAVE={value} was applied at an earlier start; carrying on from the newest progress")
                 return 1, ""
             write_json(self.applied_path, {"value": value, "identity": ident, "at": int(time.time())})
             if self.active() == stem:
@@ -2818,14 +3021,14 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             with self.lock(None):
                 self.put_request({"action": "switch", "to": stem, "when": "now", "by": "SAVE",
                                   "created": int(time.time())})
-            log(f"Worlds: SAVE={value}: switching to world {stem} (once; later starts carry on from its newest "
+            log(f"Saves: SAVE={value}: switching to the save {stem} (once; later starts carry on from its newest "
                 "progress)")
             return 1, ""
         path = self.saves / f"{stem}.dsv"
         if path.is_file():
             ident = identity(read_header(path))
             if done.get("value") == value and done.get("identity") == ident:
-                log(f"Worlds: SAVE={value} was loaded at an earlier start; carrying on from the newest progress")
+                log(f"Saves: SAVE={value} was loaded at an earlier start; carrying on from the newest progress")
                 return 1, ""
             why = why_not(read_header(path))
             if why:
@@ -2833,10 +3036,10 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                     "complete save, or restore a backup.")
                 return 2, ""
             write_json(self.applied_path, {"value": value, "identity": ident, "at": int(time.time())})
-            log(f"Worlds: SAVE={value}: loading {stem} once; later starts carry on from the newest progress")
+            log(f"Saves: SAVE={value}: loading {stem} once; later starts carry on from the newest progress")
             return 0, stem
-        log(f"Worlds: SAVE={value} names no world and no save in the Save folder; ignored. `dsp-backup world list` "
-            "lists the worlds.")
+        log(f"Saves: SAVE={value} names no save id and no save file in the Save folder; ignored. `dsp-backup world list` "
+            "lists the saves.")
         return 1, ""
 
     # -- commands
@@ -2863,6 +3066,8 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
              "save": None if d is None else {k: d.get(k) for k in (
                  "file", "game_name", "saved_with", "game_tick", "play_time_h", "save_time_utc", "galaxy_seed",
                  "star_count", "dark_fog", "resource_multiplier", "length_ok")},
+             "galaxy_seed": d.get("galaxy_seed") if d else info.get("galaxy_seed"),
+             "star_count": d.get("star_count") if d else info.get("star_count"),
              "backups": len(entries(self.cfg.backup_root / wid))
              + sum(1 for x in entries(self.cfg.backup_root) if root_world(self.cfg, x) == wid)}
         return e
@@ -2920,7 +3125,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             if st.get("needs_attention") and not (req and req.get("journal")):
                 self.set_state(retry=True)  # one more go for the world that needs attention (apply --final)
         signalled = self.signal_server()
-        log("Worlds: trying again" + ("" if signalled else " at the next start (the server is not running)"))
+        log("Saves: trying again" + ("" if signalled else " at the next start (the server is not running)"))
         return {"signalled": signalled}
 
     def load(self, wid, now=False, force=False, by="console"):
@@ -2931,7 +3136,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             raise Fail("bad-request", why)
         with self.lock():
             if not (self.dir / wid).is_dir():
-                raise Fail("not-found", f"there is no world {wid}")
+                raise Fail("not-found", f"there is no save {wid}")
             if wid == self.active():
                 raise Fail("running", f"{wid} is running already")
             old = self.request()
@@ -2954,7 +3159,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             self.put_request(req)
             self.set_state(switch_failed=None)
         signalled = self.signal_server() if now else False
-        log(f"Worlds: switch to {wid} requested by {by}, " + (
+        log(f"Saves: switch to {wid} requested by {by}, " + (
             "now" if now else "once nobody has been connected for 5 minutes")
             + ("" if signalled or not now else " (the server is not running: at its next start)"))
         return {"requested": req, "signalled": signalled}
@@ -2967,18 +3172,20 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             if req.get("journal"):
                 raise Fail("busy", "the switch is under way and cannot be cancelled now")
             self.drop_request()
-        log(f"Worlds: cancelled the pending {req.get('action', 'request')}" + (f" to {req['to']}" if req.get("to") else ""))
+        log(f"Saves: cancelled the pending {req.get('action', 'request')}" + (f" to {req['to']}" if req.get("to") else ""))
         return {"cancelled": True, "request": req}
 
-    def new(self, wid, name=""):
-        why = id_problem(wid)
+    def new(self, wid="", name=""):
+        """An empty save: the server makes a new game in it when it loads. No WID: a free galaxy name."""
+        why = id_problem(wid) if wid else ""
         if why:
             raise Fail("bad-request", why)
         with self.lock():
+            wid = wid or self.galaxy_id()
             if (self.dir / wid).exists():
-                raise Fail("exists", f"there is a world {wid} already")
+                raise Fail("exists", f"there is a save {wid} already")
             self.make_world(wid, name or wid, "new: the server makes a new game when it loads")
-        log(f"Worlds: made the empty world {wid}")
+        log(f"Saves: made the new save {wid}")
         return {"id": wid}
 
     def rename(self, wid, name):
@@ -2990,11 +3197,11 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             raise Fail("bad-request", "a display name needs at least one character")
         with self.lock():
             if not (self.dir / wid).is_dir():
-                raise Fail("not-found", f"there is no world {wid}")
+                raise Fail("not-found", f"there is no save {wid}")
             self.set_info(wid, name=name)
         if wid == self.active():
             self.write_readme()
-        log(f"Worlds: {wid} is now called {name!r}")
+        log(f"Saves: {wid} is now called {name!r}")
         return {"id": wid, "name": name}
 
     def delete(self, wid, confirm):
@@ -3002,10 +3209,10 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         if why:
             raise Fail("bad-request", why)
         if confirm != wid:
-            raise Fail("bad-request", "type the world's id to confirm")
+            raise Fail("bad-request", "type the save's id to confirm")
         with self.lock():
             if wid == self.active():
-                raise Fail("running", f"{wid} is running; load another world first")
+                raise Fail("running", f"{wid} is running; load another save first")
             req = self.request()
             if req and req.get("to") == wid:
                 raise Fail("busy", f"a switch to {wid} is pending; cancel it first")
@@ -3013,11 +3220,11 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                 raise Fail("busy", f"a switch away from {wid} is under way")
             src = self.dir / wid
             if not src.is_dir() or src.is_symlink():
-                raise Fail("not-found", f"there is no world {wid}")
+                raise Fail("not-found", f"there is no save {wid}")
             self.trash.mkdir(parents=True, exist_ok=True)
             dst = self.trash / f"{time.strftime('%Y-%m-%d_%H-%M-%S')}_{wid}"
             os.rename(src, dst)
-        log(f"Worlds: moved world {wid} to trash/ (removed for good after {self.cfg.trash_days} days); its backups "
+        log(f"Saves: moved the save {wid} to trash/ (removed for good after {self.cfg.trash_days} days); its backups "
             "are kept")
         return {"id": wid, "trash": dst.name}
 
@@ -3032,7 +3239,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         if why:
             raise Fail("bad-request", why)
         if (self.dir / wid).exists():
-            raise Fail("exists", f"there is a world {wid} already")
+            raise Fail("exists", f"there is a save {wid} already")
         size = size_of(entry[1])
         if free_bytes(self.dir) - 3 * size < SAVE_DISK_MIN:
             raise Fail("no-room", "not enough room to unpack the backup")
@@ -3053,12 +3260,12 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                             f"restored from backup {entry[0]}" + (f" of {world}" if world else ""), folder=stage)
             with self.lock():
                 if (self.dir / wid).exists():
-                    raise Fail("exists", f"there is a world {wid} already")
+                    raise Fail("exists", f"there is a save {wid} already")
                 os.rename(stage, self.dir / wid)
         except BaseException:
             shutil.rmtree(stage, ignore_errors=True)
             raise
-        log(f"Worlds: restored backup {entry[0]} as the new world {wid}")
+        log(f"Saves: restored backup {entry[0]} as the new save {wid}")
         return {"id": wid, "backup": entry[0], "from_world": world}
 
     def restore_over(self, backup, now=False, force=False, by="console"):
@@ -3066,12 +3273,12 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         previous/). Running: a request (like a switch, when idle or NOW); the newest save is backed up first."""
         world, legacy, entry = find_entry(self.cfg, backup)
         if legacy and not world and self.active():
-            raise Fail("refused", f"{entry[0]} belongs to no known world (it was written outside the worlds, by an "
-                       "older version); restore it as a new world")
+            raise Fail("refused", f"{entry[0]} belongs to no known save (it was written by an older version); restore it as a new "
+                       "save")
         world = world or self.active()
         if world != self.active():
             if not (self.dir / world).is_dir():
-                raise Fail("not-found", f"the world {world} of that backup is gone; restore it as a new world")
+                raise Fail("not-found", f"the save {world} of that backup is gone; restore it as a new save")
             # Unpacked and checked first, without the worlds lock (a large backup takes minutes; a start or a Load
             # must not wait on it), gently while the game runs; then only renames under the lock.
             folder = self.dir / world
@@ -3089,7 +3296,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                     if req and req.get("journal") and world in (req.get("to"), req["journal"].get("from")):
                         raise Fail("busy", f"a switch of {world} is under way")
                     if not folder.is_dir():
-                        raise Fail("not-found", f"the world {world} is gone")
+                        raise Fail("not-found", f"the save {world} is gone")
                     # previous.restore/ marks the restore until it is done: world init finishes it, or puts the
                     # save back, after a stop halfway (recover_restores).
                     hold = folder / "previous.restore"
@@ -3105,7 +3312,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                     self.finish_restore(folder)
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
-            log(f"Worlds: restored backup {entry[0]} over world {world} (its save before is in previous/)")
+            log(f"Saves: restored backup {entry[0]} over the save {world} (what it had before is in previous/)")
             return {"id": world, "world": world, "backup": entry[0], "done": True}
         with self.lock():
             old = self.request()
@@ -3118,7 +3325,7 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             self.put_request({"action": "restore", "backup": f"{world}/{entry[0]}" if not legacy else entry[0],
                               "when": "now" if now else "idle", "by": by, "created": int(time.time())})
         signalled = self.signal_server() if now else False
-        log(f"Worlds: restore of {entry[0]} over {world} requested by {by}, "
+        log(f"Saves: restore of {entry[0]} over {world} requested by {by}, "
             + ("now" if now else "once nobody has been connected for 5 minutes"))
         return {"id": world, "world": world, "backup": entry[0], "done": False, "signalled": signalled}
 
@@ -3150,16 +3357,16 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
             try:
                 if (folder / f"{wid}.dsv").is_file() and not why_not(read_header(folder / f"{wid}.dsv")):
                     self.finish_restore(folder)
-                    log(f"Worlds: finished a restore over {wid} that was cut short")
+                    log(f"Saves: finished a restore over {wid} that was cut short")
                 else:
                     for p in sorted(hold.iterdir(), key=lambda p: p.name == f"{wid}.dsv"):
                         if p.is_file() and not p.is_symlink():
                             os.replace(p, folder / p.name)
                     if not any(hold.iterdir()):
                         hold.rmdir()
-                    log(f"Worlds: a restore over {wid} was cut short; its save from before is back in place")
+                    log(f"Saves: a restore over {wid} was cut short; its save from before is back in place")
             except OSError as err:
-                log(f"Worlds: could not tidy up a restore over {wid} that was cut short: {err.strerror or err}")
+                log(f"Saves: could not tidy up a restore over {wid} that was cut short: {err.strerror or err}")
 
     def verify(self, backup):
         """Reads a backup through and checks every file against its record, at the lowest priority and 100 MB/s."""
@@ -3180,6 +3387,21 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
                         "game_version": meta.get("game_version"), "stem": meta.get("stem"),
                         "play_time_h": round(tick / 60 / 3600, 1) if isinstance(tick, int) else None})
         return {"folder": str(self.cfg.backup_root), "keep": self.cfg.keep, "backups": out}
+
+
+def status_reloaded(path=None, now=None):
+    """A save was loaded again in the running game: status.json gets loaded_at (the game speed counts from there)."""
+    path = Path(path or os.environ.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json")
+    d = read_json(path)
+    if not d or d.get("state") != "server-running":
+        return
+    d["loaded_at"] = int(time.time() if now is None else now)
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(d, separators=(",", ":")) + "\n")
+        os.replace(tmp, path)
+    except OSError as err:
+        log(f"WARNING: could not write {path}: {err.strerror or err}")
 
 
 def status_running(path=None):
@@ -3220,7 +3442,8 @@ WORLD_USAGE = """dsp-backup world COMMAND [--json]   (worlds: see the top of thi
   import NAME [--id ID] [--name TEXT] [--source import|save-folder] [--allow-server-mismatch] [--load [--now]]
   load ID [--now [--force]]             switch: once nobody is connected for 5 minutes, or now
   cancel                                cancel a pending switch or restore
-  new ID [--name TEXT]                  an empty world (a new game, made with nebulaGameDescSettings.cfg)
+  new [ID] [--name TEXT]                an empty world (a new game, made with nebulaGameDescSettings.cfg);
+                                        no ID: a new galaxy name such as cygnus-drift
   rename ID TEXT                        the display name (the id never changes)
   delete ID --confirm ID                to saves/trash/ (removed after TRASH_DAYS); not the running world
   restore BACKUP (--new [--id ID] [--name TEXT] | --over [--now [--force]])
@@ -3281,7 +3504,7 @@ def world_main(cfg, argv):
                      + (f"{x['save']['play_time_h']} h, seed {x['save']['galaxy_seed']}, {x['save']['star_count']} "
                         f"stars, {human(x['size'])}" if x["save"] else "no save yet (a new game)")
                      for x in r["worlds"]]
-            return out(r, "\n".join(lines) or "No worlds yet.")
+            return out(r, "\n".join(lines) or "No saves yet.")
         if c == "status":
             need(0)
             r = w.status()
@@ -3301,7 +3524,7 @@ def world_main(cfg, argv):
             r = w.import_set(rest[0], a.source, a.id, a.name, a.allow_server_mismatch)
             if a.load:
                 r["load"] = w.load(r["id"], a.now, a.force, a.by)
-            return out(r, f"Imported as world {r['id']}")
+            return out(r, f"Imported as save {r['id']}")
         if c == "load":
             need(1)
             r = w.load(rest[0], a.now, a.force, a.by)
@@ -3311,9 +3534,10 @@ def world_main(cfg, argv):
             r = w.cancel()
             return out(r, "Cancelled" if r["cancelled"] else "Nothing was pending")
         if c == "new":
-            need(1)
-            r = w.new(rest[0], a.name or "")
-            return out(r, f"Made world {rest[0]}")
+            if len(rest) > 1:
+                raise Fail("bad-request", WORLD_USAGE)
+            r = w.new(rest[0] if rest else "", a.name or "")
+            return out(r, f"Made save {r['id']}")
         if c == "rename":
             need(2)
             r = w.rename(rest[0], rest[1])
@@ -3329,7 +3553,7 @@ def world_main(cfg, argv):
             lower_priority()
             if a.new:
                 r = w.restore_new(rest[0], a.id, a.name)
-                return out(r, f"Restored as world {r['id']}")
+                return out(r, f"Restored as save {r['id']}")
             r = w.restore_over(rest[0], a.now, a.force, a.by)
             return out(r, "Restored" if r["done"] else "Restore requested (applied at the switch)")
         if c == "verify":
@@ -3371,11 +3595,11 @@ def world_main(cfg, argv):
                 w.unlock()
                 w.set_state(needs_attention={"world": (w.request() or {}).get("to", ""), "error": why,
                                              "at": int(time.time())})
-                log(f"Worlds: ERROR: {why}. It goes on from there at the next try (a restart, or a new request).")
+                log(f"Saves: ERROR: {why}. It goes on from there at the next try (a restart, or a new request).")
                 return out({"applied": False, "error": why, "active": w.active()}, None, 3)
             if r.get("needs_attention"):
-                log(f"Worlds: {w.active() or 'the world'} needed attention when the server stopped; waiting for "
-                    "another world, or Try again (WebUI, or `dsp-backup world retry`)")
+                log(f"Saves: {w.active() or 'the save'} needed attention when the server stopped; waiting for "
+                    "another save, or Try again (WebUI, or `dsp-backup world retry`)")
                 return out({"applied": False, "error": r["needs_attention"], "active": w.active()}, None, 3)
             st = w.state()
             r.update(active=w.active(), switch_failed=(st.get("switch_failed") or {}).get("error", ""))
@@ -3399,7 +3623,7 @@ def world_main(cfg, argv):
         if as_json:
             print(json.dumps({"ok": False, "error": f.code, "message": f.message, **f.extra}))
         else:
-            log(f"Worlds: {f.message}")
+            log(f"Saves: {f.message}")
         return EXIT.get(f.code, 2)
     except SystemExit as err:
         if isinstance(err.code, str):
@@ -3414,7 +3638,7 @@ def world_main(cfg, argv):
         if as_json:
             print(json.dumps({"ok": False, "error": "io", "message": msg}))
         else:
-            log(f"Worlds: ERROR: {msg}")
+            log(f"Saves: ERROR: {msg}")
         return 2
     finally:
         w.unlock()
@@ -3470,12 +3694,12 @@ def cmd_now(cfg, reason, as_json=False):
         try:
             w.lock(0.0)
         except Fail:
-            return out(5, error="busy", message="The worlds are being changed right now; try again in a moment.")
+            return out(5, error="busy", message="The saves are being changed right now; try again in a moment.")
         req = w.request()
         if req and req.get("journal"):
-            return out(5, error="busy", message="A switch of worlds is under way; try again once it is done.")
+            return out(5, error="busy", message="A switch of saves is under way; try again once it is done.")
         if w.active() != cfg.world:
-            return out(5, error="busy", message="The running world changed; try again.")
+            return out(5, error="busy", message="The running save changed; try again.")
     stem = newest_save(cfg.saves)
     if not stem:
         return out(backup=None, skipped="there is no save to back up yet")
@@ -3498,13 +3722,379 @@ def cmd_now(cfg, reason, as_json=False):
     return out(backup=name or None, skipped="" if name else (getattr(cfg, "last_skip", "") or "see the log"))
 
 
+# --- Multiplayer: Nebula's own settings in nebula.cfg (the WebUI's Settings > Multiplayer card)
+#
+# nebula.cfg (data/game/BepInEx/config/nebula.cfg, DSP_NEBULA_CFG) is a BepInEx config file: "[Section]" lines and
+# "Key = Value" lines, "#" comments. Nebula reads it once, when the game starts, and writes it whole at that start
+# (BepInEx's save on load), so a change here applies at the next start. Only the keys below are ever changed, in
+# place: every other line, comment, blank line and line ending stays byte for byte. The file is written whole
+# (a temporary file renamed over it, mode 0600: it holds the passwords) after a copy of the old one to
+# nebula.cfg.bak (also 0600; it keeps the previous passwords).
+# Every change is also kept in data/.multiplayer-pending.json (mode 0600), the wanted values, until the next start:
+# `multiplayer apply` (server.sh, before the game starts) writes them into the file (into a new one before the
+# first start; BepInEx takes the keys it finds and adds the rest with their defaults) and only then drops them. So a
+# change saved before the file exists, or lost to BepInEx rewriting the file while the game starts, still applies at
+# the next start, and an older wanted value never comes back over a newer one. The passwords are never logged and
+# never leave this module: show() says only whether one is set (as Nebula sees it: not empty or only white space).
+# data/.multiplayer-restart: a change made since the game last started (apply removes it); data/.restart-request.json:
+# a restart asked for in the WebUI (`restart`), carried out by the keeper once nobody has been connected for 5
+# minutes, or at once (SIGHUP to server.sh) for "now" with nobody connected. Every start removes it.
+
+NEBULA_SECTION = "Nebula - Settings"
+# The WebUI's names -> (Nebula's key, type, Nebula's default).
+MP_KEYS = {"join_password": ("ServerPassword", "str", ""),
+           "commands_on": ("RemoteAccessEnabled", "bool", False),
+           "commands_password": ("RemoteAccessPassword", "str", ""),
+           "auto_pause": ("AutoPauseEnabled", "bool", True),
+           "invincible": ("EnableInvincibleMode", "bool", False)}
+MP_PASSWORDS = ("join_password", "commands_password")
+MP_PASSWORD_MAX = 64
+CFG_SECTION = re.compile(r"^\s*\[(.*)\]\s*$")
+CFG_ENTRY = re.compile(r"^(\s*([^#=\s][^=]*?)\s*=[ \t]*)(.*?)([ \t]*)$")
+
+
+def cfg_escape(text):
+    """A string as BepInEx writes it (TomlTypeConverter's Escape)."""
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+CFG_UNESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
+                 "'": "'", '"': '"', "\\": "\\"}
+CFG_WINDOWS_PATH = re.compile(r'^"?\w:\\(?!\\)(?!.+\\\\)')
+
+
+def cfg_unescape(text):
+    """A string value as BepInEx reads it (TomlTypeConverter): a Windows path is taken as it is, else the escapes
+    are undone; an unknown escape keeps its backslash."""
+    if CFG_WINDOWS_PATH.match(text):
+        return text
+    out, i = [], 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and i + 1 < len(text):
+            n = text[i + 1]
+            out.append(CFG_UNESCAPES.get(n, "\\" + n))
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def mp_password_set(value):
+    """Nebula uses a password only when it is not empty or white space (string.IsNullOrWhiteSpace)."""
+    return bool(value.strip())
+
+
+def cfg_lines(text):
+    """[(line without its ending, the ending)]."""
+    out = []
+    for raw in text.splitlines(keepends=True):
+        body = raw.rstrip("\r\n")
+        out.append((body, raw[len(body):]))
+    return out
+
+
+def cfg_read(text):
+    """{(section, key): raw value} as BepInEx reads it: lines trimmed, "#" lines skipped, the last of a key wins."""
+    found, section = {}, ""
+    for body, _ in cfg_lines(text):
+        s = body.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = CFG_SECTION.match(body)
+        if m:
+            section = m.group(1).strip()
+            continue
+        m = CFG_ENTRY.match(body)
+        if m:
+            found[(section, m.group(2).strip())] = m.group(3).strip()
+    return found
+
+
+def cfg_value(kind, value):
+    return ("true" if value else "false") if kind == "bool" else cfg_escape(value)
+
+
+def cfg_set(text, section, changes, kinds=None):
+    """TEXT with the keys of CHANGES ({key: value text}) set in SECTION. A key that is there keeps its line, spacing
+    and line ending (every copy of it in the section is set); a missing one is added at the end of its section, with
+    the comments BepInEx writes (KINDS: {key: (type name, default text)}); a missing section is added at the end."""
+    lines = cfg_lines(text)
+    eol = next((e for _, e in lines if e), "\n")
+    if eol not in ("\n", "\r\n"):
+        eol = "\n"
+    left = dict(changes)
+    section_now, last_in = "", {}  # section -> index of its last non-blank line
+    for i, (body, end) in enumerate(lines):
+        m = CFG_SECTION.match(body)
+        if m and not body.strip().startswith("#"):
+            section_now = m.group(1).strip()
+            last_in[section_now] = i
+            continue
+        if body.strip():
+            last_in[section_now] = i
+        if section_now != section or body.strip().startswith("#"):
+            continue
+        m = CFG_ENTRY.match(body)
+        if m and m.group(2).strip() in changes:
+            key = m.group(2).strip()
+            lines[i] = (m.group(1) + changes[key] + m.group(4), end)
+            left.pop(key, None)
+    if left:
+        add = []
+        for key, value in left.items():
+            kind, default = (kinds or {}).get(key, ("String", ""))
+            add += [("", eol), (f"# Setting type: {kind}", eol), (f"# Default value: {default}", eol),
+                    (f"{key} = {value}", eol)]
+        if section in last_in:
+            at = last_in[section] + 1
+            if lines[at - 1][1] == "":  # the file ends without a line ending
+                lines[at - 1] = (lines[at - 1][0], eol)
+            lines[at:at] = add
+        else:
+            if lines and lines[-1][1] == "":
+                lines[-1] = (lines[-1][0], eol)
+            head = [("", eol)] if lines else []
+            lines += head + [(f"[{section}]", eol)] + add
+    return "".join(b + e for b, e in lines)
+
+
+class Multiplayer:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        e = cfg.env
+        self.path = Path(e.get("DSP_NEBULA_CFG") or cfg.data / "game" / "BepInEx" / "config" / "nebula.cfg")
+        self.pending_path = cfg.data / ".multiplayer-pending.json"
+        self.changed_path = cfg.data / ".multiplayer-restart"
+        self.restart_path = cfg.data / ".restart-request.json"
+        self.lock_path = cfg.data / ".multiplayer.lock"
+
+    def lock(self):
+        self.cfg.data.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    def read_text(self):
+        """The file's text (bytes kept as they are, through surrogateescape), or None when there is none yet."""
+        try:
+            return self.path.read_bytes().decode("utf-8", "surrogateescape")
+        except FileNotFoundError:
+            return None
+
+    def pending(self):
+        d, problem = read_json_checked(self.pending_path)
+        if problem:
+            log(f"Multiplayer: WARNING: {self.pending_path.name} {problem}; treated as empty")
+        v = d.get("values") if isinstance(d.get("values"), dict) else {}
+        return {k: v[k] for k in MP_KEYS if k in v and mp_check(k, v[k])[0]}
+
+    def values(self, text=None):
+        """The values in effect at the next start: the file's (or Nebula's defaults), then the pending ones."""
+        text = self.read_text() if text is None else text
+        found = cfg_read(text or "")
+        out = {}
+        for k, (key, kind, default) in MP_KEYS.items():
+            raw = found.get((NEBULA_SECTION, key))
+            if raw is None:
+                out[k] = default
+            elif kind == "bool":
+                out[k] = raw.strip().lower() == "true" if raw.strip().lower() in ("true", "false") else default
+            else:
+                out[k] = cfg_unescape(raw)
+        out.update(self.pending())
+        return out
+
+    def restart_request(self):
+        return read_json(self.restart_path) or None
+
+    def show(self):
+        text = self.read_text()
+        v = self.values(text)
+        return {"values": {k: v[k] for k in MP_KEYS if k not in MP_PASSWORDS},
+                "passwords": {k: mp_password_set(v[k]) for k in MP_PASSWORDS},
+                "file": text is not None, "pending": bool(self.pending()),
+                "restart_needed": self.changed_path.exists(), "restart": self.restart_request()}
+
+    def write_cfg(self, text, changes):
+        """CHANGES into the file (TEXT: what it holds now, None when there is none). True when it was written."""
+        new = cfg_set(text or "", NEBULA_SECTION, {MP_KEYS[k][0]: cfg_value(MP_KEYS[k][1], v) for k, v in changes.items()},
+                      {MP_KEYS[k][0]: ("Boolean" if MP_KEYS[k][1] == "bool" else "String",
+                                       cfg_value(MP_KEYS[k][1], MP_KEYS[k][2])) for k in changes})
+        if text is not None and new == text:
+            return False
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if text is not None:  # the old file, as read under the lock; a link in its place is replaced, not followed
+            self.write_private(self.path.with_name(self.path.name + ".bak"), text)
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        self.write_private(tmp, new)
+        os.replace(tmp, self.path)
+        fsync_dir(self.path.parent)
+        return True
+
+    @staticmethod
+    def write_private(path, text):
+        """A new file at PATH, mode 0600 from the start (it holds passwords), synced."""
+        path.unlink(missing_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(text.encode("utf-8", "surrogateescape"))
+            f.flush()
+            os.fsync(f.fileno())
+
+    def change(self, payload):
+        """{"set": {name: value}}: all or nothing. A password "" removes it. Player commands on need a password."""
+        if not isinstance(payload, dict) or set(payload) - {"set"} or not isinstance(payload.get("set"), dict):
+            raise Fail("bad-request", 'send {"set": {...}}')
+        clean = {}
+        for k, v in payload["set"].items():
+            if k not in MP_KEYS:
+                raise Fail("bad-request", f"{k} is not a multiplayer setting")
+            ok, why = mp_check(k, v)
+            if not ok:
+                raise Fail("bad-request", why, field=k)
+            clean[k] = v
+        fd = self.lock()
+        try:
+            text = self.read_text()
+            after = dict(self.values(text), **clean)
+            if after["commands_on"] and not mp_password_set(after["commands_password"]):
+                raise Fail("bad-request", "Set a password for player commands, or leave them off.",
+                           field="commands_password")
+            if clean:
+                # The wanted values: the older ones still waiting and this change on top. Into the file now when
+                # there is one, and kept for the next start's apply either way (see the top of this section).
+                pend = dict(self.pending(), **clean)
+                if text is not None:
+                    self.write_cfg(text, pend)
+                write_json(self.pending_path, {"values": pend, "at": int(time.time())}, mode=0o600)
+                self.changed_path.write_text(f"{int(time.time())}\n")
+        finally:
+            os.close(fd)
+        if clean:
+            log("Multiplayer: " + ", ".join(mp_text(k, v) for k, v in clean.items())
+                + (" (applies at the next start)" if text is not None else " (applies at the first start)"))
+        return self.show()
+
+    def apply(self):
+        """server.sh, before the game starts: the wanted values into the file (made when there is none), then they
+        and the mark "applies at the next restart" are dropped (the game now reads what the WebUI shows). The
+        restart request is used up first, so a file that cannot be written never restarts the server again and
+        again; the wanted values then stay for the next start."""
+        fd = self.lock()
+        try:
+            self.restart_path.unlink(missing_ok=True)
+            pend = self.pending()
+            if pend and self.write_cfg(self.read_text(), pend):
+                log("Multiplayer: applied " + ", ".join(mp_text(k, v) for k, v in pend.items()))
+            self.pending_path.unlink(missing_ok=True)
+            self.changed_path.unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+
+    def restart(self, when, by="console"):
+        """A restart for the settings: "idle" (once nobody has been connected for 5 minutes), "now" (only with nobody
+        connected) or "cancel"."""
+        w = Worlds(self.cfg, self.cfg.env)
+        if when == "cancel":
+            had = self.restart_request()
+            self.restart_path.unlink(missing_ok=True)
+            if had:
+                log("Settings: cancelled the restart")
+            return {"cancelled": bool(had)}
+        if not w.server_pid():
+            raise Fail("refused", "The server is not running; the settings apply when it starts.")
+        if when == "now":
+            n = w.players_now()
+            if n:
+                raise Fail("players-connected", f"{n} player(s) are connected; restart once nobody is on.", players=n)
+        req = {"when": when, "by": by, "created": int(time.time())}
+        write_json(self.restart_path, req)
+        signalled = w.signal_server() if when == "now" else False
+        log(f"Settings: restart requested by {by}, " + ("now" if when == "now"
+                                                         else "once nobody has been connected for 5 minutes"))
+        return {"requested": req, "signalled": signalled}
+
+
+def mp_check(key, value):
+    kind = MP_KEYS[key][1]
+    if kind == "bool":
+        return (True, "") if isinstance(value, bool) else (False, f"{key}: true or false")
+    if not isinstance(value, str) or len(value) > MP_PASSWORD_MAX or not value.isprintable() or value != value.strip():
+        return False, f"A password is up to {MP_PASSWORD_MAX} characters on one line, with no spaces at either end."
+    return True, ""
+
+
+def mp_text(key, value):
+    """One setting for the log: never a password's value."""
+    if key in MP_PASSWORDS:
+        return f"{key} {'set' if value else 'removed'}"
+    return f"{key} {'on' if value else 'off'}"
+
+
+MULTIPLAYER_USAGE = """dsp-backup multiplayer COMMAND [--json]   (Nebula's nebula.cfg; the WebUI's Settings > Multiplayer)
+  show                 the values (passwords: set or not), whether a restart is needed
+  set                  stdin: {"set": {NAME: VALUE}}; NAME: """ + ", ".join(MP_KEYS) + """
+  apply                (server.sh, before the game starts) the values saved since the last start into nebula.cfg
+dsp-backup restart [--by web] [--now|--cancel] [--json]   restart the server once nobody has been connected for 5 minutes
+                       (--now: at once, only with nobody connected)"""
+
+
+def multiplayer_main(cfg, argv, cmd):
+    as_json = "--json" in argv
+    args = [a for a in argv if a != "--json"]
+    mp = Multiplayer(cfg)
+
+    def out(result, text):
+        print(json.dumps({"ok": True, **result}) if as_json else text)
+        return 0
+    try:
+        if cmd == "restart":
+            by = "console"
+            if args[:2] == ["--by", "web"]:
+                by, args = "web", args[2:]
+            if args not in ([], ["--now"], ["--cancel"]):
+                raise Fail("bad-request", MULTIPLAYER_USAGE)
+            r = mp.restart({"--now": "now", "--cancel": "cancel"}.get(args[0] if args else "", "idle"), by)
+            return out(r, "Restart cancelled" if "cancelled" in r else "Restart requested")
+        if args == ["show"]:
+            r = mp.show()
+            return out(r, "\n".join([f"{k:<20} {'on' if v else 'off'}" for k, v in r["values"].items()]
+                                    + [f"{k:<20} {'set' if v else 'not set'}" for k, v in r["passwords"].items()]))
+        if args == ["set"]:
+            try:
+                d = json.loads(sys.stdin.read(65536) or "null")
+            except ValueError:
+                d = None
+            return out(mp.change(d), "Saved")
+        if args == ["apply"]:
+            mp.apply()
+            return 0
+        raise Fail("bad-request", MULTIPLAYER_USAGE)
+    except Fail as f:
+        if as_json:
+            print(json.dumps({"ok": False, "error": f.code, "message": f.message, **f.extra}))
+        else:
+            log(f"Multiplayer: {f.message}")
+        return EXIT.get(f.code, 2)
+    except OSError as err:
+        msg = f"{err.strerror or err}" + (f" ({err.filename})" if getattr(err, "filename", None) else "")
+        if as_json:
+            print(json.dumps({"ok": False, "error": "io", "message": msg}))
+        else:
+            log(f"Multiplayer: ERROR: {msg}")
+        return 2
+
+
 SETTINGS_USAGE = """dsp-backup settings COMMAND [--json]   (the WebUI's Settings; data/settings.json)
   show                 every setting: its value, where it comes from, what the template says
   get KEY              one value as text (mods: separated by spaces)
   set                  stdin: {"set": {KEY: VALUE}, "reset": [KEY]}; all or nothing
   pin                  stdin: {"new": "PIN"} or {"remove": true}
   reset KEY            back to the template's value (or the default)
-  reset pin            forgotten PIN: removes it; the template's WEBUI_PIN applies again (if any)
+  reset pin            forgotten PIN: removes it (set a new one in the WebUI's Settings, Access)
   seed                 (server.sh, each start) the template's values for settings not stored yet
  keys: """ + ", ".join(SETTINGS_DEFAULTS)
 
@@ -3608,6 +4198,8 @@ def main(argv):
         return cmd_now(cfg, argv[1], argv[2:] == ["--json"])
     elif cmd == "settings":
         return settings_main(cfg, argv[1:])
+    elif cmd in ("multiplayer", "restart"):
+        return multiplayer_main(cfg, argv[1:], cmd)
     elif cmd == "status" and len(argv) == 1:
         log(status_line(cfg))
         stem = newest_save(cfg.saves)

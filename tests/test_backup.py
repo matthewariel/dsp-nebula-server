@@ -11,6 +11,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import re
 import os
 import shutil
 import signal
@@ -117,6 +118,103 @@ class Header(Base):
         p = dsv(self.saves / "w.dsv", size=10000, tick=90748945, utc=638889537520000000, version=(0, 10, 32, 25783))
         h = bk.read_header(p)
         self.assertEqual((h["version"], h["tick"]), ("0.10.32.25783", 90748945))
+
+
+class GameSpeed(Base):
+    """The Server tab's game speed: ticks between the two newest autosaves of this run, over their times."""
+
+    def at(self, name, tick, t, **kw):
+        p = dsv(self.saves / f"{name}.dsv", tick=tick, **kw)
+        os.utime(p, (t, t))
+        return p
+
+    def test_from_the_two_newest_autosaves(self):
+        t = time.time() - 3600
+        self.assertEqual(bk.game_speed(self.saves)["ups"], None)  # nothing yet
+        self.at("_autosave_1", 60_000, t)
+        r = bk.game_speed(self.saves)
+        self.assertEqual((r["ups"], r["paused"], r["at"]), (None, False, int(t)))  # one autosave: not known yet
+        self.at("_autosave_0", 60_000 + 480 * 60, t + 480)  # 8 minutes at full speed
+        self.at("_autosave_2", 1_000, t - 480)  # older: not used
+        r = bk.game_speed(self.saves)
+        self.assertEqual((r["ups"], r["paused"], r["from"]), (60.0, False, ["_autosave_0", "_autosave_1"]))
+        self.at("_autosave_0", 60_000 + 480 * 30, t + 480)  # half speed
+        self.assertEqual(bk.game_speed(self.saves)["ups"], 30.0)
+
+    def test_paused_and_this_run_only(self):
+        t = time.time() - 3600
+        self.at("_autosave_1", 5_000, t)
+        self.at("_autosave_0", 5_000, t + 480)  # the ticks did not move: paused
+        r = bk.game_speed(self.saves)
+        self.assertEqual((r["ups"], r["paused"]), (0.0, True))
+        # Saves from before the game had loaded (SINCE) do not count; then _lastexit_ of this run does.
+        self.at("_lastexit_", 5_000 + 600 * 60, t + 1080)
+        self.assertEqual(bk.game_speed(self.saves, since=t + 500)["ups"], None)  # only _lastexit_ is of this run
+        r = bk.game_speed(self.saves, since=t + 400)
+        self.assertEqual((r["ups"], r["from"]), (60.0, ["_lastexit_", "_autosave_0"]))
+        self.assertEqual(bk.game_speed(self.saves)["from"], ["_autosave_0", "_autosave_1"])  # no SINCE: no _lastexit_
+
+    def test_incomplete_close_or_older_saves_say_nothing(self):
+        t = time.time() - 3600
+        self.at("_autosave_1", 5_000, t)
+        self.at("_autosave_0", 9_000, t + 480, complete=False)  # being written
+        self.assertEqual(bk.game_speed(self.saves)["ups"], None)
+        self.at("_autosave_0", 9_000, t + 5)  # too close to tell
+        self.assertEqual(bk.game_speed(self.saves)["ups"], None)
+        self.at("_autosave_0", 1_000, t + 480)  # an older save was loaded in between
+        self.assertEqual(bk.game_speed(self.saves)["ups"], None)
+
+    def test_headers_only(self):
+        t = time.time() - 3600
+        self.at("_autosave_1", 0, t, size=3 << 20)
+        self.at("_autosave_0", 480 * 60, t + 480, size=3 << 20)
+        real_open, sizes = open, []
+
+        class Spy:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.f.close()
+
+            def read(self, n=-1):
+                b = self.f.read(n)
+                sizes.append(len(b))
+                return b
+
+            def fileno(self):
+                return self.f.fileno()
+        bk.open = lambda path, mode="r", *a, **k: Spy(real_open(path, mode, *a, **k))
+        try:
+            self.assertEqual(bk.game_speed(self.saves)["ups"], 60.0)
+        finally:
+            del bk.open
+        self.assertTrue(sizes and max(sizes) <= 64, sizes)
+
+
+class ServerLog(unittest.TestCase):
+    def test_log_lines_go_to_the_file_when_set(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "server.log"
+            old = os.environ.pop("DSP_LOG_FILE", None)
+            try:
+                quiet(bk.log, "no file set")
+                self.assertFalse(f.exists())
+                os.environ["DSP_LOG_FILE"] = str(f)
+                quiet(bk.log, "Backups: one line")
+                self.assertRegex(f.read_text(), r"^\[\d\d:\d\d:\d\d\] Backups: one line\n$")
+                f.write_bytes(b"x" * (bk.LOG_MAX + 1))  # past the limit: moved to .1, a new file begins
+                quiet(bk.log, "after")
+                self.assertEqual((f.with_name("server.log.1").stat().st_size, f.read_text()[-6:]), (bk.LOG_MAX + 1, "after\n"))
+                os.environ["DSP_LOG_FILE"] = str(Path(d) / "missing" / "server.log")
+                quiet(bk.log, "never fails")
+            finally:
+                os.environ.pop("DSP_LOG_FILE", None)
+                if old is not None:
+                    os.environ["DSP_LOG_FILE"] = old
 
 
 class SaveSet(Base):
@@ -973,6 +1071,27 @@ class SaveDetails(Base):
 
 
 class Ids(unittest.TestCase):
+    def test_galaxy_names(self):
+        import random
+        r = random.Random(7)
+        for _ in range(500):
+            n = bk.galaxy_name(r)
+            self.assertRegex(n, r"^[a-z]+(-[a-z]+){1,2}$")
+            self.assertEqual(bk.id_problem(n), "", n)
+            self.assertLessEqual(len(n), 40)
+        for words in (bk.NAME_ADJ, bk.NAME_STAR, bk.NAME_NOUN):
+            self.assertEqual(len(words), len(set(words)))
+            self.assertTrue(all(re.fullmatch(r"[a-z]+", x) for x in words))
+        self.assertFalse(set(bk.NAME_ADJ) & set(bk.NAME_NOUN))  # no deep-deep
+        # Unique: a taken name is never given; when (nearly) all are taken a number goes on the end.
+        taken = set()
+        for _ in range(300):
+            n = bk.new_save_id(taken.__contains__, random.Random(len(taken)))
+            self.assertNotIn(n, taken)
+            taken.add(n)
+        n = bk.new_save_id(lambda x: not x.endswith("-2"), random.Random(1), tries=5)
+        self.assertTrue(n.endswith("-2") and bk.id_problem(n) == "", n)
+
     def test_rules(self):
         for good in ("main", "jasons-run", "a", "w_2", "x" * 40, "9lives"):
             self.assertEqual(bk.id_problem(good), "", good)
@@ -1039,19 +1158,50 @@ class Migration(WBase):
         quiet(w.init)  # a second start changes nothing
         self.assertEqual(w.state()["active"], "main")
 
-    def test_no_saves_new_main(self):
+    def test_no_saves_new_galaxy_name(self):
+        # A fresh install: the new game's save gets a galaxy name (not main), used as its name too.
         w = self.w()
-        quiet(w.init)
-        self.assertEqual(w.active(), "main")
+        _, err = quiet(w.init)
+        wid = w.active()
+        self.assertNotEqual(wid, "main")
+        self.assertRegex(wid, r"^[a-z]+(-[a-z]+){1,2}$")
+        self.assertEqual(bk.id_problem(wid), "")
+        self.assertIn(f"the new game is the save {wid}", err)
         self.assertIsNone(w.request())
-        self.assertEqual(w.list()["worlds"][0]["has_save"], False)
+        e = w.list()["worlds"][0]
+        self.assertEqual((e["id"], e["name"], e["has_save"]), (wid, wid, False))
+        quiet(w.init)  # a second start keeps it
+        self.assertEqual(w.active(), wid)
+        # Two fresh installs do not share a name (the lab and tests tell them apart).
+        names = {bk.galaxy_name() for _ in range(40)}
+        self.assertGreater(len(names), 30)
+
+    def test_new_game_seed_from_the_log(self):
+        # Nebula's -newgame-cfg picks a random seed (galaxySeed -1); the log line says which, and world.json keeps
+        # it with the stars for the WebUI until the first autosave.
+        glog = Path(self.tmp.name) / "LogOutput.log"
+        glog.write_text("[Info   :NebulaMultiplayerMod] >> Creating new game (48213907, 64, 1.0)\n"
+                        "==== Game load completed ====\n")
+        w = bk.Worlds(bk.Config(), dict(os.environ, DSP_GAME_LOG=str(glog)))
+        quiet(w.init)
+        wid = w.active()
+        self.assertTrue(w.loaded())
+        info = w.info(wid)
+        self.assertEqual((info["galaxy_seed"], info["star_count"], info["resource_multiplier"]), (48213907, 64, 1.0))
+        e = w.list()["worlds"][0]
+        self.assertEqual((e["galaxy_seed"], e["star_count"], e["save"]), (48213907, 64, None))
+        # A loaded save: its header wins, and a log without the line changes nothing.
+        glog.write_text("==== Game load completed ====\n")
+        self.assertTrue(w.loaded())
+        self.assertEqual(w.info(wid)["galaxy_seed"], 48213907)
+        self.assertEqual(bk.new_game_desc(Path(self.tmp.name) / "missing.log"), {})
 
     def test_first_import_runs_when_nothing_else(self):
         self.set_of(self.root / "import" if (self.root / "import").mkdir(parents=True) is None else None, "pcsave",
                     name="From PC")
         w = self.w()
         _, err = quiet(w.init)
-        self.assertIn("imported pcsave.dsv as world from-pc", err)
+        self.assertIn("imported pcsave.dsv as save from-pc", err)
         self.assertEqual(w.request()["to"], "from-pc")
         r, _ = quiet(w.apply)
         self.assertEqual((r["applied"], r["to"], r["from"]), (True, "from-pc", ""))
@@ -1098,7 +1248,7 @@ class Import(WBase):
                                "junk.dsv", "junk.why.txt"])
         self.assertIn("newer than the 0.10.35.29659", (self.imp / "rejected" / "future.why.txt").read_text())
         self.assertIn("incomplete", (self.imp / "rejected" / "cut.why.txt").read_text())
-        self.assertEqual(self.w_.ids(), ["main"])
+        self.assertEqual(self.w_.ids(), [self.w_.active()])
 
     def test_copying_mismatch_and_links_stay(self):
         self.set_of(self.imp, "young", age=5)
@@ -1285,7 +1435,7 @@ class Switch(WBase):
         w = self.request()
         r, err = quiet(w.apply)
         self.assertFalse(r["applied"])
-        self.assertIn("no complete save to file away", err)
+        self.assertIn("no complete save file to put away", err)
         self.assertEqual(self.layout(), before)
         self.assertEqual((w.active(), w.state()["switch_failed"]["world"]), ("main", "b"))
         self.assertIsNone(w.request())
@@ -1317,6 +1467,19 @@ class Switch(WBase):
 
     def test_new_world_and_restore_request(self):
         w = self.w()
+        # No id: a galaxy name that no save, trashed save or backup folder has.
+        (self.backups / "orion-drift").mkdir(parents=True, exist_ok=True)
+        r, err = quiet(w.new)
+        self.assertNotEqual(r["id"], "orion-drift")
+        self.assertEqual((bk.id_problem(r["id"]), w.info(r["id"])["name"]), ("", r["id"]))
+        self.assertIn(f"made the new save {r['id']}", err)
+        cli = lambda *a: subprocess.run([sys.executable, "-I", PATH, "world", "new", *a, "--json"], capture_output=True,
+                                        text=True, env=dict(os.environ), timeout=60)
+        p = cli()
+        out = json.loads(p.stdout)
+        self.assertEqual((p.returncode, out["ok"]), (0, True))
+        self.assertTrue((self.root / "worlds" / out["id"]).is_dir())
+        self.assertEqual(cli("a", "b").returncode, 2)
         quiet(w.new, "fresh", "Fresh start")
         quiet(w.load, "fresh")
         r, _ = quiet(w.apply)
@@ -1355,7 +1518,7 @@ class SaveOnce(WBase):
         self.assertEqual(quiet(w.save_var, "cut")[0], (2, ""))
         r, err = quiet(w.save_var, "nothing-here")
         self.assertEqual(r, (1, ""))
-        self.assertIn("names no world", err)
+        self.assertIn("names no save id", err)
 
     def test_world_id_once(self):
         w = self.w()
@@ -1403,7 +1566,7 @@ class WorldBackups(WBase):
         # Other worlds' backups get no new ones: they stay as they are, and the message counts them in.
         bk.free_bytes = lambda path: int(5e9)
         warn = bk.space_warning(cfg, 10_000)
-        self.assertIn("plus 20.0 GB of other worlds", warn)
+        self.assertIn("plus 20.0 GB of other saves", warn)
         bk.free_bytes = lambda path: int(500e9)
         self.assertEqual(bk.space_warning(cfg, 10_000), "")
 
@@ -1685,7 +1848,7 @@ class SettingsStore(Base):
         quiet(self.s().change, {"set": {"backups_on": True}})
         self.assertEqual((bk.Config().on, bk.Config().keep), (True, 12))
         quiet(self.s().change, {"set": {"backups_on": False}})
-        self.assertIn("turned off in the WebUI", bk.status_line(bk.Config()))
+        self.assertIn("turned off in the WebUI (Backups tab)", bk.status_line(bk.Config()))
         # A mode without backups (a hook): off, whatever is stored.
         quiet(self.s().change, {"set": {"backups_on": True}})
         os.environ["DSP_BACKUPS_OFF"] = "1"
@@ -1724,7 +1887,7 @@ class SettingsStore(Base):
     def test_cli_get_set_show_and_pin(self):
         def cli(*args, stdin=None):
             p = subprocess.run([sys.executable, "-I", PATH, "settings", *args], input=stdin, capture_output=True,
-                               text=True, env=dict(os.environ, MODS="A-B,C-D", WEBUI_PIN=""))
+                               text=True, env=dict(os.environ, MODS="A-B,C-D"))
             return p.returncode, p.stdout, p.stderr
         self.assertEqual(cli("get", "mods")[1], "A-B C-D\n")
         self.assertEqual(cli("get", "backups_on")[1], "on\n")
@@ -1748,25 +1911,24 @@ class SettingsStore(Base):
         self.assertEqual((self.stored()["pin"]["state"], self.stored()["pin"]["ver"]), ("off", 2))
         self.assertIn("pin", cli("show")[1])
 
-    def test_pin_seed_once_and_reset(self):
-        os.environ["WEBUI_PIN"] = "1357"
-        quiet(self.s().seed)
-        rec = self.stored()["pin"]
-        self.assertEqual((rec["state"], rec["from"]), ("set", "template"))
-        quiet(self.s().set_pin, {"remove": True})
-        quiet(self.s().seed)  # removed in the WebUI: the template does not bring it back
-        self.assertEqual(self.stored()["pin"]["state"], "off")
-        r, err = quiet(self.s().reset_pin)  # the console recovery: the template's PIN applies again
-        self.assertEqual(r["pin"]["state"], "set")
-        self.assertTrue(bk.pin_matches("1357", self.stored()["pin"]))
-        self.assertEqual(self.stored()["pin"]["ver"], 3)
-        os.environ["WEBUI_PIN"] = ""
-        quiet(self.s().reset_pin)
-        self.assertNotIn("pin", self.stored())
-        os.environ["WEBUI_PIN"] = "abc"
-        _, err = quiet(self.s().seed)
-        self.assertIn("not 4 to 64", err)
-        self.assertNotIn("pin", self.stored())
+    def test_pin_only_from_the_webui_and_reset(self):
+        os.environ["WEBUI_PIN"] = "1357"  # no longer read: the PIN is set in the WebUI only
+        try:
+            quiet(self.s().seed)
+            self.assertNotIn("pin", self.stored())
+            self.assertEqual(self.s().show()["pin"]["state"], "off")
+        finally:
+            del os.environ["WEBUI_PIN"]
+        quiet(self.s().set_pin, {"new": "2468"})
+        self.assertEqual(self.s().show()["pin"], {"state": "set", "from": "webui"})
+        quiet(self.s().seed)  # a start keeps it
+        self.assertTrue(bk.pin_matches("2468", self.stored()["pin"]))
+        r, err = quiet(self.s().reset_pin)  # the console recovery: no PIN until one is set in the WebUI
+        self.assertEqual(r["pin"]["state"], "off")
+        self.assertEqual((self.stored()["pin"]["state"], self.stored()["pin"]["ver"]), ("off", 2))
+        self.assertIsNone(self.s().pin())
+        self.assertIn("the WebUI has no PIN now", err)
+        self.assertNotIn("2468", err)
 
     def test_keeper_reloads_settings(self):
         k = KeeperSteps.keeper(self)
@@ -2217,6 +2379,334 @@ class SafetyMisc(WBase):
             bk.os.geteuid, bk.os.execvp = real_uid, real_exec
         self.assertEqual(calls[0][:6], ["setpriv", "--reuid", "99", "--regid", "100", "--init-groups"])
         self.assertEqual(calls[0][-3:], ["settings", "reset", "pin"])
+
+
+NEBULA_CFG = (
+    "## Settings file was created by plugin NebulaMultiplayerMod v0.9.12\n"
+    "## Plugin GUID: dsp.nebula-multiplayer\n"
+    "\n"
+    "[Nebula - Settings]\n"
+    "\n"
+    "# Setting type: String\n"
+    "# Default value: \n"
+    "Nickname = Host\n"
+    "\n"
+    "# Setting type: String\n"
+    "# Default value: \n"
+    "ServerPassword=old-join\n"
+    "\n"
+    "# Setting type: Boolean\n"
+    "# Default value: false\n"
+    "#RemoteAccessEnabled = true\n"
+    "RemoteAccessEnabled = false\n"
+    "\n"
+    "RemoteAccessPassword = \n"
+    "\n"
+    "  AutoPauseEnabled   =   true   \n"
+    "\n"
+    "EnableInvincibleMode = false\n"
+    "\n"
+    "[Other]\n"
+    "\n"
+    "ServerPassword = not-nebula\n"
+)
+
+
+class MultiplayerCfg(Base):
+    def setUp(self):
+        super().setUp()
+        self.data = Path(self.tmp.name) / "data"
+        self.path = self.data / "game" / "BepInEx" / "config" / "nebula.cfg"
+        self.path.parent.mkdir(parents=True)
+
+    def mp(self):
+        return bk.Multiplayer(bk.Config())
+
+    def test_round_trip_changes_only_the_values(self):
+        self.path.write_bytes(NEBULA_CFG.encode())
+        r, err = quiet(self.mp().change, {"set": {"join_password": "n3w", "commands_on": True,
+                                                  "commands_password": 'a\\b"c', "auto_pause": False,
+                                                  "invincible": True}})
+        want = (NEBULA_CFG.replace("ServerPassword=old-join\n", "ServerPassword=n3w\n")
+                .replace("RemoteAccessEnabled = false\n", "RemoteAccessEnabled = true\n")
+                .replace("RemoteAccessPassword = \n", 'RemoteAccessPassword = a\\\\b\\"c\n')
+                .replace("  AutoPauseEnabled   =   true   \n", "  AutoPauseEnabled   =   false   \n")
+                .replace("EnableInvincibleMode = false\n", "EnableInvincibleMode = true\n"))
+        self.assertEqual(self.path.read_bytes().decode(), want)
+        self.assertEqual((self.path.parent / "nebula.cfg.bak").read_bytes().decode(), NEBULA_CFG)
+        self.assertIn("ServerPassword = not-nebula", self.path.read_text())  # another section: untouched
+        self.assertEqual(r["values"], {"commands_on": True, "auto_pause": False, "invincible": True})
+        self.assertEqual(r["passwords"], {"join_password": True, "commands_password": True})
+        self.assertTrue(r["restart_needed"])
+        # What BepInEx reads back (trimmed, unescaped): the password as typed.
+        found = bk.cfg_read(self.path.read_text())
+        self.assertEqual(bk.cfg_unescape(found[(bk.NEBULA_SECTION, "RemoteAccessPassword")]), 'a\\b"c')
+        # Never a password in the answer or the log.
+        for secret in ("n3w", 'a\\b"c', "old-join"):
+            self.assertNotIn(secret, json.dumps(r))
+            self.assertNotIn(secret, err)
+        self.assertIn("join_password set", err)
+        # The same values again: nothing written (byte for byte the same file, no new .bak).
+        before = self.path.stat().st_mtime_ns
+        (self.path.parent / "nebula.cfg.bak").unlink()
+        quiet(self.mp().change, {"set": {"invincible": True, "auto_pause": False}})
+        self.assertEqual((self.path.stat().st_mtime_ns, self.path.read_text()), (before, want))
+        self.assertFalse((self.path.parent / "nebula.cfg.bak").exists())
+
+    def test_crlf_and_no_final_newline_kept(self):
+        text = "[Nebula - Settings]\r\nServerPassword = x\r\nEnableInvincibleMode = false"
+        self.path.write_bytes(text.encode())
+        quiet(self.mp().change, {"set": {"invincible": True}})
+        self.assertEqual(self.path.read_bytes(), b"[Nebula - Settings]\r\nServerPassword = x\r\nEnableInvincibleMode = true")
+
+    def test_missing_keys_go_into_their_section(self):
+        self.path.write_text("[Nebula - Settings]\n\nNickname = Host\n\n[Later]\nX = 1\n")
+        quiet(self.mp().change, {"set": {"invincible": True, "join_password": "pw"}})
+        text = self.path.read_text()
+        self.assertTrue(text.startswith("[Nebula - Settings]\n\nNickname = Host\n\n# Setting type: Boolean\n"
+                                        "# Default value: false\nEnableInvincibleMode = true\n\n# Setting type: String\n"
+                                        "# Default value: \nServerPassword = pw\n\n[Later]\nX = 1\n"), text)
+        # No section at all: added at the end (after a start, so nothing is still waiting to be applied).
+        quiet(self.mp().apply)
+        self.path.write_text("[Other]\nA = 1\n")
+        quiet(self.mp().change, {"set": {"auto_pause": False}})
+        self.assertEqual(self.path.read_text(), "[Other]\nA = 1\n\n[Nebula - Settings]\n\n# Setting type: Boolean\n"
+                                                "# Default value: true\nAutoPauseEnabled = false\n")
+        self.assertEqual(bk.cfg_read(self.path.read_text())[(bk.NEBULA_SECTION, "AutoPauseEnabled")], "false")
+
+    def test_commands_on_needs_a_password(self):
+        self.path.write_text(NEBULA_CFG)
+        for change in ({"commands_on": True}, {"commands_on": True, "commands_password": ""}):
+            with self.assertRaises(bk.Fail) as cm:
+                quiet(self.mp().change, {"set": change})
+            self.assertEqual((cm.exception.code, cm.exception.extra.get("field")), ("bad-request", "commands_password"))
+        self.assertEqual(self.path.read_text(), NEBULA_CFG)  # nothing written
+        quiet(self.mp().change, {"set": {"commands_on": True, "commands_password": "pw"}})
+        with self.assertRaises(bk.Fail):  # removing the password while they are on
+            quiet(self.mp().change, {"set": {"commands_password": ""}})
+        r, _ = quiet(self.mp().change, {"set": {"commands_on": False, "commands_password": ""}})
+        self.assertEqual(r["passwords"]["commands_password"], False)
+        for bad in (" pw", "pw ", "a\nb", "x" * 65, 5, None):
+            with self.assertRaises(bk.Fail):
+                quiet(self.mp().change, {"set": {"join_password": bad}})
+        for bad in ({"set": {"nope": 1}}, {"set": {"commands_on": "yes"}}, {"x": {}}, []):
+            with self.assertRaises(bk.Fail):
+                quiet(self.mp().change, bad)
+
+    def test_before_the_first_start_then_apply(self):
+        r, _ = quiet(self.mp().change, {"set": {"join_password": "secret1", "invincible": True}})
+        self.assertFalse(self.path.exists())
+        self.assertEqual((r["file"], r["pending"], r["passwords"]["join_password"], r["values"]["invincible"]),
+                         (False, True, True, True))
+        pend = self.data / ".multiplayer-pending.json"
+        self.assertEqual(pend.stat().st_mode & 0o777, 0o600)
+        (self.data / ".restart-request.json").write_text('{"when": "idle"}')
+        _, err = quiet(self.mp().apply)
+        self.assertNotIn("secret1", err)
+        found = bk.cfg_read(self.path.read_text())
+        self.assertEqual((found[(bk.NEBULA_SECTION, "ServerPassword")],
+                          found[(bk.NEBULA_SECTION, "EnableInvincibleMode")]), ("secret1", "true"))
+        self.assertFalse(pend.exists())
+        self.assertFalse((self.data / ".multiplayer-restart").exists())
+        self.assertFalse((self.data / ".restart-request.json").exists())
+        r = self.mp().show()
+        self.assertEqual((r["file"], r["pending"], r["restart_needed"]), (True, False, False))
+        # Applied over a file the game wrote: only those keys change.
+        self.path.write_text(NEBULA_CFG)
+        quiet(self.mp().change, {"set": {"invincible": True}})
+        self.assertEqual(self.path.read_text(), NEBULA_CFG.replace("EnableInvincibleMode = false", "EnableInvincibleMode = true"))
+
+    def test_files_are_private(self):
+        # nebula.cfg and its .bak hold the passwords: 0600 whatever the old file had; a link as .bak is replaced.
+        self.path.write_text(NEBULA_CFG)
+        self.path.chmod(0o644)
+        target = Path(self.tmp.name) / "elsewhere"
+        target.write_text("keep\n")
+        bak = self.path.parent / "nebula.cfg.bak"
+        bak.symlink_to(target)
+        quiet(self.mp().change, {"set": {"join_password": "pw1"}})
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(bak.is_symlink())
+        self.assertEqual((bak.stat().st_mode & 0o777, bak.read_text()), (0o600, NEBULA_CFG))
+        self.assertEqual(target.read_text(), "keep\n")
+        # A file made by apply before the first start, and the wanted values: never wider than 0600, not even the
+        # temporary file before its rename.
+        self.path.unlink()
+        modes, real = [], os.replace
+
+        def replace(src, dst):
+            modes.append((Path(dst).name, os.stat(src).st_mode & 0o777))
+            return real(src, dst)
+        with mock.patch.object(bk.os, "replace", replace):
+            quiet(self.mp().change, {"set": {"join_password": "pw2"}})
+            quiet(self.mp().apply)
+        self.assertEqual(modes, [(".multiplayer-pending.json", 0o600), ("nebula.cfg", 0o600)])
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_white_space_password_in_the_file_is_none(self):
+        # Nebula treats a password that is empty or white space after BepInEx's unescaping as none.
+        self.path.write_text(NEBULA_CFG.replace("RemoteAccessPassword = \n", "RemoteAccessPassword = \\t\n")
+                             .replace("ServerPassword=old-join\n", "ServerPassword = \\n \\r\n"))
+        r = self.mp().show()
+        self.assertEqual(r["passwords"], {"join_password": False, "commands_password": False})
+        with self.assertRaises(bk.Fail) as cm:
+            quiet(self.mp().change, {"set": {"commands_on": True}})
+        self.assertEqual(cm.exception.extra.get("field"), "commands_password")
+        # BepInEx's unescaping: unknown escapes keep their backslash, a Windows path is taken as it is.
+        self.assertEqual(bk.cfg_unescape(r"x\q\0\v"), "x\\q\0\v")
+        self.assertEqual(bk.cfg_unescape(r"C:\games\dsp"), r"C:\games\dsp")
+        self.assertEqual(bk.cfg_unescape(bk.cfg_escape(r"C:\x")), r"C:\x")
+
+    def test_newer_change_wins_over_waiting_values(self):
+        # Saved before the file exists, then the game makes the file, then a newer change: the newer one is shown,
+        # written and applied at the next start; the older one never comes back.
+        quiet(self.mp().change, {"set": {"auto_pause": False, "commands_on": True, "commands_password": "pw"}})
+        self.path.write_text(NEBULA_CFG)  # the first start's file, without the values above
+        r, _ = quiet(self.mp().change, {"set": {"auto_pause": True, "commands_on": False}})
+        self.assertEqual((r["values"]["auto_pause"], r["values"]["commands_on"]), (True, False))
+        found = bk.cfg_read(self.path.read_text())
+        self.assertEqual((found[(bk.NEBULA_SECTION, "AutoPauseEnabled")], found[(bk.NEBULA_SECTION, "RemoteAccessEnabled")],
+                          found[(bk.NEBULA_SECTION, "RemoteAccessPassword")]), ("true", "false", "pw"))
+        quiet(self.mp().apply)
+        found = bk.cfg_read(self.path.read_text())
+        self.assertEqual((found[(bk.NEBULA_SECTION, "AutoPauseEnabled")], found[(bk.NEBULA_SECTION, "RemoteAccessEnabled")]),
+                         ("true", "false"))
+        self.assertEqual(self.mp().show()["values"]["auto_pause"], True)
+        # A change lost to BepInEx rewriting the file while the game starts comes back at the next start.
+        quiet(self.mp().change, {"set": {"invincible": True}})
+        self.path.write_text(NEBULA_CFG)  # BepInEx's save from what it read before the change
+        r = self.mp().show()
+        self.assertEqual((r["values"]["invincible"], r["restart_needed"]), (True, True))
+        quiet(self.mp().apply)
+        self.assertEqual(bk.cfg_read(self.path.read_text())[(bk.NEBULA_SECTION, "EnableInvincibleMode")], "true")
+        self.assertFalse((self.data / ".multiplayer-pending.json").exists())
+
+    def test_apply_that_fails_still_uses_up_the_restart_request(self):
+        self.path.write_text(NEBULA_CFG)
+        quiet(self.mp().change, {"set": {"invincible": True}})
+        (self.data / ".restart-request.json").write_text('{"when": "now"}')
+        mp = self.mp()
+        with mock.patch.object(bk.Multiplayer, "write_cfg", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(OSError):
+                quiet(mp.apply)
+        self.assertFalse((self.data / ".restart-request.json").exists())  # no restart again and again
+        self.assertTrue((self.data / ".multiplayer-pending.json").exists())  # tried again at the next start
+        self.assertTrue(self.mp().show()["restart_needed"])
+
+    def test_cli_and_restart(self):
+        self.path.write_text(NEBULA_CFG)
+
+        def cli(*args, stdin=None):
+            p = subprocess.run([sys.executable, "-I", PATH, *args], input=stdin, capture_output=True, text=True)
+            return p.returncode, json.loads(p.stdout) if p.stdout.strip().startswith("{") else p.stdout, p.stderr
+        rc, out, err = cli("multiplayer", "set", "--json", stdin=json.dumps({"set": {"join_password": "topsecret"}}))
+        self.assertEqual((rc, out["ok"], out["passwords"]["join_password"]), (0, True, True))
+        self.assertNotIn("topsecret", json.dumps(out) + err)
+        rc, out, _ = cli("multiplayer", "show", "--json")
+        self.assertNotIn("topsecret", json.dumps(out))
+        rc, out, _ = cli("multiplayer", "set", "--json", stdin=json.dumps({"set": {"commands_on": True}}))
+        self.assertEqual((rc, out["error"], out["field"]), (2, "bad-request", "commands_password"))
+        rc, out, _ = cli("restart", "--by", "web", "--json")
+        self.assertEqual((rc, out["error"]), (2, "refused"))  # no server.sh running
+        # A stand-in server.sh: "now" signals it at once; with a player on, "now" is refused.
+        base = Path(self.tmp.name)
+        fake, mark, ready = base / "server.sh", base / "hup", base / "ready"
+        fake.write_text(f"#!/bin/bash\ntrap 'echo hup >{mark}; exit 0' HUP\n: >{ready}\nwhile :; do sleep 0.1; done\n")
+        fake.chmod(0o755)
+        server = subprocess.Popen([str(fake)])
+        try:
+            for _ in range(200):
+                if ready.exists():
+                    break
+                time.sleep(0.05)
+            (base / "server.pid").write_text(f"{server.pid}\n")
+            rc, out, _ = cli("restart", "--by", "web", "--json")
+            self.assertEqual((rc, out["requested"]["when"], out["signalled"]), (0, "idle", False))
+            self.assertEqual(self.mp().show()["restart"]["when"], "idle")
+            rc, out, _ = cli("restart", "--cancel", "--json")
+            self.assertEqual((rc, out["cancelled"]), (0, True))
+            real = bk.players
+            with mock.patch.object(bk, "players", lambda port: 2):
+                with self.assertRaises(bk.Fail) as cm:
+                    quiet(self.mp().restart, "now")
+            self.assertEqual(cm.exception.code, "players-connected")
+            self.assertIs(bk.players, real)
+            self.assertFalse((self.data / ".restart-request.json").exists())
+            rc, out, _ = cli("restart", "--now", "--json")
+            self.assertEqual((rc, out["signalled"]), (0, True))
+            server.wait(10)
+            self.assertEqual(mark.read_text(), "hup\n")
+        finally:
+            server.kill()
+            server.wait()
+
+
+class KeeperReloadRestart(Base):
+    def keeper(self):
+        self.now = [1_000_000.0]
+        base = Path(self.tmp.name)
+        self.glog = base / "LogOutput.log"
+        self.glog.write_text("Listening server on port 8470\n")
+        self.status = base / "status.json"
+        os.environ["DSP_STATUS_FILE"] = str(self.status)
+        e = dict(os.environ, DSP_GAME_LOG=str(self.glog), DSP_SERVER_PID="424242", BACKUP_KEEP="0",
+                 UPDATE_IDLE_SECONDS="300")
+        k = bk.Keeper(bk.Config(), env=e, clock=lambda: self.now[0])
+        self.hups = []
+        k.hup = lambda why: self.hups.append(why) or True
+        return k
+
+    def loaded(self, k):
+        with open(self.glog, "a") as f:
+            f.write("[Info   :NebulaMultiplayerMod] ==== Game load completed ====\n")
+        return k.game_loaded()
+
+    def test_server_load_resets_the_game_speed(self):
+        k = self.keeper()
+        self.status.write_text(json.dumps({"state": "server-running", "since": 100, "step_since": 100}))
+        self.assertFalse(k.step_reload())  # not loaded yet
+        self.assertTrue(self.loaded(k))
+        self.assertFalse(k.step_reload())  # the start's own load
+        with open(self.glog, "a") as f:
+            f.write("Get RemoteServerCommand: ServerLoad\nReceived command to load _autosave_2\n")
+        self.assertFalse(k.step_reload())
+        self.now[0] += 60
+        with open(self.glog, "a") as f:  # the mark arrives in two writes
+            f.write("[Info   :NebulaMultiplayerMod] ==== Game load ")
+        self.assertFalse(k.step_reload())
+        with open(self.glog, "a") as f:
+            f.write("completed ====\n")
+        self.assertTrue(quiet(k.step_reload)[0])
+        st = json.loads(self.status.read_text())
+        self.assertEqual((st["since"], st["step_since"]), (100, 100))  # the uptime stays
+        self.assertGreater(st["loaded_at"], 100)
+        self.assertFalse(k.step_reload())  # once per load
+
+    def test_restart_when_nobody_is_on(self):
+        k = self.keeper()
+        mp = bk.Multiplayer(bk.Config())
+        self.assertFalse(k.step_restart())
+        mp.restart_path.parent.mkdir(parents=True, exist_ok=True)
+        bk.write_json(mp.restart_path, {"when": "idle", "created": 1})
+        count = [1]
+        with mock.patch.object(bk, "players", lambda port: count[0]):
+            self.assertFalse(quiet(k.step_restart)[0])  # not loaded yet
+            self.loaded(k)
+            self.assertFalse(quiet(k.step_restart)[0])  # a player is on
+            count[0] = 0
+            self.assertFalse(quiet(k.step_restart)[0])
+            self.now[0] += 299
+            self.assertFalse(quiet(k.step_restart)[0])
+            count[0] = 1
+            self.assertFalse(quiet(k.step_restart)[0])  # somebody came back: the 5 minutes start over
+            count[0] = 0
+            self.now[0] += 10
+            self.assertFalse(quiet(k.step_restart)[0])
+            self.now[0] += 301
+            self.assertTrue(quiet(k.step_restart)[0])
+        self.assertIn("new settings", self.hups[-1])
+        bk.write_json(mp.restart_path, {"when": "now", "created": 2})
+        self.assertTrue(quiet(k.step_restart)[0])
 
 
 if __name__ == "__main__":

@@ -118,7 +118,7 @@ called `cache`), and its descriptions, the README and the container give the adv
   `/game`, `/mods` or `/data` (or a folder below them) is mounted with type `fuse.shfs`, it logs one line starting
   with `Storage:` and sets `DSP_STORAGE=shfs`, which `login_status` writes as `storage` into `status.json`.
 - The setup page then shows a note (`NOTICE` in `web/tracker.js`): the first start is much slower; set the
-  Appdata path to `/mnt/cache/appdata/dyson-sphere-program-nebula` (the pool's name in place of `cache`), when the
+  Appdata path to `/mnt/cache/appdata/dsp-nebula` (the pool's name in place of `cache`), when the
   appdata share is kept on that pool only.
 
 A pool path shows up in `mountinfo` as the pool's own file system (`btrfs`, `xfs`,
@@ -262,6 +262,10 @@ which cannot happen next to the running game's offline Steam, so it is downloade
 
 ## Worlds
 
+Users call a world a **save**: the WebUI (the *Saves* tab, *New save*, *Load this save*), the README, the template
+and the messages the WebUI shows say save. The code, the `dsp-backup world ...` commands, the API (`/api/worlds`,
+the `world` fields) and the folders (`saves/worlds/<id>/`) keep the word world; this section uses it too.
+
 `bin/dsp-backup world ...`, on in mode server (`worlds=on` in `server.sh`; an image built on this one can turn it
 off in its hook, and then everything behaves as in 1.0). One folder for the user, the game's `Save/` for the
 running world only.
@@ -284,10 +288,29 @@ World id: `[a-z0-9][a-z0-9_-]{0,39}`, not `import`, `previous`, `trash`, `worlds
 `world`, `kept` or `restored-*`. It is the folder name and the name passed to `-load`, and never changes; the display
 name is in `world.json` (`world.json` and `RUNNING.txt` are never part of a save set).
 
+**Galaxy names.** A new world made without an id (the first start of a new install, *New save* with the name left
+empty, `world new` without ID) gets a random name written like a container name: `galaxy_name` joins a star or
+constellation name, an adjective and a noun from our own short lists (`NAME_STAR`, `NAME_ADJ`, `NAME_NOUN`) as
+`star-noun`, `adjective-noun` or `adjective-star-noun` (`cygnus-drift`, `silent-expanse`, `pale-orion-reach`), with
+`random.SystemRandom`. `Worlds.galaxy_id` draws until the name is a valid id that no world folder, trash entry
+(`<time>_<id>`) or backup folder (`backups/<id>/`) uses; after 200 tries a number goes on the end. The display name
+of such a world is the id itself. A 1.0 upgrade still becomes `main`.
+
+**Seed of a new game.** The server starts a world without a `.dsv` with `-newgame-cfg`. Nebula
+(`NebulaModel/CommandLineOptions.cs`, `ParseNewGameConfigArguments`) first makes a game description with a random
+seed (`new DotNet35Random((int)(DateTime.UtcNow.Ticks / 10000L))`, then `random.Next(100000000)`, 64 stars,
+resources 1.0), then `GameDescSettings.ApplyModConfigFileSettings` reads `BepInEx/config/nebulaGameDescSettings.cfg`,
+whose `galaxySeed` defaults to `-1` ("Negative value: Random") and replaces the seed only when it is 0 or more. So
+two fresh servers get different galaxies unless the user set a seed in that file; the image writes no seed of its
+own and never changes the file. When the game has loaded (`world loaded`, called by the keeper), the line
+`>> Creating new game (SEED, STARS, RESOURCES)` from the game's log goes into the world's `world.json`
+(`galaxy_seed`, `star_count`, `resource_multiplier`), so the WebUI shows them before the first autosave; after that
+the save's own header is read.
+
 **Start** (`server.sh`, before the setup and Steam, the game stopped): `world init` (folders, README, stale staging
 folders, trash purge; with no state yet, migration: the saves in `Save/` become world `main` in place, nothing
 moves; then every good set in `import/` is imported; with still no world running, the first imported world, else
-an existing one, else a new empty `main`; a restore over a world that was cut short is finished, or its save put
+an existing one, else a new empty world with a galaxy name; a restore over a world that was cut short is finished, or its save put
 back), then `world apply` when a request is pending (a SAVE never replaces it), then SAVE (`world save-var`), then
 `world apply --final`. With no request, `world apply` puts the active world's save back into an empty `Save/` (a
 switch cut short whose record was lost), and `--final` keeps a world that needed attention waiting (exit 3) across
@@ -376,8 +399,8 @@ is under way), `switch_failed` and `needs_attention` (texts, empty when none), a
 
 ## Settings
 
-`data/settings.json` (mode 0600, written whole under the `flock` `data/.settings.lock`) holds what the WebUI's
-Settings tab sets: `backups_on`, `backup_keep` (1-1000), `backup_every` (0-100000 minutes), `backup_compression`
+`data/settings.json` (mode 0600, written whole under the `flock` `data/.settings.lock`) holds what the WebUI sets
+(the backup settings on its Backups tab, the rest on Settings): `backups_on`, `backup_keep` (1-1000), `backup_every` (0-100000 minutes), `backup_compression`
 (0-4), `mods` (up to 30 `Author-Name[-version]`), each with its `origin` (`from`: `template` or `webui`, `at`), and
 the PIN.
 
@@ -385,7 +408,7 @@ the PIN.
 {"version": 1,
  "values": {"backups_on": true, "backup_keep": 12, "backup_every": 60, "backup_compression": 2, "mods": ["A-B"]},
  "origin": {"backup_keep": {"from": "template", "raw": "12", "at": 1766300000}, "mods": {"from": "webui", "at": ...}},
- "pin": {"state": "set", "salt": ..., "hash": ..., "iter": 200000, "from": "template", "at": ..., "ver": 1}}
+ "pin": {"state": "set", "salt": ..., "hash": ..., "iter": 200000, "from": "webui", "at": ..., "ver": 1}}
 ```
 
 One rule, in `Config` (so the keeper, the console and the WebUI agree) and in `settings get`: the stored value when
@@ -402,17 +425,54 @@ environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turn
 - `MODS="$(dsp-backup settings get mods)"` in `server.sh`, before the setup, so the first run and the updates build
   what the Settings tab says. A `MODS` this version cannot read (not stored) is passed on as it is, as in 1.0, and
   `dsp-mods` reports it.
-- The PIN: pbkdf2-sha256, 200 000 rounds, 16-byte salt; `WEBUI_PIN` seeds it once when the file has no `pin` at all
-  (a removed PIN is `{"state": "off"}` and is not seeded again). `ver` goes up at every change. `settings reset pin`
-  deletes it and seeds from `WEBUI_PIN` again (the console recovery). Neither the PIN nor its hash is ever logged
-  or put in argv: `settings set` and `settings pin` read JSON on stdin. `server.sh` unsets `WEBUI_PIN` after the
-  seed, so the game, Steam and mods never see it.
+- The PIN: pbkdf2-sha256, 200 000 rounds, 16-byte salt. It is set in the WebUI only (*Settings > Access*, `settings
+  pin`); no template variable gives one. A removed PIN is `{"state": "off"}`. `ver` goes up at every change.
+  `settings reset pin` (the console recovery) sets it to off, so the WebUI is open on the home network until a new
+  PIN is set there. Neither the PIN nor its hash is ever logged or put in argv: `settings set` and `settings pin`
+  read JSON on stdin.
 - A file that is there but cannot be read (not JSON, a permission error) is never taken for "no PIN": the backup
   settings fall back to the template's values and the defaults, but reading the PIN raises (the WebUI is read-only,
   `settings-unreadable`) and every write refuses; only `settings reset pin` moves it aside
   (`settings.json.bad-<time>`) and starts again from the template.
 - Run as root (the Unraid console, `docker exec`), `dsp-backup` first starts itself again as `PUID:PGID` through
   `setpriv`, as `entrypoint.sh` does, so the files it writes stay the server's.
+
+### Multiplayer (nebula.cfg)
+
+*Settings > Multiplayer* sets five keys of `[Nebula - Settings]` in `data/game/BepInEx/config/nebula.cfg`
+(`dsp-backup multiplayer show|set|apply`, class `Multiplayer`): `ServerPassword`, `RemoteAccessEnabled`,
+`RemoteAccessPassword`, `AutoPauseEnabled`, `EnableInvincibleMode`. Nebula reads the file once, at game start
+(BepInEx `ConfigFile`, which also writes it back whole then), so a change applies at the next start.
+
+- Writing: only those keys' values change; every other line, comment, spacing and line ending stays byte for byte
+  (a key that is there keeps its line; a missing one is added at the end of its section with BepInEx's two comment
+  lines; a missing section at the end of the file). Strings are escaped as BepInEx does (`\\`, `\"`). The old file
+  is copied to `nebula.cfg.bak`, the new one written to a temporary file and renamed over it, under the `flock`
+  `data/.multiplayer.lock`. The same values again write nothing.
+- Passwords: up to 64 printable characters, no spaces at either end; `""` removes one. They come on stdin (never
+  argv), are never logged (the log says `join_password set`) and never sent back: `show` gives `passwords:
+  {join_password: true|false, commands_password: true|false}`. Player commands on with no commands password is
+  refused (`bad-request`, `field: commands_password`): Nebula would then give the commands to everybody.
+- Before the first start (no file yet) the values wait in `data/.multiplayer-pending.json` (0600). `server.sh` runs
+  `dsp-backup multiplayer apply` after staging, before the game starts: pending values go into the file (a new one
+  when there is none: BepInEx adds the other keys with their defaults), and `data/.multiplayer-restart` (a change
+  since the game started: "applies at the next restart") and `data/.restart-request.json` are removed.
+- Restart: `dsp-backup restart [--now|--cancel]` (`POST /api/restart {when: idle|now|cancel}`) writes
+  `data/.restart-request.json`. The keeper restarts (SIGHUP to `server.sh`) once the game has loaded and nobody has
+  been connected for 5 minutes, as for an idle switch. `--now` is refused while players are connected
+  (`players-connected`) and signals `server.sh` at once. With no switch request, `server.sh` takes the HUP as a plain
+  restart (exit save, then itself again with `DSP_RESTART=restart`).
+
+### /server load (Nebula's chat command)
+
+With player commands on, `/server load NAME` loads a save of the Save folder inside the running game: Nebula writes
+`_lastexit_`, goes to the menu and starts the save again (`StartDedicatedServer`), which logs a second
+`==== Game load completed ====`. The keeper counts these lines (reading only what is new in the log) and on a
+second one writes `loaded_at` into status.json; `dsp-web` then measures the game speed and its trend line from
+`loaded_at` (the autosaves before it belong to the timeline that was left), while the uptime stays. Nothing else
+changes: the world was confirmed loaded once already, the start backup is not taken again, and the scheduled
+backups go on from the autosaves (the same world). The progress before the rewind stays in `_lastexit_` (and in the
+backups), until the next stop's exit save moves it to `_lastexit_prev`.
 
 ## WebUI
 
@@ -438,7 +498,7 @@ when the game keeps every cpu busy or writes a save), and long jobs lower themse
 which must arrive whole (line, headers, body) within 10 s of the accept (the watchdog shuts the socket), at most 16
 handler threads and 8 from one address (then a raw 503 with `Retry-After: 2`), at most 4 relays (TCP keepalive:
 a sleeping browser frees its view within about 90 s), a listen queue of 32, POST bodies up to 4096 bytes with a
-`Content-Length`. Quick actions past 30 s get SIGTERM, then SIGKILL 5 s later. A running backup or verify can be
+`Content-Length` (an upload: see below). Quick actions past 30 s get SIGTERM, then SIGKILL 5 s later. A running backup or verify can be
 stopped (`/api/job/cancel`, SIGTERM; import and restore never). No access log. Every read is cached until the
 file it comes from changes (`st_ino`, `st_mtime_ns`, `st_size`): status.json, the world state and request,
 settings; the world list and the import scan for 5 s and backups for 15 s, all dropped after any action; players
@@ -449,7 +509,99 @@ never a shell). Quick actions (load, cancel, new, rename, delete, dismiss, retry
 with a 30 s limit; long ones (import, restore, back up now, verify) run in a single job slot, answer 202 at once,
 and a thread that only waits for the process records the result in `/api/state`'s `job`. The page polls
 `/api/state` every 2 s while something changes and every 10 s otherwise, not while its tab is hidden, and reads the
-lists again only when `rev` changes.
+lists again only when `rev` changes. The Server tab also asks for `/api/log` every 5 s while it is open and visible.
+
+**Support bundle** (`GET /api/logs.tar.gz`, *Download logs* on the Server tab). One `.tar.gz`,
+`dsp-nebula-logs-<host>-<UTC time>.tar.gz`, with one folder of that name holding `server.log` and `server.log.1`,
+the game's `LogOutput.log` (and `LogOutput.log.1` if there is one), `versions.txt` (image, Nebula, game, Wine,
+Python, kernel, `profile.lock`, the own mods in `/mods/user`, the extra mods), `summary.txt` (state, running save,
+players, game port, free disk for saves and backups, memory and the container's limit, cpus allowed, uptime),
+`settings.json` and `nebula.cfg` when there, and `README.txt` (what was left out). Same right as `/api/log`; it
+changes nothing. Secrets: in `settings.json` every value under a name that says password, PIN, token, secret,
+hash, salt, credential or key (`ServerPassword`, `RemoteAccessPassword`, the PIN record...) becomes `(removed)`
+(empty ones stay empty; the PIN record keeps its `state`), in `nebula.cfg` every such `Name = value` line, and in
+the game's log every line that mentions one, as on the Server tab. A `settings.json` that is not valid JSON is
+left out. Each log is its last 20 MB (whole lines), the logs 60 MB in all, the newest first
+(`DSP_LOGS_FILE_MAX`, `DSP_LOGS_TOTAL_MAX`: tests only). It is made while it is sent: each log is copied through a
+temporary file in `DSP_WEB_JOBS` (its size goes first in the tar header), never the whole bundle in memory, on a
+thread in the idle cpu and disk classes, one at a time (else `409 busy`). One line is logged: `WebUI: logs
+downloaded by <ip>`.
+
+**Server log** (`GET /api/log`). `{server, game, now}`: the last 150 lines of the server log and the last lines of
+the game's `BepInEx/LogOutput.log`, each read from at most the last 256 KB of the file and cached until it changes.
+It carries an `ETag` made from the three files' stat keys; the page sends it back (`If-None-Match`) and gets a `304`
+with no body while nothing changed.
+The server log is `DSP_LOG_FILE` (`data/logs/server.log`, exported by `entrypoint.sh` in mode server): `log()` in
+`lib.sh`, `dsp-backup` and `dsp-web` append each line there as well as printing it, with one `O_APPEND` write;
+`entrypoint.sh` moves it to `server.log.1` at a start past 1 MiB, `dsp-backup` past 4 MiB (`server.log.1` fills up a
+short file). The game's own output stays in the container log only. From the game's log, Nebula's list of packet
+processors and empty lines are dropped, and any line mentioning a password, PIN or token is replaced (a mod could
+log one; the server's own lines never hold one). It names client addresses, saves and every action, so it needs
+the right to change things (`need_writable`: with a PIN a session, without one a home-network `Host` and client),
+not just the lists' rule. `dsp-web` moves the file to `.1` past 4 MiB too, as `lib.sh`'s `log()` does, and logs
+refused requests at most 20 times a minute per client address (the next line says how many were left out); an
+upload's name is logged only once it passed the checks.
+
+**Game speed** (`speed` in `/api/state`, while `server-running`). `dsp-backup game_speed`: the two newest complete
+autosaves (`_autosave_0`-`_3`, `_autosave_errored`, and `_lastexit_`) whose modification time is after the game had
+loaded (status.json's `step_since`), headers only (64 bytes each): ticks between them over the seconds between
+them. `{ups, paused, at, from, running_since}`: `ups` null while there are fewer than two of this run (or they are
+under 20 s apart, or the ticks went back), `paused` when the ticks did not move (Nebula pauses the game while nobody
+is connected). Cached until one of those files changes. The game renames its autosaves (0 to 1 to 2 ...), which
+keeps their times. `running_since` is when the game had loaded: the header's *up* time. `history` is kept by
+`dsp-web` in memory: the last 24 `ups` values of this run (one per newer autosave pair; emptied when
+`running_since` changes or `dsp-web` restarts), for the trend line. A thread in `dsp-web` looks every 30 s, so the
+line fills while no page is open (one status read and a few `stat()` calls; headers only when an autosave changed).
+
+**Next backup** (`backup` in `/api/state`, while `server-running`): `{every, due}`, `due` being the last backup's
+time (`last_at` in `data/.backup-state.json`) plus `every` minutes, or null before the first one; the keeper takes
+the backup at the first finished autosave after it. Null while backups are off or only at start and updates.
+
+### Players and game speed (for the stats plugin)
+
+The Server tab is drawn from two fields of `/api/state` that a stats plugin (planned for 1.2) can fill with more
+detail without any change to the page; `web/views.js` (`playersCard`, `speedCard`) shows whatever rows and values
+come, and tests/test-views.mjs checks both shapes, with and without the optional parts.
+
+```
+players: null                                   (the game does not run, or the count cannot be read)
+       | { count: 2,
+           source: "connections" | "plugin",    (1.1: "connections", established TCP connections on the game port)
+           list?: [ { name: "Matt", ping_ms?: 18, planet?: "Eta Lupi III", status?: "building", ...any } ] }
+speed:   null                                   (the game does not run)
+       | { ups: 59.9 | null, paused: false, at: 1797830484, from: ["_autosave_0", "_autosave_1"],
+           running_since: 1797826584, history: [59.8, 60, 59.9],
+           planets?: [ { name: "Eta Lupi III", ups?: 57.8, ...any } ] }
+```
+
+1.1 fills `players` with `count` and `source` only (Nebula's log has no player names: only `Client connected ID:
+<hash>`, and no line when a client leaves). With `list`, the PLAYERS card shows one row per entry: the name on the
+left, then on the right `ping_ms` (as "18 ms"), `planet`, `status`, and after them any other string, number or
+true/false field in name order; objects and lists inside an entry are not shown. `planets` in `speed` becomes a
+sub-list of the GAME SPEED card in the same way (`ups` as "58 UPS" first). A bare number in `players` (an older
+`dsp-web`) still counts. The plugin only adds data: no page change is needed for new fields.
+
+**Uploads** (`POST /api/upload?name=NAME&mtime=MS`, the body the file's bytes, `Content-Type:
+application/octet-stream`). The same rules as every change (`X-DSP-Request: 1`, `Origin`, `Sec-Fetch-Site`, the PIN or
+the home-network rule). `NAME` is a plain file name (no `/`, `\`, control characters, leading `.` or `-`) of a
+save's file: `NAME.dsv`, `.server`, `.moddsv` or `.dsv.<mod>`; a `.dsv` must start with `VFSAVE` (else 415
+`not-a-save`). `Content-Length` is required, up to 64 GiB (413). One upload at a time (409 `busy`); a name already
+in `saves/import/` is 409 `exists`. A `.server`, `.moddsv` or `.dsv.<mod>` is capped at 2 GiB. Free room is checked
+before: twice the file (the upload, then the import's copy into `saves/worlds/` when that is the same disk) plus
+`SAVE_DISK_MIN` (5 GB, which the import also keeps; `DSP_UPLOAD_MARGIN` in tests), else 507 `no-room`; and every
+256 MiB while it arrives (the rest of the file plus `SAVE_DISK_MIN`). Only the request's headers have the 10 s
+watchdog; the body has an idle time-out of 60 s per read (`DSP_UPLOAD_IDLE_S`), and past 120 s it must average
+64 kB/s (`DSP_UPLOAD_GRACE_S`, `DSP_UPLOAD_MIN_RATE`; reads take what has arrived, so a byte now and then cannot hold
+the slot). A refusal while the body still arrives reads and drops the rest (up to 64 MiB or 5 s) after the answer,
+so the browser sees it instead of a reset connection. It is written in 1 MiB pieces by a thread at `ionice -c3`,
+synced and dropped from the page cache every 256 MiB, fsynced at the end, given the file's own time (`mtime`, from
+the browser: the import compares the `.server` file's time to the `.dsv`'s; a time to come is cut to now, one before
+2015 is ignored), and only then moved from `saves/import/.uploading-<random>/` into `saves/import/` with a hard link
+(never over a file of that name copied in meanwhile). Anything cut short (a cancel, a time-out, an error) is
+removed at once; `.uploading-*` left by a dsp-web that ended is removed when dsp-web starts, and those older than
+6 hours at each upload. The import scan ignores dot-folders. The page sends a save's other files first and the `.dsv`
+last, one at a time with progress and *Cancel* (XHR), and checks names, sizes, room and the `.dsv`'s first bytes
+before it sends anything.
 
 **Security.** Every answer carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer` and a Content-Security-Policy without inline script (`script-src 'self'`); `/api/*`
@@ -485,13 +637,16 @@ ends x11vnc, which ends the relays.
 **API.** Errors are `{"ok": false, "error": CODE, "message": TEXT}`; the page keys on the code. `dsp-backup`'s codes
 map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refused`, `needs-confirm`, `copying`,
 `busy`, `players-connected` with `players`), 507 (`no-room`), 500 (`io`); dsp-web's own: 401 `pin-required` /
-`wrong-pin` (with `left`), 403 `csrf` / `host` / `no-sign-in`, 411, 413, 429 `too-many` (with `retry_after`), 502
-`vnc-down`, 503, 504 `timeout`.
+`wrong-pin` (with `left`), 403 `csrf` / `host` / `no-sign-in`, 411, 413, 415 `not-a-save`, 400 `cut-short`, 429
+`too-many` (with `retry_after`), 502 `vnc-down`, 503, 504 `timeout`.
 
 | Endpoint | Body | Runs |
 |---|---|---|
-| `GET /api/state` | | the only polled call: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev}` |
+| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed}` |
 | `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups`, `world scan`, `settings show`, in-process |
+| `GET /api/log` | | the server log and the game's key lines (see Server log) |
+| `GET /api/logs.tar.gz` | | the support bundle, streamed (see Support bundle) |
+| `POST /api/upload?name=NAME&mtime=MS` | the file's bytes | into `saves/import/` (see Uploads) |
 | `POST /api/login`, `/api/logout` | `{pin}`, `{}` | the session cookie |
 | `POST /api/worlds/load` | `{id, when: idle\|now, force?}` | `world load ID --by web [--now [--force]]` |
 | `POST /api/worlds/cancel`, `dismiss`, `retry` | `{}` | `world cancel` / `dismiss` / `retry` |
@@ -604,9 +759,11 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
 - `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.
 - `node tests/test-views.mjs`: the WebUI's view module (which view, polling, banners, the tabs' contents, what may be
-  done when), offline.
+  done when, the game speed line, the upload plan, no "world" in shown text), offline.
 - `python3 tests/test_web.py`: `bin/dsp-web` on a free port: static files and path tricks, headers, CSRF, the Host
-  rule, the PIN (seeding, sessions, rate limits), each action's exact `dsp-backup` command line and answer mapping,
+  rule, the PIN (set in the WebUI only, sessions, rate limits), the server log, the game speed, uploads (names,
+  limits, room, auth, one at a time, cancel, slow bodies, the idle time-out), each action's exact `dsp-backup`
+  command line and answer mapping,
   input checks, jobs, the real `dsp-backup` end to end (a switch request and SIGHUP to a stand-in `server.sh`),
   the relay, `--setup-only`, and the cost at rest (cpu ticks, wake-ups, memory, nice 19, overload, a connection
   that never sends).

@@ -4,62 +4,88 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DSP server</title>
+<link rel="icon" href="data:,">
 <!-- The WebUI, served by bin/dsp-web inside the container; loads nothing from the internet. No inline script (the
      Content-Security-Policy forbids it): app.js draws the page, views.js says what to show (tested in node),
      tracker.js turns the setup's status into the list of steps. The Steam window's viewer is noVNC (core/ and
      vendor/, served from /opt/novnc), loaded only while a sign-in needs it. -->
 <style>
+  /* Theme "Orbital". Fonts are bundled in fonts/ (SIL OFL, licences next to them): nothing loads from the internet. */
+  @font-face { font-family: "Inter"; src: url(fonts/inter.woff2) format("woff2"); font-weight: 100 900; font-display: swap; }
+  @font-face { font-family: "Exo 2"; src: url(fonts/exo-2.woff2) format("woff2"); font-weight: 100 900; font-display: swap; }
+  @font-face { font-family: "JetBrains Mono"; src: url(fonts/jetbrains-mono.woff2) format("woff2"); font-weight: 100 800; font-display: swap; }
   :root {
-    --bg: #14161a; --panel: #1d2026; --line: #2e333c; --text: #e6e8ec; --muted: #a3a9b4;
-    --accent: #5aa9ff; --wait: #e0b040; --ok: #4cc38a; --bad: #ef6b6b;
+    color-scheme: dark;
+    --bg: #070b16; --panel: #0d1426; --panel2: #0a1020; --line: #1a2540; --line2: #263252; --field-line: #566890;
+    --text: #dbe4f3; --bright: #e8f6ff; --soft: #b6c2d9; --muted: #8a97b0; --muted2: #7d8aa6; --logtext: #9fb0cc;
+    --accent: #38c8ff; --link: #7fdcff; --on-accent: #04121c;
+    --ok: #3ee6a4; --ok-bg: #0b2a22; --ok-line: #1f6b52; --ok-text: #7ff0c4;
+    --wait: #ffb547; --wait-bg: #2a1f0c; --wait-line: #6b4f1f;
+    --bad: #ff6b7a; --bad-bg: #2a0f16; --bad-line: #7a2a36;
+    --head: "Exo 2", "Inter", system-ui, sans-serif;
+    --body: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Liberation Sans", Arial, sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --r: 10px;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   html, body { height: 100%; margin: 0; }
-  body {
-    background: var(--bg); color: var(--text);
-    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Liberation Sans", Arial, sans-serif;
-  }
-  #setup-view { display: grid; grid-template-columns: minmax(300px, 400px) 1fr; height: 100%; }
-  #setup-view[hidden], #tabs-view[hidden] { display: none; }
-  aside { background: var(--panel); border-right: 1px solid var(--line); padding: 20px 22px; overflow-y: auto; }
-  h1 { font-size: 20px; line-height: 1.25; margin: 0 0 14px; }
-  h2 { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 20px 0 6px; }
+  body { background: var(--bg); color: var(--text); font: 15px/1.5 var(--body); -webkit-text-size-adjust: 100%; }
+  h1, h2, h3 { font-family: var(--head); font-weight: 600; color: var(--bright); }
+  h1 { font-size: 22px; line-height: 1.25; margin: 0 0 14px; letter-spacing: .01em; }
+  h2 { font-size: 13px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); margin: 20px 0 8px; }
   p { margin: 0 0 8px; }
   ol { margin: 0; padding-left: 20px; }
   li { margin-bottom: 6px; }
   b { font-weight: 600; }
+  a, a:visited { color: var(--accent); }
+  a:hover { color: var(--link); }
   .muted { color: var(--muted); }
-  .steps { margin-top: 18px; }
+  .mono { font-family: var(--mono); }
+  .small { font-size: 13px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* The brand: the orbit mark and DSP SERVER. */
+  .brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
+  .brand svg { flex: none; }
+  .brand-name { font: 700 21px/1.2 var(--head); letter-spacing: .06em; color: var(--bright); }
+  .brand-sub { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+
+  /* ---- The setup view: the steps on the left, the Steam window on the right. */
+  #setup-view { display: grid; grid-template-columns: minmax(300px, 420px) 1fr; height: 100%; }
+  aside { background: var(--panel); border-right: 1px solid var(--line); padding: 22px 24px; overflow-y: auto; }
+  aside .brand { margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+  .steps { margin-top: 18px; color: var(--soft); font-size: 14px; }
   .note { margin-top: 16px; font-size: 14px; }
-  .eta { font-size: 12.5px; margin: -8px 0 14px; }
+  .eta { font-size: 13px; margin: -8px 0 14px; }
   /* A step that waits for the person at the page. */
-  .needs-you { display: inline-block; margin-left: 8px; padding: 0 6px; border: 1px solid var(--wait);
-               border-radius: 4px; color: var(--wait); font-size: 11px; font-weight: 600; letter-spacing: .03em;
-               text-transform: uppercase; vertical-align: 1px; }
+  .needs-you { display: inline-block; margin-left: 8px; padding: 0 7px; border: 1px solid var(--wait-line);
+               background: var(--wait-bg); border-radius: 999px; color: var(--wait); font: 600 11px/1.6 var(--head);
+               letter-spacing: .06em; text-transform: uppercase; vertical-align: 1px; }
   /* While Steam asks for the sign-in, the reason for it stands out (no motion: only colour and a border). */
-  .note.spotlight { color: var(--text); padding: 8px 10px; border: 1px solid var(--line);
-                    border-left: 3px solid var(--accent); border-radius: 6px; background: rgba(90, 169, 255, .08); }
+  .note.spotlight { color: var(--text); padding: 10px 12px; border: 1px solid var(--line2);
+                    border-left: 3px solid var(--accent); border-radius: 8px; background: var(--panel2); }
   details { margin-top: 18px; font-size: 14px; color: var(--muted); }
-  summary { cursor: pointer; }
+  summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; color: var(--soft); }
   details p { margin-top: 8px; }
 
   /* The list of steps. Marks: done (tick), current (pulsing), waiting (hollow), failed (!), stopped (dash). */
   #track { list-style: none; margin: 0; padding: 0; font-size: 14px; line-height: 1.35; }
   .t-step { position: relative; display: grid; grid-template-columns: 18px 1fr; column-gap: 10px; padding: 3px 0; }
   .t-step + .t-step::before {  /* the line between two marks */
-    content: ""; position: absolute; left: 8px; top: -6px; height: 10px; width: 2px; background: var(--line);
+    content: ""; position: absolute; left: 8px; top: -6px; height: 10px; width: 2px; background: var(--line2);
   }
-  .t-step.done + .t-step::before { background: var(--ok); }
+  .t-step.done + .t-step::before { background: var(--ok-line); }
   .mark {
-    width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--line); margin-top: 0;
-    display: flex; align-items: center; justify-content: center; font: 700 11px/1 system-ui, sans-serif; color: var(--bg);
+    width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--line2); margin-top: 0;
+    display: flex; align-items: center; justify-content: center; font: 700 11px/1 var(--body); color: var(--bg);
   }
   .done .mark { background: var(--ok); border-color: var(--ok); }
   .done .mark::after { content: "\2713"; }
-  .current .mark { border-color: var(--wait); }
+  .current .mark { border-color: var(--accent); }
   .current .mark::after {
-    content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--wait);
+    content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
     animation: pulse 1.4s ease-in-out infinite;
   }
   .failed .mark { background: var(--bad); border-color: var(--bad); }
@@ -68,115 +94,211 @@
   .stopped .mark::after { content: "\2013"; }
   .t-label { color: var(--muted); }
   .done .t-label { color: var(--text); }
-  .current .t-label, .failed .t-label, .stopped .t-label { color: var(--text); font-weight: 600; }
+  .current .t-label, .failed .t-label, .stopped .t-label { color: var(--bright); font-weight: 600; }
   .t-more { grid-column: 2; font-size: 13px; color: var(--muted); }
   /* The step under way (or the one that stopped) is boxed; its mark stays in line with the others. */
   .t-step.current, .t-step.failed, .t-step.stopped {
-    background: var(--bg); border: 1px solid var(--line); border-left-width: 3px; border-radius: 6px;
-    padding: 6px 8px; margin: 4px -9px 4px -11px;
+    background: var(--panel2); border: 1px solid var(--line); border-left-width: 3px; border-radius: 8px;
+    padding: 7px 8px; margin: 4px -9px 4px -11px;
   }
-  .t-step.current { border-left-color: var(--wait); }
+  .t-step.current { border-left-color: var(--accent); }
   .t-step.failed { border-left-color: var(--bad); }
   .t-step.current::before, .t-step.failed::before, .t-step.stopped::before,
   .t-step.current + .t-step::before, .t-step.failed + .t-step::before, .t-step.stopped + .t-step::before { display: none; }
-  .t-bar { grid-column: 2; height: 4px; margin: 4px 0 2px; border-radius: 2px; background: var(--line); overflow: hidden; }
+  .t-bar { grid-column: 2; height: 4px; margin: 5px 0 2px; border-radius: 2px; background: var(--line2); overflow: hidden; }
   .t-bar span { display: block; height: 100%; background: var(--accent); }
   .t-detail { color: var(--text); }
-  .t-time { font-variant-numeric: tabular-nums; }
+  .t-time { font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
   .t-note { font-size: 12.5px; }
   /* Notes from the container (storage on an Unraid user share, backups, updates): calm, not errors. */
-  .notice { margin: 14px 0 0; padding: 8px 10px; font-size: 13px; line-height: 1.45; color: var(--muted);
-            border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; }
+  .notice { margin: 14px 0 0; padding: 9px 12px; font-size: 13px; line-height: 1.45; color: var(--muted);
+            border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 8px; background: var(--panel2); }
   .notice b { display: block; color: var(--text); }
-  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   @keyframes pulse { 50% { opacity: .25; } }
-  @media (prefers-reduced-motion: reduce) { .current .mark::after { animation: none !important; } }
 
   #cover {
     position: absolute; inset: 0; display: none; align-items: center; justify-content: center; text-align: center;
-    padding: 24px; background: #0a0c10; color: #e8eaed; font-size: 1.15rem; line-height: 1.5;
+    padding: 24px; background: var(--bg); color: var(--text); font-size: 1.15rem; line-height: 1.5;
   }
-  #cover-step { display: block; font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
-  #cover-time { display: block; font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 4px; }
+  #cover-title { font-family: var(--head); font-weight: 600; color: var(--bright); }
+  #cover-step { display: block; font: 600 12px/1.6 var(--head); letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+  #cover-time { display: block; font: 13px/1.6 var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 4px; }
 
   main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-  #viewer-bar { padding: 8px 14px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); }
-  #screen { flex: 1; min-height: 0; background: #000; }
-
-  @media (max-width: 860px) {
-    #setup-view { display: block; height: auto; }
-    aside { border-right: 0; border-bottom: 1px solid var(--line); }
-    main { height: 70vh; }
-  }
+  #viewer-bar { padding: 10px 16px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); background: var(--panel2); }
+  #screen { flex: 1; min-height: 0; background: var(--bg); }
 
   /* The PIN box that takes the Steam window's place until the PIN is entered. */
   #pin-pane { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px; }
-  #pin-pane form { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 20px; max-width: 360px; }
+  #pin-pane form { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 22px 24px;
+                   width: min(380px, 100%); }
+  #pin-pane h2 { margin-top: 0; }
+  #pin-pane input { width: 100%; }
 
-  /* Tabs view */
-  #tabs-view { max-width: 980px; margin: 0 auto; padding: 16px 16px 40px; }
-  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
-  header h1 { margin: 0; flex: 1; }
-  nav[role=tablist] { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 12px 0 16px; overflow-x: auto; }
-  nav button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); padding: 8px 14px; }
-  nav button[aria-selected=true] { color: var(--text); border-bottom-color: var(--accent); }
-  button { font: inherit; color: var(--text); background: #2a2f38; border: 1px solid var(--line); border-radius: 6px;
-           padding: 6px 12px; cursor: pointer; }
-  button:hover:not([disabled]) { border-color: var(--accent); }
+  /* ---- The tabs view */
+  #tabs-view { max-width: 1280px; margin: 0 auto; padding: 28px 40px 48px; }
+  header.top { display: flex; align-items: center; justify-content: space-between; gap: 16px 24px; flex-wrap: wrap; }
+  .hdr-right { display: flex; align-items: center; gap: 12px 18px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
+  .hdr-versions { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; padding-right: 18px;
+                  border-right: 1px solid var(--line); font-family: var(--mono); }
+  #hdr-image { font-size: 13px; color: var(--text); }
+  #hdr-nebula { font-size: 12px; color: var(--muted); }
+  .status-badge { display: inline-flex; align-items: center; gap: 10px; min-height: 38px; padding: 6px 14px;
+                  border: 1px solid var(--line2); border-radius: 999px; background: var(--panel); font-size: 14px;
+                  color: var(--soft); white-space: nowrap; }
+  .status-badge .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .status-badge.ok { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok-text); }
+  .status-badge.ok .dot { background: var(--ok); }
+  .status-badge.warn { border-color: var(--wait-line); background: var(--wait-bg); color: var(--wait); }
+  .status-badge.warn .dot { background: var(--wait); }
+  .status-badge.bad { border-color: var(--bad-line); background: var(--bad-bg); color: var(--bad); }
+  .status-badge.bad .dot { background: var(--bad); }
+  nav[role=tablist] { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 22px 0 20px; overflow-x: auto;
+                      scrollbar-width: none; }
+  nav[role=tablist] button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
+                             color: var(--muted2); padding: 12px 18px; min-height: 46px; font: 600 14px/1 var(--head);
+                             letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
+  nav[role=tablist] button:hover:not([disabled]) { color: var(--text); border-color: transparent; border-bottom-color: var(--line2); }
+  nav[role=tablist] button[aria-selected=true] { color: var(--bright); border-bottom-color: var(--accent); }
+  /* The nav scrolls sideways and would clip a ring drawn outside the button: draw it inside. */
+  nav[role=tablist] button:focus-visible { outline-offset: -2px; }
+
+  button { font: 500 14px/1.2 var(--body); color: var(--soft); background: transparent; border: 1px solid var(--line2);
+           border-radius: 8px; padding: 0 16px; min-height: 44px; cursor: pointer; }
+  button:hover:not([disabled]) { border-color: var(--accent); color: var(--bright); }
   button[disabled] { opacity: .45; cursor: not-allowed; }
-  button.primary { background: #1f4b7a; border-color: var(--accent); }
-  button.danger { border-color: #7a3434; }
-  input, select, textarea { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
-                            border-radius: 6px; padding: 5px 8px; max-width: 100%; }
-  textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: var(--muted);
-         overflow-wrap: anywhere; }
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin: 0 0 12px; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+  button.primary:hover:not([disabled]) { background: var(--link); border-color: var(--link); color: var(--on-accent); }
+  button.danger { border-color: var(--bad-line); color: var(--bad); }
+  button.danger:hover:not([disabled]) { border-color: var(--bad); color: var(--bad); }
+  button[aria-pressed=true] { border-color: var(--accent); color: var(--bright); }
+  input, select, textarea { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--field-line);
+                            border-radius: 8px; padding: 8px 10px; max-width: 100%; min-height: 44px; }
+  input[type=checkbox], input[type=radio] { min-height: 0; width: 20px; height: 20px; accent-color: var(--accent); }
+  textarea { width: 100%; font-family: var(--mono); font-size: 13px; }
+  code { font-family: var(--mono); font-size: 12.5px; color: var(--soft); overflow-wrap: anywhere; }
+
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 18px 20px; margin: 0 0 14px; }
   .card h2 { margin-top: 0; }
   .card.state { border-left: 3px solid var(--wait); }
   .card.ok, .card.state.ok { border-left: 3px solid var(--ok); }
   .card.bad, .card.state.bad { border-left: 3px solid var(--bad); }
-  .card.state.warn { border-left: 3px solid var(--wait); }
-  .card.state h2 { font-size: 18px; letter-spacing: 0; text-transform: none; color: var(--text); margin-bottom: 4px; }
-  .card.world.running { border-color: var(--ok); }
-  .world-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-  .badge { font-size: 11.5px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
-  .badge.ok { border-color: var(--ok); color: var(--ok); }
-  .badge.bad { border-color: var(--bad); color: var(--bad); }
-  .badge.warn { border-color: var(--wait); color: var(--wait); }
-  .lines { margin: 6px 0; padding-left: 18px; color: var(--muted); font-size: 14px; }
-  .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
-  .row-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 12px; }
+  .card.state.warn, .card.state.busy { border-left: 3px solid var(--wait); }
+  .card.state h2 { font-size: 19px; letter-spacing: .01em; text-transform: none; color: var(--bright); margin-bottom: 4px; }
+  .card.world.running { border-color: var(--ok-line); }
+  .world-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .world-head b { font-family: var(--head); font-size: 18px; color: var(--bright); }
+  .badge { font: 500 11.5px/1.6 var(--body); padding: 0 8px; border-radius: 999px; border: 1px solid var(--line2);
+           color: var(--muted); white-space: nowrap; }
+  .badge.ok { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok-text); }
+  .badge.bad { border-color: var(--bad-line); background: var(--bad-bg); color: var(--bad); }
+  .badge.warn { border-color: var(--wait-line); background: var(--wait-bg); color: var(--wait); }
+  .lines { margin: 8px 0; padding-left: 18px; color: var(--muted); font-size: 14px; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+  .row-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 14px; }
   .row-head h2 { margin: 0; flex: 1; }
   .facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
   .facts dt { color: var(--muted); }
   .facts dd { margin: 0; overflow-wrap: anywhere; }
-  .banner { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 9px 12px; margin: 0 0 8px;
-            border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; background: var(--panel); font-size: 14px; }
+  .banner { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 10px 14px; margin: 0 0 10px;
+            border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 8px; background: var(--panel); font-size: 14px; }
+  .banner > b { color: var(--bright); }
   .banner.bad { border-left-color: var(--bad); }
   .banner.warn, .banner.busy { border-left-color: var(--wait); }
   .banner .actions { margin: 0; }
-  .note-line { padding: 6px 10px; border-radius: 6px; margin: 0 0 10px; font-size: 14px; }
-  .note-line.bad { color: var(--bad); }
-  .note-line.ok { color: var(--ok); }
-  .import-row { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+  .note-line { padding: 8px 12px; border-radius: 8px; margin: 0 0 12px; font-size: 14px; background: var(--panel); border: 1px solid var(--line); }
+  .note-line.bad { color: var(--bad); border-color: var(--bad-line); }
+  .note-line.ok { color: var(--ok-text); border-color: var(--ok-line); }
+  .import-row { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
   .bad-list { color: var(--bad); margin: 4px 0; font-size: 14px; }
   .warn-list, .warn-text { color: var(--wait); margin: 4px 0; font-size: 14px; }
-  .setting { border-top: 1px solid var(--line); padding: 10px 0 4px; }
-  .setting label { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .setting { border-top: 1px solid var(--line); padding: 12px 0 6px; }
+  .setting label { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-height: 44px; }
+  a.touch { display: inline-block; padding: 12px 0; margin: -12px 0; line-height: 20px; }
   .setting .label, dialog .label { min-width: 200px; display: inline-block; }
   .setting p { margin: 4px 0; font-size: 13.5px; }
-  .pin-fields { display: flex; gap: 12px; flex-wrap: wrap; }
+  .pin-fields { display: flex; gap: 12px 20px; flex-wrap: wrap; }
+  .pin-fields label { display: flex; align-items: center; gap: 10px; }
+  .actions + p { margin-top: 12px; }
+
+  /* The Server tab: GAME SPEED (widest), SAVE, PLAYERS; the log under them. */
+  .cards3 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px; margin: 0 0 16px; }
+  .cards3 .card { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .kicker { font: 500 12px/1.4 var(--body); letter-spacing: .1em; text-transform: uppercase; color: var(--muted2); margin: 0; }
+  .speed-row { display: flex; align-items: flex-end; gap: 24px; min-width: 0; }
+  .big { font: 500 40px/1 var(--mono); color: var(--bright); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .big .unit { font-size: 15px; color: var(--muted2); }
+  .big.dim { font-size: 28px; color: var(--soft); }
+  .spark { flex: 1; min-width: 60px; height: 40px; display: block; }
+  .spark polyline { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; }
+  .card-line { font-size: 12.5px; color: var(--muted2); }
+  .save-name { font: 600 24px/1.2 var(--head); color: var(--bright); overflow-wrap: anywhere; }
+  .save-facts { font-size: 13px; color: var(--soft); }
+  .players-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .players-count { font: 500 22px/1 var(--mono); color: var(--bright); }
+  .plist { list-style: none; margin: 4px 0 0; padding: 0; }
+  .plist li { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; color: var(--text); margin: 0;
+              padding: 6px 0; border-top: 1px solid var(--line); min-width: 0; }
+  .plist li span:first-child { overflow-wrap: anywhere; }
+  .plist .vals { font-family: var(--mono); font-size: 12px; color: var(--muted2); text-align: right; white-space: nowrap; }
+  .card-note { font-size: 12px; color: var(--muted2); }
+  .card-note.low { color: var(--wait); }
+  /* The Server log: a dark panel with its header; the newest lines, scrolled to the end. */
+  .log-panel { background: var(--panel2); border: 1px solid var(--line); border-radius: var(--r); margin: 0 0 14px; }
+  .log-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+              padding: 12px 20px; border-bottom: 1px solid var(--line); }
+  .log-head h2 { margin: 0; font: 600 14px/1.2 var(--head); letter-spacing: .08em; color: var(--text); }
+  .log-head .actions { margin: 0; }
+  .log-body { padding: 12px 20px 14px; }
+  pre.log { margin: 0 0 8px; max-height: 440px; min-height: 220px; overflow: auto; padding: 0; background: none; border: 0;
+            font: 13px/1.75 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--logtext); }
+  /* Uploads of saves: the drop zone and one line per file. */
+  .drop { margin: 12px 0; padding: 20px 14px; text-align: center; border: 2px dashed var(--line2); border-radius: var(--r); background: var(--panel2); }
+  .drop.over { border-color: var(--accent); }
+  .drop.off { opacity: .6; }
+  .drop p { margin: 2px 0; }
+  .linkish { color: var(--accent); text-decoration: underline; cursor: pointer; display: inline-block; padding: 12px 2px; margin: -12px 0; }
+  .drop.off .linkish { cursor: not-allowed; }
+  .upload { padding: 8px 0; border-top: 1px solid var(--line); font-size: 14px; }
+  .upload-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .upload-head code { flex: 0 1 auto; }
+  .upload-head .muted, .upload-head .bad-text { flex: 1; }
+  .bad-text { color: var(--bad); }
   .track { list-style: none; margin: 10px 0 0; padding: 0; font-size: 14px; }
-  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
-           padding: 18px 20px; max-width: min(520px, calc(100vw - 32px)); }
-  dialog::backdrop { background: rgba(0, 0, 0, .6); }
-  dialog label { display: block; margin: 8px 0; }
-  dialog label.radio { display: flex; gap: 6px; align-items: baseline; }
+  .card.backup b { font-family: var(--mono); font-weight: 500; color: var(--bright); }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line2); border-radius: var(--r);
+           padding: 20px 22px; max-width: min(520px, calc(100vw - 32px)); }
+  dialog h2 { margin-top: 0; font-size: 18px; letter-spacing: .01em; text-transform: none; color: var(--bright); }
+  dialog::backdrop { background: rgba(3, 6, 14, .75); }
+  dialog label { display: block; margin: 10px 0; }
+  dialog label.radio { display: flex; gap: 10px; align-items: center; min-height: 44px; margin: 4px 0; }
   dialog input:not([type=radio]) { width: 100%; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  }
+  @media (max-width: 1000px) {
+    .cards3 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .cards3 .speed { grid-column: 1 / -1; }
+  }
+  @media (max-width: 860px) {
+    #setup-view { display: block; height: auto; }
+    aside { border-right: 0; border-bottom: 1px solid var(--line); padding: 18px 16px; }
+    main { height: 70vh; }
+    #tabs-view { padding: 18px 16px 40px; }
+  }
   @media (max-width: 600px) {
+    .cards3 { grid-template-columns: minmax(0, 1fr); }
+    .hdr-right { width: 100%; justify-content: flex-start; margin-left: 0; }
+    .hdr-right .status-badge { order: -1; }
+    .hdr-versions { align-items: flex-start; padding-right: 0; border-right: 0; }
+    nav[role=tablist] { margin-top: 16px; }
+    nav[role=tablist] button { padding: 12px 11px; font-size: 13px; letter-spacing: .06em; }
     .facts { grid-template-columns: 1fr; }
     .setting .label, dialog .label { min-width: 0; }
+    .big { font-size: 34px; }
+    .log-head, .log-body { padding-left: 14px; padding-right: 14px; }
+    pre.log { max-height: 60vh; font-size: 12px; }
   }
 </style>
 </head>
@@ -185,6 +307,7 @@
      start. The same layout as 1.0's setup page. -->
 <div id="setup-view" hidden>
 <aside>
+  <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="#38c8ff"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg><div class="brand-name">DSP SERVER</div></div>
   <h1>Set up the server</h1>
   <p id="setup-eta" class="muted eta" hidden></p>
 
@@ -237,23 +360,30 @@
 </main>
 </div>
 
-<!-- The WebUI: Server | Worlds | Backups | Settings. app.js fills the tabs. -->
+<!-- The WebUI: Server | Saves | Backups | Settings. app.js fills the tabs. -->
 <div id="tabs-view" hidden>
-  <header>
-    <h1>Dyson Sphere Program server</h1>
-    <button id="login-btn" type="button" hidden>Enter PIN</button>
-    <button id="logout-btn" type="button" hidden>Sign out</button>
+  <header class="top">
+    <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="#38c8ff"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg>
+      <div><div class="brand-name">DSP SERVER</div><div id="hdr-facts" class="brand-sub"></div></div>
+    </div>
+    <div class="hdr-right">
+      <div class="hdr-versions"><div id="hdr-image"></div><div id="hdr-nebula"></div></div>
+      <span id="hdr-badge" class="status-badge" role="status"><span class="dot" aria-hidden="true"></span><span id="hdr-badge-text">Checking</span></span>
+      <button id="login-btn" type="button" hidden>Enter PIN</button>
+      <button id="logout-btn" type="button" hidden>Sign out</button>
+    </div>
   </header>
-  <div id="banners"></div>
   <nav role="tablist" aria-label="Sections">
     <button id="tabbtn-server" role="tab" type="button" aria-controls="tab-server">Server</button>
-    <button id="tabbtn-worlds" role="tab" type="button" aria-controls="tab-worlds">Worlds</button>
+    <button id="tabbtn-saves" role="tab" type="button" aria-controls="tab-saves">Saves</button>
     <button id="tabbtn-backups" role="tab" type="button" aria-controls="tab-backups">Backups</button>
     <button id="tabbtn-settings" role="tab" type="button" aria-controls="tab-settings">Settings</button>
   </nav>
+  <div id="banners"></div>
   <p id="note" class="note-line" role="status" hidden></p>
   <section id="tab-server" role="tabpanel"></section>
-  <section id="tab-worlds" role="tabpanel" hidden></section>
+  <div id="server-log" hidden></div>
+  <section id="tab-saves" role="tabpanel" hidden></section>
   <section id="tab-backups" role="tabpanel" hidden></section>
   <section id="tab-settings" role="tabpanel" hidden></section>
 </div>

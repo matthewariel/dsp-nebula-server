@@ -14,7 +14,7 @@ const REASON = { start: 'at start', hourly: 'scheduled', update: 'before an upda
 
 export const validId = (s) => typeof s === 'string' && ID.test(s);
 // The same words as dsp-web's and dsp-backup's message.
-export const ID_RULE = 'A world id is 1 to 40 characters: a-z, 0-9, - and _, starting with a letter or digit.';
+export const ID_RULE = 'A save\'s id is 1 to 40 characters: a-z, 0-9, - and _, starting with a letter or digit.';
 
 // 1.2 GB, 860 MB, 12 kB.
 export function fmtBytes(n) {
@@ -51,13 +51,21 @@ export function fmtWhen(t) {
 }
 
 const st = (state) => (state && state.status && state.status.state) || '';
+
+// The number of connected players, or null (the game does not run). state.players is the players contract
+// { count, list?, source } (docs/how-it-works.md); a bare number from an older dsp-web counts too.
+export function playerCount(state) {
+  const p = state && state.players;
+  if (typeof p === 'number') return p;
+  return p && typeof p.count === 'number' ? p.count : null;
+}
 const busySwitch = (state) => {
   const w = state && state.world;
   return st(state) === 'switching' || !!(w && w.request && w.request.journal);
 };
 
 // Which view: setup (steps and the Steam window), pin (the setup view, but the Steam window needs the PIN first),
-// tabs (Server | Worlds | Backups | Settings), lost (no answer from the container).
+// tabs (Server | Saves | Backups | Settings), lost (no answer from the container).
 export function mode(state) {
   if (!state) return 'lost';
   const s = st(state);
@@ -100,9 +108,9 @@ export function banners(state) {
   const na = w.needs_attention || (s === 'needs-attention' ? { error: state.status.needs_attention
     || state.status.detail } : null);
   if (na) {
-    out.push({ id: 'needs-attention', tone: 'bad', title: 'No world could be loaded',
-      text: `${na.error || 'The server waits for another world to be picked.'} Load another world, or try again.`,
-      actions: [{ id: 'retry', label: 'Try again' }, { id: 'worlds', label: 'Worlds' }] });
+    out.push({ id: 'needs-attention', tone: 'bad', title: 'No save could be loaded',
+      text: `${na.error || 'The server waits for another save to be picked.'} Load another save, or try again.`,
+      actions: [{ id: 'retry', label: 'Try again' }, { id: 'worlds', label: 'Saves' }] });
   }
   if (w.switch_failed) {
     const f = w.switch_failed;
@@ -112,8 +120,8 @@ export function banners(state) {
   }
   if (busySwitch(state)) {
     const to = (state.status && state.status.switching) || (w.request && w.request.to) || '';
-    out.push({ id: 'switching', tone: 'busy', title: to ? `Switching to ${to}` : 'Switching worlds',
-      text: (state.status && state.status.detail) || 'Saving this world, then loading the next one.', actions: [] });
+    out.push({ id: 'switching', tone: 'busy', title: to ? `Switching to ${to}` : 'Switching saves',
+      text: (state.status && state.status.detail) || 'Saving the game, then loading the next save.', actions: [] });
   }
   const a = state.auth || {};
   if (a.why_readonly) {
@@ -140,7 +148,7 @@ export function banners(state) {
 const TONE = { 'server-running': 'ok', 'needs-attention': 'bad', failed: 'bad', 'steam-stopped': 'bad',
   'waiting-for-nebula': 'warn', 'rolled-back': 'warn' };
 
-// The Server tab. LIST (GET /api/worlds) only adds the running world's name and save details when it is there.
+// The Server tab. LIST (GET /api/worlds) only adds the running save's name and details when it is there.
 export function serverView(state, now, list) {
   const status = (state && state.status) || null;
   const s = st(state);
@@ -178,13 +186,250 @@ export function serverView(state, now, list) {
       ? save.game_name || '' : '' } : null,
     playTime: save ? fmtPlayTime(save.play_time_h) : '',
     lastSave: save && save.save_time_utc ? save.save_time_utc : '',
-    players: state && typeof state.players === 'number' ? state.players : null,
+    players: playerCount(state),
     port: (state && state.port) || 8469,
     pending,
     disk,
     versions: [['Image', v.image], ['Game', v.game], ['Nebula', v.nebula]].filter((x) => x[1])
       .map(([k, x]) => `${k} ${x}`).join(' · '),
+    speed: speedText(state && state.speed, playerCount(state), now),
+    uptime: s === 'server-running' && state.speed ? fmtUptime(state.speed.running_since, now) : '',
+    speedCard: speedCard(s === 'server-running' ? state.speed : null, playerCount(state), now, s === 'server-running'),
+    saveCard: saveCard(id, run, s === 'server-running' ? state.speed : null, now),
+    playersCard: playersCard(s === 'server-running' ? state.players : null),
   };
+}
+
+// The header: the line under the brand, the versions on the right, and the status badge.
+const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Needs attention', 'bad'],
+  failed: ['Needs attention', 'bad'], 'steam-stopped': ['Needs attention', 'bad'], 'rolled-back': ['Starting', 'warn'],
+  'waiting-for-nebula': ['Stopped', 'warn'], switching: ['Switching', 'warn'] };
+export function headerView(state, now, host, lost) {
+  const s = st(state);
+  const v = (state && state.versions) || {};
+  const running = s === 'server-running';
+  const facts = [host || ''];
+  facts.push(`port ${(state && state.port) || 8469}`);
+  if (running && state.speed && state.speed.running_since) facts.push(`up ${fmtShort(now - state.speed.running_since)}`);
+  const b = running && state.backup;
+  if (b) {
+    const left = b.due ? Math.ceil((b.due - now) / 60) : 0;
+    facts.push(left > 0 ? `next backup in ${left} min` : 'next backup at the next autosave');
+  }
+  let badge = BADGE_OF[s] || (s ? ['Starting', 'warn'] : ['Stopped', 'muted']);
+  if (busySwitch(state)) badge = ['Switching', 'warn'];
+  if (lost || !state) badge = ['Stopped', 'muted'];
+  return {
+    facts: facts.filter(Boolean).join(' · '),
+    image: v.image ? `dsp-nebula ${v.image}` : 'dsp-nebula',
+    nebula: [v.nebula ? `Nebula ${v.nebula}` : '', v.game ? `for DSP ${v.game}` : ''].filter(Boolean).join(' · '),
+    badge: { label: badge[0], tone: badge[1] },
+  };
+}
+
+// "3h 12m", "45m", "2d 4h": the uptime in the header.
+export function fmtShort(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
+  const m = Math.floor(seconds / 60), hh = Math.floor(m / 60), d = Math.floor(hh / 24);
+  if (d >= 1) return `${d}d ${hh % 24}h`;
+  if (hh >= 1) return `${hh}h ${m % 60}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+// HH:MM for a time today (NOW), else the date and time.
+const clock = (t, now) => {
+  const when = t ? fmtWhen(t) : '';
+  return when && now && when.slice(0, 10) === fmtWhen(now).slice(0, 10) ? when.slice(11) : when;
+};
+const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? (x >= 10 ? Math.round(x) : Math.round(x * 10) / 10) : null);
+
+// Extra values of one player or planet row, in a fixed order for the known ones, then any others: the 1.2 stats
+// plugin only adds data, the page shows it as it comes.
+const finite = (x) => typeof x === 'number' && Number.isFinite(x);
+const text = (x) => typeof x === 'string' || finite(x);
+const upsText = (x) => (x < 100 ? x.toFixed(1) : String(Math.round(x)));
+// Each known key: [does the value have the right type, how it shows]. A value of the wrong type is left out.
+const KNOWN = {
+  ping_ms: [finite, (x) => `${Math.round(x)} ms`],
+  ups: [finite, (x) => `${upsText(x)} UPS`],
+  planet: [text, String],
+  status: [text, String],
+};
+function rowValues(row) {
+  const out = [];
+  for (const [k, [ok, f]] of Object.entries(KNOWN)) {
+    if (ok(row[k]) && row[k] !== '') out.push(f(row[k]));
+  }
+  for (const [k, x] of Object.entries(row).sort(([a], [b]) => a.localeCompare(b))) {
+    if (k === 'name' || k in KNOWN) continue;
+    const label = k.replace(/_/g, ' ');
+    // Other keys show with their name: "deaths 3", "afk" (a true flag; false shows nothing).
+    if (x === true) out.push(label);
+    else if ((typeof x === 'string' && x !== '') || finite(x)) out.push(`${label} ${x}`);
+  }
+  return out;
+}
+const rows = (list) => (Array.isArray(list) ? list : []).filter((x) => x && typeof x === 'object')
+  .map((x) => ({ name: text(x.name) ? String(x.name) : '', values: rowValues(x) }));
+
+// The GAME SPEED card: state.speed is { ups, paused, at, history: [ups, ...] (this run, oldest first),
+// planets?: [{ name, ups?, ... }] }. RUNNING false: the game does not run.
+export function speedCard(sp, players, now, running) {
+  const out = { value: '', unit: '', line: '', history: [], planets: [], dim: false };
+  if (!running || !sp) {
+    return { ...out, value: '–', line: running ? 'Not known yet: it needs two autosaves of this run.'
+      : 'Shown while the server runs.', dim: true };
+  }
+  const n = num(sp.ups);
+  const at = clock(sp.at, now);
+  out.history = (Array.isArray(sp.history) ? sp.history : []).filter((x) => typeof x === 'number' && Number.isFinite(x));
+  out.planets = rows(sp.planets);
+  if (players === 0) {
+    return { ...out, value: 'Paused', dim: true, line: `Nebula pauses the game while nobody is connected${
+      n && !sp.paused ? ` · last measured ${n} UPS, ${at}` : ''}` };
+  }
+  if (sp.paused) return { ...out, value: 'Paused', dim: true, line: 'The game did not move between the last two autosaves.' };
+  if (n === null) return { ...out, value: '–', dim: true, line: 'Not known yet: it needs two autosaves of this run.' };
+  const big = sp.ups < 100 ? sp.ups.toFixed(1) : String(Math.round(sp.ups));
+  return { ...out, value: big, unit: 'UPS', line: `Full speed is 60 · from the last two autosaves${at ? `, ${at}` : ''}` };
+}
+
+// The points of the trend line, in a 0..W x 0..H box, scaled to the values (at least 4 UPS high, so the small
+// wobble of a server at full speed stays small). '' below two values.
+export function sparkPoints(values, w = 400, h = 40) {
+  const v = (values || []).filter((x) => typeof x === 'number' && Number.isFinite(x));
+  if (v.length < 2) return '';
+  const lo = Math.min(...v), hi = Math.max(...v), mid = (lo + hi) / 2, span = Math.max(4, hi - lo);
+  const y = (x) => h / 2 - ((x - mid) / span) * (h - 6);
+  return v.map((x, i) => `${Math.round((i / (v.length - 1)) * w)},${y(x).toFixed(1)}`).join(' ');
+}
+
+// The SAVE card: the running save's name, then seed · stars · size · autosaved HH:MM where known.
+export function saveCard(id, run, sp, now) {
+  if (!id) return { name: '', facts: 'No save is running.' };
+  const save = (run && run.save) || {};
+  const seed = run && run.galaxy_seed !== undefined && run.galaxy_seed !== null ? run.galaxy_seed : save.galaxy_seed;
+  const stars = (run && run.star_count) || save.star_count;
+  const facts = [seed !== undefined && seed !== null ? `seed ${seed}` : '', stars ? `${stars} stars` : '',
+    run && run.size ? fmtBytes(run.size) : '', sp && sp.at ? `autosaved ${clock(sp.at, now)}` : ''].filter(Boolean);
+  if (run && !run.has_save && !facts.length) facts.push('a new game: no save yet');
+  return { name: (run && run.name) || id, id, facts: facts.join(' · ') };
+}
+
+// The PLAYERS card: the count, then one row per player when a list is there (the 1.2 stats plugin).
+export function playersCard(p) {
+  const count = typeof p === 'number' ? p : p && typeof p.count === 'number' ? p.count : null;
+  const list = p && typeof p === 'object' ? rows(p.list) : [];
+  let note = '';
+  if (count === null) note = 'Shown while the server runs.';
+  else if (!list.length) note = count === 0 ? 'Nobody connected.' : 'Names come with the stats plugin (1.2).';
+  return { count: count === null ? '–' : String(count), rows: list, note, source: (p && p.source) || '' };
+}
+
+// "3 h 20 min", "45 min", "2 days 4 h". THEN and NOW in seconds.
+export function fmtDuration(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
+  const m = Math.floor(seconds / 60), hh = Math.floor(m / 60), d = Math.floor(hh / 24);
+  if (d >= 1) return `${d} day${d === 1 ? '' : 's'}${hh % 24 ? ` ${hh % 24} h` : ''}`;
+  if (hh >= 1) return `${hh} h${m % 60 ? ` ${m % 60} min` : ''}`;
+  return `${Math.max(1, m)} min`;
+}
+
+// How long the game has run since it loaded: "3 h 20 min (since 2026-12-21 10:00)".
+export function fmtUptime(since, now) {
+  if (typeof since !== 'number' || !since || !(now >= since)) return '';
+  return `${fmtDuration(now - since)} (since ${fmtWhen(since)})`;
+}
+
+// The game's speed from its last two autosaves (state.speed, from dsp-web), as one line; '' while it does not run.
+// PLAYERS 0: Nebula pauses the game and it stops autosaving, so the last number is old; it is shown as such. The
+// time is the clock time when it is from today (NOW), else the date too.
+export function speedText(sp, players, now) {
+  if (!sp) return '';
+  const n = typeof sp.ups === 'number' ? (sp.ups >= 10 ? Math.round(sp.ups) : Math.round(sp.ups * 10) / 10) : null;
+  const when = sp.at ? fmtWhen(sp.at) : '';
+  const at = when && now && when.slice(0, 10) === fmtWhen(now).slice(0, 10) ? when.slice(11) : when;
+  if (players === 0) {
+    return n && !sp.paused ? `paused while nobody is connected (last measured: about ${n} ticks per second, ${at})`
+      : 'paused while nobody is connected';
+  }
+  if (sp.paused) return 'paused (nobody connected)';
+  if (n === null) return 'not known yet (it needs two autosaves of this run)';
+  return `about ${n} ticks per second (60 is full speed), from the last two autosaves${at ? `, ${at}` : ''}`;
+}
+
+// The Server log panel (GET /api/log): WHICH is 'server' (the container's own lines) or 'game' (the game's log).
+// LOG may be a refusal ({ ok: false, error }): the log is only for those who may change things.
+export function logView(log, which) {
+  if (log && log.ok === false) {
+    return { lines: [], empty: log.error === 'pin-required' ? 'Enter the PIN to see the log.'
+      : READONLY[log.error] || errorText(log.error, log.message) };
+  }
+  const lines = (log && Array.isArray(log[which]) ? log[which] : []).map(String);
+  return {
+    lines,
+    empty: !log ? 'Loading…' : lines.length ? '' : which === 'game'
+      ? 'The game has not written anything yet.' : 'Nothing logged yet.',
+  };
+}
+
+// The key a tab is redrawn by: the state without its clock (it changes at every poll; a redraw takes the keyboard
+// focus and the scroll away), but with the minute, so "5 min ago" and "Running for" still move.
+export function tabKey(tab, state, ...parts) {
+  const s = state && typeof state === 'object' ? { ...state, now: Math.floor((state.now || 0) / 60) } : state;
+  return JSON.stringify([tab, s, ...parts]);
+}
+
+// Files picked or dropped on the Saves tab: what will be uploaded into saves/import, and in which order (the files
+// next to a .dsv first, the .dsv last: the import list sees a save once its .dsv is there). FILES: [{ name, size }];
+// INIMPORT: names already in the import folder; FREE: free bytes on the saves disk (state.disk.saves.free).
+const UPLOAD_KIND = /^(.+)\.(dsv|server|moddsv)$|^(.+)\.dsv\.[A-Za-z0-9_-]{1,40}$/;
+const UPLOAD_BAD = /[/\\\x00-\x1f\x7f:*?"<>|]/;
+export const UPLOAD_KEEP = 5e9;            // free room that stays on the saves disk (dsp-backup's SAVE_DISK_MIN)
+export const UPLOAD_SIDE_MAX = 2 ** 31;    // a .server, .moddsv or .dsv.<mod>
+export function uploadPlan(files, inImport, free) {
+  const have = new Set(inImport || []);
+  const items = (files || []).map((f, i) => {
+    const name = String(f.name || '');
+    const m = UPLOAD_KIND.exec(name);
+    const it = { i, name, size: f.size, stem: m ? (m[1] || m[3]) : '', dsv: !!(m && m[2] === 'dsv'), error: '' };
+    if (!name || name.length > 200 || UPLOAD_BAD.test(name) || /^[.\- ]|[. ]$/.test(name)) it.error = 'not a plain file name';
+    else if (!m) it.error = 'not a file of a save (NAME.dsv, NAME.server, NAME.moddsv)';
+    else if (!f.size) it.error = 'empty';
+    else if (!it.dsv && f.size > UPLOAD_SIDE_MAX) it.error = 'larger than 2 GB; the files next to a save are small';
+    else if (have.has(name)) it.error = 'in the import folder already';
+    return it;
+  });
+  const stems = new Set(items.filter((x) => x.dsv && !x.error).map((x) => x.stem));
+  for (const it of items) {
+    if (!it.error && !it.dsv && !stems.has(it.stem) && !have.has(`${it.stem}.dsv`)) {
+      it.error = `no ${it.stem}.dsv with it: drop the .dsv together with it`;
+    }
+  }
+  const ok = items.filter((x) => !x.error);
+  const total = ok.reduce((n, x) => n + (x.size || 0), 0);
+  // The upload, then its copy into saves/worlds at the import, and 5 GB left for the game's autosaves.
+  if (ok.length && typeof free === 'number' && 2 * total + UPLOAD_KEEP > free) {
+    for (const x of ok) {
+      x.error = `not enough free disk space: ${fmtBytes(2 * total + UPLOAD_KEEP)} is needed (the upload, its copy `
+        + `when it is imported, and 5 GB that stays free for the game's saves), ${fmtBytes(free)} is free`;
+    }
+  }
+  const send = items.filter((x) => !x.error).sort((a, b) => (a.stem.localeCompare(b.stem)) || (a.dsv - b.dsv));
+  return { items, send, total: send.reduce((n, x) => n + (x.size || 0), 0) };
+}
+
+// After a batch of uploads: the files next to a save that went in while their .dsv did not (cancelled, refused).
+// They wait alone in saves/import, where the import list does not show them. UPLOADS: [{ name, stem, dsv, state }].
+// Returns a sentence, or ''.
+export function uploadLeftovers(uploads) {
+  const list = uploads || [];
+  const lost = new Set(list.filter((u) => u.dsv && ['failed', 'cancelled'].includes(u.state)).map((u) => u.stem));
+  const left = list.filter((u) => !u.dsv && u.state === 'done' && lost.has(u.stem)).map((u) => u.name);
+  if (!left.length) return '';
+  const stems = [...new Set(list.filter((u) => left.includes(u.name)).map((u) => u.stem))];
+  return `${left.join(', ')} ${left.length === 1 ? 'is' : 'are'} still in saves/import without `
+    + `${stems.map((s) => `${s}.dsv`).join(', ')}: drop the .dsv again, or delete ${left.length === 1 ? 'it' : 'them'} there.`;
 }
 
 // Whether an action can be done now: { ok, why }.
@@ -204,19 +449,25 @@ export function can(state, action, world) {
   }
   if (action === 'load') {
     if (!world) return no('');
-    if (world.running) return no('This world is running.');
-    if (req && req.to === world.id) return no('A switch to this world is already requested.');
-    if (world.save && world.save.length_ok === false) return no('Its save is incomplete.');
+    if (world.running) return no('This save is running.');
+    if (req && req.to === world.id) return no('A switch to this save is already requested.');
+    if (world.save && world.save.length_ok === false) return no('Its save file is incomplete.');
     return { ok: true, why: '' };
   }
   if (action === 'delete') {
     if (!world) return no('');
-    if (world.running) return no('The running world cannot be deleted; load another one first.');
-    if (req && req.to === world.id) return no('A switch to this world is pending; cancel it first.');
+    if (world.running) return no('The running save cannot be deleted; load another one first.');
+    if (req && req.to === world.id) return no('A switch to this save is pending; cancel it first.');
     return { ok: true, why: '' };
   }
   if (action === 'cancel') return req && !req.journal ? { ok: true, why: '' } : no('Nothing is pending.');
   return { ok: true, why: '' };
+}
+
+// The support bundle's file name (GET /api/logs.tar.gz) from its Content-Disposition header: only safe characters.
+export function bundleFileName(disposition) {
+  const m = /filename="([A-Za-z0-9_.-]{1,120}\.tar\.gz)"/.exec(String(disposition || ''));
+  return m ? m[1] : 'dsp-nebula-logs.tar.gz';
 }
 
 const facts = (save) => {
@@ -231,7 +482,7 @@ const facts = (save) => {
   return out;
 };
 
-// One card per world, running first.
+// One card per save (a world folder), running first.
 export function worldCards(list, state) {
   const worlds = ((list && list.worlds) || []).slice();
   worlds.sort((a, b) => (b.running - a.running) || String(a.name).localeCompare(String(b.name)));
@@ -239,7 +490,7 @@ export function worldCards(list, state) {
   return worlds.map((x) => {
     const badges = [];
     if (x.running) badges.push('RUNNING');
-    if (x.large) badges.push('large world');
+    if (x.large) badges.push('large save');
     if (!x.has_save) badges.push('new game');
     const lines = facts(x.save);
     if (x.last_played) lines.push(`Last played ${fmtAgo(x.last_played, now)}`);
@@ -261,14 +512,14 @@ export function worldCards(list, state) {
   });
 }
 
-// The choice the Load button opens. A world loads at a restart of the game: when nobody is connected (the default),
+// The choice the Load button opens. A save loads at a restart of the game: when nobody is connected (the default),
 // or now, which disconnects whoever is on.
 export function loadDialog(world, state) {
-  const n = state && typeof state.players === 'number' ? state.players : 0;
+  const n = playerCount(state) || 0;
   return {
     title: `Load ${world.name || world.id}`,
-    text: `The server saves the running world and restarts with ${world.id}.`
-      + (world.large ? ' It is a large world: loading takes a few minutes.' : ''),
+    text: `The server saves the game it runs now and restarts with ${world.id}.`
+      + (world.large ? ' It is a large save: loading takes a few minutes.' : ''),
     options: [
       { when: 'idle', label: 'When nobody is connected (5 minutes without players)', checked: true },
       { when: 'now', label: n ? `Now (${n} player${n === 1 ? '' : 's'} will be disconnected)` : 'Now', checked: false },
@@ -304,7 +555,7 @@ export function importRows(scan) {
   });
 }
 
-// The Backups tab: a world filter (default: the running world) and the rows, newest first.
+// The Backups tab: a save filter (default: the running save) and the rows, newest first.
 export function backupGroups(backups, worlds, filter) {
   const all = (backups && backups.backups) || [];
   const names = {};
@@ -329,7 +580,7 @@ export function backupGroups(backups, worlds, filter) {
   return {
     filter: pick,
     options: [...ids.map((id) => ({ id, label: names[id] && names[id] !== id ? `${names[id]} (${id})` : id })),
-      { id: 'all', label: 'All worlds' }],
+      { id: 'all', label: 'All saves' }],
     rows,
     keep: backups && backups.keep,
   };
@@ -342,12 +593,12 @@ const SETTING_ROWS = [
   ['backups_on', 'Backups', 'bool', 'Save backups while the server runs, at start and before updates.'],
   ['backup_every', 'Back up every (minutes)', 'number', 'Taken right after the game\'s own autosave. 0: only at start '
     + 'and before updates.'],
-  ['backup_keep', 'Backups to keep', 'number', 'Per world; the newest one before an update is kept as well.'],
+  ['backup_keep', 'Backups to keep', 'number', 'Per save; the newest one before an update is kept as well.'],
   ['backup_compression', 'Compression', 'choice', 'Runs on one core at the lowest priority.'],
 ];
 const BADGE = { template: 'seeded from template', webui: 'set here', default: 'default' };
 
-// The Settings tab (GET /api/settings).
+// The backup settings (Backups tab) and the Settings tab (GET /api/settings).
 export function settingsView(settings) {
   if (!settings || !settings.values) return null;
   const v = settings.values, o = settings.origin || {}, env = settings.env || {};
@@ -384,6 +635,60 @@ export function settingsView(settings) {
   };
 }
 
+// Settings > Multiplayer: Nebula's own settings (nebula.cfg). SETTINGS: /api/settings (its multiplayer part); the
+// passwords come only as set or not set. Returns null while it is not loaded, { error } when the file cannot be read.
+const MP_SWITCHES = [
+  ['commands_on', 'Player server commands', 'The /server commands in the game chat: login, list, save, load, info. '
+    + 'Anyone with the password below gets them. load can rewind the running save to one of its own saves.'],
+  ['auto_pause', 'Pause when nobody is on', 'The game stops while no player is connected.'],
+  ['invincible', "Players can't be hurt", 'Mechas take no damage.'],
+];
+const MP_PASSWORD_ROWS = [
+  ['join_password', 'Join password', 'Players type it when they join.', 'Not set: anyone who can reach the game port can join.'],
+  ['commands_password', 'Password for commands', 'Needed when player server commands are on.', 'Not set.'],
+];
+export function multiplayerView(settings, state) {
+  const m = settings && settings.multiplayer;
+  if (!m) return null;
+  if (m.error) return { error: m.error };
+  const v = m.values || {}, pw = m.passwords || {};
+  const running = st(state) === 'server-running';
+  const players = playerCount(state);
+  const req = m.restart || null;
+  let status = '';
+  if (!m.file) status = 'The server has not started yet. These settings are kept and apply at its first start.';
+  else if (m.restart_needed) status = 'Your changes apply at the next restart.';
+  return {
+    switches: MP_SWITCHES.map(([key, label, help]) => ({ key, label, help, value: !!v[key] })),
+    passwords: MP_PASSWORD_ROWS.map(([key, label, help, unset]) => ({ key, label, help,
+      set: !!pw[key], badge: pw[key] ? 'set' : 'not set', unsetText: pw[key] ? '' : unset })),
+    status,
+    restartNeeded: !!(m.file && m.restart_needed),
+    restart: req ? { when: req.when, text: req.when === 'now' ? 'Restarting now.'
+      : 'Restart requested: it happens once nobody has been connected for 5 minutes.' } : null,
+    canRestartIdle: running && !!m.restart_needed && !req,
+    canRestartNow: running && !!m.restart_needed && players === 0 && !(req && req.when === 'now'),
+    nowWhy: running && players ? `${players} player${players === 1 ? ' is' : 's are'} connected.` : '',
+  };
+}
+
+// The body to save from the card's fields: switches that changed, passwords typed (or removed). Returns
+// { set } or { error } (commands on without a password).
+export function multiplayerChange(view, fields) {
+  const set = {};
+  for (const r of view.switches) if (fields[r.key] !== undefined && fields[r.key] !== r.value) set[r.key] = fields[r.key];
+  for (const r of view.passwords) {
+    if (fields[`${r.key}_remove`]) set[r.key] = '';
+    else if (fields[r.key]) set[r.key] = fields[r.key];
+  }
+  const on = 'commands_on' in set ? set.commands_on : view.switches.find((r) => r.key === 'commands_on').value;
+  const pwRow = view.passwords.find((r) => r.key === 'commands_password');
+  const pwAfter = 'commands_password' in set ? !!set.commands_password : pwRow.set;
+  if (on && !pwAfter) return { error: 'Set a password for player commands, or leave them off.' };
+  if (!Object.keys(set).length) return { error: '' };
+  return { set };
+}
+
 const KIND = { import: 'Import', backup: 'Back up now', restore: 'Restore', verify: 'Verify' };
 
 // The long action under way or just finished, or null.
@@ -396,9 +701,9 @@ export function jobView(job) {
   let text;
   if (job.exit === 0 && r.ok !== false) {
     if (job.kind === 'backup') text = r.backup ? `Made ${r.backup}.` : `No backup made: ${r.skipped || 'see the log'}.`;
-    else if (job.kind === 'import') text = `Imported as world ${r.id}.${r.load ? ' Loading it was requested.' : ''}`;
+    else if (job.kind === 'import') text = `Imported as save ${r.id}.${r.load ? ' Loading it was requested.' : ''}`;
     else if (job.kind === 'restore') {
-      text = !r.world ? `Restored as the new world ${r.id}.` : r.done ? `Restored over ${r.world}.`
+      text = !r.world ? `Restored as the new save ${r.id}.` : r.done ? `Restored over ${r.world}.`
         : `Restore over ${r.world} requested; the server restarts for it as chosen.`;
     }
     else if (job.kind === 'verify') text = `OK: ${r.files} files checked.`;
@@ -421,11 +726,14 @@ const ERRORS = {
   'job-running': 'Another long action is running; wait until it is done.',
   'no-room': 'Not enough free disk space.',
   'no-sign-in': 'The Steam window is only shown while a sign-in needs it.',
+  'not-a-save': 'That file is not a Dyson Sphere Program save.',
+  'cut-short': 'The upload stopped before the whole file arrived.',
+  exists: 'That file is in the import folder already.',
   timeout: 'That took too long; the container log says what happened.',
   network: 'No answer from the container.',
 };
 
-// A sentence for an error code; the server's own message when it has one (it names the world or file).
+// A sentence for an error code; the server's own message when it has one (it names the save or file).
 export function errorText(code, message) {
   if (message && !['csrf', 'pin-required', 'network'].includes(code)) return String(message);
   return ERRORS[code] || (message ? String(message) : 'Something went wrong; the container log says what.');

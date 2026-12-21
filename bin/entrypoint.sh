@@ -90,8 +90,18 @@ if [[ -d /appdata && ! -L /data ]]; then echo "A volume at /appdata needs the co
 shift || true
 # For the health check above.
 printf '%s\n' "$mode" >/tmp/dsp-mode 2>/dev/null || true
+# The server log the WebUI shows (Server tab): what log() writes in lib.sh, dsp-backup and dsp-web, also on the
+# container's output. Kept small: moved to server.log.1 at a start past 1 MiB (and by dsp-backup past 4 MiB).
+if [[ "$mode" == server ]]; then
+  export DSP_LOG_FILE="${DSP_LOG_FILE:-/data/logs/server.log}"
+  mkdir -p "${DSP_LOG_FILE%/*}" 2>/dev/null || true
+  if [[ -f "$DSP_LOG_FILE" ]] && (($(stat -c %s "$DSP_LOG_FILE" 2>/dev/null || echo 0) > 1048576)); then
+    mv -f "$DSP_LOG_FILE" "$DSP_LOG_FILE.1" 2>/dev/null || true
+  fi
+fi
 # shellcheck source=lib.sh
 source /usr/local/bin/lib.sh
+if [[ "$mode" == server ]]; then log "Container started (image ${DSP_IMAGE_VERSION:-unknown})"; fi
 # The WebUI (bin/dsp-web, port 6080 in the container): on all the time in mode server unless WEBUI=off. It runs in a
 # subshell that restarts it when it ends (5 s, after five quick ends 60 s); the subshell stays the same process
 # across every restart of server.sh (exec), so the page stays up through updates, switches and "needs attention",
