@@ -34,6 +34,11 @@ set -euo pipefail
 # A switch request (SIGHUP) may come at any time: noted here, acted on before Steam starts or once the game runs.
 restart_for=""
 trap 'restart_for=switch' HUP
+# Starts this script again (exec), for a switch, an update, a rollback or a new sign-in. HUP is ignored and the pid
+# file removed first, so a request that comes in between only stays in its file (the new run reads it at its
+# start). `env --default-signal` gives HUP back its default for the new run: bash cannot trap a signal that was
+# ignored when it started, so without it every later switch in this container run would be dropped.
+restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; exec env --default-signal=HUP /usr/local/bin/server.sh "$@"; }
 script_args=("$@")
 # shellcheck source=lib.sh
 source /usr/local/bin/lib.sh
@@ -71,9 +76,8 @@ needs_attention() {
   trap "restart_for=switch; kill $pid 2>/dev/null" HUP
   wait "$pid" 2>/dev/null || true
   if [[ "$restart_for" == switch ]]; then
-    trap '' HUP  # until the new run sets its own trap; a request stays in its file meanwhile
     DSP_NEEDS_ATTENTION="" DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
-      SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec /usr/local/bin/server.sh "${script_args[@]}"
+      SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "${script_args[@]}"
   fi
   exit 1
 }
@@ -256,9 +260,8 @@ if declare -F hook_prepare >/dev/null; then hook_prepare; fi
 # A switch asked for while this start was getting ready: start again at once, which carries it out.
 if [[ "$restart_for" == switch ]]; then
   log "Worlds: a switch was requested; starting again to carry it out"
-  trap '' HUP
   DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
-    exec /usr/local/bin/server.sh "$@"
+    restart_self "$@"
 fi
 export STEAM_OFFLINE="${STEAM_OFFLINE:-1}"
 [[ -f "$STEAM_DIR/config/loginusers.vdf" ]] || steam_login_needed "Nobody has signed in to Steam yet. Start this container with SETUP left on (the default) and sign in on its setup page."
@@ -282,7 +285,7 @@ if ! steam_ready; then
       steam_shutdown
       : >"$SIGN_IN_MARK"
       # The setup page, when it is open, stays open across the restart of this script (same process).
-      DSP_SIGNED_IN_AGAIN=1 SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec /usr/local/bin/server.sh "$@"
+      DSP_SIGNED_IN_AGAIN=1 SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@"
     fi
     steam_login_needed "The saved Steam sign-in has expired. Start this container again with SETUP left on (the default) and sign in on its setup page."
   fi
@@ -399,7 +402,7 @@ rollback_restart() {
   # The page, when it was open for the update, shows what happened while the previous pair starts.
   if [[ -n "$page_was_open" ]] && declare -F setup_page_start >/dev/null; then setup_page_start; login_status rolled-back "$msg"; fi
   [[ -z "${DSP_ROLLED_BACK:-}" ]] || return 0
-  DSP_ROLLED_BACK=1 DSP_UNATTENDED=1 DSP_RESTART=rollback SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec /usr/local/bin/server.sh "$@"
+  DSP_ROLLED_BACK=1 DSP_UNATTENDED=1 DSP_RESTART=rollback SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@"
 }
 
 page_was_open="${SETUP_PAGE_PID:-}"
@@ -415,7 +418,7 @@ case "$restart_for" in
     save_and_stop || log "WARNING: the save before the restart did not complete"
     log "Restarting the server to apply the update"
     DSP_UNATTENDED=1 DSP_RESTART=update DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
-      SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec /usr/local/bin/server.sh "$@" ;;
+      SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@" ;;
   switch)
     # A switch of worlds (or a restore over the running one): the usual stop with its exit save, then this script
     # again, which files this world away and moves the next one in before Steam starts (world_apply).
@@ -426,9 +429,8 @@ case "$restart_for" in
     rm -f "$LOGIN_STATUS_FILE"; login_status switching "Saving before the switch"
     save_and_stop || log "Worlds: the save before the switch did not complete; the newest complete save goes with the world"
     log "Restarting the server to switch worlds"
-    trap '' HUP
     DSP_UNATTENDED=1 DSP_RESTART=switch DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
-      SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec /usr/local/bin/server.sh "$@" ;;
+      SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@" ;;
   rollback)
     log "Nebula did not load with this game; ending the game"
     end_game
@@ -447,9 +449,8 @@ if [[ "$worlds" != off ]] && ! grep -q '==== Game load completed ====' "$game/Be
   DSP_GAME_LOG="$game/BepInEx/LogOutput.log" dsp-backup world failed "the game ended before it had loaded (exit $rc)" || fail_rc=$?
   case "$fail_rc" in
     0) log "Worlds: restarting to switch back"
-       trap '' HUP
        DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
-         exec /usr/local/bin/server.sh "$@" ;;
+         restart_self "$@" ;;
     3) needs_attention "The world ${DSP_WORLD:-} did not load (exit $rc). Pick another world." ;;
   esac
 fi

@@ -595,9 +595,19 @@ eq "worlds: SAVE once comes before the 1.0 SAVE" yes "$(before 'elif [[ -n "$sav
 eq "worlds: the early HUP is not reset later" 0 "$(grep -c '^restart_for=""$' <(sed -n '/^trap .restart_for=update. USR1/,$p' "$srv"))"
 eq "worlds: the wait loop sees an early request" 1 "$(grep -c '^while \[\[ -z "\$restart_for" \]\]; do$' "$srv")"
 sw="$(sed -n '/^  switch)$/,/;;$/p' "$srv")"
-eq "worlds: switch branch ends the keeper, saves, then starts again" yes "$(awk '/keeper_end/ { k = NR } /save_and_stop/ { s = NR } /exec \/usr\/local\/bin\/server.sh/ { e = NR } END { print (k && s && e && k < s && s < e) ? "yes" : "no" }' <<<"$sw")"
+eq "worlds: switch branch ends the keeper, saves, then starts again" yes "$(awk '/keeper_end/ { k = NR } /save_and_stop/ { s = NR } /restart_self/ { e = NR } END { print (k && s && e && k < s && s < e) ? "yes" : "no" }' <<<"$sw")"
 eq "worlds: switch branch marks the status" 1 "$(grep -c 'login_status switching' <<<"$sw")"
-eq "worlds: every switch exec ignores HUP until the new trap" 4 "$(grep -c "trap '' HUP" "$srv")"
+eq "worlds: restart_self ignores HUP, drops the pid file, gives HUP its default back" 1 "$(grep -cF "restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; exec env --default-signal=HUP /usr/local/bin/server.sh \"\$@\"; }" "$srv")"
+eq "worlds: no other exec of server.sh" 1 "$(grep -c 'exec .*/usr/local/bin/server.sh' "$srv")"
+# The real mechanism: a run started by restart_self can trap HUP again (a second switch in one container run).
+rs_dir="$(mktemp -d)"
+cat >"$rs_dir/next.sh" <<'NEXT'
+trap 'echo caught; exit 0' HUP
+kill -HUP $$
+sleep 2; echo missed
+NEXT
+eq "worlds: after restart_self a HUP reaches the new trap" caught "$(bash -c "$(grep '^restart_self()' "$srv" | sed "s#/usr/local/bin/server.sh#bash $rs_dir/next.sh#")"'; restart_self' 2>&1)"
+rm -rf "$rs_dir"
 eq "worlds: a failed load after a switch goes back or waits" 1 "$(grep -c 'dsp-backup world failed' "$srv")"
 eq "worlds: the keeper runs with worlds on" 1 "$(grep -cF '|| "$worlds" != off ]]; then' "$srv")"
 eq "worlds: off outside mode server" 1 "$(grep -cF 'update=off; backups=off; worlds=off; fi' "$srv")"
@@ -606,7 +616,7 @@ na="$(sed -n '/^needs_attention() {$/,/^}$/p' "$srv")"
 fake_bin="$tmp/na-bin"; mkdir -p "$fake_bin"
 out="$( (
   LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=()
-  eval "${na//\/usr\/local\/bin\/server.sh/$fake_bin/again}"
+  eval "$na"; restart_self() { exec "$fake_bin/again" "$@"; }
   printf '#!/bin/bash\necho "again attention=[$DSP_NEEDS_ATTENTION] restart=$DSP_RESTART"\n' >"$fake_bin/again"; chmod +x "$fake_bin/again"
   me=$BASHPID; ( sleep 0.5; kill -HUP "$me" ) &
   needs_attention "world x did not load"
@@ -666,7 +676,8 @@ sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone a
 }
 eq "setup page: WebUI on" "websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case on | paste -sd'|')"
 eq "setup page: WebUI off" "dsp-web --setup-only|websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case "" | paste -sd'|')"
-eq "setup page: every exec passes both pids on" 2 "$(grep -c 'SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec' "$here/../bin/server.sh")"
+rs_calls="$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$here/../bin/server.sh" | grep -E '\brestart_self "' )"
+eq "setup page: every restart passes both pids on" "7 7" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
 # The WebUI's loop is a child of server.sh (the same process as entrypoint.sh): a bare wait would wait for it forever.
 bare="$(python3 - "$here/../bin/server.sh" "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" <<'PY'
 import re, sys

@@ -1502,6 +1502,15 @@ def game_version(game_dir):
     return max(found, key=lambda v: tuple(int(x) for x in v.split(".")), default="")
 
 
+def log_says_loaded(game_log):
+    """The game's log (of the run going on, or of the last one until the next start) says its world loaded."""
+    try:
+        with open(game_log, errors="replace") as f:
+            return "==== Game load completed ====" in f.read()
+    except OSError:
+        return False
+
+
 def listen_port(game_log):
     try:
         m = re.search(r"Listening server on port (\d+)", Path(game_log).read_text(errors="replace"))
@@ -1625,11 +1634,7 @@ class Keeper:
         return self.load_seen
 
     def log_loaded(self):
-        try:
-            with open(self.game_log, errors="replace") as f:
-                return "==== Game load completed ====" in f.read()
-        except OSError:
-            return False
+        return log_says_loaded(self.game_log)
 
     def spawn(self, reason, stem, ident):
         job = self.cfg.state.with_name(f".backup-job-{reason}-{int(self.clock())}.json")
@@ -2172,7 +2177,7 @@ class Worlds:
             "into this folder.\n")
 
     def server_pid(self):
-        """The pid of server.sh (it writes /tmp/dsp-server.pid; exec keeps it), when it runs; else 0."""
+        """The pid of server.sh (it writes /tmp/dsp-server.pid; a restart removes it until the new run has its HUP trap), when it runs; else 0."""
         try:
             pid = int(self.pid_file.read_text().strip())
             cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
@@ -2578,6 +2583,10 @@ Backups are in the backups folder, one subfolder per world. Never change anythin
         # the way back when <id>.dsv is bad) is kept; whatever else is there goes to previous/failed-<time>/.
         pl = self.state().get("pending_load") or {}
         unconfirmed = bool(frm) and (bool(req.get("back")) or pl.get("world") == frm)
+        # The state can lag behind (the keeper confirms a load on its next round, and not at all once it has ended):
+        # when the game's own log says this run loaded, its newest save is real progress and goes with the world.
+        if unconfirmed and log_says_loaded(self.game_log):
+            unconfirmed = False
         if frm:
             own = self.saves / f"{frm}.dsv"
             if unconfirmed and own.is_file() and not own.is_symlink() and not why_not(read_header(own)):

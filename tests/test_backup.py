@@ -21,6 +21,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr
 from pathlib import Path
 
@@ -1967,6 +1968,33 @@ class SwitchSafety(Switch):
         quiet(w.apply)
         self.assertEqual(bk.read_header(bdir / "previous" / "_autosave_0.dsv")["tick"], 77)
         self.assertEqual((bdir / "b.dsv").read_bytes(), b_dsv)
+
+    def test_switch_away_before_the_keeper_confirmed_keeps_the_progress(self):
+        # b loaded (its log says so) but the keeper never confirmed it (it ends with its restart, or had no round
+        # yet): b's newest save, the exit save of this run, is real progress and goes with b.
+        bdir = self.root / "worlds" / "b"
+        glog = self.root / "LogOutput.log"
+        glog.write_text("...\n==== Game load completed ====\n")
+        with mock.patch.dict(os.environ, {"DSP_GAME_LOG": str(glog)}):
+            w = self.request()
+            quiet(w.apply)
+            self.assertEqual((w.state().get("pending_load") or {}).get("world"), "b")
+            self.set_of(self.saves, "_lastexit_", tick=999, age=1)
+            quiet(w.load, "main")
+            quiet(w.apply)
+            self.assertEqual(w.active(), "main")
+            self.assertEqual(bk.read_header(bdir / "b.dsv")["tick"], 999)
+            self.assertEqual(list((bdir / "previous").glob("failed-*")) if (bdir / "previous").exists() else [], [])
+        # Without that line in the log it stays the careful way: b's own save, the rest aside
+        glog.write_text("...\n")
+        with mock.patch.dict(os.environ, {"DSP_GAME_LOG": str(glog)}):
+            w = self.w()
+            quiet(w.load, "b")
+            quiet(w.apply)
+            self.set_of(self.saves, "_lastexit_", tick=1500, age=1)
+            quiet(w.load, "main")
+            quiet(w.apply)
+            self.assertEqual(bk.read_header(bdir / "b.dsv")["tick"], 999)
 
     def test_empty_previous_new_does_not_rotate(self):
         mdir = self.root / "worlds" / "main"
