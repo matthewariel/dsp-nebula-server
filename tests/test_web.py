@@ -263,6 +263,18 @@ class State(Web):
         self.glog.write_text("[Info] Listening server on port 8471\n")
         s = self.req("GET", "/api/state")[2]
         self.assertEqual((s["vnc"], s["port"], s["players"]), (False, 8471, {"count": 0, "source": "connections"}))
+        # Names from the game's log (read again at most every few seconds): the count stays the connections.
+        with open(self.glog, "a") as f:
+            f.write("[Info   :NebulaMultiplayerMod] Client connected ID: ab12\n"
+                    "[Info   :NebulaMultiplayerMod] Client2 - Matt joined\n"
+                    "[Info   :NebulaMultiplayerMod] Client connected ID: cd34\n")
+        time.sleep(3.2)
+        p = self.req("GET", "/api/state")[2]["players"]
+        # The log's own numbers stay in "log"; joining rows only up to count - playing (here none).
+        self.assertEqual({k: v for k, v in p.items() if k != "list"},
+                         {"count": 0, "source": "log", "log": {"playing": 1, "joining": 1}})
+        self.assertEqual([(r["name"], r["status"]) for r in p["list"]], [("Matt", "playing")])
+        self.assertTrue(all(isinstance(r["since"], int) for r in p["list"]))
         # Not set: players join on the game's own port. Set (Settings > Game, Join port): that port, at once.
         self.assertEqual(s["join_port"], 8471)
         p = subprocess.run([sys.executable, "-I", str(BACKUP), "settings", "set", "--json"],
@@ -1801,6 +1813,169 @@ class Units(unittest.TestCase):
         self.assertTrue(h.close_connection)
         self.assertTrue(h.wfile.getvalue().endswith(b"4\r\npart\r\n"))
         self.assertFalse(FakeApp.bundle_lock.locked())
+
+
+class PlayerLogUnits(unittest.TestCase):
+    """PlayerLog: who plays, from Nebula's lines in the game's log (names, joining and playing, gone)."""
+    P = "[Info   :NebulaMultiplayerMod] "
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("dsp_web", str(WEB))
+        cls.web = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_web", loader))
+        loader.exec_module(cls.web)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "LogOutput.log"
+        self.path.write_bytes(b"[Message:   BepInEx] BepInEx 5.4.23\n")
+        self.pl = self.web.PlayerLog(str(self.path))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def add(self, *lines, raw=b""):
+        with open(self.path, "ab") as f:
+            f.write("".join(self.P + x + "\n" for x in lines).encode() + raw)
+
+    def now(self):
+        self.pl.poll(force=True)
+        return [(r["name"], r["status"]) for r in self.pl.players()]
+
+    def test_join_playing_leave(self):
+        self.assertEqual(self.now(), [])
+        self.add("Client connected ID: e6cab6ec5fb04e8b9d8760e704c79ce1", "Packet null: False")
+        self.assertEqual(self.now(), [("", "joining")])
+        t = int(time.time())
+        self.add("Spawn player model 2 Matt", "Client2 - Matt joined")
+        self.assertEqual(self.now(), [("Matt", "playing")])
+        since = self.pl.players()[0]["since"]
+        self.assertTrue(t - 1 <= since <= time.time() + 1, since)
+        self.add("Client connected ID: aaaa", "Client3 - Sam joined", "Client connected ID: bbbb")
+        self.assertEqual(self.now(), [("Matt", "playing"), ("Sam", "playing"), ("", "joining")])
+        self.add("Client disconnected: e6cab6ec5fb04e8b9d8760e704c79ce1, reason: Player left the game",
+                 "Cannot send packet to a Closed connection 1883339353", "Client2 - Matt left")
+        self.assertEqual(self.now(), [("Sam", "playing"), ("", "joining")])
+        # A client that disconnects while still joining (a mod mismatch): gone, no name ever.
+        self.add("Client disconnected: bbbb, reason: Mod mismatch")
+        self.assertEqual(self.now(), [("Sam", "playing")])
+
+    def test_disconnect_then_left(self):
+        # Nebula logs "disconnected" then "left" for a player that joined: the "left" removes it.
+        self.add("Client connected ID: aaaa", "Client2 - Ann joined", "Client connected ID: bbbb", "Client3 - Bo joined")
+        self.assertEqual(self.now(), [("Ann", "playing"), ("Bo", "playing")])
+        self.add("Client disconnected: aaaa, reason: timeout")
+        self.assertEqual(self.now(), [("Ann", "playing"), ("Bo", "playing")])
+        self.add("Client2 - Ann left")
+        self.assertEqual(self.now(), [("Bo", "playing")])
+        # The error form removes a joining client too.
+        self.add("Client connected ID: cccc")
+        self.assertEqual(self.now(), [("Bo", "playing"), ("", "joining")])
+        self.add("Client disconnected because of an error: cccc, reason: System.IO.IOException")
+        self.assertEqual(self.now(), [("Bo", "playing")])
+
+    def test_out_of_order_join_then_disconnect(self):
+        # A new player waits in the lobby; a returning one who connected later syncs and joins first.
+        self.add("Client connected ID: uuu", "Client connected ID: kkk", "Client3 - K joined", "Client2 - U joined")
+        self.assertEqual(self.now(), [("K", "playing"), ("U", "playing")])
+        self.add("Client disconnected: uuu, reason: Player left the game")
+        self.assertEqual(self.now(), [("K", "playing"), ("U", "playing")])  # nobody removed by a guessed hash
+        self.add("Client2 - U left")
+        self.assertEqual(self.now(), [("K", "playing")])
+
+    def test_connect_without_disconnect_line(self):
+        # Turned away while another syncs (HostStillLoading): "connected" and no "disconnected" ever.
+        self.add("Client connected ID: aaa", "Client connected ID: rej", "Client2 - A joined")
+        self.now()
+        rows = self.pl.players()
+        self.assertEqual([(r["name"], r["status"]) for r in rows], [("A", "playing"), ("", "joining")])
+        trim = self.web.PlayerLog.trim_joining
+        self.assertEqual([(r["name"], r["status"]) for r in trim(rows, 1)], [("A", "playing")])
+        self.assertEqual([(r["name"], r["status"]) for r in trim(rows, 0)], [("A", "playing")])
+        self.assertEqual([(r["name"], r["status"]) for r in trim(rows, 2)], [("A", "playing"), ("", "joining")])
+        j = [{"name": "", "status": "joining", "since": i} for i in range(3)]
+        self.assertEqual([r["since"] for r in trim(j, 2)], [1, 2])  # the newest ones stay
+        self.assertEqual(trim([], 3), [])
+
+    def test_duplicate_names_and_reused_ids(self):
+        self.add("Client connected ID: a", "Client2 - Matt joined", "Client connected ID: b", "Client3 - Matt joined")
+        self.assertEqual(self.now(), [("Matt", "playing"), ("Matt", "playing")])
+        self.add("Client3 - Matt left")
+        self.assertEqual(self.now(), [("Matt", "playing")])
+        self.add("Client connected ID: c", "Client2 - Again joined")  # the same id again: one row, the new name
+        self.assertEqual(self.now(), [("Again", "playing")])
+
+    def test_truncation_at_game_restart_and_rewrite(self):
+        self.add("Client connected ID: a", "Client2 - Matt joined")
+        self.assertEqual(self.now(), [("Matt", "playing")])
+        self.path.write_bytes(b"")  # server.sh empties it in place at each game start
+        self.assertEqual(self.now(), [])
+        self.add("Client connected ID: b", "Client2 - Sam joined")
+        self.assertEqual(self.now(), [("Sam", "playing")])
+        self.assertIsNotNone(self.pl.players()[0]["since"])  # lines of a new log are new
+        # Emptied and grown past the old end before the next read: the bytes there changed, so from the top again.
+        with open(self.path, "r+b") as f:
+            f.truncate(0)
+        self.add(*["Client9 - Long joined"] * 20)
+        self.assertEqual(self.now(), [("Long", "playing")])
+        # Another file (a new inode): from the top.
+        new = self.path.with_name("x")
+        new.write_text(self.P + "Client4 - Zed joined\n")
+        os.replace(new, self.path)
+        self.assertEqual(self.now(), [("Zed", "playing")])
+        self.path.unlink()
+        self.assertEqual(self.now(), [])
+
+    def test_replay_on_start_and_only_new_bytes(self):
+        self.add("Client connected ID: a", "Client2 - Matt joined", "Client connected ID: b", "Client3 - Sam joined",
+                 "Client3 - Sam left", "Client connected ID: c")
+        self.assertEqual(self.now(), [("Matt", "playing"), ("", "joining")])
+        self.assertEqual([r["since"] for r in self.pl.players()], [None, None])  # old lines: no time known
+        size = self.path.stat().st_size
+        self.assertEqual(self.pl.offset, size)
+        self.add("Client4 - New joined")
+        self.assertEqual(self.now(), [("Matt", "playing"), ("New", "playing")])
+        self.assertIsNotNone(self.pl.players()[1]["since"])
+        # Throttled: a second poll within MIN_GAP reads nothing.
+        self.add("Client5 - Late joined")
+        self.pl.poll()
+        self.pl.poll()
+        self.assertEqual(len(self.pl.players()), 2)
+        self.assertEqual(len(self.now()), 3)
+
+    def test_partial_lines_wait_for_their_end(self):
+        with open(self.path, "ab") as f:
+            f.write((self.P + "Client2 - Ma").encode())
+        self.assertEqual(self.now(), [])
+        with open(self.path, "ab") as f:
+            f.write(b"tt joined\r\n")
+        self.assertEqual(self.now(), [("Matt", "playing")])
+
+    def test_cap(self):
+        self.add(*[f"Client connected ID: h{i}" for i in range(200)])
+        self.assertEqual(len(self.now()), self.web.PlayerLog.CAP)
+        self.add(*[f"Client{i} - P{i} joined" for i in range(1, 201)])
+        rows = self.now()
+        self.assertEqual(len(rows), self.web.PlayerLog.CAP)
+        self.assertEqual(rows[-1], ("P200", "playing"))
+        self.assertTrue(len(self.pl.joining) <= 64 and len(self.pl.playing) <= 64)
+
+    def test_garbage_names_and_bytes(self):
+        long = "N" * 100
+        self.add("Client connected ID: a", f"Client2 - {long} joined",
+                 "Client3 - <img src=x onerror=alert(1)> joined", "Client4 - tab\there\x1b[31m\u202e joined",
+                 "Client5 -  joined", "Client - x joined", "ClientX - y joined", "Client6 - joined",
+                 "client7 - lower joined", "Client connected ID: ", "Client connected ID: a b c",
+                 "Client disconnected: nope, reason:")
+        self.add(raw=b"[Info   :NebulaMultiplayerMod] Client8 - \xff\xfeBad\xc3 joined\n"
+                     b"[Info   :OtherMod] Client9 - Fake joined\n"
+                     b"Client10 - NoPrefix joined\n" + b"\x00" * 10000 + b"\n"
+                     b"[Info   :NebulaMultiplayerMod] Client11 - Ok joined\n")
+        rows = self.now()
+        self.assertEqual([n for n, _ in rows], ["N" * 32, "<img src=x onerror=alert(1)>", "tabhere[31m", "",
+                                                "\ufffd\ufffdBad\ufffd", "Ok"])
+        self.assertTrue(all(s == "playing" for _, s in rows))
+        self.assertTrue(all(len(n) <= 32 for n, _ in rows))
 
 
 if __name__ == "__main__":

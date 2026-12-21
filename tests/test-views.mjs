@@ -280,7 +280,7 @@ eq('server: speed with nobody connected', true, idle.speed.startsWith('paused wh
 eq('players: an object counts', 3, V.playerCount({ players: { count: 3, source: 'connections' } }));
 eq('players: a bare number counts', 2, V.playerCount({ players: 2 }));
 eq('players: none while not running', null, V.playerCount({ players: null }));
-eq('players card: count only (1.1)', { count: '2', rows: [], note: 'Names come with the stats plugin (1.2).', source: 'connections' },
+eq('players card: count only, no names in the log yet', { count: '2', rows: [], note: 'No names in the game\'s log yet.', source: 'connections' },
   V.playersCard({ count: 2, source: 'connections' }));
 eq('players card: nobody', 'Nobody connected.', V.playersCard({ count: 0, source: 'connections' }).note);
 eq('players card: not running', { count: '–', rows: [], note: 'Shown while the server runs.', source: '' }, V.playersCard(null));
@@ -302,6 +302,33 @@ eq('players card: other keys show with their name, a true flag as its name',
   eq('rows: no NaN, null or [object Object] shown', false, /NaN|null UPS|object Object/.test(shown));
   eq('rows: wrong types are left out', [{ name: '', values: [] }, { name: '42', values: [] }], out && out[0].rows);
   eq('planets: wrong types are left out', [{ name: '', values: [] }, { name: 'P', values: [] }], out && out[1].planets);
+}
+// Names from the game's log (dsp-web PlayerLog): playing and joining rows, "since HH:MM", the count from the network.
+{
+  const t = now - 600;
+  const hm = (x) => (V.fmtWhen(x).slice(0, 10) === V.fmtWhen(now).slice(0, 10) ? V.fmtWhen(x).slice(11) : V.fmtWhen(x));
+  const pc = V.playersCard({ count: 2, source: 'log', log: { playing: 1, joining: 1 }, list: [
+    { name: 'Matt', status: 'playing', since: t }, { name: '', status: 'joining', since: now - 5 }] }, now);
+  eq('players card: names from the log', { count: '2', rows: [{ name: 'Matt', values: [`since ${hm(t)}`] },
+    { name: '', values: [`since ${hm(now - 5)}`], joining: true }], note: '', source: 'log' }, pc);
+  eq('players card: a replayed entry has no since', [{ name: 'Old', values: [] }],
+    V.playersCard({ count: 1, source: 'log', list: [{ name: 'Old', status: 'playing', since: null }] }, now).rows);
+  eq('players card: since on another day shows the date', `since ${V.fmtWhen(now - 3 * 86400)}`,
+    V.playersCard({ count: 1, list: [{ name: 'A', status: 'playing', since: now - 3 * 86400 }] }, now).rows[0].values[0]);
+  const mm = V.playersCard({ count: 3, source: 'log', log: { playing: 1, joining: 0 }, list: [{ name: 'Matt', status: 'playing' }] }, now);
+  eq('players card: log and network differ: the count is the network\'s, both shown', ['3', 1,
+    'The game\'s log lists 1, the network shows 3 connected; the count is the network\'s.'], [mm.count, mm.rows.length, mm.note]);
+  eq('players card: list but nobody connected', ['0', 1], ((c) => [c.count, c.rows.length])(
+    V.playersCard({ count: 0, source: 'log', list: [{ name: 'Ghost', status: 'playing' }] }, now)));
+  eq('players card: empty list, nobody', { count: '0', rows: [], note: 'Nobody connected.', source: 'connections' },
+    V.playersCard({ count: 0, source: 'connections', list: [] }, now));
+  const evil = '<img src=x onerror=alert(1)>&"\'' + 'x'.repeat(40);
+  const ev = V.playersCard({ count: 1, source: 'log', list: [{ name: evil, status: 'playing', since: 'soon' }] }, now).rows[0];
+  eq('players card: a name is kept as plain text, cut at 32', [evil.slice(0, 32), []], [ev.name, ev.values]);
+  eq('players card: a plugin status other than playing/joining still shows', [{ name: 'B', values: ['building'] }],
+    V.playersCard({ count: 1, source: 'plugin', list: [{ name: 'B', status: 'building' }] }, now).rows);
+  eq('server view: the players card gets the names', ['Matt'], V.serverView(S('server-running', { players: { count: 1,
+    source: 'log', list: [{ name: 'Matt', status: 'playing', since: now }] } }), now, list).playersCard.rows.map((r) => r.name));
 }
 eq('players card: junk in the list is skipped', [], V.playersCard({ count: 1, list: [null, 5, 'x'] }).rows);
 const sc = V.speedCard({ ups: 59.94, paused: false, at: now, history: [60, 59.8, 'x', 59.9] }, 2, now, true);

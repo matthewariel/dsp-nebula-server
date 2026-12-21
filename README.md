@@ -142,8 +142,10 @@ left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game v
 *Running*, *Starting*, *Switching*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
 nothing from the internet.
 
-**Players** shows the number of connected players. Nebula's log has no player names, so 1.1 shows the count
-only; names come with a stats plugin planned for 1.2.
+**Players** shows the number of connected players, and their names with *since* (when each joined), read from
+the game's log. A player still loading in shows as *joining*. Names are what each player typed in the game:
+they are not checked and two players can have the same one. The number is the network connections; when the log
+and the network disagree, the card says so.
 
 **Game speed** on the Server tab is worked out from the game's last two autosaves: about 60 ticks per second is
 full speed. It says *not known yet* until there are two autosaves since the start (the game autosaves every few
@@ -359,6 +361,12 @@ Passwords are never shown again or written to the log; the card says *set* or *n
 plain text in `data/game/BepInEx/config/nebula.cfg` (readable only by the server's user), and `nebula.cfg.bak`
 next to it keeps the ones from before the last change. Before the first start the card keeps your values and
 they apply at that start. Per-player admins are planned with a later plugin.
+
+**Game speed buttons (BulletTime).** BulletTime, a mod Nebula needs, adds speed buttons to the game. From its code
+(not tested live yet): any connected player can use them to change the server's speed (with Nebula's SyncUps option, on by default), in steps of 60 ticks per
+second up to 600 (10x), and there is no password or permission check. The speed goes back to normal (60) when a
+save is loaded. On a public server this may matter, and the game speed on the Server tab can change during a
+session because of it.
 
 ## Mods
 
