@@ -676,7 +676,8 @@ and prefer the QR code for the Steam sign-in.
 
 ## Support
 
-Open an issue at https://github.com/matthewariel/dsp-nebula-server/issues. Add the logs: WebUI > Server >
+Ask in the [support thread on the Unraid forum](https://forums.unraid.net/topic/201684-support-dsp-nebula-server-dyson-sphere-program-dedicated-multiplayer-server/), or open an issue at
+https://github.com/matthewariel/dsp-nebula-server/issues. Add the logs: WebUI > Server >
 *Download logs*, and attach the file (passwords and the PIN are removed from it; player names and IP addresses
 stay in). Without the WebUI: the image tag, the `Versions:` line from the log, and the last lines of the log.
 Please do not ask the Nebula team about this container.
