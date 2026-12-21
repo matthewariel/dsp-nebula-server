@@ -6,7 +6,7 @@
   <Network>bridge</Network>
   <Shell>bash</Shell>
   <Privileged>false</Privileged>
-  <Support>https://github.com/matthewariel/dsp-nebula-server/issues</Support>
+  <Support>https://forums.unraid.net/topic/201684-support-dsp-nebula-server-dyson-sphere-program-dedicated-multiplayer-server/</Support>
   <Project>https://github.com/matthewariel/dsp-nebula-server</Project>
   <ReadMe>https://github.com/matthewariel/dsp-nebula-server#readme</ReadMe>
   <TemplateURL>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/templates/dyson-sphere-program-nebula.xml</TemplateURL>

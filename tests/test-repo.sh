@@ -276,6 +276,8 @@ for what in "migrated_at" "previous.restore/" "ionice -c2 -n7" "world apply --fi
 done
 check "README: SAVE also names a save in the Save folder" 'grep -qF "or the name of a save file in the running save" README.md'
 check "compose: the WebUI stays on this machine by default" 'grep -qE "^      - \"127\.0\.0\.1:8479:6080/tcp\"" docker-compose.yml'
+check "template: Support is the Unraid forum thread" 'grep -qE "<Support>https://forums\.unraid\.net/topic/201684-[a-z0-9-]+/</Support>" templates/dyson-sphere-program-nebula.xml'
+check "ca_profile: Forum is the same thread" 'grep -qE "<Forum>https://forums\.unraid\.net/topic/201684-[a-z0-9-]+/</Forum>" ca_profile.xml'
 check "setup page: says why a Steam sign-in is needed (real Steam, no emulator)" 'grep -q "id=\"why-steam\"" web/index.html && grep -q "no Steam emulator, no" web/index.html'
 check "setup page: that note stands out while Steam asks for the sign-in" 'grep -qF "classList.toggle('"'"'spotlight'"'"', status.state === '"'"'waiting-for-sign-in'"'"')" web/app.js && grep -q "\.note\.spotlight" web/index.html'
 check "setup page: a place for the time estimate under the title" 'grep -q "<p id=\"setup-eta\"" web/index.html && grep -q "setup-eta" web/app.js'
