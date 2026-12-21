@@ -18,6 +18,8 @@ Nebula team.**
 ## What you need
 
 - A Steam account that owns Dyson Sphere Program. The game is not in the image; your account downloads it.
+  The server uses a real Steam login, the same Steam client you use at home: no Steam emulator, no cracked or
+  patched files. The game has no separate dedicated-server download, so this is the honest way to run it.
 - Memory: plan for 12 GB for a new or small game, about 18 GB for a large save (a save file up to about 2 GB),
   40-45 GB for a late-game save of 8-10 GB and 50-60 GB for a save of 12 GB or more. See [Memory](#memory-ram).
 - About 17 GB of disk space (the game, the previous game kept for a rollback, Steam and the mods), plus the
