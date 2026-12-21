@@ -2,12 +2,14 @@
 
 A headless multiplayer server for [Dyson Sphere Program](https://store.steampowered.com/app/1366540/),
 using the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula). It runs the Windows game
-under Wine, next to a real Steam client. Made for Unraid, works with plain Docker too.
+under Wine, next to a real Steam client. Made and tested on Unraid; the same image runs on other Linux
+Docker hosts (see [Other Docker hosts](#other-docker-hosts)).
 
 Image: `ghcr.io/matthewariel/dsp-nebula-server` (tag `latest`; each release also has a version tag like `1.0.0`,
 see [Releases](#releases)).
 The game, Nebula and its mods update by themselves (see [Updating](#updating)), and the saves are backed up
-(see [Backups](#backups)).
+(see [Backups](#backups)). A small [WebUI](#webui) shows the server and its log, switches and imports saves,
+restores backups and holds the settings.
 
 This is an unofficial community project. It is not made or supported by Youthcat Studio, Gamera Games,
 Valve or the Nebula team. **Questions and problems go to the
@@ -17,6 +19,8 @@ Nebula team.**
 ## What you need
 
 - A Steam account that owns Dyson Sphere Program. The game is not in the image; your account downloads it.
+  The server uses a real Steam login, the same Steam client you use at home: no Steam emulator, no cracked or
+  patched files. The game has no separate dedicated-server download, so this is the honest way to run it.
 - Memory: plan for 12 GB for a new or small game, about 18 GB for a large save (a save file up to about 2 GB),
   40-45 GB for a late-game save of 8-10 GB and 50-60 GB for a save of 12 GB or more. See [Memory](#memory-ram).
 - About 17 GB of disk space (the game, the previous game kept for a rollback, Steam and the mods), plus the
@@ -26,12 +30,13 @@ Nebula team.**
 
 ## Quick start on Unraid
 
-1. **Install.** In *Apps*, search for `Dyson Sphere Program` and install *Dyson-Sphere-Program-Nebula*.
+1. **Install.** In *Apps*, search for `Dyson Sphere Program` and install *dsp-nebula*.
    It starts by itself.
 
-   For a much faster first start, change *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`
-   (your pool's name in place of `cache`) before you click *Apply*.
-   The default `/mnt/user/...` path works too, only slower. See [Storage on Unraid](#storage-on-unraid).
+   *Appdata* defaults to `/mnt/user/appdata/dsp-nebula` (and *Backups* to its `backups` folder), which works on
+   every server. For a much faster first start (about 1 minute instead of 23), set both to the pool path,
+   `/mnt/cache/appdata/dsp-nebula` with your pool's name in place of `cache`, before you click *Apply*.
+   See [Storage on Unraid](#storage-on-unraid).
 
 2. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
    your phone, or type your account name and password. Leave *Remember me* ticked, so the sign-in is
@@ -39,7 +44,8 @@ Nebula team.**
    every step and marks the one under way.
 
 3. **Wait.** Steam downloads the game (about 2 GB) and the mods are fetched. The page and the
-   container log show the progress. Then the server starts, and the page closes once it has loaded.
+   container log show the progress. Then the server starts, and the page turns into the WebUI's tabs once it
+   has loaded.
 
 4. **Join.** The log says `Listening server on port 8469` when the server is ready. In the game:
    *Multiplayer* > *Join Game*, then your server's address and port `8469`.
@@ -50,12 +56,22 @@ Nebula team.**
    and *Settings > Disk Settings > Shutdown time-out* longer than that. See
    [Stopping and Unraid's time-outs](#stopping-and-unraids-time-outs).
 
-Later starts skip all of this and go straight to the server, after a short check for updates. The WebUI only
-answers while a setup step or an update is running at a start, and after one until the server has loaded.
+Later starts skip all of this and go straight to the server, after a short check for updates. The WebUI stays up
+the whole time: see [WebUI](#webui).
 
 The server runs Steam in offline mode, which is meant to leave your account free for your own PC.
 
-## Quick start with Docker Compose
+## Other Docker hosts
+
+**Tested on Unraid.** The image is the same everywhere, so Docker Compose and other Linux Docker hosts should
+work the same way, but they have not been tested there yet. If you run it somewhere else, a report in the
+[issue tracker](https://github.com/matthewariel/dsp-nebula-server/issues) is welcome, working or not.
+
+- The host needs a 64-bit x86 CPU (amd64). The image does not run on ARM: no Raspberry Pi, no ARM NAS, and no
+  Apple Silicon Mac without emulation.
+- The same needs as on Unraid apply: see [What you need](#what-you-need) and [Memory](#memory-ram).
+
+### Docker Compose
 
 ```
 curl -O https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/docker-compose.yml
@@ -63,13 +79,145 @@ docker compose up -d
 docker compose logs -f      # open http://localhost:8479/ when the log asks for the sign-in
 ```
 
-The setup page is only reachable from the same machine. For a server without a screen, run
-`ssh -L 8479:localhost:8479 yourserver` on your PC first, then open the same address there.
-Everything is kept in `./dsp-nebula/`.
+Everything is kept in `./dsp-nebula/`. The compose file sets only what Docker needs; the settings are in the
+WebUI, and the compose file lists the variables that can give them a first value as comments (see
+[Environment variables](#environment-variables-compose--docker-run)).
+
+### docker run
+
+The same as the compose file, without it:
+
+```
+mkdir -p dsp-nebula
+docker run -d --name dsp-nebula --init --restart unless-stopped --stop-timeout 150 \
+  -p 8469:8469/tcp -p 127.0.0.1:8479:6080/tcp \
+  -e PUID="$(id -u)" -e PGID="$(id -g)" -e LOGIN_URL=http://localhost:8479/ \
+  -v "$PWD/dsp-nebula:/appdata" \
+  ghcr.io/matthewariel/dsp-nebula-server:latest
+docker logs -f dsp-nebula   # open http://localhost:8479/ when the log asks for the sign-in
+```
+
+A setting's first value can go in as more `-e NAME=value` lines (see
+[Environment variables](#environment-variables-compose--docker-run)); after that the WebUI wins. Portainer and the container
+apps of NAS systems ask for the same things in their own forms: the image, the two ports, one folder mounted at
+`/appdata`, `PUID` and `PGID`, and a stop timeout of 150 seconds if the form has one.
+
+### What is different from Unraid
+
+- **The WebUI is only reachable from the same machine.** For a server without a screen, run
+  `ssh -L 8479:localhost:8479 yourserver` on your PC first, then open the same address there. To open it to your
+  home network instead, change the port to `8479:6080/tcp` and set a PIN (see [PIN](#pin)).
+- **Who owns the files.** `PUID` and `PGID` are the user and group that own the data folder. Unraid uses 99 and
+  100; on most Linux systems your own user is 1000 (`id -u` and `id -g` show it).
+- **Time to stop.** The server saves the game when it stops, and a big save takes a minute or more. The compose
+  file (`stop_grace_period: 150s`) and `--stop-timeout 150` above give it that time for `docker stop` and
+  `docker compose down`. Without them, Docker waits only 10 seconds and the exit save can be cut short (the
+  previous saves are kept; see [Stopping](#stopping-and-unraids-time-outs)). Before you shut the host itself
+  down, stop the container first, unless you know your system gives Docker that long.
+- **Players outside your network** need TCP port 8469 forwarded to the host on your router, as on Unraid.
+- **Memory limits.** None is safest: at a limit the game is ended without saving. If you set one, leave 4 GB
+  above what the server uses after loading (see [Memory](#memory-ram)).
+
+## WebUI
+
+The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has four tabs:
+
+- **Server:** three cards: *Game speed* (with a small trend line of this run), *Save* (the running save, its seed,
+  stars, size and last autosave, free disk space) and *Players* (how many are connected). Under them the server
+  log (the newest lines, read-only, with *Pause*, *Download logs* and *Back up now*). A pending switch or restore shows above the
+  cards, with *Cancel*.
+- **Saves:** one card per save (in-game name, seed, stars, Dark Fog, play time, size, mods with data in the save)
+  with *Load*, *Rename* and *Delete*, *New save*, and the import panel for saves from your PC (drop the files on
+  the page, or copy them into the import folder).
+- **Backups:** the backup settings (on or off, how often, how many, compression), and the backups of each save,
+  newest first, with *Restore as new save*, *Restore over <save>* and *Verify*.
+- **Settings:** every other setting, in cards: *Game* (worker threads, Steam offline mode, extra mods),
+  *Multiplayer* (join password, player commands; see [Player commands and passwords](#player-commands-and-passwords)),
+  *Updates*, *Advanced*, *Access* (the PIN), and the versions. See [Settings](#settings).
+
+The header shows the address, the game port, how long the game has run and when the next backup is due on the
+left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game versions, and the status:
+*Running*, *Starting*, *Switching*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
+nothing from the internet.
+
+**Players** shows the number of connected players. Nebula's log has no player names, so 1.1 shows the count
+only; names come with a stats plugin planned for 1.2.
+
+**Game speed** on the Server tab is worked out from the game's last two autosaves: about 60 ticks per second is
+full speed. It says *not known yet* until there are two autosaves since the start (the game autosaves every few
+minutes while someone plays). With nobody connected, Nebula pauses the game and the line says so; the number next
+to it is from the last time someone played. The speed itself cannot be set: the game always runs at its own 60
+(an older template's `UPS` is ignored; see the variables table).
+
+The **Server log** on the Server tab needs the same right as changes: the PIN when one is set, and without one the
+home network. *Download logs* saves one file to attach when you ask for help: the server log, the game's log,
+the versions, a short summary (save, players, disk, memory) and the settings, with every password, PIN and
+token removed. It still holds player names and IP addresses: share it only with people you trust.
+
+During the first start, a Steam sign-in or a game download, the setup view takes the whole page as before: the
+list of steps and the Steam window.
+
+Banners above the tabs say when something needs you: a save that could not be loaded (*Try again*), a switch
+that did not work (the server went back to the save before; *Dismiss*), a switch under way, and the notes from
+the log (backups that would not fit, slow storage, a Steam sign-in needed for an update).
+
+**Who can change things.** The WebUI is open on your home network: anybody who can reach port 8479 can look and
+make changes, as with most Unraid apps. Set a [PIN](#pin) to keep changes to people who know it. Looking (the
+status and the lists) never needs the PIN.
+
+- It is plain HTTP. Keep it on your home network, or put a reverse proxy with TLS in front of it. A reverse proxy
+  must pass the `Host` header on unchanged (most do by default).
+- Without a PIN, changes are accepted only from your home network (a private, link-local or Tailscale
+  address; a port forwarded from the internet is not), and only when the page is opened by an IP address or a
+  home-network name (a name without dots, or one ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`,
+  `.localdomain` or `.fritz.box`). Opened by any other name (a reverse proxy's domain, a Tailscale name), the page
+  is read-only and shows no lists: open it by the server's IP address and set a PIN there (*Settings > Access*);
+  after that the other address works with the PIN too. This stops a web site you visit from reaching the server
+  through your browser (DNS rebinding).
+- When `data/settings.json` cannot be read (a hand edit gone wrong, a disk error), the WebUI turns read-only
+  rather than guess whether there is a PIN; the log says why. `dsp-backup settings reset pin` in the console
+  moves the broken file aside and starts again from the template's values.
+- Every change is logged in the container log with the address it came from (never the PIN).
+
+**What it costs.** Nothing while nobody looks: the web server waits without waking up, runs at the lowest CPU and
+disk priority, and only reads small files the server writes anyway. An open page asks for the status every 10
+seconds (every 2 seconds while something changes), and the Server tab its log every 5 seconds; both stop while
+the browser tab is hidden.
+
+### PIN
+
+Optional, 4 to 64 characters (6 or more recommended).
+
+- **Set it:** *Settings > Access > New PIN > Set PIN*. The PIN lives in the WebUI only; there is no template
+  variable for it.
+- **Use it:** the page asks for it the first time you change something (*Enter PIN* at the top), then remembers
+  this browser for 30 days. Five wrong PINs from one address make it wait a minute; ten in all within 10 minutes
+  lock new sign-ins for 10 minutes for the addresses that got it wrong (any other address still has 3 tries).
+- **Why:** without a PIN anyone who can open the WebUI can change any setting, including *Extra mods* and *Extra
+  game arguments*, which decide what code the server runs. Set one when the WebUI is open to your home network.
+- **Change or remove it:** *Settings > Access*, with the current PIN. Every browser has to enter the new one.
+- **Forgot it:** open the container's console (Unraid: container icon > *Console*) and run
+  `dsp-backup settings reset pin`. That removes the PIN: the WebUI is open on your home network again, and you set
+  a new PIN in *Settings > Access*. (`dsp-backup` in the console runs as the server's user, `PUID`, by itself, so
+  the files it writes stay readable for the server.)
+
+### WEBUI=off
+
+Set *WebUI* (`WEBUI`, under *Show more settings* in the template) to `off` to run without it. Port 8479 then answers only while a
+setup step or a Steam sign-in needs the page, as in 1.0, and only for that. Saves, backups and settings are then
+done in the container's console (`dsp-backup world ...`, `dsp-backup settings ...`), and `SAVE` and `RESTORE`
+work as in 1.0 (see [Environment variables](#environment-variables-compose--docker-run)).
+
+A variable only gives a setting its first value, so to change one later use the console (Unraid: container icon >
+*Console*), then restart the container:
+
+- `dsp-backup settings show` lists every setting, its value and where it comes from.
+- `echo '{"set":{"workers":"8"}}' | dsp-backup settings set` sets one (the names are the ones `show` lists).
+- `dsp-backup settings reset workers` goes back to the variable's value (or the default).
 
 ## Folders
 
-One folder holds everything (`/mnt/user/appdata/dyson-sphere-program-nebula` on Unraid, `./dsp-nebula` with
+One folder holds everything (`/mnt/user/appdata/dsp-nebula` on Unraid, `./dsp-nebula` with
 Compose; mounted at `/appdata`):
 
 | Folder | What is in it |
@@ -77,88 +225,220 @@ Compose; mounted at `/appdata`):
 | `steam/` | The Steam client and its saved sign-in. |
 | `game/` | The game, as downloaded by Steam. `game/.previous` holds the game before the last update. |
 | `mods/` | BepInEx, Nebula and the other mods. Your own mods go in `mods/user/`. `mods/.previous` holds the mods before the last update. |
-| `data/` | Saves, settings and logs. |
+| `saves/` | Your saves (each in its own folder in `saves/worlds/`), the import folder for saves from your PC, and deleted saves. See [Saves](#saves). |
+| `data/` | The running save's live files, settings and logs. Leave it alone. |
 | `backups/` | Save backups, unless the *Backups* path points elsewhere. See [Backups](#backups). |
 
 ### Storage on Unraid
 
-The template's default, `/mnt/user/appdata/dyson-sphere-program-nebula`, is the usual Unraid path and works.
-But everything under `/mnt/user` goes through Unraid's share layer (a
-FUSE file system called shfs), and the first start writes tens of thousands of small files (Wine and the Steam
-client; the `steam` folder ends up at about 2.6 GB). That is much slower there. Measured:
+The template's default is `/mnt/user/appdata/dsp-nebula`, the usual Unraid path: it works on every server, with or
+without a pool. It is only slower on the first start. Everything under `/mnt/user` goes through Unraid's share layer (a FUSE file system called shfs), and the first
+start writes tens of thousands of small files (Wine and the Steam client; the `steam` folder ends up at about
+2.6 GB). That is much slower there. Measured:
 
-- One Unraid server, default path, appdata on the cache pool: about 23 minutes before the
+- One Unraid server, `/mnt/user/...` path, appdata on the cache pool: about 23 minutes before the
   Steam window appeared.
 - Our test server, writing to the pool directly (`/mnt/cache/...`): the whole first start takes about 1 minute.
   Different hardware, so not a strict comparison.
 - The first server after switching to `/mnt/cache/...`: a restart took 47 s from container start to
   `Game load completed`. The game and Steam were already in place then, so that is not like-for-like either.
 
-To avoid it, set *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`, with your pool's name in place
-of `cache`. Do this when the appdata share is kept on that pool only (*Shares > appdata*: *Secondary
-storage* is *None*; on older Unraid, *Use cache pool* is *Only*), or the mover can move files away from that path.
-When appdata is on that pool only, it is the same folder, so nothing needs to be moved.
+For the fast path, set *Appdata* (and *Backups*) to `/mnt/cache/appdata/dsp-nebula`, your pool's name in place of
+`cache`, when the appdata share is kept on that pool only (*Shares > appdata*: *Secondary storage* is *None*; on
+older Unraid, *Use cache pool* is *Only*), or the mover can move files away from that path. That is how Unraid sets
+up appdata by itself, so on most servers there is nothing else to do. On a server already running from
+`/mnt/user/...` it is the same folder, so nothing needs to be moved.
+
+A pool path whose pool does not exist would be made in the server's memory (RAM) by Docker, and Steam and the game
+(about 17 GB) would fill it. The container stops at once then, with a log line starting with `Storage:` that says
+so. Fix the pool's name, or go back to `/mnt/user/appdata/dsp-nebula`, and start it again.
 
 When the container finds its folders on the share layer, the log says so in one line starting with
 `Storage:`, and the setup page shows a short note. It is not an error; the server works either way.
 
 ## Settings
 
+Every setting is set in the WebUI:
+
+- *Settings > Game*: worker threads, Steam offline mode, extra mods.
+- *Settings > Multiplayer*: join password, player commands, pause, invincibility (see
+  [Player commands and passwords](#player-commands-and-passwords)).
+- *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned).
+- *Settings > Advanced*: stop wait, save load time-out, how long deleted saves are kept, Steam wait, extra game
+  arguments.
+- *Settings > Access*: the PIN (see [PIN](#pin)).
+- *Backups > Backup settings*: on or off, how often, how many, compression (see [Backups](#backups)).
+
+Each setting shows where its value comes from: *default*, *seeded from template* (a variable gave the first
+value) or *set here*. Settings marked *Applies at the next restart* are read when the server starts; after a
+change the card offers *Restart when nobody is on* and *Restart now*. *Steam wait* is used at the next start of
+the server (it only matters then) and needs no restart of its own. The others apply at once (within 15 seconds).
+The values are kept in `data/settings.json`.
+
+The Unraid template only has what Docker itself needs: the game port, the WebUI port, *Appdata* and *Backups*,
+and under *Show more settings* *WebUI* (on or off), `PUID` and `PGID`. An older template's variables (from 1.0 or a
+1.1 test build) stay in your container until you remove them (*Edit*, then *Remove* next to each); they do no harm,
+since they only seed a first value.
+
+### Environment variables (Compose / docker run)
+
+With Compose or `docker run` you can still give a setting its first value with a variable. **The WebUI wins:** a
+variable only sets the first value (the first start, or the first start after an update to 1.1), which is stored
+and shown as *seeded from template*. Change it in the WebUI afterwards (*set here*); a later change of the variable
+is then ignored, and the log says so at the next start. To take the variable's value again, press *Use template
+value* next to the setting (the WebUI shows *Template says ... (ignored)* there). A number out of range is moved
+into it (a value above 0 never becomes 0) and a fraction is rounded, with a line in the log. Any other value that
+is not valid is ignored with a line in the log, and the default applies.
+
 | Variable | What it does |
 |---|---|
-| `SAVE` | Name of a save to load, without `.dsv`. It is loaded on **every** start while it is set. Empty (normal): load the newest save, or create a new game when there is none. |
-| `UPS` | Simulation speed in ticks per second. Empty: the game's default of 60. |
-| `NEBULA_VERSION` | Empty (normal): the newest Nebula, kept up to date. A version number pins Nebula; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
-| `MODS` | More mods from Thunderstore, as `Author-Name` (kept at the newest version) or `Author-Name-1.2.3` (that version), separated by spaces. Their dependencies are added too. |
-| `AUTO_UPDATE` | `on` (default): the game, Nebula and the mods update by themselves. `off`: never look. See [Updating](#updating). |
-| `UPDATE_CHECK_HOURS` | How often a running server looks for updates, default `6`. `0`: only when the container starts. |
-| `BACKUP_KEEP` | Save backups to keep, default `12`. `0`: no backups. See [Backups](#backups). |
-| `BACKUP_EVERY` | Minutes between backups while the server runs, default `60`. `0`: only at start and before updates. |
-| `BACKUP_COMPRESSION` | `0` to `4`, default `2`. See [Backups](#backups). |
-| `RESTORE` | Normally empty. The name of a backup to restore once at the next start. See [Restore](#restore). |
-| `WORKERS` | Simulation worker threads. `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or give a number. |
-| `STEAM_OFFLINE` | `1` (default) runs Steam offline, which is meant to leave your account free for your own PC. |
-| `PUID`, `PGID` | Owner of the files. Unraid: `99` and `100`. |
-| `STOP_WAIT`, `STEAM_WAIT`, `EXTRA_ARGS` | Advanced; normally left as they are. See [docs/how-it-works.md](docs/how-it-works.md#server-settings). |
+| `PUID`, `PGID` | Owner of the files. Unraid: `99` and `100`; most Linux systems: your own user, `1000`. Read at every start. |
+| `WEBUI` | `on` (default): the WebUI runs all the time. `off`: only the setup page, when a sign-in needs it. See [WEBUI=off](#webuioff). Read at every start. |
+| `LOGIN_URL` | The WebUI's address, only for the log line that asks for the sign-in. |
+| `AUTO_UPDATE` | First value only (*Settings > Updates*). `on` (default): the game, Nebula and the mods update by themselves. `off`: never look. See [Updating](#updating). |
+| `UPDATE_CHECK_HOURS` | First value only. How often a running server looks for updates, default `6`. `0`: only at a start. |
+| `NEBULA_VERSION` | First value only. Empty (default): the newest Nebula, kept up to date. A version number such as `0.9.27` pins it; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
+| `MODS` | First value only (*Settings > Game > Extra mods*). More mods from Thunderstore, as `Author-Name` (kept at the newest version) or `Author-Name-1.2.3` (that version), separated by spaces. Their dependencies are added too. |
+| `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
+| `WORKERS` | First value only. Simulation worker threads: `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or a number from 0 to 999. |
+| `STEAM_OFFLINE` | First value only. `1` (default) runs Steam offline, which is meant to leave your account free for your own PC. `0`: online, only for a server with its own Steam account. |
+| `BACKUP_KEEP` | First value only (*Backups > Backup settings*). Backups to keep per save, default `12`. `0`: no backups. See [Backups](#backups). |
+| `BACKUP_EVERY` | First value only. Minutes between backups while the server runs, default `60`. `0`: only at start and before updates. |
+| `BACKUP_COMPRESSION` | First value only. `0` to `4`, default `2`. See [Backups](#backups). |
+| `STOP_WAIT` | First value only (*Settings > Advanced*). Seconds a stop waits for the exit save, default `90`; keep it at least 45 below the container's stop timeout. See [Stopping](#stopping-and-unraids-time-outs). |
+| `WORLD_LOAD_TIMEOUT_MIN` | First value only. Minutes a save may take to load after a switch before the server switches back to the save before, default `30`. `0`: no limit. |
+| `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`. |
+| `STEAM_WAIT` | First value only. Seconds a start waits for Steam before giving up, default `180`. |
+| `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
+| `SAVE` | Not a setting: a one-shot action. A save's id to switch to (see [Saves](#saves)), or the name of a save file in the running save's Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. A switch already under way finishes first. In the WebUI: *Saves* > *Load*. |
+| `RESTORE` | Not a setting: a one-shot action. The name of a backup to restore once at the next start. In the WebUI: *Backups* > *Restore*. See [Restore](#restore). |
 
-Nebula's own settings, such as the server password, are in
-`data/game/BepInEx/config/nebula.cfg`. The settings for a new game are in
-`nebulaGameDescSettings.cfg` in the same folder. Edit them while the server is stopped.
+`SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Restore*
+buttons do the same without a restart, so they are not in the Unraid template or on the Settings tab. The advanced
+variables for special cases (`SETUP`, `STEAM_ARGS`, `NEW_GAME`, ...) are in
+[docs/how-it-works.md](docs/how-it-works.md#server-settings).
 
-Both files only exist after the first start, which has already created a game. To set a password or
-your own galaxy settings before you play: start once, stop, edit the files, delete the saves in the
-Save folder, and start again.
+Nebula's own settings are in `data/game/BepInEx/config/nebula.cfg`. The join password, player commands, pause
+and invincibility are set in the WebUI (*Settings > Multiplayer*, see
+[Player commands and passwords](#player-commands-and-passwords)); edit anything else there while the server is
+stopped. The settings for a new game are in `nebulaGameDescSettings.cfg` in the same folder.
+
+Both files only exist after the first start, which has already created a game. To use your own galaxy settings
+before you play: start once, stop, edit `nebulaGameDescSettings.cfg`, start again, then WebUI > *Saves* >
+*New save* and *Load* it (or in the console: `dsp-backup world new` (it prints the new name; or give one:
+`dsp-backup world new <id>`), then `dsp-backup world load <id> --now`).
+The new save is made with the edited settings; the first one stays as it was.
+
+## Player commands and passwords
+
+Nebula has no admins: every player has the same rights in the game. What you can set (WebUI, *Settings >
+Multiplayer*):
+
+- **Join password.** Players type it when they join. Without one, anyone who can reach the game port can join.
+- **Player server commands** (`/server login`, `list`, `save`, `load`, `info` in the game chat). Off by default.
+  Turn them on only with a **password for commands** (the WebUI refuses one without the other). Anyone who knows
+  that password gets the commands; a player types `/server login <password>` first. Nebula does not lock anyone
+  out after wrong tries, so use a long password.
+  - `load` can only rewind the running save to one of its own saves (its autosaves, the last exit save, or a save
+    made with `/server save NAME`). It never reaches the other saves on the Saves tab. Before it loads, the game
+    writes its exit save, and the server's backups go on as before.
+  - `save NAME` writes a save under that name in the same folder and can write over an existing one (autosaves
+    included). The backups are not touched, so a backup brings it back.
+  - There is no stop or restart from the chat.
+- **Pause when nobody is on** (on by default) and **Players can't be hurt** (off by default).
+
+The game reads these when it starts, so a change applies at the next restart: the card offers *Restart when
+nobody is on* (after 5 minutes with nobody connected) and *Restart now* (only while nobody is connected).
+Passwords are never shown again or written to the log; the card says *set* or *not set*. They are kept in
+plain text in `data/game/BepInEx/config/nebula.cfg` (readable only by the server's user), and `nebula.cfg.bak`
+next to it keeps the ones from before the last change. Before the first start the card keeps your values and
+they apply at that start. Per-player admins are planned with a later plugin.
 
 ## Mods
 
 - The server installs Nebula and what Nebula needs by itself. The list is in `mods/profile.lock`.
-- More mods from Thunderstore: name them in `MODS` and restart.
+- More mods from Thunderstore: list them in the WebUI's *Settings > Game > Extra mods* (or in `MODS` before the
+  first start). They apply at the next restart of the server: the Game card then offers *Restart when nobody is
+  on* and *Restart now*.
 - Your own files: put Thunderstore zip files, plugin folders or single `.dll` files in `mods/user/`
   and restart. The log lists what was added. Dependencies of these are not downloaded; the log names
   a missing one.
 - Config files that come in your zips are only added once. Changes you make to them in
   `data/game/BepInEx/config/` are kept.
-- Players need the same mods as the server, in the same versions. Mods named without a version in `MODS`
+- Players need the same mods as the server, in the same versions. Mods named without a version in the list
   follow the newest version, like Nebula; pin one (`Author-Name-1.2.3`) to keep it where it is.
 
 ## Saves
 
-Saves are in `data/docs/Dyson Sphere Program/Save/` inside your appdata folder.
+Each save (one game, with its galaxy and progress) has its own folder in `saves/worlds/`, named by the save's id.
+Everything you touch is in `saves/` inside your appdata folder (`saves/README.txt` there says the same):
 
-- Stopping the server saves the game as `_lastexit_`, and keeps the one before as `_lastexit_prev`. With
-  `SAVE` empty, the next start loads the newest complete save (one cut short by a stop is skipped: see
-  [Stopping](#stopping-and-unraids-time-outs)).
-- To use your own save, copy the `.dsv` file into that folder, set `SAVE` to its name and start the
-  server once. Then clear `SAVE` again. While it is set, every start loads that same file and the
-  progress since then is not used.
-- The server backs the saves up by itself: see [Backups](#backups).
+```
+saves/
+├── README.txt     which save runs, and what goes where
+├── import/        saves from your PC wait here (uploads from the WebUI land here too; done/ and rejected/ inside)
+├── worlds/<id>/   one folder per save; the folder name is the save's id
+└── trash/         deleted saves, removed after TRASH_DAYS days
+```
+
+- **The running save** plays in the game's own folder, `data/docs/Dyson Sphere Program/Save/`; leave it alone.
+  Stopping the server saves the game as `_lastexit_` and keeps the one before as `_lastexit_prev`; the next start
+  loads the newest complete save file (one cut short by a stop is skipped: see [Stopping](#stopping-and-unraids-time-outs)).
+- **Coming from 1.0:** the first start of 1.1 makes your saves the save `main` where they are. Nothing moves, so
+  going back to 1.0.0 still works. Other named saves in that folder (ones you picked with `SAVE` in 1.0) stay there
+  until the first switch away from `main`, which moves them to `saves/worlds/main/kept/`; nothing ever deletes
+  that folder. Copy one into `saves/import/` to make a save of its own from it.
+- **Going back to 1.0.0 after switching saves:** 1.0 sees only the save that is in the Save folder (the running
+  one). Clear `SAVE` first if it holds a save's id: 1.0 does not know ids and would not start. Backups 1.0 makes
+  then land in the top of `backups/`; back on 1.1 they belong to no known save (*save unknown*): listed under
+  *All saves*, never pruned, and they can only be restored as a new save.
+- **Bring in a save from your PC, with the WebUI:**
+  1. On the PC, open `%USERPROFILE%\Documents\Dyson Sphere Program\Save\` and pick the newest save (recent
+     progress is often `_lastexit_` or `_autosave_0`).
+  2. WebUI > *Saves* > *Import a save from your PC*: drop the `.dsv` and, if they are there, its `.server` file
+     (the players' mechas), `.moddsv` and `.dsv.<mod>` files on the page, or press *choose a file* and pick them.
+     It needs free room for the save twice (the upload, then its copy when it is imported) plus 5 GB. Each file shows
+     its progress and can be cancelled; keep the page open until they are in. This works from any PC that opens the
+     WebUI, also a gaming PC in another room. The server can keep running.
+  3. Or copy every file with that name (`.dsv`, plus `.server`, `.moddsv`, `.dsv.<mod>` when there) into
+     `saves/import/` in the appdata share, for example `\\TOWER\appdata\dsp-nebula\saves\import`,
+     and press *Check import folder*. Any size works this way.
+  4. Each save in the import folder shows its in-game name, seed, stars, play time, size and any check it failed.
+     A `.server` file that does not belong to the save needs the tick box first.
+  5. Type an id (it is filled in from the in-game name), then *Import* or *Import and load*.
+- **The same by hand (no WebUI):** copy the files into `saves/import/` and restart the container: each good save
+  becomes a save of its own and the log names it. If there was none yet, the new one runs. Refused files go to
+  `import/rejected/` with a `.why.txt`.
+- **Switch saves, with the WebUI:** *Saves* > *Load* on a save's card > *When nobody is connected* (the default:
+  after 5 minutes without players) or *Now* (it asks again when players would be disconnected). A pending switch
+  can be cancelled on the *Server* tab.
+- **The same by hand:** with Compose or `docker run`, set `SAVE` to a save's id and start: it is applied once, so
+  you do not have to clear it again (the WebUI shows a note while it is set). Or in the container's console: `dsp-backup world load <id>` (add
+  `--now` to switch at once). If the new save does not load, the server switches back by itself and shows why on
+  the WebUI. The save that failed keeps its files and its `previous/` folder (its autosaves from its last good
+  run) as they were; what the failed load left behind goes to `previous/failed-<time>/`.
+- **Needs attention:** when no save can be loaded (the one switched back to fails too), the server waits, with
+  the WebUI showing why, instead of restarting over and over; a container restart or reboot keeps waiting. Load
+  another save, or press *Try again*.
+- **Delete a save:** WebUI (*Delete*, then type the id), or `dsp-backup world delete <id> --confirm <id>`: it moves
+  to `saves/trash/`. Its backups are kept. By hand: stop the server, then delete `saves/worlds/<id>/`. Never change
+  `data/` by hand.
+- **New save:** WebUI > *Saves* > *New save*: a new game, made with the current `nebulaGameDescSettings.cfg` when
+  you load it. Leave the name empty and the server picks a galaxy name for it.
+- **Save names** are written like container names: lower case, words joined by hyphens, no spaces. The first start
+  of a new install names your save with a random galaxy name, like `cygnus-drift` or `pale-orion-reach`; that
+  name is the save's folder, its file names and what the WebUI and the log show. Each new galaxy gets a random
+  seed (Nebula picks one unless `galaxySeed` is set in `nebulaGameDescSettings.cfg`).
+- Mods (*Settings > Game > Extra mods*) are the same for every save.
+- The server backs up the running save by itself: see [Backups](#backups).
 
 Give the server time to save when it stops: see [Stopping and Unraid's time-outs](#stopping-and-unraids-time-outs).
 
 ## Stopping and Unraid's time-outs
 
 The server saves the game when it stops, as `_lastexit_`. That exit save took 5-6 s with saves of 660-860 MB and
-52 s with a 12.5 GB save; closing the game and Steam afterwards takes up to 45 s more. The container asks Docker
+52 s with a 12.5 GB save; closing the game and Steam afterwards takes up to 45 s more. The server waits for the
+exit save up to *Stop wait* (WebUI, *Settings > Advanced*, 90 s by default; read at the stop). The container asks Docker
 for 150 s (`--stop-timeout=150` in the template), but on Unraid that only applies to a plain `docker stop` on the
 command line:
 
@@ -200,10 +480,12 @@ The exit save itself cannot take your game with it:
 ## Backups
 
 The server backs up the save it loaded when it starts, then the game's newest autosave every hour while it
-runs, and the newest save before every update and every restore. The newest 12 are kept (`BACKUP_KEEP`), plus
-the newest one made before an update.
+runs, and the newest save before every update and every restore. The newest 12 of each save are kept, plus
+the newest one made before an update. *Backup settings* on the WebUI's *Backups* tab changes all of this (the
+`BACKUP_*` variables only give the first values, see [Settings](#settings)); *Back up now* on the
+*Server* or *Backups* tab makes one at once.
 
-- **Where:** the *Backups* path (`/mnt/user/appdata/dyson-sphere-program-nebula/backups` by default; with Compose
+- **Where:** the *Backups* path (`/mnt/user/appdata/dsp-nebula/backups` by default; with Compose
   `./dsp-nebula/backups`). Backups on the same disk protect against mistakes, a broken save or a bad update,
   not against a failed disk. For that, point *Backups* at a share on another disk (for example on the array).
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
@@ -237,22 +519,37 @@ the newest one made before an update.
   the ratios above, an estimate: about 6-8 GB per backup at `2` (12 backups: about 75-95 GB), and at `4` about
   5 GB but more than 2 hours of one core per backup.
 
-  The log says at every start how many backups there are, and warns (also on the setup page) when the kept ones
+  The log says at every start how many backups there are, and warns (also on the WebUI) when the kept ones
   would not fit on the disk. A backup is skipped rather than fill the disk the game saves to.
 - To open one outside the server: `tar --zstd -xf NAME.tar.zst` on Linux or macOS, 7-Zip or PeaZip on Windows.
 
 ### Restore
 
+With the WebUI: *Backups*, pick the save, then on a backup:
+
+- *Restore as new save* (safe): the backup becomes a save of its own, `<id>-restored-<time>`; nothing running
+  is touched. Load it from *Saves* when you like.
+- *Restore over <save>*: the backup replaces that save's progress (what it had before goes to its `previous/`
+  folder). For the running save the newest progress is backed up first, and the server restarts for it, when nobody
+  is connected or now, as you choose (*Now* asks again when players would be disconnected).
+- *Verify* reads a backup through and checks every file. A backup or a verify that runs can be stopped (*Stop*).
+- Restores and imports run at the lowest priority while the game runs, at most 100 MB/s, and pause while the game
+  saves.
+
+By hand, with `RESTORE` (Compose or `docker run`; the Unraid template does not have it, use the WebUI there):
+
 1. Find the backup's name: the log names the newest at every start (`Backups: 12 kept in /backups, newest ...`).
    All of them: open the container's console and run `dsp-backup list`.
-2. Set *Restore backup* (`RESTORE`) to that name and start (or restart) the server.
+2. Set `RESTORE` to that name and start (or restart) the container.
 3. The server first backs up the current save, then puts the backup in the Save folder as a new save named
    `restored-<date>_<time>`, and loads it. Nothing is overwritten.
-4. Clear *Restore backup* again. While it stays set, later starts do not restore again (unlike `SAVE`), but
-   setting it to another name does.
+4. Clear `RESTORE` again. While it stays set, later starts do not restore again, but setting it to another
+   name does. `RESTORE` takes backups of the running save (and those from 1.0).
 
-By hand: `dsp-backup extract NAME /data/restore-here` in the console unpacks a backup; or stop the server, copy the
-files into the Save folder, set `SAVE` to their name once, and start.
+Backups are kept per save, in `backups/<id>/`; those from 1.0 stay where they are and count as `main`'s
+(only those made before the move to 1.1; see *Going back to 1.0.0* above).
+Another save's backup, or a backup as a save of its own: `dsp-backup world restore <id>/<name> --new` in the
+console (or the WebUI's Backups tab). By hand: `dsp-backup extract NAME /data/restore-here` unpacks a backup.
 
 ## Memory (RAM)
 
@@ -276,7 +573,7 @@ speed, 30 means the game runs at half speed.
 
 - About 2.8 GB of this is the Steam client, whatever the save.
 - The size of the save file is only a rough guide: the 2.1 GB save used less than the 860 MB one, and of two
-  saves of one world the 8.7 GB one used more than the 9.8 GB one. Look at your own server once it has loaded
+  saves of one game the 8.7 GB one used more than the 9.8 GB one. Look at your own server once it has loaded
   your save.
 - A large save fills memory fast while it loads (about 0.8 GB a second for the 12.5 GB save). That save was
   listening after 45 s, ran after about 2 minutes, and saved in 52 s when the server stopped. With a 36 GB
@@ -310,7 +607,7 @@ column above. Check again as your factory grows.
 The server keeps the game, Nebula and the mods up to date by itself. You do not need to do anything when the
 game or Nebula is updated.
 
-- **When:** at every start, and every 6 hours while it runs (`UPDATE_CHECK_HOURS`). A running server applies an
+- **When:** at every start, and every 6 hours while it runs (*Settings > Updates*). A running server applies an
   update by saving and restarting once nobody has been connected for 5 minutes. It never removes a player:
   players whose game or Nebula has already updated cannot join the old server anyway, so it empties by itself.
 - **How:** each Nebula release is made for exactly one game version. The server takes the newest Nebula and
@@ -329,8 +626,9 @@ game or Nebula is updated.
   `mods/.previous`), the log says `Nebula ... did not load with game ...; went back to ...`, and that pair is not
   tried again (when the game just stopped while loading, without Nebula's own error, it is tried again after 24
   hours: that can be a one-off). The next Nebula release is tried by itself.
-- **Pinning:** set `NEBULA_VERSION` to a version to stay on it; the game then stays on the version that Nebula
-  is made for. `AUTO_UPDATE=off` turns all of this off (the server then never looks, as in older releases).
+- **Pinning:** *Settings > Updates > Nebula version*: *Pinned* and a version to stay on it; the game then stays on
+  the version that Nebula is made for. *Automatic updates* off turns all of this off (the server then never looks,
+  as in older releases).
 - **The image itself** (the server's own scripts): on Unraid use the Docker tab and *apply update*. With Compose:
   `docker compose pull && docker compose up -d`.
 
@@ -346,6 +644,7 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 |---|---|
 | `Setup: open ... and sign in to Steam` | Open the WebUI and sign in. This is the first start, or the saved sign-in has run out (after some months, or after a password change). |
 | The first start takes a long time before the Steam window appears, and the log has a line starting with `Storage:` | The appdata folder is on `/mnt/user` and goes through Unraid's share layer: about 23 min instead of about 1 min on our servers. It works; to make it faster, see [Storage on Unraid](#storage-on-unraid). |
+| The container stops at once with `Storage: ... is in the server's memory (RAM)` | The *Appdata* or *Backups* path names a pool this server does not have. Fix the pool's name, or use `/mnt/user/appdata/dsp-nebula`; see [Storage on Unraid](#storage-on-unraid). |
 | `Steam is not downloading the game` | Check the internet connection, and that the account you signed in with owns the game. Then start the container again. |
 | Signed in with the wrong Steam account | Stop the container, delete the `steam` folder, start it again and sign in. |
 | `Could not download the mods from Thunderstore` | Check the internet connection and start again. |
@@ -353,29 +652,34 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 | `Waiting for Nebula` / `Nebula does not support it yet` | The game was updated and no Nebula release supports it yet. Nothing to do: the server starts by itself once one is out. |
 | `Steam needs a new sign-in before the game can be updated` | Restart the container and open the WebUI to sign in. Until then the server runs the game it has. |
 | `Nebula ... did not load with game ...; went back to ...` | An update did not load. The previous game and mods are back; the next Nebula release is tried by itself. |
-| `Backups: 12 backups of about ... need about ...` | The kept backups would not fit on the disk. Lower *Backups to keep*, or point *Backups* at a bigger disk. |
+| `Backups: 12 backups of about ... need about ...` | The kept backups would not fit on the disk. Lower *Backups to keep* (WebUI, *Backups*), or point *Backups* at a bigger disk. |
+| `Settings: BACKUP_KEEP=24 in the template is ignored` (or another variable) | The WebUI's value wins. Change it there, or press *Use template value* next to it. See [Environment variables](#environment-variables-compose--docker-run). |
+| The WebUI says *Read-only* | Opened by a name that is not a home-network name, or a PIN is set and this browser has not entered it. See [WebUI](#webui). |
+| The WebUI shows *No save could be loaded* | The save did not load and there was none to go back to. *Try again*, or load another save on *Saves*. |
+| An upload on the *Saves* tab stops with *the connection broke off* | The container log says why (often: not enough free disk space, or a file that is not a save). Large saves can also be copied into `saves/import/` over the network share. |
 | `Backups: skipped a backup ...` | The disk is nearly full. Free some space; the game's own saves need it. |
 | `No game in /game` or `No mods in /mods`, with `read-only` | The folder must be writable for the first start. |
 | The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory-ram). |
 | The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory-ram). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
-| Progress is missing after a restart | The stop was cut short: the log then has a line `Saves: skipped _lastexit_.dsv ...`; see [Stopping](#stopping-and-unraids-time-outs). Or `SAVE` is still set, see [Saves](#saves). |
+| Progress is missing after a restart | The stop was cut short: the log then has a line `Saves: skipped _lastexit_.dsv ...`; see [Stopping](#stopping-and-unraids-time-outs). |
 | The log says `Saves: ERROR: SAVE names ...` or `no save in the Save folder is complete` and the server does not start | That save was cut short by a stop. Set `SAVE` to the newest complete save the line names, clear `SAVE`, or restore a backup: see [Restore](#restore). |
 
 When a setup step fails, the message is in the log and on the setup page. The container waits 5 minutes
 before it stops (with Compose it then tries again).
 
-Logs are in `data/logs/`, and the server's own log is `data/game/BepInEx/LogOutput.log`.
+Logs are in `data/logs/` (`server.log` is what the Server tab shows), and the game's own log is
+`data/game/BepInEx/LogOutput.log`. To share them all at once: WebUI > Server > *Download logs*, and attach the file.
 
-The setup page is not encrypted and has no password. It only answers while a setup step or an update runs at a
-start, and until the server has loaded after it. Use it
-on your home network only, and prefer the QR code.
+The WebUI is not encrypted. Use it on your home network only, set a [PIN](#pin) if others share that network,
+and prefer the QR code for the Steam sign-in.
 
 ## Support
 
-Open an issue at https://github.com/matthewariel/dsp-nebula-server/issues. Add the image tag, the
-`Versions:` line from the log, and the last lines of the log. Please do not ask the Nebula team about
-this container.
+Open an issue at https://github.com/matthewariel/dsp-nebula-server/issues. Add the logs: WebUI > Server >
+*Download logs*, and attach the file (passwords and the PIN are removed from it; player names and IP addresses
+stay in). Without the WebUI: the image tag, the `Versions:` line from the log, and the last lines of the log.
+Please do not ask the Nebula team about this container.
 
 ## Releases
 

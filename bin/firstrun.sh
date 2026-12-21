@@ -7,22 +7,34 @@
 # Keeping the game and the mods up to date afterwards is update.sh's part (AUTO_UPDATE).
 # Environment: SETUP=off (never run this; missing parts are errors, as before), NEBULA_VERSION (a version; empty or
 #   "latest": the newest), MODS (more Thunderstore packages, "Author-Name"
-#   or "Author-Name-1.2.3", separated by spaces or commas), GAME_STALL (seconds without any download progress
+#   or "Author-Name-1.2.3", separated by spaces or commas); in mode server these two are settings (the WebUI wins,
+#   read as DSP_CFG_NEBULA_VERSION and DSP_CFG_MODS: lib.sh, settings_load), GAME_STALL (seconds without any download progress
 #   before giving up, default 600), LOGIN_URL (address of the setup page, only for the log), NOVNC_PORT.
 
 # Left by the server when Steam asked for a sign-in again; the next first_run then opens the sign-in page.
 SIGN_IN_MARK=/steam/.sign-in-needed
 MODS_KEEP_NOTE=/mods/user/README.txt
 
-# The page itself (static files and the status) and, only while somebody has to sign in, the view of the
-# Steam window. x11vnc listens on localhost only; the page is the way in.
+# The view of the Steam window while somebody has to sign in: websockify on 127.0.0.1:6081 (DSP_VNC_WS) carries it
+# to x11vnc, which listens on localhost only. The page itself is dsp-web on port NOVNC_PORT (6080), which relays
+# /websockify to it only while a sign-in needs it. With the WebUI on (DSP_WEBUI=on, entrypoint.sh) dsp-web runs all
+# the time already; otherwise (WEBUI=off, the steam-login mode, an added mode) it runs here as the setup page only
+# (dsp-web --setup-only), and port NOVNC_PORT is closed again once the page is not needed, as in 1.0.
 setup_page_start() {
   [[ -z "${SETUP_PAGE_PID:-}" ]] || return 0
-  websockify --web /opt/dsp-login "${NOVNC_PORT:-6080}" localhost:5900 >/tmp/novnc.log 2>&1 &
+  local ws="${DSP_VNC_WS:-127.0.0.1:6081}"
+  websockify "${ws%:*}:${ws##*:}" localhost:5900 >/tmp/novnc.log 2>&1 &
   SETUP_PAGE_PID=$!
+  SETUP_WEB_PID=""
+  if [[ "${DSP_WEBUI:-}" != on ]]; then
+    "${DSP_WEB_CMD:-/usr/local/bin/dsp-web}" --setup-only &
+    SETUP_WEB_PID=$!
+  fi
 }
 setup_page_stop() {
   vnc_stop
+  if [[ -n "${SETUP_WEB_PID:-}" ]]; then kill "$SETUP_WEB_PID" 2>/dev/null || true; fi
+  SETUP_WEB_PID=""
   [[ -n "${SETUP_PAGE_PID:-}" ]] || return 0
   kill "$SETUP_PAGE_PID" 2>/dev/null || true
   SETUP_PAGE_PID=""
@@ -64,7 +76,7 @@ steam_sign_in() {
   # The step comes first, so the page has something to show during the Wine calls below (status.json may not
   # exist yet, or still hold the server's last state after an expired sign-in).
   # The first start makes the Wine prefix and installs Steam; the page shows both as steps of their own.
-  if [[ ! -f "$WINEPREFIX/system.reg" ]]; then login_status wine-prefix
+  if ! prefix_ready; then login_status wine-prefix
   elif [[ -z "$(steam_exe)" ]]; then login_status steam-install
   else login_status starting
   fi
@@ -189,9 +201,9 @@ game_install() {
 # What the mod profile should hold: Nebula (its dependencies, BepInEx among them, follow by themselves) plus MODS.
 # Nebula without a version (NEBULA_VERSION empty or "latest") is the newest; with AUTO_UPDATE it stays the newest.
 mods_spec() {
-  local nebula="${NEBULA_VERSION:-}" spec=nebula-NebulaMultiplayerMod extra
+  local nebula="${DSP_CFG_NEBULA_VERSION-${NEBULA_VERSION:-}}" spec=nebula-NebulaMultiplayerMod extra
   [[ -z "$nebula" || "${nebula,,}" == latest ]] || spec+="-$nebula"
-  extra="${MODS:-}"; read -ra extra <<<"${extra//,/ }"
+  extra="${DSP_CFG_MODS-${MODS:-}}"; read -ra extra <<<"${extra//,/ }"
   echo "$spec${extra[*]:+ ${extra[*]}}"
 }
 # spec_names SPEC...: the package names without versions ("Author-Name"), sorted, one line.

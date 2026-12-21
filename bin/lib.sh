@@ -3,8 +3,42 @@
 # shellcheck disable=SC2034  # DSP_APP_ID_DEFAULT is used by the scripts that source this file
 DSP_APP_ID_DEFAULT="${DSP_APP_ID:-1366540}"
 STEAM_DIR="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
-log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+# A log line on the container's output; in mode server also in DSP_LOG_FILE (data/logs/server.log, entrypoint.sh),
+# which the WebUI's Server tab shows. A line that cannot be written there is only left out of the file.
+log() {
+  local line
+  line="[$(date +%H:%M:%S)] $*"
+  printf '%s\n' "$line"
+  if [[ -n "${DSP_LOG_FILE:-}" ]]; then
+    # Past 4 MiB it moves to .1, as dsp-backup and dsp-web do.
+    { if (( $(stat -c %s "$DSP_LOG_FILE" 2>/dev/null || echo 0) > 4194304 )); then mv -f "$DSP_LOG_FILE" "$DSP_LOG_FILE.1"; fi
+      printf '%s\n' "$line" >>"$DSP_LOG_FILE"; } 2>/dev/null || true
+  fi
+}
 die() { log "ERROR: $*" >&2; exit 1; }
+
+# --- Settings (the WebUI's Settings tab; data/settings.json, kept by dsp-backup)
+# settings_load [--started]: the values server.sh uses (`dsp-backup settings shell`) into the shell variables
+# DSP_CFG_AUTO_UPDATE, DSP_CFG_NEBULA_VERSION, DSP_CFG_WORKERS, DSP_CFG_STEAM_OFFLINE, DSP_CFG_STOP_WAIT,
+# DSP_CFG_STEAM_WAIT, DSP_CFG_EXTRA_ARGS and DSP_CFG_MODS. They are not exported, and the environment variables of the
+# same names (MODS, WORKERS, ...) stay as the template gave them: the next start seeds from those, and a value written
+# over them would come back as "the template's" after a restart. Each reader takes DSP_CFG_X when it is set (also
+# when empty) and the environment's X otherwise: `${DSP_CFG_X-${X:-default}}`. When dsp-backup cannot answer at all,
+# nothing is set, so the environment applies, as before 1.1.
+settings_load() {
+  local out line
+  if ! out="$(dsp-backup settings shell "$@")"; then
+    log "WARNING: Settings: could not read them; using the environment's values"
+    return 0
+  fi
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^(DSP_CFG_[A-Z_]+)=(.*)$ ]]; then printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"; fi
+  done <<<"$out"
+}
+# steam_offline_want: 1 when Steam runs in offline mode (the setting, else STEAM_OFFLINE, default 1), else 0.
+steam_offline_want() {
+  case "${DSP_CFG_STEAM_OFFLINE-${STEAM_OFFLINE:-1}}" in 1|on|true|yes) echo 1 ;; *) echo 0 ;; esac
+}
 
 start_display() {
   xdpyinfo >/dev/null 2>&1 && return 0
@@ -16,14 +50,27 @@ start_display() {
   die "Xvfb did not start: $(tail -n 3 /tmp/xvfb.log 2>/dev/null)"
 }
 
+# The prefix counts as made once PREFIX_READY exists, written after wineboot finished. A stop while it was being
+# made can leave system.reg behind with the rest missing: without Steam in it nothing there is worth keeping, so it
+# is made again. A prefix from before this marker that has Steam in it is taken as it is.
+PREFIX_READY="$WINEPREFIX/.dsp-prefix-ready"
+prefix_ready() {
+  [[ -f "$PREFIX_READY" ]] && return 0
+  [[ -f "$WINEPREFIX/system.reg" && -n "$(steam_exe)" ]] || return 1
+  : >"$PREFIX_READY"
+}
 init_prefix() {
-  if [[ ! -f "$WINEPREFIX/system.reg" ]]; then
-    log "Creating Wine prefix at $WINEPREFIX"
-    mkdir -p "$WINEPREFIX"
-    # No Wine Mono or Gecko: neither Steam nor the game uses them, and their install prompt blocks headless.
-    WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init >/tmp/wineboot.log 2>&1 || die "wineboot failed, see /tmp/wineboot.log"
-    wineserver -w
+  prefix_ready && return 0
+  if [[ -e "$WINEPREFIX/system.reg" ]]; then
+    log "The Wine prefix at $WINEPREFIX was not finished (a stop while it was being made); making it again"
+    rm -rf "${WINEPREFIX:?}"
   fi
+  log "Creating Wine prefix at $WINEPREFIX"
+  mkdir -p "$WINEPREFIX"
+  # No Wine Mono or Gecko: neither Steam nor the game uses them, and their install prompt blocks headless.
+  WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init >/tmp/wineboot.log 2>&1 || die "wineboot failed, see /tmp/wineboot.log"
+  wineserver -w
+  : >"$PREFIX_READY"
 }
 
 # The installer names it Steam.exe; Linux paths are case-sensitive.
@@ -62,7 +109,7 @@ log_since() {
 # Offline mode never sets that registry value, so there the sign is Steam's own login log reaching
 # "Success" after this start. STEAM_LOG_MARK is the log's mark (log_mark) from before the start.
 steam_ready() {
-  if [[ "${STEAM_OFFLINE:-1}" == 1 ]]; then
+  if [[ "$(steam_offline_want)" == 1 ]]; then
     log_since "$STEAM_DIR/logs/steamui_login.txt" "${STEAM_LOG_MARK:-0:0}" | grep -q 'SetLoginState: Success'
   else
     steam_logged_in
@@ -129,7 +176,12 @@ steam_fonts() {
 #   step_since  when that step began, so the page can show how long it has taken so far
 #   last        the last step this run goes through (LOGIN_LAST): save-sign-in for the steam-login mode
 #   storage     "shfs" when this container's folders go through Unraid's user share layer (storage_check), else ""
+#   storage_path  for shfs: the Appdata folder as a pool path (/mnt/cache/...), when it could be told; else ""
 #   notices     a list of short ids (DSP_NOTICES, see notice_add); the page has the text for each. No free text.
+#   world       the running world's id (DSP_WORLD; empty when worlds are off or before the first start)
+#   switching   the world a switch goes to while it is under way (DSP_SWITCHING), else ""
+#   switch_failed    why the last switch did not happen or was undone (DSP_SWITCH_FAILED), else ""
+#   needs_attention  why no world runs and the server waits for another to be picked (DSP_NEEDS_ATTENTION), else ""
 # Older pages read only state and detail; every state they knew keeps its name and meaning.
 LOGIN_STATUS_FILE=/tmp/dsp-login/status.json
 # status_step STATE: the step of the page's list for a state. Returns 1 for a state that is not a step of its own.
@@ -143,14 +195,16 @@ status_step() {
     update-check|backup|waiting-for-nebula) echo update ;;
     game-download|game-move|game-update) echo game ;;
     mods) echo mods ;;
-    server-starting|server-loading|rolled-back) echo server-start ;;
+    server-starting|server-loading|rolled-back|switching|needs-attention) echo server-start ;;
     server-running) echo server-running ;;
     *) return 1 ;;
   esac
 }
+# status_text TEXT: TEXT fit for a JSON string: no quotes, backslashes or line breaks.
+status_text() { local t="${1//[\"\\]/}"; t="${t//[$'\n\r\t']/ }"; printf '%s' "$t"; }
 login_status() {
   local state="$1" detail="${2:-}" now step="" begun="" old="" notices="" id
-  detail="${detail//[\"\\]/}"
+  detail="$(status_text "$detail")"
   for id in ${DSP_NOTICES:-}; do [[ "$id" =~ ^[a-z-]+$ ]] && notices+="${notices:+,}\"$id\""; done
   now="$(date +%s)"
   mkdir -p "${LOGIN_STATUS_FILE%/*}"
@@ -158,8 +212,10 @@ login_status() {
   # A failure belongs to the step that was under way.
   step="$(status_step "$state")" || step="$(sed -n 's/.*"step":"\([a-z-]*\)".*/\1/p' <<<"$old")"
   if [[ -n "$step" && "$old" == *"\"step\":\"$step\""* ]]; then begun="$(sed -n 's/.*"step_since":\([0-9]*\).*/\1/p' <<<"$old")"; fi
-  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s","storage":"%s","notices":[%s]}\n' \
-    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" "${DSP_STORAGE:-}" "$notices" >"$LOGIN_STATUS_FILE.tmp"
+  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s","storage":"%s","storage_path":"%s","notices":[%s],"world":"%s","switching":"%s","switch_failed":"%s","needs_attention":"%s"}\n' \
+    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" "${DSP_STORAGE:-}" "$(status_text "${DSP_STORAGE_PATH:-}")" "$notices" \
+    "$(status_text "${DSP_WORLD:-}")" "$(status_text "${DSP_SWITCHING:-}")" "$(status_text "${DSP_SWITCH_FAILED:-}")" \
+    "$(status_text "${DSP_NEEDS_ATTENTION:-}")" >"$LOGIN_STATUS_FILE.tmp"
   mv -f "$LOGIN_STATUS_FILE.tmp" "$LOGIN_STATUS_FILE"
 }
 # notice_add ID: a note for the page (backup-space, steam-sign-in); its text lives in web/tracker.js.
@@ -188,18 +244,48 @@ storage_shfs() {
            if ($(i + 1) == "fuse.shfs" && $5 ~ /^\/(appdata|steam|game|mods|data)(\/|$)/) print $5
            break } }' "$f" 2>/dev/null || true
 }
-STORAGE_NOTE="That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache), when the appdata share is kept on that pool only."
-# storage_check: once per start. Sets DSP_STORAGE (shfs or empty; login_status passes it on to the setup page) and,
-# for shfs, logs one line. It is a note, not an error: everything works, only slower.
+# storage_pool_path: the folder mounted at /appdata, as a pool path (/mnt/cache/...): the same folder without the
+# share layer when the share is kept on that pool only. From mountinfo's root field (the path inside /mnt/user);
+# nothing when /appdata is not on shfs or the field is not a plain path.
+storage_pool_path() {
+  local f="${DSP_MOUNTINFO:-/proc/self/mountinfo}" root
+  [[ -r "$f" ]] || return 0
+  root="$(awk '{ for (i = 7; i < NF; i++) if ($i == "-") {
+                   if ($(i + 1) == "fuse.shfs" && $5 == "/appdata") print $4
+                   break } }' "$f" 2>/dev/null | head -n 1)" || true
+  root="$(printf '%b' "$root")"   # mountinfo writes a space as \040
+  [[ "$root" =~ ^/[^\"[:cntrl:]]+$ && "$root" != */ && "$root" != *..* ]] || return 0
+  printf '/mnt/cache%s' "$root"
+}
+# storage_ram: the folders of this image (/appdata, /backups, /steam, /game, /mods, /data) whose mount is the host's
+# memory (rootfs, tmpfs, ramfs), one per line. On Unraid that is a path under /mnt whose pool does not exist (the
+# template's /mnt/cache/... on a server without a pool called cache): Docker then makes the folder in the RAM-based
+# root file system, and the 17 GB of Steam and the game would fill the server's memory. entrypoint.sh stops on it.
+storage_ram() {
+  local f="${DSP_MOUNTINFO:-/proc/self/mountinfo}"
+  [[ -r "$f" ]] || return 0
+  awk '{ for (i = 7; i < NF; i++) if ($i == "-") {
+           if ($(i + 1) ~ /^(rootfs|tmpfs|ramfs)$/ && $5 ~ /^\/(appdata|backups|steam|game|mods|data)(\/|$)/) print $5
+           break } }' "$f" 2>/dev/null || true
+}
+# storage_note [POOL_PATH]: the advice of the log line; the setup page has the same words (web/tracker.js).
+storage_note() {
+  local to="the same folder under /mnt/cache instead of /mnt/user"
+  [[ -z "${1:-}" ]] || to="$1"
+  printf 'That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to %s (your pool'"'"'s name in place of cache), when the appdata share is kept on that pool only. It is the same folder, so nothing is lost or downloaded again.' "$to"
+}
+# storage_check: once per start. Sets DSP_STORAGE (shfs or empty) and DSP_STORAGE_PATH (storage_pool_path);
+# login_status passes both on to the setup page. For shfs it logs one line. It is a note, not an error: everything works, only slower.
 storage_check() {
   local paths
   paths="$(storage_shfs | tr '\n' ' ')"; paths="${paths% }"
-  DSP_STORAGE=""
+  DSP_STORAGE=""; DSP_STORAGE_PATH=""
   if [[ -n "$paths" ]]; then
     DSP_STORAGE=shfs
-    log "Storage: ${paths// /, } is on an Unraid user share (/mnt/user, through shfs). $STORAGE_NOTE"
+    DSP_STORAGE_PATH="$(storage_pool_path)"
+    log "Storage: ${paths// /, } is on an Unraid user share (/mnt/user, through shfs). $(storage_note "$DSP_STORAGE_PATH")"
   fi
-  export DSP_STORAGE
+  export DSP_STORAGE DSP_STORAGE_PATH
 }
 
 # Steam's sign-in window is on screen (its title depends on the language, its window class does not).

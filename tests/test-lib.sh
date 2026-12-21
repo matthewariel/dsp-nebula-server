@@ -185,12 +185,30 @@ eq "status json" 'game-download|40% of 1.9 GB' "$(python -c 'import json, sys; d
 login_status starting
 eq "status without detail" 'starting|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"])' "$LOGIN_STATUS_FILE")"
 
+# --- the Wine prefix counts as made only once wineboot finished (a stop while it is made is redone)
+pf="$tmp/pfx"
+pf_run() {  # pf_run: init_prefix with a stand-in wineboot; prints what happened
+  ( WINEPREFIX="$pf/prefix"; PREFIX_READY="$WINEPREFIX/.dsp-prefix-ready"; STEAM_DIR="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+    wineboot() { echo wineboot >>"$pf/calls"; : >"$WINEPREFIX/system.reg"; mkdir -p "$WINEPREFIX/drive_c/windows"; }
+    wineserver() { :; }
+    init_prefix >/dev/null 2>&1; echo "calls=$(cat "$pf/calls" 2>/dev/null | wc -l) ready=$([[ -f "$PREFIX_READY" ]] && echo y || echo n) old=$([[ -e "$WINEPREFIX/old" ]] && echo y || echo n)" )
+}
+rm -rf "$pf"; mkdir -p "$pf"
+eq "prefix: a new one is made and marked" "calls=1 ready=y old=n" "$(pf_run)"
+eq "prefix: a marked one is left alone" "calls=1 ready=y old=n" "$(pf_run)"
+rm -rf "$pf"; mkdir -p "$pf/prefix"; : >"$pf/prefix/system.reg"; : >"$pf/prefix/old"
+eq "prefix: cut short (no marker, no Steam) is made again" "calls=1 ready=y old=n" "$(pf_run)"
+rm -rf "$pf"; mkdir -p "$pf/prefix/drive_c/Program Files (x86)/Steam"; : >"$pf/prefix/system.reg"; : >"$pf/prefix/old"
+: >"$pf/prefix/drive_c/Program Files (x86)/Steam/steam.exe"
+eq "prefix: from before the marker, with Steam: kept and marked" "calls=0 ready=y old=y" "$(pf_run)"
+rm -rf "$pf"
+
 # --- storage on an Unraid user share (shfs): found from a made-up mountinfo in the kernel's format
 mi="$tmp/mountinfo"
 # What a container sees: its own root, /proc, and the volumes. Unraid's /mnt/user is fuse.shfs; /mnt/cache is the
 # pool's own file system (btrfs, xfs or zfs).
 mi_line() {  # mi_line MOUNTPOINT FSTYPE SOURCE [OPTIONAL FIELDS]
-  echo "$((RANDOM % 900 + 100)) 600 0:52 /appdata/dyson-sphere-program-nebula $1 rw,noatime ${4:+$4 }- $2 $3 rw"
+  echo "$((RANDOM % 900 + 100)) 600 0:52 /appdata/dsp-nebula $1 rw,noatime ${4:+$4 }- $2 $3 rw"
 }
 mi_base() {
   echo "600 500 0:61 / / rw,relatime - overlay overlay rw,lowerdir=/x,upperdir=/y,workdir=/z"
@@ -212,12 +230,27 @@ eq "shfs elsewhere: nothing" "" "$(DSP_MOUNTINFO="$mi" storage_shfs)"
 { mi_base; echo "700 600 0:80 / /data rw fuse.shfs shfs rw"; echo "701 600 0:80 / /game rw -"; mi_line /data/extra fuse.shfs shfs; } >"$mi"
 eq "broken lines skipped, sub-folder found" /data/extra "$(DSP_MOUNTINFO="$mi" storage_shfs)"
 eq "no mountinfo: nothing, no failure" "" "$(set -euo pipefail; DSP_MOUNTINFO="$tmp/none" storage_shfs)"
+# The pool path of the folder at /appdata: from the root field, so the note names the user's own folder.
+{ mi_base; echo "710 600 0:52 /appdata/dsp-nebula-test /appdata rw,noatime - fuse.shfs shfs rw"; } >"$mi"
+eq "pool path: own folder" /mnt/cache/appdata/dsp-nebula-test "$(DSP_MOUNTINFO="$mi" storage_pool_path)"
+{ mi_base; echo '711 600 0:52 /appdata/my\040server /appdata rw,noatime - fuse.shfs shfs rw'; } >"$mi"
+eq "pool path: a space in the name" "/mnt/cache/appdata/my server" "$(DSP_MOUNTINFO="$mi" storage_pool_path)"
+for r in / /appdata/../etc '/appdata/a"b'; do
+  { mi_base; echo "712 600 0:52 $r /appdata rw,noatime - fuse.shfs shfs rw"; } >"$mi"
+  eq "pool path: not told for root $r" "" "$(DSP_MOUNTINFO="$mi" storage_pool_path)"
+done
+{ mi_base; mi_line /appdata btrfs /dev/nvme0n1p1; } >"$mi"
+eq "pool path: none on a pool" "" "$(DSP_MOUNTINFO="$mi" storage_pool_path)"
+{ mi_base; echo "713 600 0:52 /appdata/dsp-nebula-test /appdata rw,noatime - fuse.shfs shfs rw"; } >"$mi"
+out="$(DSP_MOUNTINFO="$mi"; storage_check; echo "path=$DSP_STORAGE_PATH")"
+eq "check on: the line names the own folder" yes "$(head -n 1 <<<"$out" | grep -qF 'set the Appdata path to /mnt/cache/appdata/dsp-nebula-test (your pool' && echo yes || echo no)"
+eq "check on: the page gets it" path=/mnt/cache/appdata/dsp-nebula-test "$(tail -n 1 <<<"$out")"
 # The check: one log line and DSP_STORAGE for shfs, nothing at all otherwise.
 { mi_base; mi_line /appdata fuse.shfs shfs; } >"$mi"
 out="$(DSP_MOUNTINFO="$mi"; storage_check; echo "storage=$DSP_STORAGE")"
 eq "check on: one line" 2 "$(wc -l <<<"$out")"
 eq "check on: storage" storage=shfs "$(tail -n 1 <<<"$out")"
-eq "check on: the line" "Storage: /appdata is on an Unraid user share (/mnt/user, through shfs). That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache), when the appdata share is kept on that pool only." "$(head -n 1 <<<"$out" | cut -d' ' -f2-)"
+eq "check on: the line" "Storage: /appdata is on an Unraid user share (/mnt/user, through shfs). That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dsp-nebula (your pool's name in place of cache), when the appdata share is kept on that pool only. It is the same folder, so nothing is lost or downloaded again." "$(head -n 1 <<<"$out" | cut -d' ' -f2-)"
 eq "check on: not an error" no "$(grep -qiE 'error|warning' <<<"$out" && echo yes || echo no)"
 { mi_base; mi_line /steam fuse.shfs shfs; mi_line /data fuse.shfs shfs; } >"$mi"
 eq "check on: both folders named" yes "$(DSP_MOUNTINFO="$mi"; storage_check | grep -q '^\[[0-9:]*\] Storage: /steam, /data is on' && echo yes || echo no)"
@@ -253,7 +286,7 @@ for s in failed steam-stopped lost ""; do
 done
 # The page's own table (web/tracker.js, STEP_OF) says the same.
 page_map="$(sed -n "/^export const STEP_OF = {/,/^};/s/^ *'\([a-z-]*\)': '\([a-z-]*\)',\$/\1 \2/p" "$here/../web/tracker.js")"
-eq "page table: every state" 17 "$(wc -l <<<"$page_map")"
+eq "page table: every state" 19 "$(wc -l <<<"$page_map")"
 while read -r s step; do eq "page table: $s" "$(status_step "$s")" "$step"; done <<<"$page_map"
 rm -f "$LOGIN_STATUS_FILE"
 login_status wine-prefix
@@ -577,6 +610,190 @@ eq "server.sh: the game never picks the save itself" 0 "$(grep -c 'args+=(-load-
 eq "server.sh: the save is picked by its header, before Steam starts" 1 "$(awk '/loaded_stem="\$\(dsp-backup pick\)"/ { p = NR } /^start_steam / { s = NR } END { print (p && s && p < s) ? 1 : 0 }' "$here/../bin/server.sh")"
 eq "server.sh: a named SAVE is checked too" 1 "$(grep -c 'loaded_stem="$(dsp-backup pick "$SAVE")" || die' "$here/../bin/server.sh")"
 
+# --- worlds in server.sh: the order at the start, SAVE once per value, the switch (SIGHUP) branch
+srv="$here/../bin/server.sh"
+line_of() { grep -n -m1 -F -- "$1" "$srv" | cut -d: -f1; }
+before() { local a b; a="$(line_of "$1")"; b="$(line_of "$2")"; [[ -n "$a" && -n "$b" ]] && ((a < b)) && echo yes || echo "no ($1 @${a:-none} / $2 @${b:-none})"; }
+eq "worlds: the HUP trap is set first" yes "$(before "trap 'restart_for=switch' HUP" 'source /usr/local/bin/lib.sh')"
+eq "worlds: pid file after the trap" yes "$(before "trap 'restart_for=switch' HUP" 'printf '"'"'%s\n'"'"' "$$" >/tmp/dsp-server.pid')"
+eq "worlds: init before SAVE" yes "$(before 'dsp-backup world init' 'dsp-backup world save-var "$SAVE"')"
+eq "worlds: SAVE before the switch is applied" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply')"
+eq "worlds: applied before the setup (Steam)" yes "$(before '  world_apply' '  first_run')"
+eq "worlds: applied before RESTORE" yes "$(before '  world_apply' 'dsp-backup restore "$RESTORE"')"
+eq "worlds: applied before the save is picked" yes "$(before '  world_apply' 'loaded_stem="$(dsp-backup pick)"')"
+eq "worlds: a request while getting ready restarts before Steam" yes "$(before 'if [[ "$restart_for" == switch ]]; then' 'start_steam "${steam_args[@]}"')"
+eq "worlds: SAVE empty clears the marker" 1 "$(grep -c '^    rm -f /data/.save-applied$' "$srv")"
+eq "worlds: a SAVE that cannot load stops the start" 1 "$(grep -cF '((save_rc != 2)) || die' "$srv")"
+eq "worlds: SAVE once comes before the 1.0 SAVE" yes "$(before 'elif [[ -n "$save_stem" ]]; then' 'elif [[ -n "${SAVE:-}" && "$worlds" == off ]]; then')"
+eq "worlds: the early HUP is not reset later" 0 "$(grep -c '^restart_for=""$' <(sed -n '/^trap .restart_for=update. USR1/,$p' "$srv"))"
+eq "worlds: the wait loop sees an early request" 1 "$(grep -c '^while \[\[ -z "\$restart_for" \]\]; do$' "$srv")"
+sw="$(sed -n '/^  switch)$/,/;;$/p' "$srv")"
+eq "worlds: switch branch ends the keeper, saves, then starts again" yes "$(awk '/keeper_end/ { k = NR } /save_and_stop/ { s = NR } /restart_self/ { e = NR } END { print (k && s && e && k < s && s < e) ? "yes" : "no" }' <<<"$sw")"
+eq "worlds: switch branch marks the status" 1 "$(grep -c 'login_status switching' <<<"$sw")"
+eq "worlds: restart_self ignores HUP, drops the pid file, gives HUP its default back" 1 "$(grep -cF "restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; exec env --default-signal=HUP /usr/local/bin/server.sh \"\$@\"; }" "$srv")"
+eq "worlds: no other exec of server.sh" 1 "$(grep -c 'exec .*/usr/local/bin/server.sh' "$srv")"
+# The real mechanism: a run started by restart_self can trap HUP again (a second switch in one container run).
+rs_dir="$(mktemp -d)"
+cat >"$rs_dir/next.sh" <<'NEXT'
+trap 'echo caught; exit 0' HUP
+kill -HUP $$
+sleep 2; echo missed
+NEXT
+eq "worlds: after restart_self a HUP reaches the new trap" caught "$(bash -c "$(grep '^restart_self()' "$srv" | sed "s#/usr/local/bin/server.sh#bash $rs_dir/next.sh#")"'; restart_self' 2>&1)"
+rm -rf "$rs_dir"
+eq "worlds: a failed load after a switch goes back or waits" 1 "$(grep -c 'dsp-backup world failed' "$srv")"
+eq "worlds: the keeper runs with worlds on" 1 "$(grep -cF '|| "$worlds" != off ]]; then' "$srv")"
+eq "worlds: off outside mode server" 1 "$(grep -cF 'update=off; backups=off; worlds=off; fi' "$srv")"
+# needs_attention: waits without cpu, a HUP starts the script again, a TERM ends it with 0
+na="$(sed -n '/^needs_attention() {$/,/^}$/p' "$srv")"
+fake_bin="$tmp/na-bin"; mkdir -p "$fake_bin"
+out="$( (
+  LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=()
+  eval "$na"; restart_self() { exec "$fake_bin/again" "$@"; }
+  printf '#!/bin/bash\necho "again attention=[$DSP_NEEDS_ATTENTION] restart=$DSP_RESTART"\n' >"$fake_bin/again"; chmod +x "$fake_bin/again"
+  me=$BASHPID; ( sleep 0.5; kill -HUP "$me" ) &
+  needs_attention "world x did not load"
+) 2>&1)"
+eq "needs attention: HUP starts again" "again attention=[] restart=switch" "$(tail -n 1 <<<"$out")"
+eq "needs attention: on the page" "needs-attention|world x did not load|world x did not load" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"] + "|" + d["needs_attention"])' "$tmp/na/status.json")"
+rc=0; ( LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=(); eval "$na"; me=$BASHPID; ( sleep 0.5; kill -TERM "$me" ) & needs_attention "x" ) >/dev/null 2>&1 || rc=$?
+eq "needs attention: a stop ends it" 0 "$rc"
+# status.json carries the world fields, as valid JSON whatever the text
+( DSP_WORLD=main DSP_SWITCHING=two DSP_SWITCH_FAILED=$'b did not load: "x"\\y\nz' DSP_NEEDS_ATTENTION="" login_status switching "Saving" )
+eq "status: world fields" 'switching|server-start|main|two|b did not load: xy z|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print("|".join(str(d[k]) for k in ("state", "step", "world", "switching", "switch_failed", "needs_attention")))' "$LOGIN_STATUS_FILE")"
+for s in switching needs-attention; do
+  eq "health check: $s" 1 "$(grep -cE "^ *[a-z|-]*\b$s\b[a-z|-]*\)" "$here/../bin/entrypoint.sh")"
+done
+
+# --- the WebUI (bin/dsp-web): started by entrypoint.sh in mode server unless WEBUI=off, supervised by a loop that
+# keeps the same process across server.sh's restarts; the setup page's start and stop in both cases
+ep="$here/../bin/entrypoint.sh"
+blk="$(sed -n '/^if \[\[ "\$mode" == server && "\${WEBUI:-on}"/,/^fi$/p' "$ep")"
+eq "webui: the loop is started before the modes" yes "$(awk '/^if \[\[ "\$mode" == server && "\$\{WEBUI:-on\}"/ { l = NR } /^case "\$mode" in$/ { c = NR } END { print (l && c && l < c) ? "yes" : "no" }' "$ep")"
+eq "webui: after the drop to PUID (setpriv)" yes "$(awk '/exec setpriv/ { s = NR } /^if \[\[ "\$mode" == server && "\$\{WEBUI:-on\}"/ { l = NR } END { print (s && l && s < l) ? "yes" : "no" }' "$ep")"
+eq "webui: the loop ignores HUP (the switch signal)" 1 "$(grep -c "( trap '' HUP; n=0" <<<"$blk")"
+webui_case() {  # webui_case MODE WEBUI: what the stand-in dsp-web saw, or "none"
+  local out="$tmp/webui-out" lpid spid
+  rm -f "$out" "$tmp/webui-stub.pid"
+  printf '#!/bin/bash\necho "$$" >"%s"\necho "started DSP_WEBUI=$DSP_WEBUI args=$*" >>"%s"\nexec sleep 30\n' "$tmp/webui-stub.pid" "$out" >"$tmp/webstub"
+  chmod +x "$tmp/webstub"
+  ( mode="$1"; if [[ "$2" == unset ]]; then unset WEBUI; else WEBUI="$2"; fi; unset DSP_WEBUI
+    DSP_WEB_CMD="$tmp/webstub"; eval "$blk"; echo "${!:-}" >"$tmp/webui-loop.pid" )
+  for _ in $(seq 30); do [[ -s "$tmp/webui-stub.pid" ]] && break; command sleep 0.05; done
+  lpid="$(cat "$tmp/webui-loop.pid" 2>/dev/null)"; spid="$(cat "$tmp/webui-stub.pid" 2>/dev/null)"
+  if [[ -n "$lpid" ]]; then kill "$lpid" 2>/dev/null || true; fi
+  if [[ -n "$spid" ]]; then kill "$spid" 2>/dev/null || true; fi
+  cat "$out" 2>/dev/null || echo none
+}
+eq "webui: on by default in mode server" "started DSP_WEBUI=on args=" "$(webui_case server unset)"
+eq "webui: on" "started DSP_WEBUI=on args=" "$(webui_case server on)"
+eq "webui: off" none "$(webui_case server off)"
+eq "webui: OFF" none "$(webui_case server OFF)"
+eq "webui: not in other modes" none "$(webui_case steam-login on)"
+# setup_page_start/stop: websockify on 127.0.0.1:6081 always; dsp-web --setup-only only when the WebUI is not running.
+sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone after setup_page_stop
+  ( mkdir -p "$tmp/sp-bin"; : >"$tmp/sp-calls"
+    printf '#!/bin/bash\necho "websockify $*" >>"%s"\nexec sleep 30\n' "$tmp/sp-calls" >"$tmp/sp-bin/websockify"
+    printf '#!/bin/bash\necho "dsp-web $*" >>"%s"\nexec sleep 30\n' "$tmp/sp-calls" >"$tmp/sp-bin/dsp-web"
+    chmod +x "$tmp/sp-bin/websockify" "$tmp/sp-bin/dsp-web"
+    PATH="$tmp/sp-bin:$PATH"; DSP_WEB_CMD="$tmp/sp-bin/dsp-web"; DSP_WEBUI="$1"; SETUP_PAGE_PID=""; SETUP_WEB_PID=""
+    source "$here/../bin/firstrun.sh"; vnc_stop() { :; }
+    setup_page_start; setup_page_start  # twice: the second does nothing
+    a="$SETUP_PAGE_PID" b="$SETUP_WEB_PID"
+    command sleep 0.3
+    sort "$tmp/sp-calls" | paste -sd'|'
+    setup_page_stop
+    command sleep 0.2
+    alive=""; for p in $a $b; do kill -0 "$p" 2>/dev/null && alive+=" $p"; done
+    echo "pids=${SETUP_PAGE_PID:-}${SETUP_WEB_PID:-} alive=${alive:-none}" )
+}
+eq "setup page: WebUI on" "websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case on | paste -sd'|')"
+eq "setup page: WebUI off" "dsp-web --setup-only|websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case "" | paste -sd'|')"
+rs_calls="$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$here/../bin/server.sh" | grep -E '\brestart_self "' )"
+eq "setup page: every restart passes both pids on" "8 8" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
+# The WebUI's loop is a child of server.sh (the same process as entrypoint.sh): a bare wait would wait for it forever.
+bare="$(python3 - "$here/../bin/server.sh" "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" <<'PY'
+import re, sys
+for f in sys.argv[1:]:
+    for n, line in enumerate(open(f), 1):
+        code = re.sub(r"(^|\s)#.*$", "", line)
+        if re.search(r"(^|[\s;&|(])wait(\s*($|;|&|\|\||\))|\s+-n\b)", code):
+            print(f"{f.rsplit('/', 1)[1]}:{n}")
+PY
+)"
+eq "no bare wait or wait -n in the server scripts" "" "$bare"
+# Settings: seeded at each start in mode server, before the worlds; MODS comes from them.
+eq "settings: seeded before world init" yes "$(before 'dsp-backup settings seed' 'dsp-backup world init')"
+eq "settings: read (settings_load --started) after the seed and before the setup" yesyes "$(before 'dsp-backup settings seed' '  settings_load --started')$(before '  settings_load --started' '  first_run')"
+# The template's variables stay as they came in (the next start seeds from them): server.sh never writes them.
+eq "settings: server.sh never writes a template variable" "" "$(grep -nE '^[[:space:]]*(export[[:space:]]+)?(MODS|UPS|EXTRA_ARGS|WORKERS|STEAM_OFFLINE|STEAM_WAIT|STOP_WAIT|AUTO_UPDATE|UPDATE_CHECK_HOURS|NEBULA_VERSION|TRASH_DAYS|WORLD_LOAD_TIMEOUT_MIN)=' "$srv" "$here/../bin/lib.sh" "$here/../bin/update.sh" "$here/../bin/firstrun.sh")"
+eq "settings: the keeper gets no AUTO_UPDATE of its own (it reads the settings)" 0 "$(grep -c 'AUTO_UPDATE=' "$srv")"
+eq "settings: extra arguments and workers from the settings" 2 "$(grep -cE '^read -ra extra <<<"\$\{DSP_CFG_EXTRA_ARGS-\$\{EXTRA_ARGS:-\}\}"; args\+=|^workers="\$\{DSP_CFG_WORKERS-\$\{WORKERS:-\}\}"; workers="\$\{workers:-\$WORKERS_DEFAULT\}"$' "$srv")"
+# Ticks per second is gone (Nebula's -ups never holds on a dedicated server): no -ups in the game's arguments, no
+# DSP_CFG_UPS, and a UPS that is still set gets exactly one log line.
+eq "ups: the game gets no -ups" 0 "$(grep -vE '^[[:space:]]*(#|log )' "$srv" | grep -c -- '-ups')"
+eq "ups: no DSP_CFG_UPS anywhere" 0 "$(cat "$here"/../bin/*.sh "$here"/../bin/dsp-backup "$here"/../bin/dsp-web | grep -c DSP_CFG_UPS)"
+ups_note="$(sed -n '/^if \[\[ -n "\${UPS:-}" \]\]; then$/,/^fi$/p' "$srv")"
+eq "ups: a set UPS is named as ignored in the log" "Settings: UPS=90 is ignored: Nebula's -ups does not hold on a dedicated server (the game always runs at 60 ticks per second)." \
+  "$(UPS=90 bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
+eq "ups: no line when UPS is not set" "" "$(UPS='' bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
+eq "ups: the line comes in mode server too, before the setup" yes "$(before 'if [[ -n "${UPS:-}" ]]; then' '  first_run')"
+eq "settings: the stop wait is read at the stop" 1 "$(grep -cF 'for _ in $(seq "$(stop_wait_now)"); do' "$srv")"
+# settings_load against the real dsp-backup, in a data folder of its own: the variable seeds the first value, a
+# change in the WebUI wins, "Use template value" takes the variable again; the environment is never written.
+sl="$tmp/sl"; mkdir -p "$sl/bin" "$sl/data"
+printf '#!/usr/bin/env bash\nexec python3 -I %q "$@"\n' "$here/../bin/dsp-backup" >"$sl/bin/dsp-backup"; chmod +x "$sl/bin/dsp-backup"
+sl_run() {  # sl_run CODE: in a bash of its own, lib.sh, firstrun.sh and update.sh sourced, PATH with dsp-backup
+  ( export PATH="$sl/bin:$PATH" DSP_DATA="$sl/data" DSP_BACKUP_AS_ROOT=1 DSP_BACKUPS="$sl/backups" DSP_WORLDS="$sl/worlds"
+    set -euo pipefail
+    # shellcheck source=../bin/lib.sh
+    source "$here/../bin/lib.sh"; source "$here/../bin/firstrun.sh"; source "$here/../bin/update.sh"
+    eval "$1" ) 2>/dev/null
+}
+web_set() { printf '%s' "$1" | PATH="$sl/bin:$PATH" DSP_DATA="$sl/data" DSP_BACKUP_AS_ROOT=1 dsp-backup settings set --json >/dev/null 2>&1; }
+eq "settings_load: seeded from the variables (UPS is not one)" "unset|4|0|-x|on|0.9.20|nebula-NebulaMultiplayerMod-0.9.20 A-B|1|40" \
+  "$(UPS=40 WORKERS=4 STEAM_OFFLINE=0 EXTRA_ARGS=-x NEBULA_VERSION=0.9.20 MODS=A-B sl_run 'dsp-backup settings seed; settings_load --started; echo "${DSP_CFG_UPS-unset}|$DSP_CFG_WORKERS|$DSP_CFG_STEAM_OFFLINE|$DSP_CFG_EXTRA_ARGS|$DSP_CFG_AUTO_UPDATE|$DSP_CFG_NEBULA_VERSION|$(mods_spec)|$(updates_on && echo 1)|$UPS"')"
+web_set '{"set": {"workers": "game", "steam_offline": true, "extra_args": "", "auto_update": false, "nebula_version": "", "mods": []}}'
+eq "settings_load: the WebUI wins over the variables" "game|1||off||nebula-NebulaMultiplayerMod|0|40|0.9.20" \
+  "$(UPS=40 WORKERS=4 STEAM_OFFLINE=0 EXTRA_ARGS=-x NEBULA_VERSION=0.9.20 MODS=A-B sl_run 'dsp-backup settings seed; settings_load; echo "$DSP_CFG_WORKERS|$(steam_offline_want)|$DSP_CFG_EXTRA_ARGS|$DSP_CFG_AUTO_UPDATE|$DSP_CFG_NEBULA_VERSION|$(mods_spec)|$(updates_on && echo 1 || echo 0)|$UPS|$NEBULA_VERSION"')"
+eq "settings_load: not exported (the next start reads the variables as they came in)" "" \
+  "$(UPS=40 sl_run 'settings_load; env | grep "^DSP_CFG_" || true')"
+web_set '{"reset": ["workers"]}'
+eq "settings_load: Use template value takes the variable again" "4" "$(UPS=40 WORKERS=4 sl_run 'settings_load; echo "$DSP_CFG_WORKERS"')"
+# A settings.json from a 1.1 test build with a stored ups: the seed drops it, nothing reads it, nothing fails.
+python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); d["values"]["ups"] = 90; d["origin"]["ups"] = {"from": "webui", "at": 1}; json.dump(d, open(p, "w"))' "$sl/data/settings.json"
+eq "settings_load: an old stored ups does no harm and is dropped" "unset|default|no ups" \
+  "$(sl_run 'dsp-backup settings seed; settings_load --started; dsp-backup settings show >/dev/null; echo "${DSP_CFG_UPS-unset}|${DSP_CFG_WORKERS:-default}|$(grep -q "\"ups\"" "$DSP_DATA/settings.json" "$DSP_DATA/.settings-started.json" && echo ups || echo no ups)"')"
+eq "settings_load: workers left at the default give the hook's default" "|auto" "$(sl_run 'settings_load; workers="${DSP_CFG_WORKERS-${WORKERS:-}}"; echo "$DSP_CFG_WORKERS|${workers:-auto}"')"
+eq "settings_load: without dsp-backup the variables apply" "unset|33|0" \
+  "$(WORKERS=33 AUTO_UPDATE=off sl_run 'dsp-backup() { return 2; }; log() { :; }; settings_load; echo "${DSP_CFG_WORKERS-unset}|${DSP_CFG_WORKERS-${WORKERS:-}}|$(updates_on && echo 1 || echo 0)"')"
+# Other modes (no settings_load): the environment, as before.
+eq "no settings: the variables" "nebula-NebulaMultiplayerMod-0.9.1 X-Y|0|1" \
+  "$(NEBULA_VERSION=0.9.1 MODS=X-Y AUTO_UPDATE=OFF STEAM_OFFLINE=1 sl_run 'echo "$(mods_spec)|$(updates_on && echo 1 || echo 0)|$(steam_offline_want)"')"
+eq "steam offline: from the setting over the variable" "0|1|0" \
+  "$(STEAM_OFFLINE=1 sl_run 'DSP_CFG_STEAM_OFFLINE=0; a=$(steam_offline_want); DSP_CFG_STEAM_OFFLINE=1; b=$(steam_offline_want); unset DSP_CFG_STEAM_OFFLINE; c=$(STEAM_OFFLINE=0 steam_offline_want); echo "$a|$b|$c"')"
+# stop_wait_now (server.sh): read at the stop; when that fails, the value read at the start, the variable, 90.
+swn="$(sed -n '/^stop_wait_now() {$/,/^}$/p' "$srv")"
+eq "stop wait: read at the stop" 45 "$(sl_run "$swn"'; mode=server; printf "%s" "{\"set\": {\"stop_wait\": 45}}" | dsp-backup settings set --json >/dev/null; stop_wait_now')"
+mkdir -p "$sl/broken"; printf '#!/bin/sh\nexit 1\n' >"$sl/broken/dsp-backup"; chmod +x "$sl/broken/dsp-backup"
+eq "stop wait: settings not readable, then the start's value" 70 "$(sl_run "$swn"'; mode=server; PATH="$sl/broken:$PATH"; DSP_CFG_STOP_WAIT=70; stop_wait_now')"
+eq "stop wait: other modes, the variable" 120 "$(STOP_WAIT=120 sl_run "$swn"'; mode=other; stop_wait_now')"
+eq "stop wait: junk, then 90" 90 "$(STOP_WAIT=soon sl_run "$swn"'; mode=other; stop_wait_now')"
+eq "settings: the keeper gets no BACKUP_KEEP of its own" 0 "$(grep -c 'BACKUP_KEEP=' "$srv")"
+eq "settings: backups off for a mode becomes DSP_BACKUPS_OFF" 1 "$(grep -cF 'if [[ "$backups" == off ]]; then export DSP_BACKUPS_OFF=1' "$srv")"
+eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply --final$/ { w = NR } /^  login_status server-starting$/ { if (w && NR == w + 2) print "yes" }' "$srv")"
+# Review fixes (1.1.0): a pending switch is finished before SAVE is read, the last apply holds "needs attention"
+# across restarts, the PIN leaves the environment, every restart keeps the setup page's pids, and the health check
+# counts needs-attention as healthy (an autoheal restart would land there again).
+eq "worlds: a pending request is applied before SAVE" yes "$(before '  if [[ -f /data/.world-request.json ]]; then world_apply; fi' 'dsp-backup world save-var "$SAVE"')"
+eq "worlds: the final apply comes after SAVE" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply --final')"
+eq "worlds: world_apply passes its flag on" 1 "$(grep -cF 'out="$(dsp-backup world apply --json "$@")"' "$srv")"
+eq "settings: WEBUI_PIN is only warned about and unset (the PIN is set in the WebUI only)" 3 "$(cat "$here"/../bin/*.sh "$here"/../bin/dsp-backup "$here"/../bin/dsp-web | grep -c WEBUI_PIN)"
+eq "settings: WEBUI_PIN leaves the environment before the game starts" yes "$(before 'unset WEBUI_PIN' '  first_run')"
+eq "settings: a set WEBUI_PIN is named in the log" 1 "$(grep -cF 'log "WebUI: WEBUI_PIN in the template is no longer used' "$srv")"
+eq "every restart keeps the setup page's pids" "$(grep -c 'DSP_RESTART=' "$srv")" "$(grep -A1 'DSP_RESTART=' "$srv" | grep -c 'SETUP_WEB_PID=')"
+eq "health check: needs-attention is healthy" 1 "$(grep -cE '^ *needs-attention\).*exit 0 ;;$' "$here/../bin/entrypoint.sh")"
+
 # --- the record of tried pairs
 UPDATE_RECORD="$tmp/updates.json"
 update_record bad 1.0.0.2 0.9.28; update_record good 1.0.0.1 0.9.27; update_record steam 1.0.0.3 1.0.0.4
@@ -716,6 +933,18 @@ rc=0; out="$(isolated '
   start_steam() { STEAM_LOG_MARK=0:0; }; steam_set_offline() { :; }; steam_running() { return 1; }; sleep() { :; }
   r=0; GAME_STALL=30 game_download update || r=$?; echo "rc=$r"' 2>&1)" || rc=$?
 eq "update download stalls: dropped, not a setup failure" "0 yes rc=1" "$rc $(grep -q 'Steam is not downloading the game update; staying on the game that is installed' <<<"$out" && echo yes) $(tail -n 1 <<<"$out")"
+
+# --- the server log the WebUI shows: log() also appends to DSP_LOG_FILE when set, and never fails for it
+out="$(log "one line")"
+eq "log: the line on the output" yes "$([[ "$out" =~ ^\[[0-9]{2}:[0-9]{2}:[0-9]{2}\]\ one\ line$ ]] && echo yes)"
+out="$(DSP_LOG_FILE="$tmp/server.log" log "to the file")"
+eq "log: and in DSP_LOG_FILE" "$out" "$(cat "$tmp/server.log")"
+out="$(DSP_LOG_FILE="$tmp/no/such/dir/server.log" bash -c 'set -euo pipefail; source "$1"; log "still goes"; echo rc=$?' _ "$here/../bin/lib.sh" 2>&1)"
+eq "log: a file that cannot be written is left out, nothing else" "rc=0" "$(tail -n 1 <<<"$out")"
+eq "log: no error text for it" "2 0" "$(wc -l <<<"$out" | tr -d ' ') $(grep -c 'No such' <<<"$out" || true)"
+head -c 4194400 /dev/zero >"$tmp/server.log"
+DSP_LOG_FILE="$tmp/server.log" log "after the move" >/dev/null
+eq "log: past 4 MiB the file moves to .1" "4194400 1" "$(stat -c %s "$tmp/server.log.1") $(wc -l <"$tmp/server.log" | tr -d ' ')"
 
 if ((fails)); then echo "$fails of $checks checks failed"; exit 1; fi
 echo "All $checks checks passed"

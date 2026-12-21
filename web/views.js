@@ -1,0 +1,895 @@
+// What the WebUI shows, as plain data: no page code in here, so tests/test-views.mjs can run it under node.
+// app.js turns these into elements (textContent only: names in saves come from other people's files).
+// The container's side: bin/dsp-web, GET /api/state (the only call that is polled) and the lists it serves.
+import { view as trackView, STEP_OF } from './tracker.js';
+
+// States in which the setup view (the steps and the Steam window) takes the whole page.
+export const SETUP_STATES = ['wine-prefix', 'steam-install', 'starting', 'waiting-for-sign-in', 'saving',
+  'game-download', 'game-move', 'mods', 'steam-stopped'];
+// Steps of a first start: a failure at one of them is a setup failure, shown in the setup view.
+const SETUP_STEPS = ['wine', 'steam-install', 'steam-start', 'sign-in', 'save-sign-in', 'game', 'mods'];
+const ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const REASON = { start: 'at start', hourly: 'scheduled', update: 'before an update', restore: 'before a restore',
+  manual: 'by hand' };
+
+export const validId = (s) => typeof s === 'string' && ID.test(s);
+// The same words as dsp-web's and dsp-backup's message.
+export const ID_RULE = 'A save\'s id is 1 to 40 characters: a-z, 0-9, - and _, starting with a letter or digit.';
+
+// 1.2 GB, 860 MB, 12 kB.
+export function fmtBytes(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '';
+  if (n >= 1e12) return `${(n / 1e12).toFixed(1)} TB`;
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
+  if (n >= 1e6) return `${Math.round(n / 1e6)} MB`;
+  return `${Math.max(0, Math.round(n / 1e3))} kB`;
+}
+
+// "just now", "5 min ago", "3 h ago", "2 days ago". THEN and NOW in seconds.
+export function fmtAgo(then, now) {
+  if (typeof then !== 'number' || !Number.isFinite(then) || !then) return '';
+  const s = Math.max(0, Math.floor(now - then));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400 * 2) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} days ago`;
+}
+
+// Play time from hours: "45 min", "12.5 h".
+export function fmtPlayTime(h) {
+  if (typeof h !== 'number' || !Number.isFinite(h) || h < 0) return '';
+  if (h < 1) return `${Math.round(h * 60)} min`;
+  return `${h >= 100 ? Math.round(h) : h.toFixed(1)} h`;
+}
+
+// A date and time from seconds, in the browser's own format ("" when there is none).
+export function fmtWhen(t) {
+  if (typeof t !== 'number' || !t) return '';
+  const d = new Date(t * 1000);
+  const p = (x) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+const st = (state) => (state && state.status && state.status.state) || '';
+
+// The number of connected players, or null (the game does not run). state.players is the players contract
+// { count, list?, source } (docs/how-it-works.md); a bare number from an older dsp-web counts too.
+export function playerCount(state) {
+  const p = state && state.players;
+  if (typeof p === 'number') return p;
+  return p && typeof p.count === 'number' ? p.count : null;
+}
+const busySwitch = (state) => {
+  const w = state && state.world;
+  return st(state) === 'switching' || !!(w && w.request && w.request.journal);
+};
+
+// Which view: setup (steps and the Steam window), pin (the setup view, but the Steam window needs the PIN first),
+// tabs (Server | Saves | Backups | Settings), lost (no answer from the container).
+export function mode(state) {
+  if (!state) return 'lost';
+  const s = st(state);
+  const step = (state.status && (state.status.step || STEP_OF[s])) || '';
+  const setup = state.webui === 'setup-only' || SETUP_STATES.includes(s)
+    || (s === 'failed' && SETUP_STEPS.includes(step));
+  if (!setup) return 'tabs';
+  const a = state.auth || {};
+  return state.vnc && a.pin_set && !a.authed ? 'pin' : 'setup';
+}
+
+// Milliseconds until the next /api/state, or null: no polling while the page is hidden. Fast while something
+// changes (setup, a switch, a job), slow while the server just runs.
+export function pollDelay(state, hidden) {
+  if (hidden) return null;
+  if (!state) return 3000;
+  const calm = ['server-running', 'needs-attention', 'waiting-for-nebula'];
+  const job = state.job && state.job.running;
+  const req = state.world && state.world.request;
+  if (job || busySwitch(state) || (req && req.when === 'now') || !calm.includes(st(state))) return 2000;
+  return 10000;
+}
+
+export const READONLY = {
+  host: 'This address is read-only without a PIN. Open the page by the server\'s IP address (for example '
+    + 'http://192.168.1.10:8479) and set a PIN there (Settings > Access); after that this address works with the PIN too.',
+  outside: 'Without a PIN, changes are accepted only from your home network. Set a PIN from there (Settings > '
+    + 'Access); after that this address works with the PIN.',
+  settings: 'The settings file cannot be read, so changes are off (it may hold a PIN). The container log says why; '
+    + 'dsp-backup settings reset pin in the container\'s console fixes it.',
+  pin: 'Read-only until you enter the PIN.',
+};
+
+// The notes above the tabs: [{ id, tone: bad|warn|info|busy, title, text, actions: [{ id, label }] }].
+export function banners(state) {
+  const out = [];
+  if (!state) return out;
+  const w = state.world || {};
+  const s = st(state);
+  const na = w.needs_attention || (s === 'needs-attention' ? { error: state.status.needs_attention
+    || state.status.detail } : null);
+  if (na) {
+    out.push({ id: 'needs-attention', tone: 'bad', title: 'No save could be loaded',
+      text: `${na.error || 'The server waits for another save to be picked.'} Load another save, or try again.`,
+      actions: [{ id: 'retry', label: 'Try again' }, { id: 'worlds', label: 'Saves' }] });
+  }
+  if (w.switch_failed) {
+    const f = w.switch_failed;
+    out.push({ id: 'switch-failed', tone: 'warn', title: 'The switch did not work',
+      text: `${f.error || ''}${f.back_to ? ` The server went back to ${f.back_to}.` : ''}`.trim(),
+      actions: [{ id: 'dismiss', label: 'Dismiss' }] });
+  }
+  if (busySwitch(state)) {
+    const to = (state.status && state.status.switching) || (w.request && w.request.to) || '';
+    out.push({ id: 'switching', tone: 'busy', title: to ? `Switching to ${to}` : 'Switching saves',
+      text: (state.status && state.status.detail) || 'Saving the game, then loading the next save.', actions: [] });
+  }
+  const a = state.auth || {};
+  if (a.why_readonly) {
+    out.push({ id: 'readonly', tone: 'info', title: 'Read-only', text: READONLY[a.why_readonly] || '',
+      actions: a.why_readonly === 'pin' ? [{ id: 'login', label: 'Enter PIN' }] : [] });
+  }
+  const so = w.save_override;
+  if (so && so.value) {
+    out.push({ id: 'save-var', tone: 'info', title: 'Save variable',
+      text: so.applied
+        ? `The SAVE variable (SAVE=${so.value}) was applied${so.at ? ` on ${fmtWhen(so.at)}` : ''} and is `
+          + 'not applied again. Switching here works as usual; remove the variable when you like.'
+        : `The SAVE variable (SAVE=${so.value}) is applied once, at the next start.`,
+      actions: [] });
+  }
+  if (state.status) {
+    for (const n of trackView(state.status, state.now).notices) {
+      out.push({ id: 'notice', tone: 'info', title: n.title, text: n.text, actions: [] });
+    }
+  }
+  return out;
+}
+
+const TONE = { 'server-running': 'ok', 'needs-attention': 'bad', failed: 'bad', 'steam-stopped': 'bad',
+  'waiting-for-nebula': 'warn', 'rolled-back': 'warn' };
+
+// The Server tab. LIST (GET /api/worlds) only adds the running save's name and details when it is there.
+export function serverView(state, now, list) {
+  const status = (state && state.status) || null;
+  const s = st(state);
+  const t = trackView(status || { state: 'server-starting' }, now);
+  const w = (state && state.world) || {};
+  const worlds = (list && list.worlds) || [];
+  const run = worlds.find((x) => x.running) || null;
+  const id = w.active || (status && status.world) || '';
+  const save = run && run.save;
+  const req = w.request;
+  let pending = null;
+  if (req && !req.journal) {
+    const what = req.action === 'restore' ? `Restore of ${String(req.backup || '').split('/').pop()}`
+      : `Switch to ${req.to}`;
+    pending = { text: `${what}: ${req.when === 'now' ? 'now' : 'once nobody has been connected for 5 minutes'}.`,
+      cancel: true };
+  }
+  const disk = [];
+  const d = (state && state.disk) || {};
+  for (const [k, label] of [['saves', 'Saves'], ['backups', 'Backups']]) {
+    const x = d[k];
+    if (!x) continue;
+    if (k === 'backups' && x.same_disk) { disk.push({ label: 'Backups', text: 'on the same disk as the saves' }); continue; }
+    disk.push({ label, text: `${fmtBytes(x.free)} free of ${fmtBytes(x.total)}`, low: x.free < 10e9 });
+  }
+  const v = (state && state.versions) || {};
+  return {
+    title: s ? t.title : 'Waiting for the server',
+    text: s ? t.text : 'The server has not reported anything yet.',
+    tone: TONE[s] || 'busy',
+    running: s === 'server-running',
+    rows: s && s !== 'server-running' && s !== 'needs-attention' ? t.rows : [],
+    elapsed: t.elapsed,
+    world: id ? { id, name: (run && run.name) || id, gameName: save && save.game_name !== (run && run.name)
+      ? save.game_name || '' : '' } : null,
+    playTime: save ? fmtPlayTime(save.play_time_h) : '',
+    lastSave: save && save.save_time_utc ? save.save_time_utc : '',
+    players: playerCount(state),
+    port: (state && state.port) || 8469,
+    pending,
+    disk,
+    versions: [['Image', v.image], ['Game', v.game], ['Nebula', v.nebula]].filter((x) => x[1])
+      .map(([k, x]) => `${k} ${x}`).join(' · '),
+    speed: speedText(state && state.speed, playerCount(state), now),
+    uptime: s === 'server-running' && state.speed ? fmtUptime(state.speed.running_since, now) : '',
+    speedCard: speedCard(s === 'server-running' ? state.speed : null, playerCount(state), now, s === 'server-running'),
+    saveCard: saveCard(id, run, s === 'server-running' ? state.speed : null, now),
+    playersCard: playersCard(s === 'server-running' ? state.players : null),
+  };
+}
+
+// The header: the line under the brand, the versions on the right, and the status badge.
+const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Needs attention', 'bad'],
+  failed: ['Needs attention', 'bad'], 'steam-stopped': ['Needs attention', 'bad'], 'rolled-back': ['Starting', 'warn'],
+  'waiting-for-nebula': ['Stopped', 'warn'], switching: ['Switching', 'warn'] };
+export function headerView(state, now, host, lost) {
+  const s = st(state);
+  const v = (state && state.versions) || {};
+  const running = s === 'server-running';
+  const facts = [host || ''];
+  facts.push(`port ${(state && state.port) || 8469}`);
+  if (running && state.speed && state.speed.running_since) facts.push(`up ${fmtShort(now - state.speed.running_since)}`);
+  const b = running && state.backup;
+  if (b) {
+    const left = b.due ? Math.ceil((b.due - now) / 60) : 0;
+    facts.push(left > 0 ? `next backup in ${left} min` : 'next backup at the next autosave');
+  }
+  let badge = BADGE_OF[s] || (s ? ['Starting', 'warn'] : ['Stopped', 'muted']);
+  if (busySwitch(state)) badge = ['Switching', 'warn'];
+  if (lost || !state) badge = ['Stopped', 'muted'];
+  return {
+    facts: facts.filter(Boolean).join(' · '),
+    image: v.image ? `dsp-nebula ${v.image}` : 'dsp-nebula',
+    nebula: [v.nebula ? `Nebula ${v.nebula}` : '', v.game ? `for DSP ${v.game}` : ''].filter(Boolean).join(' · '),
+    badge: { label: badge[0], tone: badge[1] },
+  };
+}
+
+// "3h 12m", "45m", "2d 4h": the uptime in the header.
+export function fmtShort(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
+  const m = Math.floor(seconds / 60), hh = Math.floor(m / 60), d = Math.floor(hh / 24);
+  if (d >= 1) return `${d}d ${hh % 24}h`;
+  if (hh >= 1) return `${hh}h ${m % 60}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+// HH:MM for a time today (NOW), else the date and time.
+const clock = (t, now) => {
+  const when = t ? fmtWhen(t) : '';
+  return when && now && when.slice(0, 10) === fmtWhen(now).slice(0, 10) ? when.slice(11) : when;
+};
+const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? (x >= 10 ? Math.round(x) : Math.round(x * 10) / 10) : null);
+
+// Extra values of one player or planet row, in a fixed order for the known ones, then any others: the 1.2 stats
+// plugin only adds data, the page shows it as it comes.
+const finite = (x) => typeof x === 'number' && Number.isFinite(x);
+const text = (x) => typeof x === 'string' || finite(x);
+const upsText = (x) => (x < 100 ? x.toFixed(1) : String(Math.round(x)));
+// Each known key: [does the value have the right type, how it shows]. A value of the wrong type is left out.
+const KNOWN = {
+  ping_ms: [finite, (x) => `${Math.round(x)} ms`],
+  ups: [finite, (x) => `${upsText(x)} UPS`],
+  planet: [text, String],
+  status: [text, String],
+};
+function rowValues(row) {
+  const out = [];
+  for (const [k, [ok, f]] of Object.entries(KNOWN)) {
+    if (ok(row[k]) && row[k] !== '') out.push(f(row[k]));
+  }
+  for (const [k, x] of Object.entries(row).sort(([a], [b]) => a.localeCompare(b))) {
+    if (k === 'name' || k in KNOWN) continue;
+    const label = k.replace(/_/g, ' ');
+    // Other keys show with their name: "deaths 3", "afk" (a true flag; false shows nothing).
+    if (x === true) out.push(label);
+    else if ((typeof x === 'string' && x !== '') || finite(x)) out.push(`${label} ${x}`);
+  }
+  return out;
+}
+const rows = (list) => (Array.isArray(list) ? list : []).filter((x) => x && typeof x === 'object')
+  .map((x) => ({ name: text(x.name) ? String(x.name) : '', values: rowValues(x) }));
+
+// The GAME SPEED card: state.speed is { ups, paused, at, history: [ups, ...] (this run, oldest first),
+// planets?: [{ name, ups?, ... }] }. RUNNING false: the game does not run.
+export function speedCard(sp, players, now, running) {
+  const out = { value: '', unit: '', line: '', history: [], planets: [], dim: false };
+  if (!running || !sp) {
+    return { ...out, value: '–', line: running ? 'Not known yet: it needs two autosaves of this run.'
+      : 'Shown while the server runs.', dim: true };
+  }
+  const n = num(sp.ups);
+  const at = clock(sp.at, now);
+  out.history = (Array.isArray(sp.history) ? sp.history : []).filter((x) => typeof x === 'number' && Number.isFinite(x));
+  out.planets = rows(sp.planets);
+  if (players === 0) {
+    return { ...out, value: 'Paused', dim: true, line: `Nebula pauses the game while nobody is connected${
+      n && !sp.paused ? ` · last measured ${n} UPS, ${at}` : ''}` };
+  }
+  if (sp.paused) return { ...out, value: 'Paused', dim: true, line: 'The game did not move between the last two autosaves.' };
+  if (n === null) return { ...out, value: '–', dim: true, line: 'Not known yet: it needs two autosaves of this run.' };
+  const big = sp.ups < 100 ? sp.ups.toFixed(1) : String(Math.round(sp.ups));
+  return { ...out, value: big, unit: 'UPS', line: `Full speed is 60 · from the last two autosaves${at ? `, ${at}` : ''}` };
+}
+
+// The points of the trend line, in a 0..W x 0..H box, scaled to the values (at least 4 UPS high, so the small
+// wobble of a server at full speed stays small). '' below two values.
+export function sparkPoints(values, w = 400, h = 40) {
+  const v = (values || []).filter((x) => typeof x === 'number' && Number.isFinite(x));
+  if (v.length < 2) return '';
+  const lo = Math.min(...v), hi = Math.max(...v), mid = (lo + hi) / 2, span = Math.max(4, hi - lo);
+  const y = (x) => h / 2 - ((x - mid) / span) * (h - 6);
+  return v.map((x, i) => `${Math.round((i / (v.length - 1)) * w)},${y(x).toFixed(1)}`).join(' ');
+}
+
+// The SAVE card: the running save's name, then seed · stars · size · autosaved HH:MM where known.
+export function saveCard(id, run, sp, now) {
+  if (!id) return { name: '', facts: 'No save is running.' };
+  const save = (run && run.save) || {};
+  const seed = run && run.galaxy_seed !== undefined && run.galaxy_seed !== null ? run.galaxy_seed : save.galaxy_seed;
+  const stars = (run && run.star_count) || save.star_count;
+  const facts = [seed !== undefined && seed !== null ? `seed ${seed}` : '', stars ? `${stars} stars` : '',
+    run && run.size ? fmtBytes(run.size) : '', sp && sp.at ? `autosaved ${clock(sp.at, now)}` : ''].filter(Boolean);
+  if (run && !run.has_save && !facts.length) facts.push('a new game: no save yet');
+  return { name: (run && run.name) || id, id, facts: facts.join(' · ') };
+}
+
+// The PLAYERS card: the count, then one row per player when a list is there (the 1.2 stats plugin).
+export function playersCard(p) {
+  const count = typeof p === 'number' ? p : p && typeof p.count === 'number' ? p.count : null;
+  const list = p && typeof p === 'object' ? rows(p.list) : [];
+  let note = '';
+  if (count === null) note = 'Shown while the server runs.';
+  else if (!list.length) note = count === 0 ? 'Nobody connected.' : 'Names come with the stats plugin (1.2).';
+  return { count: count === null ? '–' : String(count), rows: list, note, source: (p && p.source) || '' };
+}
+
+// "3 h 20 min", "45 min", "2 days 4 h". THEN and NOW in seconds.
+export function fmtDuration(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
+  const m = Math.floor(seconds / 60), hh = Math.floor(m / 60), d = Math.floor(hh / 24);
+  if (d >= 1) return `${d} day${d === 1 ? '' : 's'}${hh % 24 ? ` ${hh % 24} h` : ''}`;
+  if (hh >= 1) return `${hh} h${m % 60 ? ` ${m % 60} min` : ''}`;
+  return `${Math.max(1, m)} min`;
+}
+
+// How long the game has run since it loaded: "3 h 20 min (since 2026-12-21 10:00)".
+export function fmtUptime(since, now) {
+  if (typeof since !== 'number' || !since || !(now >= since)) return '';
+  return `${fmtDuration(now - since)} (since ${fmtWhen(since)})`;
+}
+
+// The game's speed from its last two autosaves (state.speed, from dsp-web), as one line; '' while it does not run.
+// PLAYERS 0: Nebula pauses the game and it stops autosaving, so the last number is old; it is shown as such. The
+// time is the clock time when it is from today (NOW), else the date too.
+export function speedText(sp, players, now) {
+  if (!sp) return '';
+  const n = typeof sp.ups === 'number' ? (sp.ups >= 10 ? Math.round(sp.ups) : Math.round(sp.ups * 10) / 10) : null;
+  const when = sp.at ? fmtWhen(sp.at) : '';
+  const at = when && now && when.slice(0, 10) === fmtWhen(now).slice(0, 10) ? when.slice(11) : when;
+  if (players === 0) {
+    return n && !sp.paused ? `paused while nobody is connected (last measured: about ${n} ticks per second, ${at})`
+      : 'paused while nobody is connected';
+  }
+  if (sp.paused) return 'paused (nobody connected)';
+  if (n === null) return 'not known yet (it needs two autosaves of this run)';
+  return `about ${n} ticks per second (60 is full speed), from the last two autosaves${at ? `, ${at}` : ''}`;
+}
+
+// The Server log panel (GET /api/log): WHICH is 'server' (the container's own lines) or 'game' (the game's log).
+// LOG may be a refusal ({ ok: false, error }): the log is only for those who may change things.
+export function logView(log, which) {
+  if (log && log.ok === false) {
+    return { lines: [], empty: log.error === 'pin-required' ? 'Enter the PIN to see the log.'
+      : READONLY[log.error] || errorText(log.error, log.message) };
+  }
+  const lines = (log && Array.isArray(log[which]) ? log[which] : []).map(String);
+  return {
+    lines,
+    empty: !log ? 'Loading…' : lines.length ? '' : which === 'game'
+      ? 'The game has not written anything yet.' : 'Nothing logged yet.',
+  };
+}
+
+// The key a tab is redrawn by: the state without its clock (it changes at every poll; a redraw takes the keyboard
+// focus and the scroll away), but with the minute, so "5 min ago" and "Running for" still move.
+export function tabKey(tab, state, ...parts) {
+  const s = state && typeof state === 'object' ? { ...state, now: Math.floor((state.now || 0) / 60) } : state;
+  return JSON.stringify([tab, s, ...parts]);
+}
+
+// Files picked or dropped on the Saves tab: what will be uploaded into saves/import, and in which order (the files
+// next to a .dsv first, the .dsv last: the import list sees a save once its .dsv is there). FILES: [{ name, size }];
+// INIMPORT: names already in the import folder; FREE: free bytes on the saves disk (state.disk.saves.free).
+const UPLOAD_KIND = /^(.+)\.(dsv|server|moddsv)$|^(.+)\.dsv\.[A-Za-z0-9_-]{1,40}$/;
+const UPLOAD_BAD = /[/\\\x00-\x1f\x7f:*?"<>|]/;
+export const UPLOAD_KEEP = 5e9;            // free room that stays on the saves disk (dsp-backup's SAVE_DISK_MIN)
+export const UPLOAD_SIDE_MAX = 2 ** 31;    // a .server, .moddsv or .dsv.<mod>
+export function uploadPlan(files, inImport, free) {
+  const have = new Set(inImport || []);
+  const items = (files || []).map((f, i) => {
+    const name = String(f.name || '');
+    const m = UPLOAD_KIND.exec(name);
+    const it = { i, name, size: f.size, stem: m ? (m[1] || m[3]) : '', dsv: !!(m && m[2] === 'dsv'), error: '' };
+    if (!name || name.length > 200 || UPLOAD_BAD.test(name) || /^[.\- ]|[. ]$/.test(name)) it.error = 'not a plain file name';
+    else if (!m) it.error = 'not a file of a save (NAME.dsv, NAME.server, NAME.moddsv)';
+    else if (!f.size) it.error = 'empty';
+    else if (!it.dsv && f.size > UPLOAD_SIDE_MAX) it.error = 'larger than 2 GB; the files next to a save are small';
+    else if (have.has(name)) it.error = 'in the import folder already';
+    return it;
+  });
+  const stems = new Set(items.filter((x) => x.dsv && !x.error).map((x) => x.stem));
+  for (const it of items) {
+    if (!it.error && !it.dsv && !stems.has(it.stem) && !have.has(`${it.stem}.dsv`)) {
+      it.error = `no ${it.stem}.dsv with it: drop the .dsv together with it`;
+    }
+  }
+  const ok = items.filter((x) => !x.error);
+  const total = ok.reduce((n, x) => n + (x.size || 0), 0);
+  // The upload, then its copy into saves/worlds at the import, and 5 GB left for the game's autosaves.
+  if (ok.length && typeof free === 'number' && 2 * total + UPLOAD_KEEP > free) {
+    for (const x of ok) {
+      x.error = `not enough free disk space: ${fmtBytes(2 * total + UPLOAD_KEEP)} is needed (the upload, its copy `
+        + `when it is imported, and 5 GB that stays free for the game's saves), ${fmtBytes(free)} is free`;
+    }
+  }
+  const send = items.filter((x) => !x.error).sort((a, b) => (a.stem.localeCompare(b.stem)) || (a.dsv - b.dsv));
+  return { items, send, total: send.reduce((n, x) => n + (x.size || 0), 0) };
+}
+
+// After a batch of uploads: the files next to a save that went in while their .dsv did not (cancelled, refused).
+// They wait alone in saves/import, where the import list does not show them. UPLOADS: [{ name, stem, dsv, state }].
+// Returns a sentence, or ''.
+export function uploadLeftovers(uploads) {
+  const list = uploads || [];
+  const lost = new Set(list.filter((u) => u.dsv && ['failed', 'cancelled'].includes(u.state)).map((u) => u.stem));
+  const left = list.filter((u) => !u.dsv && u.state === 'done' && lost.has(u.stem)).map((u) => u.name);
+  if (!left.length) return '';
+  const stems = [...new Set(list.filter((u) => left.includes(u.name)).map((u) => u.stem))];
+  return `${left.join(', ')} ${left.length === 1 ? 'is' : 'are'} still in saves/import without `
+    + `${stems.map((s) => `${s}.dsv`).join(', ')}: drop the .dsv again, or delete ${left.length === 1 ? 'it' : 'them'} there.`;
+}
+
+// Whether an action can be done now: { ok, why }.
+export function can(state, action, world) {
+  const no = (why) => ({ ok: false, why });
+  if (!state || !state.auth || !state.auth.writable) {
+    return no(READONLY[(state && state.auth && state.auth.why_readonly) || 'pin'] || 'Read-only.');
+  }
+  const w = state.world || {};
+  const req = w.request;
+  const job = state.job && state.job.running;
+  if (['import', 'restore', 'backup', 'verify'].includes(action) && job) {
+    return no('Another long action is running; wait until it is done.');
+  }
+  if (busySwitch(state) && ['load', 'delete', 'restore', 'import', 'cancel'].includes(action)) {
+    return no('A switch is under way.');
+  }
+  if (action === 'load') {
+    if (!world) return no('');
+    if (world.running) return no('This save is running.');
+    if (req && req.to === world.id) return no('A switch to this save is already requested.');
+    if (world.save && world.save.length_ok === false) return no('Its save file is incomplete.');
+    return { ok: true, why: '' };
+  }
+  if (action === 'delete') {
+    if (!world) return no('');
+    if (world.running) return no('The running save cannot be deleted; load another one first.');
+    if (req && req.to === world.id) return no('A switch to this save is pending; cancel it first.');
+    return { ok: true, why: '' };
+  }
+  if (action === 'cancel') return req && !req.journal ? { ok: true, why: '' } : no('Nothing is pending.');
+  return { ok: true, why: '' };
+}
+
+// The support bundle's file name (GET /api/logs.tar.gz) from its Content-Disposition header: only safe characters.
+export function bundleFileName(disposition) {
+  const m = /filename="([A-Za-z0-9_.-]{1,120}\.tar\.gz)"/.exec(String(disposition || ''));
+  return m ? m[1] : 'dsp-nebula-logs.tar.gz';
+}
+
+const facts = (save) => {
+  if (!save) return [];
+  const out = [];
+  const seed = [save.galaxy_seed !== undefined && save.galaxy_seed !== null ? `seed ${save.galaxy_seed}` : '',
+    save.star_count ? `${save.star_count} stars` : '',
+    save.dark_fog === true ? 'Dark Fog' : save.dark_fog === false ? 'peaceful' : ''].filter(Boolean).join(' · ');
+  if (seed) out.push(seed);
+  if (typeof save.play_time_h === 'number') out.push(`Play time ${fmtPlayTime(save.play_time_h)}`);
+  if (save.saved_with) out.push(`Saved with game ${save.saved_with}`);
+  return out;
+};
+
+// One card per save (a world folder), running first.
+export function worldCards(list, state) {
+  const worlds = ((list && list.worlds) || []).slice();
+  worlds.sort((a, b) => (b.running - a.running) || String(a.name).localeCompare(String(b.name)));
+  const now = (state && state.now) || Date.now() / 1000;
+  return worlds.map((x) => {
+    const badges = [];
+    if (x.running) badges.push('RUNNING');
+    if (x.large) badges.push('large save');
+    if (!x.has_save) badges.push('new game');
+    const lines = facts(x.save);
+    if (x.last_played) lines.push(`Last played ${fmtAgo(x.last_played, now)}`);
+    if (x.size) lines.push(`Size ${fmtBytes(x.size)}${x.large ? ' (large: loading takes a few minutes)' : ''}`);
+    if (x.mod_files && x.mod_files.length) lines.push(`Mod data in the save: ${x.mod_files.join(', ')}`);
+    if (x.has_save && !x.has_server) lines.push('No .server file: players join with fresh mechas.');
+    if (typeof x.backups === 'number') lines.push(`${x.backups} backup${x.backups === 1 ? '' : 's'}`);
+    return {
+      id: x.id,
+      name: x.name || x.id,
+      gameName: x.save && x.save.game_name && x.save.game_name !== x.name ? x.save.game_name : '',
+      running: !!x.running,
+      badges,
+      lines,
+      load: can(state, 'load', x),
+      rename: can(state, 'rename', x),
+      delete: can(state, 'delete', x),
+    };
+  });
+}
+
+// The choice the Load button opens. A save loads at a restart of the game: when nobody is connected (the default),
+// or now, which disconnects whoever is on.
+export function loadDialog(world, state) {
+  const n = playerCount(state) || 0;
+  return {
+    title: `Load ${world.name || world.id}`,
+    text: `The server saves the game it runs now and restarts with ${world.id}.`
+      + (world.large ? ' It is a large save: loading takes a few minutes.' : ''),
+    options: [
+      { when: 'idle', label: 'When nobody is connected (5 minutes without players)', checked: true },
+      { when: 'now', label: n ? `Now (${n} player${n === 1 ? '' : 's'} will be disconnected)` : 'Now', checked: false },
+    ],
+    // Asked again when the server answers players-connected.
+    confirmNow: (players) => `${players} player${players === 1 ? ' is' : 's are'} connected and will be disconnected. `
+      + 'Load now anyway?',
+  };
+}
+
+const STATUS_TEXT = { ok: 'Ready', warn: 'Ready, with warnings', 'needs-confirm': 'Needs a tick',
+  copying: 'Still being copied', refused: 'Refused' };
+
+// The rows of the import panel (GET /api/import).
+export function importRows(scan) {
+  return ((scan && scan.sets) || []).map((s) => {
+    const warn = (s.warnings || []).map((x) => x.text || String(x.code || ''));
+    return {
+      name: s.name,
+      source: s.source,
+      from: s.source === 'save-folder' ? 'an old named save in the Save folder' : 'the import folder',
+      status: s.status,
+      statusText: STATUS_TEXT[s.status] || s.status,
+      tone: s.status === 'refused' ? 'bad' : s.status === 'ok' ? 'ok' : 'warn',
+      title: (s.save && s.save.game_name) || s.name,
+      facts: [...facts(s.save), s.size ? `Size ${fmtBytes(s.size)}` : ''].filter(Boolean),
+      refused: (s.refused || []).map(String),
+      warnings: warn,
+      needsConfirm: s.status === 'needs-confirm',
+      suggestedId: s.suggested_id || '',
+      canImport: ['ok', 'warn', 'needs-confirm'].includes(s.status),
+    };
+  });
+}
+
+// The Backups tab: a save filter (default: the running save) and the rows, newest first.
+export function backupGroups(backups, worlds, filter) {
+  const all = (backups && backups.backups) || [];
+  const names = {};
+  for (const x of (worlds && worlds.worlds) || []) names[x.id] = x.name || x.id;
+  const ids = [...new Set(all.map((b) => b.world || '').filter(Boolean))];
+  const active = worlds && worlds.active;
+  if (active && !ids.includes(active)) ids.unshift(active);
+  const pick = filter === 'all' || ids.includes(filter) ? filter : (active || ids[0] || 'all');
+  const rows = all.filter((b) => pick === 'all' || (b.world || '') === pick).map((b) => ({
+    name: b.name,
+    ref: b.world ? `${b.world}/${b.name}` : b.name,
+    world: b.world || '',
+    worldName: names[b.world] || b.world || '',
+    when: String(b.time || '').replace(/^(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-\d\d$/, '$1 $2:$3'),
+    reason: REASON[b.reason] || b.reason,
+    playTime: fmtPlayTime(b.play_time_h),
+    size: fmtBytes(b.size),
+    legacy: !!b.legacy,
+    running: !!(active && b.world === active),
+    gone: !!(b.world && !(b.world in names)),
+  }));
+  return {
+    filter: pick,
+    options: [...ids.map((id) => ({ id, label: names[id] && names[id] !== id ? `${names[id]} (${id})` : id })),
+      { id: 'all', label: 'All saves' }],
+    rows,
+    keep: backups && backups.keep,
+  };
+}
+
+const COMPRESSION = ['0: plain copies, full size, fastest', '1: fast, about 35-75% smaller',
+  '2: balanced (default), about 40-80% smaller', '3: strong, 1-2% smaller again, slower',
+  '4: smallest, slowest (minutes per GB); only for small saves or spare cores'];
+const SETTING_ROWS = [
+  ['backups_on', 'Backups', 'bool', 'Save backups while the server runs, at start and before updates.'],
+  ['backup_every', 'Back up every (minutes)', 'number', 'Taken right after the game\'s own autosave. 0: only at start '
+    + 'and before updates.'],
+  ['backup_keep', 'Backups to keep', 'number', 'Per save; the newest one before an update is kept as well.'],
+  ['backup_compression', 'Compression', 'choice', 'Runs on one core at the lowest priority.'],
+];
+const BADGE = { template: 'seeded from template', webui: 'set here', default: 'default' };
+
+// The backup settings (Backups tab) and the Settings tab (GET /api/settings).
+export function settingsView(settings) {
+  if (!settings || !settings.values) return null;
+  const v = settings.values, o = settings.origin || {}, env = settings.env || {};
+  const r = settings.ranges || {};
+  const row = ([key, label, type, help]) => {
+    const e = env[key] || {};
+    const from = (o[key] && o[key].from) || 'default';
+    return {
+      key, label, type, help,
+      value: v[key],
+      min: r[key] ? r[key][0] : undefined,
+      max: r[key] ? r[key][1] : undefined,
+      choices: key === 'backup_compression' ? COMPRESSION.map((text, i) => ({ value: i, text })) : null,
+      badge: BADGE[from] || from,
+      stored: !!(o[key] && o[key].stored),
+      templateSays: e.differs ? `Template says ${e.var}=${e.raw} (ignored)` : '',
+      useTemplate: !!e.differs,
+    };
+  };
+  const mods = env.mods || {};
+  return {
+    backups: SETTING_ROWS.map(row),
+    mods: {
+      text: (v.mods || []).join('\n'),
+      badge: BADGE[(o.mods && o.mods.from) || 'default'],
+      installed: settings.mods_installed || [],
+      restartNeeded: !!settings.restart_needed,
+      templateSays: mods.differs ? `Template says MODS=${mods.raw} (ignored)` : '',
+      useTemplate: !!mods.differs,
+      stored: !!(o.mods && o.mods.stored),
+    },
+    pin: { set: !!(settings.pin && settings.pin.state === 'set'),
+      from: (settings.pin && settings.pin.from) || '' },
+  };
+}
+
+// Settings > Multiplayer: Nebula's own settings (nebula.cfg). SETTINGS: /api/settings (its multiplayer part); the
+// passwords come only as set or not set. Returns null while it is not loaded, { error } when the file cannot be read.
+const MP_SWITCHES = [
+  ['commands_on', 'Player server commands', 'The /server commands in the game chat: login, list, save, load, info. '
+    + 'Anyone with the password below gets them. load can rewind the running save to one of its own saves.'],
+  ['auto_pause', 'Pause when nobody is on', 'The game stops while no player is connected.'],
+  ['invincible', "Players can't be hurt", 'Mechas take no damage.'],
+];
+const MP_PASSWORD_ROWS = [
+  ['join_password', 'Join password', 'Players type it when they join.', 'Not set: anyone who can reach the game port can join.'],
+  ['commands_password', 'Password for commands', 'Needed when player server commands are on.', 'Not set.'],
+];
+// The restart that applies settings read only at a start (Multiplayer, and the Game and Updates settings marked
+// so): NEEDED (something waits for it), REQ (the restart asked for, data/.restart-request.json, or null). The same
+// two buttons on each card: Restart when nobody is on (POST /api/restart idle) and Restart now (only with nobody on).
+// A request is shown, with Cancel, on the cards that need it; SHOW also shows it on a card that does not (when no
+// card needs a restart any more, the Game card still shows it, so it can be cancelled).
+export function restartBits(needed, req, state, show = false) {
+  const running = st(state) === 'server-running';
+  const players = playerCount(state);
+  return {
+    restartNeeded: !!needed,
+    showRequest: !!req && (!!needed || !!show),
+    restart: req ? { when: req.when, text: req.when === 'now' ? 'Restarting now.'
+      : 'Restart requested: it happens once nobody has been connected for 5 minutes.' } : null,
+    canRestartIdle: running && !!needed && !req,
+    canRestartNow: running && !!needed && players === 0 && !(req && req.when === 'now'),
+    nowWhy: running && players ? `${players} player${players === 1 ? ' is' : 's are'} connected.` : '',
+  };
+}
+
+export function multiplayerView(settings, state) {
+  const m = settings && settings.multiplayer;
+  if (!m) return null;
+  if (m.error) return { error: m.error };
+  const v = m.values || {}, pw = m.passwords || {};
+  let status = '';
+  if (!m.file) status = 'The server has not started yet. These settings are kept and apply at its first start.';
+  else if (m.restart_needed) status = 'Your changes apply at the next restart.';
+  return {
+    switches: MP_SWITCHES.map(([key, label, help]) => ({ key, label, help, value: !!v[key] })),
+    passwords: MP_PASSWORD_ROWS.map(([key, label, help, unset]) => ({ key, label, help,
+      set: !!pw[key], badge: pw[key] ? 'set' : 'not set', unsetText: pw[key] ? '' : unset })),
+    status,
+    ...restartBits(!!(m.file && m.restart_needed), m.restart || null, state),
+  };
+}
+
+// Settings > Game, Updates and Advanced: the server settings (GET /api/settings). [key, label, type, help].
+// Types: bool, number, workers (auto | game | a number), version (newest | a pinned version), text. dsp-backup
+// checks every value again (setting_check); the limits here are the same.
+const SERVER_CARDS = [
+  ['game', 'Game', [
+    ['workers', 'Worker threads', 'workers', 'Simulation worker threads. Auto fits them to the CPUs this container '
+      + 'may use (CPU pinning); Game leaves the game\'s own choice; or a number.'],
+    ['steam_offline', 'Steam offline mode', 'bool', 'Meant to leave your Steam account free for your own PC. Turn '
+      + 'it off only when the server has a Steam account of its own.'],
+  ]],
+  ['updates', 'Updates', [
+    ['auto_update', 'Automatic updates', 'bool', 'Nebula, its mods and the game stay up to date (the game only '
+      + 'moves to a version Nebula supports). Off: never looks.'],
+    ['update_check_hours', 'Check every (hours)', 'number', 'How often a running server looks. It restarts for an '
+      + 'update once nobody has been connected for 5 minutes. 0: only at a start.'],
+    ['nebula_version', 'Nebula version', 'version', 'Newest: kept up to date. A pinned version stays; the game then '
+      + 'stays on the version that Nebula is made for.'],
+  ]],
+  ['advanced', 'Advanced', [
+    ['stop_wait', 'Stop wait (seconds)', 'number', 'How long a stop waits for the exit save. 90 fits a stop timeout '
+      + 'of 150. Too short, and the play since the last autosave is lost. On Unraid, strongly recommended: Settings > '
+      + 'Docker > Docker stop timeout 150, and a Shutdown time-out longer than that (README, Stopping).'],
+    ['world_load_timeout_min', 'Save load time-out (minutes)', 'number', 'A save that has not loaded this long '
+      + 'after a switch counts as failed; the server switches back to the save before. 0: no limit.'],
+    ['trash_days', 'Deleted saves kept (days)', 'number', 'A save deleted here waits this many days in '
+      + 'saves/trash before it is removed for good.'],
+    ['steam_wait', 'Steam wait (seconds)', 'number', 'How long a start waits for Steam before giving up. Used at '
+      + 'the next start.'],
+    ['extra_args', 'Extra game arguments', 'text', 'More command line arguments for the game, separated by spaces. '
+      + 'Normally empty.'],
+  ]],
+];
+const FRACTION = ['update_check_hours'];
+const NEBULA_VERSION = /^\d+\.\d+\.\d+$/;
+const EXTRA_ARGS_MAX = 1000;
+const LABEL_OF = Object.fromEntries(SERVER_CARDS.flatMap(([, , rows]) => rows.map(([k, l]) => [k, l])));
+
+// One setting row: value, limits, the origin chip and the template's value when it differs (env.differs).
+function settingRow(settings, [key, label, type, help], restartKeys) {
+  const v = settings.values, o = settings.origin || {}, env = (settings.env || {})[key] || {};
+  const r = (settings.ranges || {})[key];
+  const from = (o[key] && o[key].from) || 'default';
+  const restart = restartKeys.includes(key);
+  let value = v[key];
+  if (type === 'workers') {
+    const w = String(value == null ? 'auto' : value);
+    value = w === 'auto' || w === 'game' ? { mode: w, number: '' } : { mode: 'number', number: w };
+  } else if (type === 'version') {
+    value = value ? { mode: 'pin', version: String(value) } : { mode: 'newest', version: '' };
+  }
+  return {
+    key, label, type, value, restart,
+    help: help + (restart ? ' Applies at the next restart.' : ''),
+    min: r ? r[0] : undefined,
+    max: r ? r[1] : undefined,
+    step: FRACTION.includes(key) ? 'any' : 1,
+    badge: BADGE[from] || from,
+    stored: !!(o[key] && o[key].stored),
+    templateSays: env.differs ? `Template says ${env.var}=${env.raw} (ignored)` : '',
+    useTemplate: !!env.differs,
+  };
+}
+
+// The cards, each with its rows and its restart part: the rows read only at a start that changed since the server
+// started (settings.pending_restart) make it needed; on the Game card also Extra mods that differ from the installed
+// ones (settings.restart_needed: a server restart builds them). A restart request that no card needs any more (the
+// setting was put back) still shows on the Game card, with Cancel.
+export function serverSettingsView(settings, state) {
+  if (!settings || !settings.values) return null;
+  const restartKeys = Array.isArray(settings.restart_keys) ? settings.restart_keys : [];
+  const pending = Array.isArray(settings.pending_restart) ? settings.pending_restart : [];
+  const req = settings.restart || null;
+  const cards = SERVER_CARDS.map(([id, title, defs]) => {
+    const rows = defs.map((d) => settingRow(settings, d, restartKeys));
+    const waiting = rows.filter((r) => r.restart && pending.includes(r.key)).map((r) => r.label);
+    if (id === 'game' && settings.restart_needed) waiting.push('Extra mods');
+    return { id, title, rows, waiting };
+  });
+  const m = settings.multiplayer;
+  const none = !cards.some((c) => c.waiting.length) && !(m && m.file && m.restart_needed);
+  return cards.map(({ id, title, rows, waiting }) => ({
+    id, title, rows,
+    status: waiting.length ? `Changed since the server started: ${waiting.join(', ')}. Applies at the next restart.` : '',
+    ...restartBits(waiting.length > 0, req, state, id === 'game' && none),
+  }));
+}
+
+// A typed value as dsp-backup takes it, or { error }. RAW: what the card's field holds (see serverSettingsView's
+// types; workers { mode, number }, version { mode, version }, numbers as the input's text).
+export function settingValue(row, raw) {
+  const bad = (why) => ({ error: `${row.label}: ${why}` });
+  const number = (text) => {
+    const t = String(text == null ? '' : text).trim();
+    const n = Number(t);
+    const whole = Number.isInteger(n);
+    const what = row.step === 'any' ? 'a number' : 'a whole number';
+    if (t === '' || !Number.isFinite(n) || (!whole && row.step !== 'any') || n < row.min || n > row.max) {
+      return bad(`${what} from ${row.min} to ${row.max}`);
+    }
+    return { value: n };
+  };
+  switch (row.type) {
+    case 'bool': return { value: !!raw };
+    case 'number': return number(raw);
+    case 'workers': {
+      const m = raw && raw.mode;
+      if (m === 'auto' || m === 'game') return { value: m };
+      const t = String((raw && raw.number) == null ? '' : raw.number).trim();
+      if (!/^\d{1,3}$/.test(t)) return bad('a whole number from 0 to 999, or Auto or Game');
+      return { value: String(Number(t)) };
+    }
+    case 'version': {
+      if (!raw || raw.mode !== 'pin') return { value: '' };
+      const t = String(raw.version || '').trim();
+      if (!NEBULA_VERSION.test(t)) return bad('a version such as 0.9.27, or Newest');
+      return { value: t };
+    }
+    case 'text': {
+      const t = String(raw == null ? '' : raw);
+      // eslint-disable-next-line no-control-regex
+      if (t.length > EXTRA_ARGS_MAX || /[\x00-\x1f\x7f]/.test(t)) return bad(`up to ${EXTRA_ARGS_MAX} characters on one line`);
+      return { value: t.trim().split(/\s+/).filter(Boolean).join(' ') };
+    }
+    default: return bad('not a setting');
+  }
+}
+
+// The body to save from one card's fields: { set } with the values that changed, { error } (the first bad field,
+// with its key), or { error: '' } when nothing changed.
+export function serverSettingsChange(card, fields) {
+  const set = {};
+  for (const row of card.rows) {
+    if (!(row.key in fields)) continue;
+    const got = settingValue(row, fields[row.key]);
+    if (got.error) return { error: got.error, key: row.key };
+    const now = settingValue(row, row.value).value;
+    if (got.value !== now) set[row.key] = got.value;
+  }
+  if (!Object.keys(set).length) return { error: '' };
+  return { set };
+}
+
+export const settingLabel = (key) => LABEL_OF[key] || key;
+
+// The body to save from the card's fields: switches that changed, passwords typed (or removed). Returns
+// { set } or { error } (commands on without a password).
+export function multiplayerChange(view, fields) {
+  const set = {};
+  for (const r of view.switches) if (fields[r.key] !== undefined && fields[r.key] !== r.value) set[r.key] = fields[r.key];
+  for (const r of view.passwords) {
+    if (fields[`${r.key}_remove`]) set[r.key] = '';
+    else if (fields[r.key]) set[r.key] = fields[r.key];
+  }
+  const on = 'commands_on' in set ? set.commands_on : view.switches.find((r) => r.key === 'commands_on').value;
+  const pwRow = view.passwords.find((r) => r.key === 'commands_password');
+  const pwAfter = 'commands_password' in set ? !!set.commands_password : pwRow.set;
+  if (on && !pwAfter) return { error: 'Set a password for player commands, or leave them off.' };
+  if (!Object.keys(set).length) return { error: '' };
+  return { set };
+}
+
+const KIND = { import: 'Import', backup: 'Back up now', restore: 'Restore', verify: 'Verify' };
+
+// The long action under way or just finished, or null.
+export function jobView(job) {
+  if (!job) return null;
+  const what = `${KIND[job.kind] || job.kind}${job.label && job.label !== 'now' ? `: ${job.label}` : ''}`;
+  if (job.running) return { id: job.id, title: what, text: 'Running. You can leave this page.', tone: 'busy',
+    running: true, canDismiss: false, canCancel: !!job.cancellable };
+  const r = job.result || {};
+  let text;
+  if (job.exit === 0 && r.ok !== false) {
+    if (job.kind === 'backup') text = r.backup ? `Made ${r.backup}.` : `No backup made: ${r.skipped || 'see the log'}.`;
+    else if (job.kind === 'import') text = `Imported as save ${r.id}.${r.load ? ' Loading it was requested.' : ''}`;
+    else if (job.kind === 'restore') {
+      text = !r.world ? `Restored as the new save ${r.id}.` : r.done ? `Restored over ${r.world}.`
+        : `Restore over ${r.world} requested; the server restarts for it as chosen.`;
+    }
+    else if (job.kind === 'verify') text = `OK: ${r.files} files checked.`;
+    else text = 'Done.';
+    return { id: job.id, title: what, text, tone: 'ok', running: false, canDismiss: true };
+  }
+  return { id: job.id, title: what, text: errorText(r.error, r.message), tone: 'bad', running: false,
+    canDismiss: true, error: r.error || '', players: r.players };
+}
+
+const ERRORS = {
+  'pin-required': 'Enter the PIN first.',
+  'wrong-pin': 'Wrong PIN.',
+  'too-many': 'Too many wrong PINs; wait a moment.',
+  csrf: 'Refused: reload the page and try again.',
+  host: READONLY.host,
+  outside: READONLY.outside,
+  'settings-unreadable': READONLY.settings,
+  busy: 'Another change is under way; try again in a moment.',
+  'job-running': 'Another long action is running; wait until it is done.',
+  'no-room': 'Not enough free disk space.',
+  'no-sign-in': 'The Steam window is only shown while a sign-in needs it.',
+  'not-a-save': 'That file is not a Dyson Sphere Program save.',
+  'cut-short': 'The upload stopped before the whole file arrived.',
+  exists: 'That file is in the import folder already.',
+  timeout: 'That took too long; the container log says what happened.',
+  network: 'No answer from the container.',
+};
+
+// A sentence for an error code; the server's own message when it has one (it names the save or file).
+export function errorText(code, message) {
+  if (message && !['csrf', 'pin-required', 'network'].includes(code)) return String(message);
+  return ERRORS[code] || (message ? String(message) : 'Something went wrong; the container log says what.');
+}

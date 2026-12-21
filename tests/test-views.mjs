@@ -1,0 +1,523 @@
+// Offline checks of the WebUI's view module (web/views.js): which view a state gets, how often the page asks, the
+// banners, the Server tab, world cards and what may be done with them, the load dialog, the import rows, the backups
+// filter, the Settings tab (where each value comes from, "template says"), jobs, error texts and the formatters.
+// Needs node only.
+// Usage: node tests/test-views.mjs
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+// Loaded as modules whatever node makes of a .js file without a package.json next to it: copied as .mjs.
+const dir = mkdtempSync(join(tmpdir(), 'dsp-views-'));
+const read = (f) => readFileSync(new URL(`../web/${f}`, import.meta.url), 'utf8');
+writeFileSync(join(dir, 'tracker.mjs'), read('tracker.js'));
+writeFileSync(join(dir, 'views.mjs'), read('views.js').replace("from './tracker.js'", "from './tracker.mjs'"));
+const V = await import(pathToFileURL(join(dir, 'views.mjs')).href);
+rmSync(dir, { recursive: true, force: true });
+
+let checks = 0, fails = 0;
+function eq(name, want, got) {
+  checks++;
+  const w = JSON.stringify(want), g = JSON.stringify(got);
+  if (w !== g) { fails++; console.log(`FAIL ${name}: want ${w}, got ${g}`); }
+}
+const now = 1_800_000_000;
+const auth = (x = {}) => ({ pin_set: false, authed: false, writable: true, why_readonly: '', ...x });
+const S = (state, extra = {}) => ({ v: 1, now, webui: 'on', status: state ? { state, detail: '', since: now, step: '',
+  step_since: now - 30, notices: [] } : null, world: { active: 'main', request: null }, players: 0, port: 8469,
+  disk: {}, versions: {}, job: null, auth: auth(), vnc: false, rev: 1, ...extra });
+
+// --- mode
+eq('mode: no state is lost', 'lost', V.mode(null));
+for (const s of ['wine-prefix', 'steam-install', 'starting', 'waiting-for-sign-in', 'saving', 'game-download', 'game-move', 'mods', 'steam-stopped']) {
+  eq(`mode: ${s} is setup`, 'setup', V.mode(S(s)));
+}
+for (const s of ['server-starting', 'server-loading', 'server-running', 'switching', 'needs-attention', 'update-check', 'game-update', 'waiting-for-nebula', 'rolled-back']) {
+  eq(`mode: ${s} is tabs`, 'tabs', V.mode(S(s)));
+}
+eq('mode: no status yet is tabs', 'tabs', V.mode(S(null)));
+const failedAt = (step) => S('failed', { status: { state: 'failed', step, detail: 'x' } });
+eq('mode: a failed first-run step is setup', 'setup', V.mode(failedAt('game')));
+eq('mode: a failed server start is tabs', 'tabs', V.mode(failedAt('server-start')));
+eq('mode: setup-only is always setup', 'setup', V.mode(S('server-running', { webui: 'setup-only' })));
+eq('mode: sign-in with a PIN and no session', 'pin', V.mode(S('waiting-for-sign-in', { vnc: true, auth: auth({ pin_set: true, writable: false, why_readonly: 'pin' }) })));
+eq('mode: sign-in with a PIN and a session', 'setup', V.mode(S('waiting-for-sign-in', { vnc: true, auth: auth({ pin_set: true, authed: true }) })));
+
+// --- polling
+eq('poll: hidden stops', null, V.pollDelay(S('server-running'), true));
+eq('poll: running and idle is slow', 10000, V.pollDelay(S('server-running'), false));
+eq('poll: needs attention is slow', 10000, V.pollDelay(S('needs-attention'), false));
+eq('poll: setup is fast', 2000, V.pollDelay(S('game-download'), false));
+eq('poll: loading is fast', 2000, V.pollDelay(S('server-loading'), false));
+eq('poll: a job is fast', 2000, V.pollDelay(S('server-running', { job: { id: 1, running: true } }), false));
+eq('poll: a finished job is slow', 10000, V.pollDelay(S('server-running', { job: { id: 1, running: false } }), false));
+eq('poll: a switch now is fast', 2000, V.pollDelay(S('server-running', { world: { active: 'a', request: { to: 'b', when: 'now' } } }), false));
+eq('poll: a switch when idle is slow', 10000, V.pollDelay(S('server-running', { world: { active: 'a', request: { to: 'b', when: 'idle' } } }), false));
+eq('poll: a switch under way is fast', 2000, V.pollDelay(S('server-running', { world: { active: 'a', request: { to: 'b', journal: { step: 'picked' } } } }), false));
+eq('poll: no answer yet', 3000, V.pollDelay(null, false));
+
+// --- banners
+const ids = (b) => b.map((x) => x.id);
+eq('banners: none when all is well', [], V.banners(S('server-running')));
+const na = V.banners(S('needs-attention', { world: { active: 'b', needs_attention: { world: 'b', error: 'b did not load: x' } } }));
+eq('banners: needs attention first, red, try again and worlds', ['needs-attention', 'bad', ['retry', 'worlds']], [na[0].id, na[0].tone, na[0].actions.map((a) => a.id)]);
+eq('banners: needs attention names the error', true, na[0].text.startsWith('b did not load: x'));
+const sf = V.banners(S('server-running', { world: { active: 'a', switch_failed: { world: 'b', back_to: 'a', error: 'b did not load' } } }));
+eq('banners: switch failed with dismiss', ['switch-failed', 'warn', ['dismiss']], [sf[0].id, sf[0].tone, sf[0].actions.map((a) => a.id)]);
+eq('banners: switch failed says where it went back to', true, sf[0].text.includes('went back to a'));
+eq('banners: switching', ['switching'], ids(V.banners(S('switching', { status: { state: 'switching', switching: 'two', detail: 'Saving' } }))));
+eq('banners: switching names the world', 'Switching to two', V.banners(S('switching', { status: { state: 'switching', switching: 'two' } }))[0].title);
+eq('banners: read-only by host', ['readonly', 'info', []], (([b]) => [b.id, b.tone, b.actions])(V.banners(S('server-running', { auth: auth({ writable: false, why_readonly: 'host' }) }))));
+eq('banners: read-only by PIN offers the PIN', ['login'], V.banners(S('server-running', { auth: auth({ pin_set: true, writable: false, why_readonly: 'pin' }) }))[0].actions.map((a) => a.id));
+const sv = V.banners(S('server-running', { world: { active: 'a', save_override: { value: 'a', applied: true, at: now - 86400 } } }));
+eq('banners: SAVE applied', ['save-var'], ids(sv));
+eq('banners: SAVE applied says not again', true, sv[0].text.includes('not applied again'));
+eq('banners: SAVE note does not send you to the template (no such field now)', false, sv[0].text.includes('template'));
+eq('banners: SAVE not applied yet', true, V.banners(S('server-running', { world: { active: 'a', save_override: { value: 'b', applied: false } } }))[0].text.includes('at the next start'));
+const notes = V.banners(S('server-running', { status: { state: 'server-running', storage: 'shfs', notices: ['backup-space', 'steam-sign-in', 'bogus'] } }));
+eq('banners: tracker notices (storage first, unknown dropped)', ['Slower on /mnt/user', 'Backups need more room', 'Steam needs a new sign-in'], notes.map((b) => b.title));
+eq('banners: order', ['needs-attention', 'switch-failed', 'readonly'], ids(V.banners(S('needs-attention', { world: { active: 'a', needs_attention: { error: 'x' }, switch_failed: { error: 'y' } }, auth: auth({ writable: false, why_readonly: 'host' }) }))));
+
+// --- the Server tab
+const list = { active: 'main', worlds: [
+  { id: 'main', name: 'Main world', running: true, large: false, has_save: true, has_server: true, size: 2.5e8, mod_files: [], backups: 3,
+    save: { game_name: 'Iron Belt', play_time_h: 12.25, save_time_utc: '2026-12-20 10:00', galaxy_seed: 123, star_count: 64, dark_fog: true, saved_with: '0.10.35.29659', length_ok: true } },
+  { id: 'two', name: 'Two', running: false, large: true, has_save: true, has_server: false, size: 2e9, mod_files: ['.moddsv'], backups: 1, last_played: now - 7200,
+    save: { game_name: 'Two', play_time_h: 0.5, galaxy_seed: 9, star_count: 32, dark_fog: false, length_ok: true } },
+  { id: 'empty', name: 'empty', running: false, large: false, has_save: false, has_server: false, size: 0, mod_files: [], backups: 0, save: null },
+] };
+const srv = V.serverView(S('server-running', { players: 2, port: 8470, disk: { saves: { free: 50e9, total: 100e9 }, backups: { free: 1, total: 2, same_disk: true } },
+  versions: { image: '1.1.0', game: '0.10.35.29659', nebula: '0.9.27' } }), now, list);
+eq('server: running', [true, 'ok', 'Server is running'], [srv.running, srv.tone, srv.title]);
+eq('server: world with in-game name', { id: 'main', name: 'Main world', gameName: 'Iron Belt' }, srv.world);
+eq('server: play time and players and port', ['12.3 h', 2, 8470], [srv.playTime, srv.players, srv.port]);
+eq('server: disk lines', [{ label: 'Saves', text: '50.0 GB free of 100.0 GB', low: false }, { label: 'Backups', text: 'on the same disk as the saves' }], srv.disk);
+eq('server: versions', 'Image 1.1.0 · Game 0.10.35.29659 · Nebula 0.9.27', srv.versions);
+eq('server: no rows while running', 0, srv.rows.length);
+eq('server: no pending', null, srv.pending);
+const loading = V.serverView(S('server-loading', { players: null }), now, null);
+eq('server: loading shows the steps', [true, 'busy', null], [loading.rows.length > 0, loading.tone, loading.players]);
+eq('server: world from the state alone', { id: 'main', name: 'main', gameName: '' }, loading.world);
+eq('server: pending idle switch can be cancelled', { text: 'Switch to two: once nobody has been connected for 5 minutes.', cancel: true },
+  V.serverView(S('server-running', { world: { active: 'main', request: { action: 'switch', to: 'two', when: 'idle' } } }), now, list).pending);
+eq('server: pending restore', true, V.serverView(S('server-running', { world: { active: 'main', request: { action: 'restore', backup: 'main/2026-12-20_10-00-00_hourly_x', when: 'now' } } }), now, list).pending.text.startsWith('Restore of 2026-12-20_10-00-00_hourly_x: now'));
+eq('server: a switch under way has no cancel', null, V.serverView(S('switching', { world: { active: 'main', request: { to: 'two', journal: {} } } }), now, list).pending);
+eq('server: needs attention is red', 'bad', V.serverView(S('needs-attention'), now, list).tone);
+eq('server: nothing reported yet', 'Waiting for the server', V.serverView(S(null), now, null).title);
+
+// --- can
+const ro = S('server-running', { auth: auth({ writable: false, why_readonly: 'host' }) });
+eq('can: read-only says why', false, V.can(ro, 'load', list.worlds[1]).ok);
+eq('can: read-only names the PIN', true, V.can(ro, 'load', list.worlds[1]).why.includes('PIN'));
+const ok = S('server-running');
+eq('can: load another world', true, V.can(ok, 'load', list.worlds[1]).ok);
+eq('can: not the running one', 'This save is running.', V.can(ok, 'load', list.worlds[0]).why);
+eq('can: not one already requested', false, V.can(S('server-running', { world: { active: 'main', request: { to: 'two' } } }), 'load', list.worlds[1]).ok);
+eq('can: not an incomplete save', false, V.can(ok, 'load', { id: 'x', save: { length_ok: false } }).ok);
+eq('can: delete another world', true, V.can(ok, 'delete', list.worlds[1]).ok);
+eq('can: not delete the running one', false, V.can(ok, 'delete', list.worlds[0]).ok);
+eq('can: not delete a pending target', false, V.can(S('server-running', { world: { active: 'main', request: { to: 'two' } } }), 'delete', list.worlds[1]).ok);
+const sw = S('switching', { world: { active: 'main', request: { to: 'two', journal: { step: 'x' } } } });
+for (const a of ['load', 'delete', 'restore', 'import', 'cancel']) eq(`can: no ${a} during a switch`, false, V.can(sw, a, list.worlds[2]).ok);
+eq('can: rename during a switch', true, V.can(sw, 'rename', list.worlds[2]).ok);
+const job = S('server-running', { job: { id: 1, running: true } });
+for (const a of ['import', 'restore', 'backup', 'verify']) eq(`can: no ${a} while a job runs`, false, V.can(job, a).ok);
+eq('can: load while a job runs', true, V.can(job, 'load', list.worlds[1]).ok);
+eq('can: cancel with a request', true, V.can(S('server-running', { world: { active: 'main', request: { to: 'two' } } }), 'cancel').ok);
+eq('can: cancel without one', false, V.can(ok, 'cancel').ok);
+eq('can: settings when writable', true, V.can(ok, 'settings').ok);
+
+// --- world cards
+const cards = V.worldCards(list, ok);
+eq('cards: running first, then by name', ['main', 'empty', 'two'], cards.map((c) => c.id));
+eq('cards: badges', [['RUNNING'], ['new game'], ['large save']], cards.map((c) => c.badges));
+eq('cards: in-game name only when it differs', ['Iron Belt', '', ''], cards.map((c) => c.gameName));
+eq('cards: facts of the running world', ['seed 123 · 64 stars · Dark Fog', 'Play time 12.3 h', 'Saved with game 0.10.35.29659', 'Size 250 MB', '3 backups'], cards[0].lines);
+eq('cards: a large world says so, and the missing .server', true, cards[2].lines.some((l) => l.includes('large: loading')) && cards[2].lines.some((l) => l.includes('fresh mechas')));
+eq('cards: last played', true, cards[2].lines.includes('Last played 2 h ago'));
+eq('cards: peaceful', true, cards[2].lines[0].endsWith('peaceful'));
+eq('cards: actions', [[false, true, false], [true, true, true], [true, true, true]], cards.map((c) => [c.load.ok, c.rename.ok, c.delete.ok]));
+eq('cards: no list', [], V.worldCards(null, ok));
+
+// --- load dialog
+const ld = V.loadDialog(list.worlds[1], S('server-running', { players: 3 }));
+eq('load: idle first and checked', ['idle', true], [ld.options[0].when, ld.options[0].checked]);
+eq('load: now names the players', 'Now (3 players will be disconnected)', ld.options[1].label);
+eq('load: large save note', true, ld.text.includes('large save'));
+eq('load: confirm text', '1 player is connected and will be disconnected. Load now anyway?', ld.confirmNow(1));
+eq('load: nobody on', 'Now', V.loadDialog(list.worlds[2], ok).options[1].label);
+
+// --- import rows
+const scan = { sets: [
+  { name: 'mysave', source: 'import', status: 'ok', refused: [], warnings: [], size: 3e8, suggested_id: 'iron-belt', save: { game_name: 'Iron Belt', play_time_h: 3, galaxy_seed: 1, star_count: 64, dark_fog: true } },
+  { name: 'mm', source: 'import', status: 'needs-confirm', refused: [], warnings: [{ code: 'server-mismatch', text: 'The .server file is from another time.' }], suggested_id: 'mm' },
+  { name: 'big', source: 'import', status: 'copying', refused: [], warnings: [] },
+  { name: 'new', source: 'import', status: 'refused', refused: ['saved with a newer game (0.11)'], warnings: [] },
+  { name: 'old', source: 'save-folder', status: 'warn', refused: [], warnings: [{ code: 'no-server', text: 'No .server file.' }], suggested_id: 'old' },
+] };
+const rows = V.importRows(scan);
+eq('import: can import', [true, true, false, false, true], rows.map((r) => r.canImport));
+eq('import: needs confirm', [false, true, false, false, false], rows.map((r) => r.needsConfirm));
+eq('import: tones', ['ok', 'warn', 'warn', 'bad', 'warn'], rows.map((r) => r.tone));
+eq('import: title from the save', 'Iron Belt', rows[0].title);
+eq('import: suggested id', 'iron-belt', rows[0].suggestedId);
+eq('import: refusal text', ['saved with a newer game (0.11)'], rows[3].refused);
+eq('import: warning text', ['The .server file is from another time.'], rows[1].warnings);
+eq('import: from the Save folder', 'an old named save in the Save folder', rows[4].from);
+eq('import: copying', 'Still being copied', rows[2].statusText);
+eq('import: nothing', [], V.importRows({ sets: [] }));
+
+// --- backups
+const backups = { keep: 12, backups: [
+  { name: '2026-12-20_10-00-00_hourly_main', world: 'main', legacy: false, reason: 'hourly', time: '2026-12-20_10-00-00', size: 1e8, play_time_h: 12 },
+  { name: '2026-12-19_10-00-00_start_two', world: 'two', legacy: false, reason: 'start', time: '2026-12-19_10-00-00', size: 2e8, play_time_h: 0.5 },
+  { name: '2026-11-01_10-00-00_update__lastexit_', world: 'main', legacy: true, reason: 'update', time: '2026-11-01_10-00-00', size: 3e8, play_time_h: null },
+  { name: '2026-10-01_10-00-00_manual_gone', world: 'gone', legacy: false, reason: 'manual', time: '2026-10-01_10-00-00', size: 1e6 },
+] };
+const g = V.backupGroups(backups, list, '');
+eq('backups: default filter is the running world', 'main', g.filter);
+eq('backups: rows of main, newest first', ['2026-12-20_10-00-00_hourly_main', '2026-11-01_10-00-00_update__lastexit_'], g.rows.map((r) => r.name));
+eq('backups: ref for the API', 'main/2026-12-20_10-00-00_hourly_main', g.rows[0].ref);
+eq('backups: row text', ['2026-12-20 10:00', 'scheduled', '12.0 h', '100 MB', false, true], ((r) => [r.when, r.reason, r.playTime, r.size, r.legacy, r.running])(g.rows[0]));
+eq('backups: from 1.0', true, g.rows[1].legacy);
+eq('backups: options', ['main', 'two', 'gone', 'all'], g.options.map((o) => o.id));
+eq('backups: option label with name', 'Main world (main)', g.options[0].label);
+eq('backups: all', 4, V.backupGroups(backups, list, 'all').rows.length);
+eq('backups: another world', ['2026-12-19_10-00-00_start_two'], V.backupGroups(backups, list, 'two').rows.map((r) => r.name));
+eq('backups: a deleted world is marked', true, V.backupGroups(backups, list, 'gone').rows[0].gone);
+eq('backups: unknown filter falls back', 'main', V.backupGroups(backups, list, 'nope').filter);
+eq('backups: keep', 12, g.keep);
+eq('backups: nothing yet', [], V.backupGroups(null, null, '').rows);
+
+// --- settings
+const settings = {
+  values: { backups_on: true, backup_keep: 12, backup_every: 60, backup_compression: 2, mods: ['A-B', 'C-D-1.2.3'] },
+  origin: { backups_on: { from: 'template', stored: true }, backup_keep: { from: 'webui', stored: true }, backup_every: { from: 'default', stored: false },
+    backup_compression: { from: 'template', stored: true }, mods: { from: 'webui', stored: true } },
+  env: { backups_on: { var: 'BACKUP_KEEP', raw: '24', valid: true, value: true, differs: false },
+    backup_keep: { var: 'BACKUP_KEEP', raw: '24', valid: true, value: 24, differs: true },
+    backup_every: { var: 'BACKUP_EVERY', raw: '', valid: false, differs: false },
+    backup_compression: { var: 'BACKUP_COMPRESSION', raw: '2', valid: true, value: 2, differs: false },
+    mods: { var: 'MODS', raw: 'X-Y', valid: true, value: ['X-Y'], differs: true } },
+  ranges: { backup_keep: [1, 1000], backup_every: [0, 100000], backup_compression: [0, 4] },
+  pin: { state: 'set', from: 'webui' }, mods_installed: ['A-B'], restart_needed: true,
+};
+const sv2 = V.settingsView(settings);
+eq('settings: rows', ['backups_on', 'backup_every', 'backup_keep', 'backup_compression'], sv2.backups.map((r) => r.key));
+eq('settings: badges', ['seeded from template', 'default', 'set here', 'seeded from template'], sv2.backups.map((r) => r.badge));
+eq('settings: template says (ignored)', ['', '', 'Template says BACKUP_KEEP=24 (ignored)', ''], sv2.backups.map((r) => r.templateSays));
+eq('settings: use template value only where it differs', [false, false, true, false], sv2.backups.map((r) => r.useTemplate));
+eq('settings: ranges', [1, 1000], [sv2.backups[2].min, sv2.backups[2].max]);
+eq('settings: compression has five choices with help', [5, true], [sv2.backups[3].choices.length, sv2.backups[3].choices[0].text.startsWith('0: plain copies')]);
+eq('settings: mods', { text: 'A-B\nC-D-1.2.3', badge: 'set here', installed: ['A-B'], restartNeeded: true, templateSays: 'Template says MODS=X-Y (ignored)', useTemplate: true, stored: true }, sv2.mods);
+eq('settings: pin', { set: true, from: 'webui' }, sv2.pin);
+eq('settings: none yet', null, V.settingsView(null));
+
+// --- jobs
+eq('job: none', null, V.jobView(null));
+eq('job: running', ['Import: mysave', true, false, 'busy'], ((j) => [j.title, j.running, j.canDismiss, j.tone])(V.jobView({ id: 1, kind: 'import', label: 'mysave', running: true })));
+eq('job: import done', 'Imported as save iron-belt.', V.jobView({ id: 1, kind: 'import', label: 'x', running: false, exit: 0, result: { ok: true, id: 'iron-belt' } }).text);
+eq('job: backup done', 'Made 2026-12-20_10-00-00_manual_x.', V.jobView({ id: 2, kind: 'backup', label: 'now', running: false, exit: 0, result: { ok: true, backup: '2026-12-20_10-00-00_manual_x', skipped: '' } }).text);
+eq('job: backup skipped', 'No backup made: backups are off.', V.jobView({ id: 2, kind: 'backup', label: 'now', running: false, exit: 0, result: { ok: true, backup: null, skipped: 'backups are off' } }).text);
+eq('job: restore as new', 'Restored as the new save x-restored.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'x-restored', from_world: 'x' } }).text);
+eq('job: restore over, done', 'Restored over two.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'two', world: 'two', done: true } }).text);
+eq('job: restore over, requested', true, V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'main', world: 'main', done: false } }).text.startsWith('Restore over main requested'));
+const jf = V.jobView({ id: 4, kind: 'import', label: 'x', running: false, exit: 2, result: { ok: false, error: 'no-room', message: 'not enough room for 12 GB' } });
+eq('job: failed', ['bad', 'not enough room for 12 GB', 'no-room', true], [jf.tone, jf.text, jf.error, jf.canDismiss]);
+eq('job: players connected passes the count', 3, V.jobView({ id: 5, kind: 'restore', label: 'b', running: false, exit: 4, result: { ok: false, error: 'players-connected', players: 3 } }).players);
+
+// --- wording: users say save, not world (ids and the API keep world)
+eq('wording: needs attention', ['No save could be loaded', 'Saves'], (([b]) => [b.title, b.actions[1].label])(na));
+eq('wording: id rule', true, V.ID_RULE.startsWith("A save's id"));
+eq('wording: backups filter', 'All saves', g.options[g.options.length - 1].label);
+eq('wording: keep per save', true, sv2.backups[2].help.startsWith('Per save'));
+eq('wording: switching', 'Switching saves', V.banners(S('switching', { status: { state: 'switching' } }))[0].title);
+{
+  // Every string the views give the page, but ids, names from the test data and the API's own keys.
+  const texts = [];
+  const walk = (x, key) => {
+    if (typeof x === 'string') { if (!['id', 'name', 'ref', 'world', 'worldName'].includes(key) && !x.includes('Main world')) texts.push(x); }
+    else if (Array.isArray(x)) x.forEach((y) => walk(y, key));
+    else if (x && typeof x === 'object') for (const [k, v] of Object.entries(x)) walk(v, k);
+  };
+  walk([V.banners(S('needs-attention', { world: { active: 'b', needs_attention: { error: 'x' } } })),
+    V.banners(S('switching', { status: { state: 'switching' } })), V.worldCards(list, ok), V.loadDialog(list.worlds[1], ok),
+    V.backupGroups(backups, list, 'all'), V.settingsView(settings), V.can(ok, 'load', list.worlds[0]),
+    V.can(ok, 'delete', list.worlds[0]), V.can(S('server-running', { world: { active: 'main', request: { to: 'two' } } }), 'load', list.worlds[1]),
+    V.serverView(S('server-running'), now, list), V.jobView({ id: 1, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'x' } })], '');
+  eq('wording: no "world" in any shown text', [], texts.filter((t) => /world/i.test(t)));
+}
+
+// --- game speed and uptime (state.speed from dsp-web)
+eq('speed: not running', '', V.speedText(null));
+eq('speed: not known yet', 'not known yet (it needs two autosaves of this run)', V.speedText({ ups: null, paused: false, at: null }));
+eq('speed: paused', 'paused (nobody connected)', V.speedText({ ups: 0, paused: true, at: now }));
+const at = new Date(now * 1000);
+const hhmm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+eq('speed: full', `about 60 ticks per second (60 is full speed), from the last two autosaves, ${hhmm}`, V.speedText({ ups: 59.8, paused: false, at: now }, 1, now));
+eq('speed: slow, one decimal', true, V.speedText({ ups: 7.04, paused: false, at: now }).startsWith('about 7 ticks'));
+eq('speed: slower', true, V.speedText({ ups: 4.26, paused: false, at: now }).startsWith('about 4.3 ticks'));
+const run = V.serverView(S('server-running', { players: 1, speed: { ups: 30, paused: false, at: now, running_since: now - 3 * 3600 - 20 * 60 } }), now, list);
+eq('server: game speed line', true, run.speed.startsWith('about 30 ticks per second'));
+eq('server: running for', true, run.uptime.startsWith('3 h 20 min (since '));
+eq('server: no speed while loading', ['', ''], ((v) => [v.speed, v.uptime])(V.serverView(S('server-loading'), now, list)));
+// Nobody connected: Nebula pauses the game and no autosave comes, so the last number is shown as an old one.
+eq('speed: nobody connected, last measured', `paused while nobody is connected (last measured: about 60 ticks per second, ${hhmm})`,
+  V.speedText({ ups: 59.8, paused: false, at: now }, 0, now));
+eq('speed: nobody connected, nothing measured', 'paused while nobody is connected', V.speedText({ ups: null, paused: false, at: null }, 0, now));
+eq('speed: an old measurement has its date', true, V.speedText({ ups: 59.8, paused: false, at: now - 2 * 86400 }, 0, now)
+  .endsWith(`, ${V.fmtWhen(now - 2 * 86400)})`));
+eq('speed: players connected', true, V.speedText({ ups: 59.8, paused: false, at: now }, 2, now).startsWith('about 60 ticks'));
+const idle = V.serverView(S('server-running', { players: 0, speed: { ups: 57, paused: false, at: now - 3600, running_since: now - 7200 } }), now, list);
+eq('server: speed with nobody connected', true, idle.speed.startsWith('paused while nobody is connected (last measured: about 57'));
+// --- the players and game speed contract (docs/how-it-works.md): 1.1 sends the count, the 1.2 stats plugin adds rows.
+eq('players: an object counts', 3, V.playerCount({ players: { count: 3, source: 'connections' } }));
+eq('players: a bare number counts', 2, V.playerCount({ players: 2 }));
+eq('players: none while not running', null, V.playerCount({ players: null }));
+eq('players card: count only (1.1)', { count: '2', rows: [], note: 'Names come with the stats plugin (1.2).', source: 'connections' },
+  V.playersCard({ count: 2, source: 'connections' }));
+eq('players card: nobody', 'Nobody connected.', V.playersCard({ count: 0, source: 'connections' }).note);
+eq('players card: not running', { count: '–', rows: [], note: 'Shown while the server runs.', source: '' }, V.playersCard(null));
+eq('players card: a list from the plugin, known values first, then any others',
+  { count: '2', rows: [{ name: 'Matt', values: ['18 ms', 'Eta Lupi III', 'building', 'zz mecha 3'] }, { name: 'Sam', values: ['42 ms', 'in space'] }], note: '', source: 'plugin' },
+  V.playersCard({ count: 2, source: 'plugin', list: [{ name: 'Matt', ping_ms: 18.2, planet: 'Eta Lupi III', status: 'building', zz: 'mecha 3', nested: { x: 1 } }, { name: 'Sam', ping_ms: 42, planet: 'in space' }] }));
+eq('players card: other keys show with their name, a true flag as its name',
+  [{ name: 'Ann', values: ['afk', 'deaths 3', 'last planet Lupus II'] }],
+  V.playersCard({ count: 1, source: 'plugin', list: [{ name: 'Ann', deaths: 3, afk: true, muted: false, last_planet: 'Lupus II' }] }).rows);
+{
+  const odd = { toString: 1, valueOf: 1 };
+  let out = null, err = null;
+  try {
+    out = [V.playersCard({ count: 1, source: 'plugin', list: [{ name: odd, planet: { a: 1 }, ping_ms: 'x', status: odd, ups: NaN, x: odd }, { name: 42, ping_ms: NaN }] }),
+      V.speedCard({ ups: 60, at: now, history: [], planets: [{ name: { a: 1 }, ups: 'z' }, { name: 'P', ups: null }] }, 1, now, true)];
+  } catch (e) { err = String(e); }
+  eq('rows: values of the wrong type do not break the view', null, err);
+  const shown = JSON.stringify(out);
+  eq('rows: no NaN, null or [object Object] shown', false, /NaN|null UPS|object Object/.test(shown));
+  eq('rows: wrong types are left out', [{ name: '', values: [] }, { name: '42', values: [] }], out && out[0].rows);
+  eq('planets: wrong types are left out', [{ name: '', values: [] }, { name: 'P', values: [] }], out && out[1].planets);
+}
+eq('players card: junk in the list is skipped', [], V.playersCard({ count: 1, list: [null, 5, 'x'] }).rows);
+const sc = V.speedCard({ ups: 59.94, paused: false, at: now, history: [60, 59.8, 'x', 59.9] }, 2, now, true);
+eq('speed card: one decimal, the line, the history', ['59.9', 'UPS', `Full speed is 60 · from the last two autosaves, ${hhmm}`, [60, 59.8, 59.9], []],
+  [sc.value, sc.unit, sc.line, sc.history, sc.planets]);
+eq('speed card: planets from the plugin', [{ name: 'Eta Lupi III', values: ['57.8 UPS', 'load factory'] }, { name: 'Lupus II', values: ['60.0 UPS'] }],
+  V.speedCard({ ups: 60, at: now, history: [], planets: [{ name: 'Eta Lupi III', ups: 57.8, load: 'factory' }, { name: 'Lupus II', ups: 60 }] }, 1, now, true).planets);
+eq('speed card: nobody connected', ['Paused', true, `Nebula pauses the game while nobody is connected · last measured 57 UPS, ${hhmm}`],
+  ((c) => [c.value, c.dim, c.line])(V.speedCard({ ups: 57, at: now }, 0, now, true)));
+eq('speed card: not known yet', ['–', 'Not known yet: it needs two autosaves of this run.'], ((c) => [c.value, c.line])(V.speedCard({ ups: null, at: null }, 1, now, true)));
+eq('speed card: not running', ['–', 'Shown while the server runs.'], ((c) => [c.value, c.line])(V.speedCard(null, null, now, false)));
+eq('speed card: paused', 'Paused', V.speedCard({ ups: 0, paused: true, at: now }, 1, now, true).value);
+eq('spark: needs two values', '', V.sparkPoints([60]));
+eq('spark: steady is a flat middle line', '0,20.0 200,20.0 400,20.0', V.sparkPoints([60, 60, 60]));
+eq('spark: a drop goes down', true, ((p) => Number(p.split(' ')[1].split(',')[1]) > 20)(V.sparkPoints([60, 40, 60])));
+eq('save card: seed, stars, size, autosave', { name: 'Main world', id: 'main', facts: `seed 123 · 64 stars · 250 MB · autosaved ${hhmm}` },
+  V.saveCard('main', list.worlds[0], { at: now }, now));
+eq('save card: a new game, seed from world.json', 'seed 777 · 64 stars', V.saveCard('fresh', { id: 'fresh', name: 'fresh', has_save: false, galaxy_seed: 777, star_count: 64, save: null }, null, now).facts);
+eq('save card: a new game, nothing known', 'a new game: no save yet', V.saveCard('fresh', { id: 'fresh', name: 'fresh', has_save: false, save: null }, null, now).facts);
+eq('save card: none', 'No save is running.', V.saveCard('', null, null, now).facts);
+const hv = V.headerView(S('server-running', { versions: { image: '1.1.0', game: '0.10.35.29659', nebula: '0.9.27' },
+  speed: { running_since: now - 3 * 3600 - 12 * 60 }, backup: { every: 60, due: now + 22 * 60 } }), now, 'tower');
+eq('header: facts, versions, badge', { facts: 'tower · port 8469 · up 3h 12m · next backup in 22 min', image: 'dsp-nebula 1.1.0', nebula: 'Nebula 0.9.27 · for DSP 0.10.35.29659', badge: { label: 'Running', tone: 'ok' } }, hv);
+eq('header: backup due', 'next backup at the next autosave', V.headerView(S('server-running', { backup: { every: 60, due: null } }), now, 'h').facts.split(' · ').pop());
+eq('header: badges', ['Starting', 'Switching', 'Needs attention', 'Stopped', 'Stopped', 'Needs attention'],
+  [S('server-loading'), S('switching'), S('needs-attention'), S('waiting-for-nebula'), null, S('failed')].map((x) => V.headerView(x, now, 'h').badge.label));
+eq('header: a lost container is Stopped', 'Stopped', V.headerView(S('server-running'), now, 'h', true).badge.label);
+eq('header: no versions yet', ['dsp-nebula', ''], ((x) => [x.image, x.nebula])(V.headerView(S('server-starting'), now, 'h')));
+eq('fmtShort', ['1m', '45m', '3h 12m', '2d 4h', ''], [10, 2700, 11520, 187200, -1].map(V.fmtShort));
+eq('server view: the three cards', ['59.9', 'Main world', '2'], ((v) => [v.speedCard.value, v.saveCard.name, v.playersCard.count])(
+  V.serverView(S('server-running', { players: { count: 2, source: 'connections' }, speed: { ups: 59.9, at: now, history: [] } }), now, list)));
+eq('server view: no cards data while loading', ['–', '–'], ((v) => [v.speedCard.value, v.playersCard.count])(V.serverView(S('server-loading'), now, list)));
+// The tab's redraw key: the clock alone (every poll) does not redraw it; the minute and real changes do.
+const k0 = V.tabKey('saves', { now: 600, rev: 1 }, null);
+eq('tabKey: same minute, no redraw', k0, V.tabKey('saves', { now: 659, rev: 1 }, null));
+eq('tabKey: next minute redraws', false, k0 === V.tabKey('saves', { now: 660, rev: 1 }, null));
+eq('tabKey: a change redraws', false, k0 === V.tabKey('saves', { now: 600, rev: 2 }, null));
+eq('tabKey: no state', JSON.stringify(['server', null]), V.tabKey('server', null));
+eq('fmtDuration', ['1 min', '45 min', '2 h', '3 h 5 min', '1 day', '2 days 4 h', ''], [10, 2700, 7200, 11100, 86400, 187200, -1].map(V.fmtDuration));
+
+// --- the Server log panel
+eq('log: loading', { lines: [], empty: 'Loading…' }, V.logView(null, 'server'));
+eq('log: server lines', { lines: ['[10:00:00] a', 'b'], empty: '' }, V.logView({ server: ['[10:00:00] a', 'b'], game: [] }, 'server'));
+eq('log: game empty', 'The game has not written anything yet.', V.logView({ server: ['x'], game: [] }, 'game').empty);
+eq('log: server empty', 'Nothing logged yet.', V.logView({ server: [], game: [] }, 'server').empty);
+eq('bundle name: from the header', 'dsp-nebula-logs-tower-20261221-101500Z.tar.gz',
+  V.bundleFileName('attachment; filename="dsp-nebula-logs-tower-20261221-101500Z.tar.gz"'));
+eq('bundle name: nothing odd gets through', 'dsp-nebula-logs.tar.gz', V.bundleFileName('attachment; filename="../x/evil.tar.gz"'));
+eq('bundle name: no header', 'dsp-nebula-logs.tar.gz', V.bundleFileName(null));
+eq('download logs: with write access', true, V.can(S('server-running'), 'logs').ok);
+eq('download logs: read-only', false, V.can(S('server-running', { auth: auth({ pin_set: true, writable: false, why_readonly: 'pin' }) }), 'logs').ok);
+eq('log: needs the PIN', { lines: [], empty: 'Enter the PIN to see the log.' }, V.logView({ ok: false, error: 'pin-required' }, 'server'));
+eq('log: read-only address', V.READONLY.host, V.logView({ ok: false, error: 'host', message: 'x' }, 'server').empty);
+
+// --- uploads: which files go, in which order, and why not
+const P = (files, inImport, free) => V.uploadPlan(files.map(([name, size]) => ({ name, size })), inImport, free);
+const up = P([['My Save.dsv', 1e9], ['My Save.server', 2e6], ['My Save.moddsv', 1e5], ['My Save.dsv.mymod', 10]], [], 50e9);
+eq('upload: a whole save goes, the .dsv last', ['My Save.moddsv', 'My Save.server', 'My Save.dsv.mymod', 'My Save.dsv'].sort(), up.send.map((x) => x.name).slice().sort());
+eq('upload: the .dsv is sent last', 'My Save.dsv', up.send[up.send.length - 1].name);
+eq('upload: stems', ['My Save'], [...new Set(up.send.map((x) => x.stem))]);
+eq('upload: total', 1e9 + 2e6 + 1e5 + 10, up.total);
+const bad = P([['../x.dsv', 5], ['a/b.dsv', 5], ['.hidden.dsv', 5], ['notes.txt', 5], ['empty.dsv', 0], ['orphan.server', 5], ['ok.dsv', 5], ['ok.server', 5]], ['ok.dsv.x'], 50e9);
+eq('upload: refusals', ['not a plain file name', 'not a plain file name', 'not a plain file name', 'not a file of a save (NAME.dsv, NAME.server, NAME.moddsv)', 'empty', 'no orphan.dsv with it: drop the .dsv together with it', '', ''], bad.items.map((x) => x.error));
+eq('upload: a .server next to a .dsv already in the import folder', '', P([['old.server', 5]], ['old.dsv'], 50e9).items[0].error);
+eq('upload: already there', 'in the import folder already', P([['x.dsv', 5]], ['x.dsv'], 50e9).items[0].error);
+eq('upload: no room for it', true, P([['big.dsv', 10e9]], [], 10.5e9).items[0].error.startsWith('not enough free disk space'));
+// Room for the upload, its copy at the import, and 5 GB that stays free.
+eq('upload: no room for the import after it', 'not enough free disk space: 25.0 GB is needed (the upload, its copy when it is imported, and 5 GB that stays free for the game\'s saves), 24.0 GB is free',
+  P([['big.dsv', 10e9]], [], 24e9).items[0].error);
+eq('upload: room for it', '', P([['big.dsv', 10e9]], [], 26e9).items[0].error);
+eq('upload: a file next to a save over 2 GB', 'larger than 2 GB; the files next to a save are small', P([['x.dsv', 5], ['x.server', 3e9]], [], 50e9).items[1].error);
+// Files next to a save that went in while their .dsv did not.
+const U = (...rows) => rows.map(([name, stem, dsv, state]) => ({ name, stem, dsv, state }));
+eq('upload leftovers: none', '', V.uploadLeftovers(U(['a.server', 'a', false, 'done'], ['a.dsv', 'a', true, 'done'])));
+eq('upload leftovers: the .dsv cancelled', 'a.server, a.moddsv are still in saves/import without a.dsv: drop the .dsv again, or delete them there.',
+  V.uploadLeftovers(U(['a.server', 'a', false, 'done'], ['a.moddsv', 'a', false, 'done'], ['a.dsv', 'a', true, 'cancelled'], ['b.dsv', 'b', true, 'done'])));
+eq('upload leftovers: one', 'a.server is still in saves/import without a.dsv: drop the .dsv again, or delete it there.',
+  V.uploadLeftovers(U(['a.server', 'a', false, 'done'], ['a.dsv', 'a', true, 'failed'])));
+eq('upload: free unknown', '', P([['big.dsv', 10e9]], [], undefined).items[0].error);
+eq('upload: nothing', { items: [], send: [], total: 0 }, V.uploadPlan([], [], 1));
+eq('error: upload codes', ['That file is not a Dyson Sphere Program save.', 'The upload stopped before the whole file arrived.'], [V.errorText('not-a-save', ''), V.errorText('cut-short', '')]);
+
+// --- errors and formatters
+eq('error: the server message wins', 'there is no save x', V.errorText('not-found', 'there is no save x'));
+eq('error: csrf has its own text', 'Refused: reload the page and try again.', V.errorText('csrf', 'Refused: not sent by this page.'));
+eq('error: known code', 'Not enough free disk space.', V.errorText('no-room', ''));
+eq('error: unknown', 'Something went wrong; the container log says what.', V.errorText('zzz', ''));
+eq('validId', [true, true, false, false, false, false], ['main', 'a-b_1', '-a', 'A', 'x'.repeat(41), 'a.b'].map(V.validId));
+eq('fmtBytes', ['12 kB', '860 MB', '1.2 GB', '12.5 TB', ''], [12345, 860e6, 1.2e9, 12.5e12, -1].map(V.fmtBytes));
+eq('fmtAgo', ['just now', '5 min ago', '3 h ago', '2 days ago', ''], [now - 10, now - 300, now - 3 * 3600, now - 2 * 86400, 0].map((t) => V.fmtAgo(t, now)));
+eq('fmtPlayTime', ['30 min', '1.5 h', '120 h', ''], [0.5, 1.5, 120, null].map(V.fmtPlayTime));
+
+// --- Settings > Multiplayer
+const MP = (m) => ({ values: {}, multiplayer: { values: { commands_on: false, auto_pause: true, invincible: false },
+  passwords: { join_password: false, commands_password: false }, file: true, pending: false, restart_needed: false,
+  restart: null, ...m } });
+eq('mp: not loaded', null, V.multiplayerView(null, S('server-running')));
+eq('mp: unreadable', { error: 'x' }, V.multiplayerView({ multiplayer: { error: 'x' } }, S('server-running')));
+let mv = V.multiplayerView(MP(), S('server-running', { players: { count: 0 } }));
+eq('mp: switches', [['commands_on', false], ['auto_pause', true], ['invincible', false]], mv.switches.map((r) => [r.key, r.value]));
+eq('mp: passwords not set', [['join_password', 'not set'], ['commands_password', 'not set']], mv.passwords.map((r) => [r.key, r.badge]));
+eq('mp: open server warned', true, mv.passwords[0].unsetText.includes('anyone'));
+eq('mp: nothing to restart', [false, false, ''], [mv.canRestartIdle, mv.canRestartNow, mv.status]);
+mv = V.multiplayerView(MP({ restart_needed: true, passwords: { join_password: true, commands_password: false } }), S('server-running', { players: { count: 0 } }));
+eq('mp: restart offered, nobody on', [true, true, 'Your changes apply at the next restart.', 'set'], [mv.canRestartIdle, mv.canRestartNow, mv.status, mv.passwords[0].badge]);
+mv = V.multiplayerView(MP({ restart_needed: true }), S('server-running', { players: { count: 2 } }));
+eq('mp: restart now needs nobody on', [true, false, '2 players are connected.'], [mv.canRestartIdle, mv.canRestartNow, mv.nowWhy]);
+mv = V.multiplayerView(MP({ restart_needed: true, restart: { when: 'idle' } }), S('server-running', { players: { count: 1 } }));
+eq('mp: restart requested', [false, 'idle'], [mv.canRestartIdle, mv.restart.when]);
+mv = V.multiplayerView(MP({ file: false, pending: true }), S('server-starting'));
+eq('mp: before the first start', [true, false], [mv.status.includes('first start'), mv.canRestartNow]);
+mv = V.multiplayerView(MP(), S('server-running'));
+eq('mp: change nothing', { error: '' }, V.multiplayerChange(mv, { commands_on: false, auto_pause: true, invincible: false, join_password: '', commands_password: '' }));
+eq('mp: commands without a password', 'Set a password for player commands, or leave them off.', V.multiplayerChange(mv, { commands_on: true }).error);
+eq('mp: commands with a password', { set: { commands_on: true, commands_password: 'pw' } }, V.multiplayerChange(mv, { commands_on: true, commands_password: 'pw' }));
+mv = V.multiplayerView(MP({ values: { commands_on: true, auto_pause: true, invincible: false }, passwords: { join_password: true, commands_password: true } }), S('server-running'));
+eq('mp: remove the join password', { set: { join_password: '' } }, V.multiplayerChange(mv, { commands_on: true, join_password_remove: true }));
+eq('mp: cannot remove the commands password while on', true, !!V.multiplayerChange(mv, { commands_on: true, commands_password_remove: true }).error);
+eq('mp: off and removed together', { set: { commands_on: false, commands_password: '' } }, V.multiplayerChange(mv, { commands_on: false, commands_password_remove: true }));
+
+// --- Settings > Game, Updates, Advanced (the settings that moved from the template)
+const SRV_DEFAULTS = { auto_update: true, update_check_hours: 6, nebula_version: '', workers: 'auto',
+  steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, extra_args: '' };
+const SRV = (x = {}) => {
+  const values = { ...SRV_DEFAULTS, ...(x.values || {}) };
+  const origin = Object.fromEntries(Object.keys(SRV_DEFAULTS).map((k) => [k, { from: 'default', stored: false }]));
+  const env = Object.fromEntries(Object.keys(SRV_DEFAULTS).map((k) => [k, { var: k.toUpperCase(), raw: '', valid: false, differs: false }]));
+  return { values, origin: { ...origin, ...(x.origin || {}) }, env: { ...env, ...(x.env || {}) },
+    ranges: { update_check_hours: [0, 720], stop_wait: [5, 3600], world_load_timeout_min: [0, 1440],
+      trash_days: [0, 100000], steam_wait: [10, 3600] },
+    restart_keys: ['nebula_version', 'workers', 'steam_offline', 'extra_args'],
+    pending_restart: x.pending || [], restart: x.restart || null, ...(x.extra || {}) };
+};
+eq('server settings: not loaded', null, V.serverSettingsView(null, S('server-running')));
+let scards = V.serverSettingsView(SRV(), S('server-running', { players: { count: 0 } }));
+eq('server settings: three scards', ['game', 'updates', 'advanced'], scards.map((c) => c.id));
+eq('server settings: game rows', ['workers', 'steam_offline'], scards[0].rows.map((r) => r.key));
+// Ticks per second is gone (Nebula's -ups never holds on a dedicated server): no field for it on any card.
+eq('server settings: no ticks per second field', [false, false, 'ups'],
+  [scards.some((c) => c.rows.some((r) => r.key === 'ups' || r.type === 'ups')), scards.some((c) => c.rows.some((r) => /tick/i.test(r.label + r.help))),
+    V.settingLabel('ups')]);
+eq('server settings: an old ups in the values shows nothing', ['workers', 'steam_offline'],
+  V.serverSettingsView(SRV({ values: { ups: 90 } }), S('server-running'))[0].rows.map((r) => r.key));
+eq('server settings: updates rows', ['auto_update', 'update_check_hours', 'nebula_version'], scards[1].rows.map((r) => r.key));
+eq('server settings: advanced rows', ['stop_wait', 'world_load_timeout_min', 'trash_days', 'steam_wait', 'extra_args'], scards[2].rows.map((r) => r.key));
+eq('server settings: every row has a one-line help', true, scards.every((c) => c.rows.every((r) => r.help && !r.help.includes('\n'))));
+eq('server settings: restart rows say so', ['workers', 'steam_offline', 'nebula_version', 'extra_args'],
+  scards.flatMap((c) => c.rows.filter((r) => r.help.endsWith('Applies at the next restart.')).map((r) => r.key)));
+eq('server settings: badges default', true, scards.every((c) => c.rows.every((r) => r.badge === 'default')));
+eq('server settings: field values', [{ mode: 'auto', number: '' }, true, { mode: 'newest', version: '' }],
+  [scards[0].rows[0].value, scards[0].rows[1].value, scards[1].rows[2].value]);
+eq('server settings: limits and steps', [5, 3600, 1, 'any', 0, 720], [scards[2].rows[0].min, scards[2].rows[0].max, scards[2].rows[0].step,
+  scards[1].rows[1].step, scards[1].rows[1].min, scards[1].rows[1].max]);
+eq('server settings: nothing waits', [false, false, false, ''], [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow, scards[0].status]);
+scards = V.serverSettingsView(SRV({ values: { workers: '6', nebula_version: '0.9.27', update_check_hours: 0.5 },
+  origin: { workers: { from: 'webui', stored: true }, steam_offline: { from: 'template', stored: true } },
+  env: { workers: { var: 'WORKERS', raw: '4', valid: true, value: '4', differs: true } }, pending: ['workers', 'steam_offline'] }),
+S('server-running', { players: { count: 0 } }));
+eq('server settings: origin chips', ['set here', 'seeded from template', 'default'], [...scards[0].rows, scards[1].rows[0]].map((r) => r.badge));
+eq('server settings: template says, use template value', ['Template says WORKERS=4 (ignored)', true, false],
+  [scards[0].rows[0].templateSays, scards[0].rows[0].useTemplate, scards[0].rows[1].useTemplate]);
+eq('server settings: stored values in the fields', [{ mode: 'number', number: '6' }, { mode: 'pin', version: '0.9.27' }, 0.5],
+  [scards[0].rows[0].value, scards[1].rows[2].value, scards[1].rows[1].value]);
+eq('server settings: a change waits for the restart (game card only)', [true, true, true, false],
+  [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow, scards[1].restartNeeded]);
+eq('server settings: status names what waits', 'Changed since the server started: Worker threads, Steam offline mode. Applies at the next restart.', scards[0].status);
+scards = V.serverSettingsView(SRV({ pending: ['workers'], restart: { when: 'idle' } }), S('server-running', { players: { count: 2 } }));
+eq('server settings: restart requested, players on', [false, false, 'idle', '2 players are connected.'],
+  [scards[0].canRestartIdle, scards[0].canRestartNow, scards[0].restart.when, scards[0].nowWhy]);
+eq('server settings: the request shows where it is needed', [true, false, false], scards.map((c) => c.showRequest));
+// A request that nothing needs any more (the setting was put back) still shows, on the Game card, so it can be cancelled.
+scards = V.serverSettingsView(SRV({ restart: { when: 'idle' } }), S('server-running', { players: { count: 0 } }));
+eq('server settings: an unneeded request shows on the Game card only', [[true, false, false], [false, false, false]],
+  [scards.map((c) => c.showRequest), scards.map((c) => c.restartNeeded)]);
+scards = V.serverSettingsView(SRV({ restart: { when: 'idle' }, extra: { multiplayer: { file: true, restart_needed: true } } }), S('server-running'));
+eq('server settings: a request Multiplayer needs is left to that card', [false, false, false], scards.map((c) => c.showRequest));
+eq('mp: shows the request it needs', true, V.multiplayerView(MP({ restart_needed: true, restart: { when: 'idle' } }), S('server-running')).showRequest);
+eq('mp: no request, nothing shown', false, V.multiplayerView(MP({ restart_needed: true }), S('server-running')).showRequest);
+// Extra mods that differ from the installed ones: the Game card offers the restart (a server restart builds them).
+scards = V.serverSettingsView(SRV({ extra: { restart_needed: true } }), S('server-running', { players: { count: 0 } }));
+eq('server settings: changed mods wait for a restart on the Game card', [true, true, true, false],
+  [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow, scards[1].restartNeeded]);
+eq('server settings: status names Extra mods', 'Changed since the server started: Extra mods. Applies at the next restart.', scards[0].status);
+scards = V.serverSettingsView(SRV({ pending: ['workers'] }), S('server-starting'));
+eq('server settings: no restart buttons while it is not running', [true, false, false], [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow]);
+// What a card saves: only what changed, checked as dsp-backup checks it.
+scards = V.serverSettingsView(SRV(), S('server-running'));
+const [game, upd, adv] = scards;
+const same = { workers: { mode: 'auto', number: '' }, steam_offline: true };
+eq('change: nothing', { error: '' }, V.serverSettingsChange(game, same));
+eq('change: workers', { set: { workers: '8' } }, V.serverSettingsChange(game, { ...same, workers: { mode: 'number', number: '08' } }));
+eq('change: a stray ups field is not sent', { error: '' }, V.serverSettingsChange(game, { ...same, ups: '90' }));
+eq('change: workers game', { set: { workers: 'game' } }, V.serverSettingsChange(game, { ...same, workers: { mode: 'game', number: '5' } }));
+eq('change: steam online', { set: { steam_offline: false } }, V.serverSettingsChange(game, { ...same, steam_offline: false }));
+for (const [name, f, key] of [['workers 1000', { workers: { mode: 'number', number: '1000' } }, 'workers'],
+  ['workers empty', { workers: { mode: 'number', number: '' } }, 'workers'], ['workers -1', { workers: { mode: 'number', number: '-1' } }, 'workers']]) {
+  eq(`change refused: ${name}`, key, V.serverSettingsChange(game, { ...same, ...f }).key);
+}
+eq('change refused: the message names the setting and the limits', 'Stop wait (seconds): a whole number from 5 to 3600',
+  V.serverSettingsChange(adv, { stop_wait: '4' }).error);
+const usame = { auto_update: true, update_check_hours: '6', nebula_version: { mode: 'newest', version: '' } };
+eq('change: updates off, half-hourly, pinned', { set: { auto_update: false, update_check_hours: 0.5, nebula_version: '0.9.28' } },
+  V.serverSettingsChange(upd, { auto_update: false, update_check_hours: '0.5', nebula_version: { mode: 'pin', version: ' 0.9.28 ' } }));
+eq('change: newest ignores the typed version', { error: '' }, V.serverSettingsChange(upd, { ...usame, nebula_version: { mode: 'newest', version: 'x' } }));
+for (const [name, f, key] of [['hours -1', { update_check_hours: '-1' }, 'update_check_hours'], ['hours 721', { update_check_hours: '721' }, 'update_check_hours'],
+  ['hours empty', { update_check_hours: '' }, 'update_check_hours'], ['version 0.9', { nebula_version: { mode: 'pin', version: '0.9' } }, 'nebula_version'],
+  ['version empty pin', { nebula_version: { mode: 'pin', version: '' } }, 'nebula_version']]) {
+  eq(`change refused: ${name}`, key, V.serverSettingsChange(upd, { ...usame, ...f }).key);
+}
+const asame = { stop_wait: '90', world_load_timeout_min: '30', trash_days: '14', steam_wait: '180', extra_args: '' };
+eq('change: advanced', { set: { stop_wait: 120, world_load_timeout_min: 0, extra_args: '-a -b' } },
+  V.serverSettingsChange(adv, { ...asame, stop_wait: '120', world_load_timeout_min: '0', extra_args: '  -a   -b ' }));
+for (const [name, f, key] of [['stop 4', { stop_wait: '4' }, 'stop_wait'], ['stop 1.5', { stop_wait: '1.5' }, 'stop_wait'],
+  ['load 1441', { world_load_timeout_min: '1441' }, 'world_load_timeout_min'], ['trash -1', { trash_days: '-1' }, 'trash_days'],
+  ['steam 9', { steam_wait: '9' }, 'steam_wait'], ['args line break', { extra_args: 'a\nb' }, 'extra_args'],
+  ['args too long', { extra_args: 'x'.repeat(1001) }, 'extra_args']]) {
+  eq(`change refused: ${name}`, key, V.serverSettingsChange(adv, { ...asame, ...f }).key);
+}
+eq('settingLabel', ['Stop wait (seconds)', 'nope'], [V.settingLabel('stop_wait'), V.settingLabel('nope')]);
+eq('restartBits: the multiplayer card uses it too', Object.keys(V.restartBits(true, null, S('server-running'))),
+  Object.keys(V.multiplayerView(MP(), S('server-running'))).filter((k) => !['switches', 'passwords', 'status'].includes(k)));
+
+if (fails) { console.log(`${fails} of ${checks} checks failed`); process.exit(1); }
+console.log(`All ${checks} checks passed`);
