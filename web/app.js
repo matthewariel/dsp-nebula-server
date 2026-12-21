@@ -6,7 +6,7 @@ import {
   mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
   headerView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
-  serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderEmpty,
+  serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -306,20 +306,19 @@ function drawBanner(b) {
 }
 
 // Redraws the open tab when what it shows changed, unless an input in it has the focus (the next poll does it then).
+// The save finder's tick boxes do not count: their state is kept in `finder`.
 // A button or link that had the focus gets it back after the redraw.
 function drawTab() {
   const box = $(`tab-${tab}`);
-  if (box.contains(document.activeElement) && document.activeElement.matches('input:not([type=file]), textarea, select')) return;
+  const act = document.activeElement;
+  if (box.contains(act) && act.matches('input:not([type=file]), textarea, select') && !act.closest('.found-list')) return;
   const key = tabKey(tab, state, lists[{ server: 'worlds', saves: 'worlds' }[tab] || tab],
     tab === 'backups' ? [lists.worlds, lists.settings] : 0, tab === 'saves' ? lists.scan : 0, backupFilter);
   if (key === lastTabsKey) return;
   lastTabsKey = key;
   const had = box.contains(document.activeElement) ? focusSig(box, document.activeElement) : null;
   box.replaceChildren(...{ server: drawServer, saves: drawWorlds, backups: drawBackups, settings: drawSettings }[tab]());
-  if (had) {
-    const again = [...box.querySelectorAll(had.tag)].filter((el) => focusSig(box, el).text === had.text)[had.nth];
-    if (again && !again.disabled) again.focus({ preventScroll: true });
-  }
+  if (had) refocus(box, had);
   const row = jumpTo && tab === 'settings' ? document.getElementById(`setting-${jumpTo}`) : null;
   if (row) {
     jumpTo = null;
@@ -327,6 +326,12 @@ function drawTab() {
     const inp = row.querySelector('input');
     if (inp && !inp.disabled) inp.focus({ preventScroll: true });
   }
+}
+function refocus(box, had) {
+  const again = [...box.querySelectorAll(had.tag)].filter((el) => focusSig(box, el).text === had.text)[had.nth];
+  if (!again || again.disabled) return false;
+  again.focus({ preventScroll: true });
+  return true;
 }
 // What finds a focused element again after a redraw: its tag, id or text, and which of those it was.
 function focusSig(box, el) {
@@ -675,32 +680,45 @@ let uploadEl = null, uploadsBusy = false;
 // pickFiles below. The browser hands over the file list only; the page reads each save's first bytes and its picture.
 // The box is one element kept across redraws, so the list and its ticks stay.
 const FINDER_FIRST = 12, WALK_MAX = 20000, WALK_DEPTH = 8;
+const SAVE_FILE = /\.(dsv|server|moddsv)$|\.dsv\./;
 const finder = { os: guessOs(navigator.userAgent), el: null, turn: 0, files: [], found: null, heads: new Map(), shots: new Map(),
-  picked: new Set(), all: false, busy: false, cut: false };
+  picked: new Set(), all: false, busy: false, sending: false, info: {} };
 
 function finderReset() {
   finder.turn += 1;
   for (const url of finder.shots.values()) URL.revokeObjectURL(url);
   Object.assign(finder, { files: [], found: null, heads: new Map(), shots: new Map(), picked: new Set(), all: false,
-    busy: false, cut: false });
+    busy: false, info: {} });
 }
 
 function finderBox() {
-  if (!finder.el) finder.el = h('div', { class: 'finder' });
+  if (!finder.el) {
+    // The status line is one element whose text changes, so screen readers hear each change once.
+    finder.steps = h('div', {});
+    finder.status = h('p', { class: 'muted', role: 'status', tabindex: '-1' });
+    finder.list = h('div', {});
+    finder.el = h('div', { class: 'finder' }, finder.steps, finder.status, finder.list);
+  }
   drawFinder();
   return finder.el;
 }
 
 function drawFinder() {
   if (!finder.el) return;
+  const act = document.activeElement;
+  const had = finder.el.contains(act) && act !== finder.status ? focusSig(finder.el, act) : null;
   const where = SAVE_FOLDERS[finder.os];
   const path = h('code', { id: 'save-path' }, where.path);
   const input = h('input', { type: 'file', webkitdirectory: true, multiple: true, class: 'sr-only', tabindex: '-1', 'aria-hidden': 'true',
     id: 'folder-input', onchange: (ev) => {
-      openFolder([...ev.target.files].map((f) => ({ file: f, path: f.webkitRelativePath || f.name })), false);
+      // Nothing chosen (the browser's own question was answered with Cancel): what is on the page stays. The size and
+      // date of a file are slow to read in Chromium, so only a save's files are looked at.
+      const all = [...ev.target.files];
       ev.target.value = '';
+      if (!all.length) return;
+      openFolder(all.filter((f) => SAVE_FILE.test(f.name)).map((f) => ({ file: f, path: f.webkitRelativePath || f.name })), { count: all.length });
     } });
-  finder.el.replaceChildren(
+  finder.steps.replaceChildren(
     h('ol', { class: 'finder-steps' },
       h('li', {}, 'Copy the path of the save folder on ',
         h('span', { class: 'os-pick', role: 'group', 'aria-label': 'Your PC' }, Object.entries(SAVE_FOLDERS).map(([os, x]) =>
@@ -712,21 +730,25 @@ function drawFinder() {
         finder.os === 'linux' ? ' (press Ctrl+L first if there is no place to paste)' : '', ', or drop the folder in the box below.',
         h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', onclick: () => input.click() }, 'Choose save folder')),
         h('p', { class: 'muted small' }, 'Your browser may ask to upload every file in it. Nothing is sent until you tick a save and press Upload.')),
-    ), input, finderList());
+    ), input);
+  const text = finderStatus(finder);
+  if (finder.status.textContent !== text) finder.status.textContent = text;
+  const list = finderList();
+  finder.list.replaceChildren(...(list ? [list] : []));
+  // The focus stays where it was, or goes to the status line when that button is gone.
+  if (had && !refocus(finder.el, had)) finder.status.focus({ preventScroll: true });
 }
 
 function finderList() {
-  if (finder.busy) return h('p', { class: 'muted', role: 'status' }, 'Reading the folder…');
   const found = finder.found;
-  if (!found) return null;
-  if (!found.saves.length) return h('p', { class: 'warn-text', role: 'status' }, finderEmpty(found, finder.files.length));
+  if (finder.busy || !found || !found.saves.length) return null;
   const c = can(state, 'upload');
   const go = h('button', { type: 'button', class: 'primary', onclick: uploadPicked });
   const count = () => {
     const picked = found.saves.filter((s) => finder.picked.has(s.stem));
     go.textContent = picked.length ? `Upload ${picked.length} ${picked.length === 1 ? 'save' : 'saves'} (${fmtBytes(picked.reduce((n, s) => n + s.size, 0))})`
       : 'Upload selected';
-    go.disabled = !picked.length || !c.ok;
+    go.disabled = !picked.length || !c.ok || finder.sending;
     go.title = c.ok ? '' : c.why;
   };
   const game = (state && state.versions && state.versions.game) || '';
@@ -735,7 +757,7 @@ function finderList() {
   const rows = shown.map((s) => {
     const r = finderRow(s, finder.heads.get(s.stem), game, finder.files);
     if (r.blocked) finder.picked.delete(s.stem);
-    const tick = h('input', { type: 'checkbox', checked: finder.picked.has(s.stem), disabled: !!r.blocked,
+    const tick = h('input', { type: 'checkbox', id: `found-${s.dsv}`, checked: finder.picked.has(s.stem), disabled: !!r.blocked,
       onchange: (ev) => { if (ev.target.checked) finder.picked.add(s.stem); else finder.picked.delete(s.stem); count(); } });
     const url = finder.shots.get(s.stem);
     const first = newest && !r.blocked;
@@ -751,21 +773,19 @@ function finderList() {
   count();
   const n = found.saves.length;
   return h('div', {},
-    h('p', { class: 'muted', role: 'status' }, `${n} ${n === 1 ? 'save' : 'saves'} found, newest first. Tick the ones to bring over.`,
-      found.more ? ` ${found.more} older ones are not listed.` : '', finder.cut ? ' The folder is very big: not all of it was read.' : ''),
     h('ul', { class: 'found-list' }, rows),
     h('div', { class: 'actions' }, go,
       shown.length < n ? h('button', { type: 'button', onclick: () => { finder.all = true; drawFinder(); } }, `Show all ${n}`) : null,
       h('button', { type: 'button', onclick: () => { finderReset(); drawFinder(); } }, 'Close the list')));
 }
 
-// ITEMS: [{ file, path }]. Lists the saves, then reads each one's header and picture (64 bytes and the picture only).
-async function openFolder(items, cut) {
+// ITEMS: [{ file, path }]; INFO: { count: files in the folder, cut: not all of it was read, unreadable }. Lists the saves, then reads each one's header and picture (64 bytes and the picture only).
+async function openFolder(items, info) {
   finderReset();
   const turn = finder.turn;
   finder.files = items.map((x) => ({ file: x.file, path: x.path, size: x.file.size, mtime: x.file.lastModified }));
   finder.found = folderSaves(finder.files);
-  finder.cut = cut;
+  finder.info = info;
   finder.busy = true;
   drawFinder();
   for (const [i, s] of finder.found.saves.entries()) {
@@ -790,7 +810,8 @@ async function openFolder(items, cut) {
 // Every file in the dropped folders (webkitGetAsEntry), up to WALK_MAX of them and WALK_DEPTH folders deep.
 async function walkFolders(entries) {
   const items = [];
-  let seen = 0;
+  let seen = 0, unreadable = false;
+  const failed = () => { unreadable = true; };
   const walk = async (dir, depth) => {
     const reader = dir.createReader();
     for (;;) {
@@ -799,15 +820,16 @@ async function walkFolders(entries) {
       for (const x of batch) {
         if (seen >= WALK_MAX) return;
         seen += 1;
-        if (x.isDirectory) { if (depth < WALK_DEPTH) await walk(x, depth + 1).catch(() => {}); continue; }
-        if (!/\.(dsv|server|moddsv)$|\.dsv\./.test(x.name)) continue;
+        if (x.isDirectory) { if (depth < WALK_DEPTH) await walk(x, depth + 1).catch(failed); continue; }
+        if (!SAVE_FILE.test(x.name)) continue;
         const file = await new Promise((ok) => x.file(ok, () => ok(null)));
         if (file) items.push({ file, path: x.fullPath.replace(/^\//, '') });
+        else failed();
       }
     }
   };
-  for (const x of entries) await walk(x, 1).catch(() => {});
-  return { items, cut: seen >= WALK_MAX };
+  for (const x of entries) await walk(x, 1).catch(failed);
+  return { items, info: { count: seen, cut: seen >= WALK_MAX, unreadable } };
 }
 
 async function dropped(data) {
@@ -816,6 +838,7 @@ async function dropped(data) {
   const files = [...(data.files || [])];
   const dirs = entries.filter((x) => x.isDirectory);
   if (!dirs.length) return pickFiles(files);
+  const loose = await Promise.all(entries.filter((x) => x.isFile).map((x) => new Promise((ok) => x.file(ok, () => ok(null)))));
   const c = can(state, 'upload');
   if (!c.ok) return note(c.why, 'bad');
   if (finder.os === 'phone') finder.os = 'windows';
@@ -823,16 +846,24 @@ async function dropped(data) {
   finder.busy = true;
   const turn = finder.turn;
   drawFinder();
-  const { items, cut } = await walkFolders(dirs);
-  if (turn === finder.turn) openFolder(items, cut);
+  pickFiles(loose.filter(Boolean));       // files dropped next to a folder go as files dropped alone do
+  const { items, info } = await walkFolders(dirs);
+  if (turn === finder.turn) openFolder(items, info);
 }
 
-function uploadPicked() {
+async function uploadPicked() {
   const picked = finder.found.saves.filter((s) => finder.picked.has(s.stem));
   const files = picked.flatMap((s) => s.files.map((i) => finder.files[i].file));
-  finder.picked.clear();
+  finder.sending = true;
   drawFinder();
-  pickFiles(files);
+  try {
+    // A save that was refused (no room, changed) keeps its tick.
+    const queued = await pickFiles(files);
+    for (const stem of queued || []) finder.picked.delete(stem);
+  } finally {
+    finder.sending = false;
+    drawFinder();
+  }
 }
 
 function dropZone() {
@@ -882,6 +913,7 @@ function drawUploads() {
     h('button', { type: 'button', onclick: () => { uploads = []; drawUploads(); } }, 'Clear this list')) : '');
 }
 
+// Returns the names (without .dsv) of the saves that were queued.
 async function pickFiles(fileList) {
   const files = [...(fileList || [])];
   if (!files.length) return;
@@ -891,13 +923,18 @@ async function pickFiles(fileList) {
     .flatMap((x) => x.files || [`${x.name}.dsv`]));
   const free = state && state.disk && state.disk.saves ? state.disk.saves.free : undefined;
   const plan = uploadPlan(files.map((f) => ({ name: f.name, size: f.size })), inImport, free);
-  // A .dsv must start like a save: looked at here first, so a wrong file is not sent at all.
+  // A .dsv must start like a save and be whole (the game may have written it again since it was chosen; Firefox then
+  // still sends the old length): looked at here first, so a wrong file is not sent at all.
   for (const it of plan.send.filter((x) => x.dsv)) {
     try {
-      const head = new Uint8Array(await files[it.i].slice(0, 6).arrayBuffer());
-      if (String.fromCharCode(...head) !== 'VFSAVE') it.error = 'not a Dyson Sphere Program save';
-    } catch (err) { it.error = 'could not be read'; }
+      const head = readSaveHeader(new Uint8Array(await files[it.i].slice(0, HEADER_BYTES).arrayBuffer()), files[it.i].size);
+      if (!head) it.error = 'not a Dyson Sphere Program save';
+      else if (!head.complete) it.error = 'cut short, or changed since you chose it: choose it again';
+    } catch (err) { it.error = 'could not be read; if the game changed it since you chose it, choose it again'; }
   }
+  // The files next to a refused .dsv stay here too.
+  const refused = new Set(plan.send.filter((x) => x.dsv && x.error).map((x) => x.stem));
+  for (const it of plan.send.filter((x) => !x.error && refused.has(x.stem))) it.error = `not sent: ${it.stem}.dsv was refused`;
   for (const it of plan.items.filter((x) => x.error)) {
     uploads.push({ name: it.name, size: it.size, sent: 0, state: 'failed', error: it.error });
   }
@@ -906,6 +943,7 @@ async function pickFiles(fileList) {
   }
   drawUploads();
   runUploads();
+  return plan.send.filter((x) => x.dsv && !x.error).map((x) => x.stem);
 }
 
 async function runUploads() {

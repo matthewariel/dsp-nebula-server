@@ -560,16 +560,27 @@ export function finderRow(save, head, game, files) {
   const out = [fmtBytes(save.size)];
   if (head && head.tick >= 0) out.push(`play time ${fmtPlayTime(head.tick / 216000)}`);
   if (head) out.push(`game ${head.version}`);
-  const server = save.files.some((i) => String(files[i].path).endsWith('.server'));
+  const server = save.files.some((i) => String(files[i].path).endsWith('.server') && files[i].size > 0);
   out.push(server ? 'with its players' : 'single-player');
   return { title: save.title, file: save.title === save.stem ? '' : `${save.stem}.dsv`, facts: out.filter(Boolean), blocked };
 }
 
-// What to say when a chosen folder has no saves to show.
-export function finderEmpty(found, count) {
-  if (!count) return 'That folder is empty.';
-  return found.elsewhere ? 'No saves right in that folder, only in folders inside it. Choose the folder that holds the .dsv files.'
-    : 'No saves (.dsv files) in that folder. Choose the Save folder at the path above.';
+// The finder's status line. FINDER: { busy, found (folderSaves, or null: nothing chosen), info: { count, cut, unreadable } }.
+export function finderStatus({ busy, found, info = {} }) {
+  if (busy) return 'Reading the folder…';
+  if (!found) return '';
+  const n = found.saves.length, away = found.elsewhere;
+  if (n) {
+    return [`${n} ${n === 1 ? 'save' : 'saves'} found, newest first. Tick the ones to bring over.`,
+      found.more ? `${found.more} older ones are not listed.` : '',
+      away ? `${away} more .dsv ${away === 1 ? 'file' : 'files'} in other folders ${away === 1 ? 'is' : 'are'} not listed: choose the folder that holds them.` : '',
+      info.cut ? 'The folder is very big: not all of it was read.' : ''].filter(Boolean).join(' ');
+  }
+  if (away) return 'No saves right in that folder, only in folders inside it. Choose the folder that holds the .dsv files.';
+  if (info.cut) return 'That folder is too big to search. Choose the Save folder itself, at the path above.';
+  if (info.unreadable) return 'That folder, or a part of it, could not be read. Try the Choose save folder button.';
+  if (!info.count) return 'That folder is empty.';
+  return 'No saves (.dsv files) in that folder. Choose the Save folder at the path above.';
 }
 
 // After a batch of uploads: the files next to a save that went in while their .dsv did not (cancelled, refused).

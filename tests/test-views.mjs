@@ -483,7 +483,13 @@ eq('finder row: blocked', ['not a Dyson Sphere Program save', 'incomplete: cut s
   "saved with game 0.10.36.1, newer than the server's 0.10.35.29659", '', '', ''],
 [null, H({ complete: false }), H({ old: true }), H({ version: '0.10.36.1' }), H({ version: '0.9.99.99999' }), undefined, H()].map((x) => FR(0, x).blocked));
 eq('finder row: the server\'s game not known', '', FR(0, H({ version: '9.9.9.9' }), '').blocked);
-eq('finder: empty texts', [true, true, true], [V.finderEmpty({ elsewhere: 0 }, 0).includes('empty'), V.finderEmpty({ elsewhere: 2 }, 5).includes('inside it'), V.finderEmpty({ elsewhere: 0 }, 5).includes('No saves')]);
+eq('finder row: an empty .server has no players', 'single-player', V.finderRow(V.folderSaves(F(['Save/a.dsv', 1], ['Save/a.server', 1, 0])).saves[0], H(), '', F(['Save/a.dsv', 1], ['Save/a.server', 1, 0])).facts.at(-1));
+const FT = (rows, info = { count: 5 }, busy = false) => V.finderStatus({ busy, found: rows && V.folderSaves(F(...rows)), info });
+eq('finder status: nothing chosen, reading', ['', 'Reading the folder…'], [FT(null), FT([], {}, true)]);
+eq('finder status: no saves', ['That folder is empty.', true, true, true, true], [FT([], { count: 0 }), FT([]).startsWith('No saves (.dsv files)'),
+  FT([['S/x/a.dsv', 1]]).includes('folders inside it'), FT([], { count: 20000, cut: true }).includes('too big'), FT([], { count: 0, unreadable: true }).includes('could not be read')]);
+eq('finder status: saves', '1 save found, newest first. Tick the ones to bring over. 1 more .dsv file in other folders is not listed: choose the folder that holds them.',
+  FT([['S/a.dsv', 1], ['T/b.dsv', 2]]));
 eq('error: upload codes', ['That file is not a Dyson Sphere Program save.', 'The upload stopped before the whole file arrived.'], [V.errorText('not-a-save', ''), V.errorText('cut-short', '')]);
 
 // --- errors and formatters
