@@ -52,6 +52,14 @@
   .brand-name { font: 700 21px/1.2 var(--head); letter-spacing: .06em; color: var(--bright); }
   .brand-sub { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 
+  /* A test-lab container (DSP_LAB_INSTANCE): white, like the lab's icon; app.js adds it only there. */
+  .lab-badge { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; margin: 6px 0 2px; padding: 3px 10px;
+               border: 1px solid #fff; border-radius: 6px; color: #fff; font: 500 13px/1.4 var(--body); }
+  .lab-badge svg { flex: none; }
+  .lab-badge b { font: 700 13px/1.4 var(--head); letter-spacing: .1em; }
+  .lab-name { overflow-wrap: anywhere; }
+  aside .lab-badge { margin: -6px 0 18px; }
+
   /* ---- The setup view: the steps on the left, the Steam window on the right. */
   #setup-view { display: grid; grid-template-columns: minmax(300px, 420px) 1fr; height: 100%; }
   aside { background: var(--panel); border-right: 1px solid var(--line); padding: 22px 24px; overflow-y: auto; }

@@ -320,6 +320,7 @@ is not valid is ignored with a line in the log, and the default applies.
 | `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
 | `SAVE` | Not a setting: a one-shot action. A save's id to switch to (see [Saves](#saves)), or the name of a save file in the running save's Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. A switch already under way finishes first. In the WebUI: *Saves* > *Load*. |
 | `RESTORE` | Not a setting: a one-shot action. The name of a backup to restore once at the next start. In the WebUI: *Backups* > *Restore*. See [Restore](#restore). |
+| `DSP_LAB_INSTANCE` | For the test lab only; normal servers leave it unset. A name for the container (up to 48 characters): the WebUI then shows a white *DSP-LAB* badge with that name and the running save's name on every page, so a lab container is never taken for a live server. |
 
 `SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Restore*
 buttons do the same without a restart, so they are not in the Unraid template or on the Settings tab. The advanced
@@ -353,6 +354,9 @@ Multiplayer*):
   - `save NAME` writes a save under that name in the same folder and can write over an existing one (autosaves
     included). The backups are not touched, so a backup brings it back.
   - There is no stop or restart from the chat.
+  - Our advice: Nebula has no per-player admins, so anyone with the commands password gets `/server save`,
+    `load`, `list` and `info`. Keep player commands off and use the WebUI as the admin panel. Per-player admins
+    are planned.
 - **Pause when nobody is on** (on by default) and **Players can't be hurt** (off by default).
 
 The game reads these when it starts, so a change applies at the next restart: the card offers *Restart when
