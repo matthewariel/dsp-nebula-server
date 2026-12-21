@@ -988,50 +988,6 @@ class Resources(Web):
         self.assertIsNone(self.proc.poll())
 
 
-class Lab(Web):
-    """DSP_LAB_INSTANCE (the test lab's containers only): state.lab, cleaned, and one start line; nothing without it."""
-    stub = False
-
-    def setUp(self):
-        super().setUp()
-        full_dsv(self.saves / "_lastexit_.dsv")
-        subprocess.run([sys.executable, "-I", str(BACKUP), "world", "init"], env=dict(self.env), check=True,
-                       stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-
-    def test_lab_instance_shown_cleaned_and_logged_once(self):
-        raw = "  lab-a\x1b[31m\u2028 " + "x" * 60 + "\n"
-        want = ("lab-a[31m " + "x" * 60)[:48]
-        self.start(DSP_LAB_INSTANCE=raw)
-        s = self.req("GET", "/api/state")[2]
-        self.assertEqual(s["lab"], {"instance": want, "save": "My Cluster"})
-        self.assertEqual(self.post("/api/worlds/rename", {"id": "main", "name": "Lab <b>run</b>"})[0], 200)
-        self.assertEqual(self.req("GET", "/api/state")[2]["lab"], {"instance": want, "save": "Lab <b>run</b>"})
-        lines = [x.split("] ", 1)[1] for x in self.log().splitlines() if "lab-a" in x or "lab instance" in x]
-        self.assertEqual(lines, [f"WebUI: lab instance {want}"])
-        self.assertNotIn("\x1b", self.log())
-        page = self.req("GET", "/")[2]
-        self.stop()
-        # Not set, empty or only control characters: no lab field, no line, and the same page.
-        for value in (None, "", " \t\x1b\n"):
-            if value is None:
-                self.env.pop("DSP_LAB_INSTANCE", None)
-                self.start()
-            else:
-                self.start(DSP_LAB_INSTANCE=value)
-            st, _, s = self.req("GET", "/api/state")
-            self.assertEqual(st, 200)
-            self.assertNotIn("lab", s, repr(value))
-            self.assertNotIn("lab instance", self.log(), repr(value))
-            self.assertEqual(self.req("GET", "/")[2], page)
-            self.stop()
-
-    def test_lab_on_the_setup_page(self):
-        self.start("--setup-only", DSP_LAB_INSTANCE="lab-b")
-        st, _, s = self.req("GET", "/api/state")
-        self.assertEqual((st, s["lab"]), (200, {"instance": "lab-b"}))
-        self.assertEqual(self.req("GET", "/api/worlds")[0], 404)
-
-
 class Hardening(Web):
     stub = False
 

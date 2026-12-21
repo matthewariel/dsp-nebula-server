@@ -320,7 +320,6 @@ is not valid is ignored with a line in the log, and the default applies.
 | `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
 | `SAVE` | Not a setting: a one-shot action. A save's id to switch to (see [Saves](#saves)), or the name of a save file in the running save's Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. A switch already under way finishes first. In the WebUI: *Saves* > *Load*. |
 | `RESTORE` | Not a setting: a one-shot action. The name of a backup to restore once at the next start. In the WebUI: *Backups* > *Restore*. See [Restore](#restore). |
-| `DSP_LAB_INSTANCE` | For the test lab only; normal servers leave it unset. A name for the container (up to 48 characters): the WebUI then shows a white *DSP-LAB* badge with that name and the running save's name on every page, so a lab container is never taken for a live server. |
 
 `SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Restore*
 buttons do the same without a restart, so they are not in the Unraid template or on the Settings tab. The advanced

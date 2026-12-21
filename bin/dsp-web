@@ -34,8 +34,8 @@ DSP_NOVNC_ROOT (/opt/novnc), DSP_STATUS_FILE (/tmp/dsp-login/status.json), DSP_V
 DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
 DSP_WEB_PIDFILE (/tmp/dsp-web.pid), DSP_GAME_LOG, DSP_GAME_DIR, DSP_MODS_DIR, DSP_IMAGE_VERSION, DSP_LOG_FILE (the
 server log: data/logs/server.log), DSP_UPLOAD_MARGIN (free room an upload must leave; dsp-backup's 5 GB),
-DSP_UPLOAD_IDLE_S (60), DSP_UPLOAD_GRACE_S (120) and DSP_UPLOAD_MIN_RATE (64 kB/s), DSP_LAB_INSTANCE (the test
-lab's name for this container; normal servers leave it unset), and dsp-backup's own (DSP_WORLDS, DSP_BACKUPS, DSP_SAVES, DSP_SERVER_PIDFILE, ...).
+DSP_UPLOAD_IDLE_S (60), DSP_UPLOAD_GRACE_S (120) and DSP_UPLOAD_MIN_RATE (64 kB/s), and
+dsp-backup's own (DSP_WORLDS, DSP_BACKUPS, DSP_SAVES, DSP_SERVER_PIDFILE, ...).
 """
 import base64
 import ctypes
@@ -200,15 +200,6 @@ SPEED_SAMPLE_S = float(E.get("DSP_SPEED_SAMPLE_S") or 30)
 # The WebUI's own fonts (web/fonts/: woff2 files and their licences); the page loads nothing from the internet.
 FONT_PATH = re.compile(r"/fonts/[A-Za-z0-9-]+\.(woff2|txt)")
 NOVNC_PATH = re.compile(r"/(core|vendor)/[A-Za-z0-9_./-]+")
-
-
-def lab_name(raw):
-    """DSP_LAB_INSTANCE as the page shows it: printable characters only, at most 48; "" when unset or empty."""
-    return "".join(c for c in (raw or "") if c.isprintable()).strip()[:48].strip()
-
-
-# Set only in the test lab's containers: the page then says, on every view, that this is a lab instance.
-LAB = lab_name(E.get("DSP_LAB_INSTANCE"))
 
 
 def log(msg):
@@ -1019,32 +1010,15 @@ class App:
         status = self.status()
         st = {"v": 1, "now": int(time.time()), "webui": self.mode, "status": status, "auth": auth,
               "vnc": bool(status and status.get("state") in SIGN_IN_STATES)}
-        if LAB:
-            st["lab"] = {"instance": LAB}
         if self.mode == "setup-only":
             st["rev"] = self.counter
             return st
         port = self.port()
-        world = self.world_status()
-        if LAB:
-            st["lab"]["save"] = self.save_name(world.get("active"))
-        st.update(world=world, players=self.players(status), port=port, join_port=self.join_port(port),
+        st.update(world=self.world_status(), players=self.players(status), port=port, join_port=self.join_port(port),
                   disk=self.disk(),
                   versions=self.versions(), job=self.job, rev=self.rev(), speed=self.speed(status),
                   backup=self.backup_next(status))
         return st
-
-    def save_name(self, wid):
-        """The display name of save WID (its world.json), or "" (none, or it cannot be read)."""
-        if not wid:
-            return ""
-        def read():
-            name = self.worlds().info(wid).get("name")
-            return lab_name(name if isinstance(name, str) else "") or wid
-        try:
-            return self.cached("save-name", (wid, stat_key(self.cfg().worlds / "worlds" / wid / "world.json")), read)
-        except Exception:
-            return wid
 
     def speed(self, status):
         """The game's speed from its autosaves (dsp-backup game_speed: headers only), while it runs. Read again only
@@ -2451,8 +2425,6 @@ def main(argv):
     except app.bk.SettingsUnreadable:
         pin = "; the settings file cannot be read, so changes are off (dsp-backup settings reset pin fixes it)"
     log(f"listening on port {PORT}" + (" (setup page only)" if setup_only else "") + pin)
-    if LAB:
-        log(f"lab instance {LAB}")
     try:
         server.serve_forever(poll_interval=None)
     except KeyboardInterrupt:

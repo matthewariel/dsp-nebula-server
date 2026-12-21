@@ -374,19 +374,6 @@ eq('header: badges', ['Starting', 'Switching', 'Needs attention', 'Stopped', 'St
   [S('server-loading'), S('switching'), S('needs-attention'), S('waiting-for-nebula'), null, S('failed')].map((x) => V.headerView(x, now, 'h').badge.label));
 eq('header: a lost container is Stopped', 'Stopped', V.headerView(S('server-running'), now, 'h', true).badge.label);
 eq('header: no versions yet', ['dsp-nebula', ''], ((x) => [x.image, x.nebula])(V.headerView(S('server-starting'), now, 'h')));
-// The test lab's badge (state.lab only with DSP_LAB_INSTANCE): instance and running save, the title; none without.
-eq('lab: none without state.lab', [null, null, null], [V.labView(S('server-running')), V.labView(null), V.labView(S('server-running', { lab: { instance: '' } }))]);
-eq('lab: only control characters is none', null, V.labView(S('server-running', { lab: { instance: '\u0007\n ' } })));
-eq('lab: badge and title', { label: 'DSP-LAB', instance: 'lab-a', save: 'Cygnus Drift', text: 'lab-a · Cygnus Drift',
-  title: 'DSP-LAB · lab-a · DSP server' }, V.labView(S('server-running', { lab: { instance: 'lab-a', save: 'Cygnus Drift' } })));
-eq('lab: title starts DSP-LAB · ', true, V.labView(S(null, { lab: { instance: 'x' } })).title.startsWith('DSP-LAB · '));
-eq('lab: setup page (no save yet)', ['lab-b', 'lab-b'], ((x) => [x.text, x.instance])(V.labView({ v: 1, webui: 'setup-only', lab: { instance: 'lab-b' } })));
-eq('lab: names are text, kept as they are (the page sets textContent)', '<img src=x onerror=1> · a&b "c"',
-  V.labView(S('server-running', { lab: { instance: '<img src=x onerror=1>', save: 'a&b "c"' } })).text);
-eq('lab: control characters out, at most 48', 'ab' + 'x'.repeat(46),
-  V.labView(S('server-running', { lab: { instance: ' a\u001b\u2028b' + 'x'.repeat(80) } })).instance);
-eq('lab: not a string is none', null, V.labView(S('server-running', { lab: { instance: 42 } })));
-eq('page title without the lab', 'DSP server', V.PAGE_TITLE);
 eq('fmtShort', ['1m', '45m', '3h 12m', '2d 4h', ''], [10, 2700, 11520, 187200, -1].map(V.fmtShort));
 eq('server view: the three cards', ['59.9', 'Main world', '2'], ((v) => [v.speedCard.value, v.saveCard.name, v.playersCard.count])(
   V.serverView(S('server-running', { players: { count: 2, source: 'connections' }, speed: { ups: 59.9, at: now, history: [] } }), now, list)));

@@ -227,19 +227,6 @@ export function joinView(state, host) {
   };
 }
 
-// A test-lab container (DSP_LAB_INSTANCE set; state.lab from /api/state): the white DSP-LAB badge on every view, with
-// the lab's name for the container and the running save's name, and the page title. null for every normal server.
-const labText = (x) => (typeof x === 'string' ? x : '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, '').trim().slice(0, 48).trim();
-export const PAGE_TITLE = 'DSP server';
-export function labView(state) {
-  const l = state && state.lab;
-  const instance = l && labText(l.instance);
-  if (!instance) return null;
-  const save = labText(l.save);
-  return { label: 'DSP-LAB', instance, save, text: [instance, save].filter(Boolean).join(' · '),
-    title: `DSP-LAB · ${instance} · ${PAGE_TITLE}` };
-}
-
 // The header: the line under the brand, the versions on the right, and the status badge.
 const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Needs attention', 'bad'],
   failed: ['Needs attention', 'bad'], 'steam-stopped': ['Needs attention', 'bad'], 'rolled-back': ['Starting', 'warn'],
