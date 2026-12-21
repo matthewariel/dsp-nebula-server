@@ -684,6 +684,16 @@ removed at once; `.uploading-*` left by a dsp-web that ended is removed when dsp
 last, one at a time with progress and *Cancel* (XHR), and checks names, sizes, room and the `.dsv`'s first bytes
 before it sends anything.
 
+**The save finder** (Saves tab, in the page only; no API of its own). A page on plain HTTP has no
+`showDirectoryPicker`, and no browser lets a page open a folder by itself. So the page shows the save folder's path
+for Windows or Linux (guessed from the user agent) to paste into the window of an `<input webkitdirectory>`, or takes
+a dropped folder (`webkitGetAsEntry`, up to 20,000 entries and 8 folders deep). `folderSaves` in `views.js` groups the
+files of the chosen folder by save (subfolders are left out; when it has no `.dsv`, a `Dyson Sphere Program/Save` inside
+it is used) and lists at most 500, newest first. Of each `.dsv` the browser reads 64 bytes (`readSaveHeader`, the same
+layout as `read_header` in `dsp-backup`) and the save's own PNG (at most 2 MB, 4096 px); nothing leaves the PC until
+*Upload*. A save that is cut short or made by a newer game than the server's cannot be ticked. Ticked saves go through the
+uploads above. Phones get the file picker only.
+
 **Security.** Every answer carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer` and a Content-Security-Policy without inline script (`script-src 'self'`); `/api/*`
 is `no-store`. Static files come from a fixed list (`/`, `app.js`, `views.js`, `tracker.js`, `/status.json`) and

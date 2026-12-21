@@ -410,10 +410,16 @@ saves/
   then land in the top of `backups/`; back on 1.1 they belong to no known save (*save unknown*): listed under
   *All saves*, never pruned, and they can only be restored as a new save.
 - **Bring in a save from your PC, with the WebUI:**
-  1. On the PC, open `%USERPROFILE%\Documents\Dyson Sphere Program\Save\` and pick the newest save (recent
-     progress is often `_lastexit_` or `_autosave_0`).
-  2. WebUI > *Saves* > *Import a save from your PC*: drop the `.dsv` and, if they are there, its `.server` file
-     (the players' mechas), `.moddsv` and `.dsv.<mod>` files on the page, or press *choose a file* and pick them.
+  1. On the PC, open the WebUI > *Saves* > *Import a save from your PC*. Press *Copy path*, then *Choose save folder*,
+     and paste the path in the window that opens (or drop the whole folder on the page). The saves are in:
+     - Windows: `%USERPROFILE%\Documents\Dyson Sphere Program\Save` (with OneDrive: `%USERPROFILE%\OneDrive\Documents\...`)
+     - Linux and Steam Deck: `~/.local/share/Steam/steamapps/compatdata/1366540/pfx/drive_c/users/steamuser/Documents/Dyson Sphere Program/Save`
+       (with the game in another Steam library, `compatdata` is in that library's `steamapps` folder)
+  2. The page lists the saves in it, newest first, each with its picture, date, size and play time. Tick the ones to
+     bring over and press *Upload*. The browser may ask to upload the whole folder; only the saves you tick are
+     sent, each with its `.server` (the players' mechas), `.moddsv` and `.dsv.<mod>` files. You can also drop or choose
+     those files yourself. A single-player save has no `.server`: factories, research and the galaxy come over, and
+     players join with fresh mechas.
      It needs free room for the save twice (the upload, then its copy when it is imported) plus 5 GB. Each file shows
      its progress and can be cancelled; keep the page open until they are in. This works from any PC that opens the
      WebUI, also a gaming PC in another room. The server can keep running.

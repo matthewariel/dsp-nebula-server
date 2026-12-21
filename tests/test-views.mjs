@@ -1,12 +1,13 @@
 // Offline checks of the WebUI's view module (web/views.js): which view a state gets, how often the page asks, the
 // banners, the Server tab, world cards and what may be done with them, the load dialog, the import rows, the backups
 // filter, the Settings tab (where each value comes from, "template says"), jobs, error texts and the formatters.
-// Needs node only.
+// Needs node, and python3 for one check (the save header is read as bin/dsp-backup reads it).
 // Usage: node tests/test-views.mjs
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 
 // Loaded as modules whatever node makes of a .js file without a package.json next to it: copied as .mjs.
 const dir = mkdtempSync(join(tmpdir(), 'dsp-views-'));
@@ -426,6 +427,69 @@ eq('upload leftovers: one', 'a.server is still in saves/import without a.dsv: dr
   V.uploadLeftovers(U(['a.server', 'a', false, 'done'], ['a.dsv', 'a', true, 'failed'])));
 eq('upload: free unknown', '', P([['big.dsv', 10e9]], [], undefined).items[0].error);
 eq('upload: nothing', { items: [], send: [], total: 0 }, V.uploadPlan([], [], 1));
+// --- the save finder
+const { SAVE_FOLDERS: SF } = V;
+eq('os guess', ['windows', 'linux', 'phone', 'phone', 'windows', 'windows'], ['Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0)',
+  'Mozilla/5.0 (Linux; Android 15; Pixel) Mobile', 'Mozilla/5.0 (iPhone; CPU iPhone OS 18)', 'Mozilla/5.0 (Macintosh)', undefined].map(V.guessOs));
+eq('save folders', ['%USERPROFILE%\\Documents\\Dyson Sphere Program\\Save', true], [SF.windows.path, SF.linux.path.endsWith('/1366540/pfx/drive_c/users/steamuser/Documents/Dyson Sphere Program/Save')]);
+// The same bytes through read_header of bin/dsp-backup and readSaveHeader.
+const mk = (hv, { size = 5000, shot = 100, len = size, tick = 216000n } = {}) => {
+  const b = Buffer.alloc(64);
+  b.write('VFSAVE'); b.writeBigInt64LE(BigInt(len), 6); b.writeInt32LE(hv, 14);
+  let p = 18 + (hv >= 7 ? 2 : 0) + (hv >= 8 ? 1 : 0);
+  for (const x of [0, 10, 35, 29659].slice(0, hv >= 6 ? 4 : 3)) { b.writeInt32LE(x, p); p += 4; }
+  b.writeBigInt64LE(tick, p); b.writeBigInt64LE(638000000000000000n, p + 8);
+  b.writeInt32LE(shot, p + 16);
+  return b;
+};
+const py = `import sys, struct, json, tempfile, os
+from importlib.machinery import SourceFileLoader
+sys.dont_write_bytecode = True
+m = SourceFileLoader("b", sys.argv[1]).load_module()
+out = []
+for a in sys.argv[2:]:
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(bytes.fromhex(a)); f.truncate(5000); f.flush()
+        h = m.read_header(f.name)
+        out.append([h["complete"], h["version"], h["tick"]] if h else None)
+print(json.dumps(out))`;
+const blobs = [mk(4), mk(5), mk(6), mk(7), mk(8), mk(7, { len: 0 }), mk(7, { tick: 9n }), Buffer.from('NOTASAVE'.repeat(8))];
+const fromPy = JSON.parse(execFileSync('python3', ['-c', py, fileURLToPath(new URL('../bin/dsp-backup', import.meta.url)), ...blobs.map((b) => b.toString('hex'))]));
+eq('header: the same as dsp-backup reads', fromPy, blobs.map((b) => { const x = V.readSaveHeader(new Uint8Array(b), 5000); return x && [x.complete, x.version, x.tick]; }));
+eq('header: where the picture is', [{ start: 56, end: 156 }, { start: 57, end: 157 }], [7, 8].map((hv) => V.readSaveHeader(new Uint8Array(mk(hv)), 5000).shot));
+eq('header: no picture past the end, too big, negative or empty', [null, null, null, null], [5000, 3e6, -5, 0].map((shot) => V.readSaveHeader(new Uint8Array(mk(7, { shot })), shot === 3e6 ? 9e6 : 5000).shot));
+eq('header: short, empty, none', [null, null, null], [V.readSaveHeader(new Uint8Array(mk(7)).slice(0, 40), 40), V.readSaveHeader(new Uint8Array(0), 0), V.readSaveHeader(null, 0)]);
+const png = (w, hh) => { const b = Buffer.alloc(24); Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(b); b.writeUInt32BE(w, 16); b.writeUInt32BE(hh, 20); return new Uint8Array(b); };
+eq('picture: a PNG of a sane size only', [true, false, false, false, false], [png(480, 270), png(50000, 50000), png(0, 5), new Uint8Array(24), null].map(V.pngOk));
+const F = (...rows) => rows.map(([path, mtime, size = 10]) => ({ path, mtime, size }));
+const FS = (...rows) => { const r = V.folderSaves(F(...rows)); return [r.saves.map((s) => s.stem), r.more, r.elsewhere]; };
+eq('finder: newest first, subfolders and other files left out', [['new', 'old'], 0, 1], FS(['Save/old.dsv', 1], ['Save/new.dsv', 5], ['Save/x/deep.dsv', 9], ['Save/notes.txt', 9], ['Save/alone.server', 9]));
+eq('finder: a folder above it', [['a'], 0, 1], FS(['Documents/Dyson Sphere Program/Save/a.dsv', 5], ['Documents/other/z.dsv', 9]));
+eq('finder: two users, the newest save wins', [['b'], 0, 1], FS(['Users/x/Documents/Dyson Sphere Program/Save/a.dsv', 5], ['Users/y/Documents/Dyson Sphere Program/Save/b.dsv', 9]));
+eq('finder: only elsewhere, none, nothing', [[[], 0, 1], [[], 0, 0], [[], 0, 0]], [FS(['Stuff/x/a.dsv', 5]), FS(['Stuff/a.txt', 5]), FS()]);
+eq('finder: names that are object keys', ['__proto__', 'constructor'], V.folderSaves(F(['Save/__proto__.dsv', 2], ['Save/constructor.dsv', 1])).saves.map((s) => s.stem));
+const fset = F(['Save/_lastexit_.dsv', 9, 100], ['Save/_lastexit_.server', 9, 20], ['Save/_lastexit_.dsv.mod', 9, 5], ['Save/_autosave_0.dsv', 8, 50], ['Save/.odd.dsv', 7, 5], ['Save/none.dsv', 6, 0]);
+const fl = V.folderSaves(fset).saves;
+eq('finder: a save with its files', [[0, 1, 2], 125, 0], [fl[0].files, fl[0].size, fl[0].dsv]);
+eq('finder: titles', ['Last exit', 'Autosave 1', '.odd', 'none'], fl.map((s) => s.title));
+eq('finder: what cannot be uploaded says why', ['', '', 'not a plain file name', 'empty'], fl.map((s) => s.error));
+const many = V.folderSaves(Array.from({ length: 502 }, (_, i) => ({ path: `Save/s${i}.dsv`, size: 1, mtime: i })));
+eq('finder: at most 500', [500, 2, 's501'], [many.saves.length, many.more, many.saves[0].stem]);
+const H = (x = {}) => ({ complete: true, old: false, version: '0.10.35.29659', tick: 216000 * 5, shot: null, ...x });
+const FR = (i, head, game = '0.10.35.29659') => V.finderRow(fl[i], head, game, fset);
+eq('finder row', [[V.fmtBytes(125), true, 'game 0.10.35.29659', 'with its players'], '_lastexit_.dsv', ''], ((r) => [[r.facts[0], r.facts[1].startsWith('play time '), ...r.facts.slice(2)], r.file, r.blocked])(FR(0, H())));
+eq('finder row: single-player', 'single-player', FR(1, H()).facts.at(-1));
+eq('finder row: blocked', ['not a Dyson Sphere Program save', 'incomplete: cut short, or the game is still writing it', 'saved with a game too old to read here',
+  "saved with game 0.10.36.1, newer than the server's 0.10.35.29659", '', '', ''],
+[null, H({ complete: false }), H({ old: true }), H({ version: '0.10.36.1' }), H({ version: '0.9.99.99999' }), undefined, H()].map((x) => FR(0, x).blocked));
+eq('finder row: the server\'s game not known', '', FR(0, H({ version: '9.9.9.9' }), '').blocked);
+eq('finder row: an empty .server has no players', 'single-player', V.finderRow(V.folderSaves(F(['Save/a.dsv', 1], ['Save/a.server', 1, 0])).saves[0], H(), '', F(['Save/a.dsv', 1], ['Save/a.server', 1, 0])).facts.at(-1));
+const FT = (rows, info = { count: 5 }, busy = false) => V.finderStatus({ busy, found: rows && V.folderSaves(F(...rows)), info });
+eq('finder status: nothing chosen, reading', ['', 'Reading the folder…'], [FT(null), FT([], {}, true)]);
+eq('finder status: no saves', ['That folder is empty.', true, true, true, true], [FT([], { count: 0 }), FT([]).startsWith('No saves (.dsv files)'),
+  FT([['S/x/a.dsv', 1]]).includes('folders inside it'), FT([], { count: 20000, cut: true }).includes('too big'), FT([], { count: 0, unreadable: true }).includes('could not be read')]);
+eq('finder status: saves', '1 save found, newest first. Tick the ones to bring over. 1 more .dsv file in other folders is not listed: choose the folder that holds them.',
+  FT([['S/a.dsv', 1], ['T/b.dsv', 2]]));
 eq('error: upload codes', ['That file is not a Dyson Sphere Program save.', 'The upload stopped before the whole file arrived.'], [V.errorText('not-a-save', ''), V.errorText('cut-short', '')]);
 
 // --- errors and formatters

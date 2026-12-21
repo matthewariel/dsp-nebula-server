@@ -457,6 +457,132 @@ export function uploadPlan(files, inImport, free) {
   return { items, send, total: send.reduce((n, x) => n + (x.size || 0), 0) };
 }
 
+// -- the save finder: the PC's save folder, chosen or dropped on the Saves tab, as a list of saves to tick.
+// The folder window of a browser has no start folder on plain HTTP, so the page shows the path to paste into it.
+export function guessOs(userAgent) {
+  const ua = String(userAgent || '');
+  if (/Android|iPhone|iPad|Mobile/i.test(ua)) return 'phone';
+  return /Linux|X11|CrOS/i.test(ua) && !/Windows/i.test(ua) ? 'linux' : 'windows';
+}
+export const SAVE_FOLDERS = {
+  windows: { label: 'Windows', path: '%USERPROFILE%\\Documents\\Dyson Sphere Program\\Save',
+    hint: 'Not there? If OneDrive keeps your Documents, look in %USERPROFILE%\\OneDrive\\Documents instead.' },
+  linux: { label: 'Linux / Steam Deck', path: '~/.local/share/Steam/steamapps/compatdata/1366540/pfx/drive_c/users/steamuser/'
+    + 'Documents/Dyson Sphere Program/Save',
+  hint: 'Not there? With the game in another Steam library, compatdata is in that library\'s steamapps folder. '
+    + 'Flatpak Steam keeps it under ~/.var/app/com.valvesoftware.Steam/.local/share/Steam.' },
+};
+
+// The start of a .dsv in the browser: read_header in bin/dsp-backup, plus where the save's own picture is. BYTES: a
+// Uint8Array of the first 64 bytes; SIZE: the file's. Returns { complete, version, tick, shot: { start, end } | null },
+// or null when it is not a save.
+export const HEADER_BYTES = 64;
+export const SHOT_MAX = 2 * 1024 * 1024;
+export function readSaveHeader(bytes, size) {
+  if (!bytes || bytes.length < 30 || String.fromCharCode(...bytes.subarray(0, 6)) !== 'VFSAVE') return null;
+  const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const hv = d.getInt32(14, true);
+  let pos = 18 + (hv >= 7 ? 2 : 0) + (hv >= 8 ? 1 : 0);
+  const n = hv >= 6 ? 4 : 3;
+  if (bytes.length < pos + 4 * n + 16) return null;
+  const version = Array.from({ length: n }, (_, i) => d.getInt32(pos + 4 * i, true)).join('.');
+  pos += 4 * n;
+  const tick = Number(d.getBigInt64(pos, true));
+  pos += 16;
+  const len = bytes.length >= pos + 4 ? d.getInt32(pos, true) : 0;
+  const start = pos + 4;
+  const shot = len >= 24 && len <= SHOT_MAX && start + len <= size ? { start, end: start + len } : null;
+  return { complete: size > 0 && d.getBigInt64(6, true) === BigInt(size), old: hv < 4, version, tick, shot };
+}
+// A PNG of a sane size (its first 24 bytes): anything else in the picture's place is not shown.
+export function pngOk(b) {
+  if (!b || b.length < 24 || [137, 80, 78, 71, 13, 10, 26, 10].some((x, i) => b[i] !== x)) return false;
+  const d = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const w = d.getUint32(16), hh = d.getUint32(20);
+  return w > 0 && hh > 0 && w <= 4096 && hh <= 4096;
+}
+
+// The saves in a chosen folder, newest first. FILES: [{ path: 'Save/a.dsv', size, mtime }], as the browser lists them
+// (the first part is the chosen folder). Taken from the chosen folder itself; when it has no .dsv, from a
+// "Dyson Sphere Program/Save" folder inside it (the one with the newest save). Other subfolders are left out.
+// Returns { saves: [{ stem, title, mtime, size, files: [index], dsv: index, error }], more, elsewhere }: MORE saves past
+// the limit, ELSEWHERE .dsv files in folders that were not looked at.
+export const FOLDER_SAVES_MAX = 500;
+export function folderSaves(files, limit = FOLDER_SAVES_MAX) {
+  const dirs = new Map();
+  let dsvs = 0;
+  (files || []).forEach((f, i) => {
+    const parts = String(f.path || '').split('/').filter(Boolean);
+    const name = parts.pop() || '';
+    const m = UPLOAD_KIND.exec(name);
+    if (!m) return;
+    const key = parts.join('/');
+    if (!dirs.has(key)) dirs.set(key, { depth: parts.length, newest: -1, stems: new Map() });
+    const dir = dirs.get(key);
+    const stem = m[1] || m[3], dsv = m[2] === 'dsv';
+    if (!dir.stems.has(stem)) dir.stems.set(stem, { stem, dsv: -1, files: [], size: 0, mtime: 0 });
+    const s = dir.stems.get(stem);
+    s.files.push(i);
+    s.size += f.size || 0;
+    if (dsv) { s.dsv = i; s.mtime = f.mtime || 0; dir.newest = Math.max(dir.newest, s.mtime); dsvs += 1; }
+  });
+  const withSaves = [...dirs].filter(([, d]) => d.newest >= 0);
+  const top = withSaves.find(([, d]) => d.depth <= 1);
+  const inside = withSaves.filter(([k]) => /(^|\/)Dyson Sphere Program\/Save$/i.test(k)).sort((a, b) => b[1].newest - a[1].newest)[0];
+  const pick = top || inside;
+  const all = pick ? [...pick[1].stems.values()].filter((s) => s.dsv >= 0) : [];
+  all.sort((a, b) => b.mtime - a.mtime || a.stem.localeCompare(b.stem));
+  const saves = all.slice(0, limit).map((s) => {
+    const auto = /^_autosave_(\d+)$/.exec(s.stem);
+    const f = files[s.dsv];
+    return { ...s, title: s.stem === '_lastexit_' ? 'Last exit' : auto ? `Autosave ${Number(auto[1]) + 1}` : s.stem,
+      error: uploadPlan([{ name: `${s.stem}.dsv`, size: f.size }], [], undefined).items[0].error };
+  });
+  return { saves, more: all.length - saves.length, elsewhere: dsvs - all.length };
+}
+
+// One line of the finder's list: SAVE from folderSaves, HEAD from readSaveHeader (undefined: not read yet), GAME: the
+// server's game version. blocked: why it cannot be ticked, or ''.
+const versionNewer = (a, b) => {
+  const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+  if (x.some(Number.isNaN) || y.some(Number.isNaN) || !b) return false;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return false;
+};
+export function finderRow(save, head, game, files) {
+  let blocked = save.error || '';
+  if (!blocked && head === null) blocked = 'not a Dyson Sphere Program save';
+  if (!blocked && head) {
+    if (!head.complete) blocked = 'incomplete: cut short, or the game is still writing it';
+    else if (head.old) blocked = 'saved with a game too old to read here';
+    else if (versionNewer(head.version, game)) blocked = `saved with game ${head.version}, newer than the server's ${game}`;
+  }
+  const out = [fmtBytes(save.size)];
+  if (head && head.tick >= 0) out.push(`play time ${fmtPlayTime(head.tick / 216000)}`);
+  if (head) out.push(`game ${head.version}`);
+  const server = save.files.some((i) => String(files[i].path).endsWith('.server') && files[i].size > 0);
+  out.push(server ? 'with its players' : 'single-player');
+  return { title: save.title, file: save.title === save.stem ? '' : `${save.stem}.dsv`, facts: out.filter(Boolean), blocked };
+}
+
+// The finder's status line. FINDER: { busy, found (folderSaves, or null: nothing chosen), info: { count, cut, unreadable } }.
+export function finderStatus({ busy, found, info = {} }) {
+  if (busy) return 'Reading the folder…';
+  if (!found) return '';
+  const n = found.saves.length, away = found.elsewhere;
+  if (n) {
+    return [`${n} ${n === 1 ? 'save' : 'saves'} found, newest first. Tick the ones to bring over.`,
+      found.more ? `${found.more} older ones are not listed.` : '',
+      away ? `${away} more .dsv ${away === 1 ? 'file' : 'files'} in other folders ${away === 1 ? 'is' : 'are'} not listed: choose the folder that holds them.` : '',
+      info.cut ? 'The folder is very big: not all of it was read.' : ''].filter(Boolean).join(' ');
+  }
+  if (away) return 'No saves right in that folder, only in folders inside it. Choose the folder that holds the .dsv files.';
+  if (info.cut) return 'That folder is too big to search. Choose the Save folder itself, at the path above.';
+  if (info.unreadable) return 'That folder, or a part of it, could not be read. Try the Choose save folder button.';
+  if (!info.count) return 'That folder is empty.';
+  return 'No saves (.dsv files) in that folder. Choose the Save folder at the path above.';
+}
+
 // After a batch of uploads: the files next to a save that went in while their .dsv did not (cancelled, refused).
 // They wait alone in saves/import, where the import list does not show them. UPLOADS: [{ name, stem, dsv, state }].
 // Returns a sentence, or ''.
