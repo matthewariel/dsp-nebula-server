@@ -129,6 +129,7 @@ steam_fonts() {
 #   step_since  when that step began, so the page can show how long it has taken so far
 #   last        the last step this run goes through (LOGIN_LAST): save-sign-in for the steam-login mode
 #   storage     "shfs" when this container's folders go through Unraid's user share layer (storage_check), else ""
+#   storage_path  for shfs: the Appdata folder as a pool path (/mnt/cache/...), when it could be told; else ""
 #   notices     a list of short ids (DSP_NOTICES, see notice_add); the page has the text for each. No free text.
 #   world       the running world's id (DSP_WORLD; empty when worlds are off or before the first start)
 #   switching   the world a switch goes to while it is under way (DSP_SWITCHING), else ""
@@ -164,8 +165,8 @@ login_status() {
   # A failure belongs to the step that was under way.
   step="$(status_step "$state")" || step="$(sed -n 's/.*"step":"\([a-z-]*\)".*/\1/p' <<<"$old")"
   if [[ -n "$step" && "$old" == *"\"step\":\"$step\""* ]]; then begun="$(sed -n 's/.*"step_since":\([0-9]*\).*/\1/p' <<<"$old")"; fi
-  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s","storage":"%s","notices":[%s],"world":"%s","switching":"%s","switch_failed":"%s","needs_attention":"%s"}\n' \
-    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" "${DSP_STORAGE:-}" "$notices" \
+  printf '{"state":"%s","detail":"%s","since":%s,"step":"%s","step_since":%s,"last":"%s","storage":"%s","storage_path":"%s","notices":[%s],"world":"%s","switching":"%s","switch_failed":"%s","needs_attention":"%s"}\n' \
+    "$state" "$detail" "$now" "$step" "${begun:-$now}" "${LOGIN_LAST:-server-running}" "${DSP_STORAGE:-}" "$(status_text "${DSP_STORAGE_PATH:-}")" "$notices" \
     "$(status_text "${DSP_WORLD:-}")" "$(status_text "${DSP_SWITCHING:-}")" "$(status_text "${DSP_SWITCH_FAILED:-}")" \
     "$(status_text "${DSP_NEEDS_ATTENTION:-}")" >"$LOGIN_STATUS_FILE.tmp"
   mv -f "$LOGIN_STATUS_FILE.tmp" "$LOGIN_STATUS_FILE"
@@ -196,18 +197,37 @@ storage_shfs() {
            if ($(i + 1) == "fuse.shfs" && $5 ~ /^\/(appdata|steam|game|mods|data)(\/|$)/) print $5
            break } }' "$f" 2>/dev/null || true
 }
-STORAGE_NOTE="That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache), when the appdata share is kept on that pool only."
-# storage_check: once per start. Sets DSP_STORAGE (shfs or empty; login_status passes it on to the setup page) and,
-# for shfs, logs one line. It is a note, not an error: everything works, only slower.
+# storage_pool_path: the folder mounted at /appdata, as a pool path (/mnt/cache/...): the same folder without the
+# share layer when the share is kept on that pool only. From mountinfo's root field (the path inside /mnt/user);
+# nothing when /appdata is not on shfs or the field is not a plain path.
+storage_pool_path() {
+  local f="${DSP_MOUNTINFO:-/proc/self/mountinfo}" root
+  [[ -r "$f" ]] || return 0
+  root="$(awk '{ for (i = 7; i < NF; i++) if ($i == "-") {
+                   if ($(i + 1) == "fuse.shfs" && $5 == "/appdata") print $4
+                   break } }' "$f" 2>/dev/null | head -n 1)" || true
+  root="$(printf '%b' "$root")"   # mountinfo writes a space as \040
+  [[ "$root" =~ ^/[^\"[:cntrl:]]+$ && "$root" != */ && "$root" != *..* ]] || return 0
+  printf '/mnt/cache%s' "$root"
+}
+# storage_note [POOL_PATH]: the advice of the log line; the setup page has the same words (web/tracker.js).
+storage_note() {
+  local to="the same folder under /mnt/cache instead of /mnt/user"
+  [[ -z "${1:-}" ]] || to="$1"
+  printf 'That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to %s (your pool'"'"'s name in place of cache), when the appdata share is kept on that pool only. It is the same folder, so nothing is lost or downloaded again.' "$to"
+}
+# storage_check: once per start. Sets DSP_STORAGE (shfs or empty) and DSP_STORAGE_PATH (storage_pool_path);
+# login_status passes both on to the setup page. For shfs it logs one line. It is a note, not an error: everything works, only slower.
 storage_check() {
   local paths
   paths="$(storage_shfs | tr '\n' ' ')"; paths="${paths% }"
-  DSP_STORAGE=""
+  DSP_STORAGE=""; DSP_STORAGE_PATH=""
   if [[ -n "$paths" ]]; then
     DSP_STORAGE=shfs
-    log "Storage: ${paths// /, } is on an Unraid user share (/mnt/user, through shfs). $STORAGE_NOTE"
+    DSP_STORAGE_PATH="$(storage_pool_path)"
+    log "Storage: ${paths// /, } is on an Unraid user share (/mnt/user, through shfs). $(storage_note "$DSP_STORAGE_PATH")"
   fi
-  export DSP_STORAGE
+  export DSP_STORAGE DSP_STORAGE_PATH
 }
 
 # Steam's sign-in window is on screen (its title depends on the language, its window class does not).

@@ -102,16 +102,31 @@ export const NOTICE = {
   'steam-sign-in': ['Steam needs a new sign-in',
     'The game could not be updated because Steam asks for a new sign-in. Restart the container and open this page to '
     + 'sign in; the update then goes on.'],
-  shfs: ['Slower on /mnt/user',
-    'The appdata folder is on /mnt/user, which goes through Unraid\'s share layer. That works, but the first start '
-    + 'writes many small files and is much slower there: about 23 minutes on one server, against about 1 minute on a '
-    + 'pool path. To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your '
-    + 'pool\'s name in place of cache), when the appdata share is kept on that pool only.'],
+  shfs: ['Slower on /mnt/user', shfsText('')],
 };
+// The storage note, naming this container's own folder as a pool path when the container could tell it
+// (status.storage_path, storage_pool_path in bin/lib.sh); the log line says the same.
+export function shfsText(poolPath) {
+  const to = typeof poolPath === 'string' && /^\/mnt\/[^"\\<>\u0000-\u001f]+$/.test(poolPath)
+    ? poolPath : 'the same folder under /mnt/cache instead of /mnt/user';
+  return 'The appdata folder is on /mnt/user, which goes through Unraid\'s share layer. That works, but the first '
+    + 'start writes many small files and is much slower there: about 23 minutes on one server, against about 1 minute '
+    + `on a pool path. To speed it up, set the Appdata path to ${to} (your pool's name in place of cache), `
+    + 'when the appdata share is kept on that pool only. It is the same folder, so nothing is lost or downloaded again.';
+}
 // Added to the "taking longer" note when the folders are on a user share.
 export const SLOW_STORAGE = {
   shfs: 'The appdata folder on /mnt/user makes it slower too; see the note about it on this page.',
 };
+
+// Steps that wait for the person at the page: marked "Needs you" until they are done, so nobody leaves the page
+// expecting the setup to go on by itself.
+export const NEEDS_YOU = ['sign-in'];
+// The whole first start, shown under the page's title. Measured: Wine, Steam and the server about 5 minutes on a
+// pool path; the game is about 17 GB (about 3 minutes at 1 Gbit/s, about 25 minutes at 100 Mbit/s).
+export const ETA = 'A first start takes about 10 minutes, plus your Steam sign-in. The game download (about 17 GB) '
+  + 'takes longer on a slower connection: about 25 minutes at 100 Mbit/s.';
+export const ETA_SHFS = 'On /mnt/user, up to about 25 minutes more (see the note below).';
 
 // Shown under a finished step.
 export const DONE_NOTE = {
@@ -140,7 +155,8 @@ export function duration(seconds) {
 //   title, text, elapsed ('' when not counting), usually, slow (a note once the step takes far longer than
 //   usually; then usually is ''), percent (0-100 from a text like "40% of 1.9 GB", else
 //   null), stepNo (1-based, 0 for none), total, tone, covered, final, notices ([{ title, text }], the storage
-//   note first), notice (the first of them, or null)
+//   note first), notice (the first of them, or null), eta (the whole first start, under the title; '' once done)
+//   rows[].needs: the step waits for the person at the page (NEEDS_YOU) and is not done yet
 export function view(status, now) {
   const state = status && TEXT[status.state] ? status.state : 'starting';
   const detail = (status && typeof status.detail === 'string' && status.detail) || '';
@@ -154,7 +170,8 @@ export function view(status, now) {
   const here = final ? 'done' : broken ? 'failed' : state === 'lost' ? 'stopped' : 'current';
   const rows = steps.map((s, i) => {
     const mark = at < 0 ? (final ? 'done' : 'waiting') : i < at ? 'done' : i === at ? here : 'waiting';
-    return { id: s.id, label: s.label, mark, note: mark === 'done' ? DONE_NOTE[s.id] || '' : '' };
+    return { id: s.id, label: s.label, mark, note: mark === 'done' ? DONE_NOTE[s.id] || '' : '',
+      needs: NEEDS_YOU.includes(s.id) && mark !== 'done' };
   });
   const begun = status && Number.isFinite(status.step_since) ? status.step_since : NaN;
   const counting = here === 'current' && Number.isFinite(begun) && Number.isFinite(now) && now >= begun - 5;
@@ -165,7 +182,8 @@ export function view(status, now) {
   const storage = status && status.storage === 'shfs' ? 'shfs' : '';
   const ids = [storage, ...(status && Array.isArray(status.notices) ? status.notices : [])]
     .filter((id, i, all) => id && (id === 'shfs') === (i === 0) && known(id) && all.indexOf(id) === i);
-  const notices = ids.map((id) => ({ title: NOTICE[id][0], text: NOTICE[id][1] }));
+  const notices = ids.map((id) => ({ title: NOTICE[id][0],
+    text: id === 'shfs' ? shfsText(status && status.storage_path) : NOTICE[id][1] }));
   return {
     rows,
     title,
@@ -181,5 +199,6 @@ export function view(status, now) {
     final,
     notices,
     notice: notices[0] || null,
+    eta: final || lastId !== 'server-running' ? '' : [ETA, storage ? ETA_SHFS : ''].filter(Boolean).join(' '),
   };
 }

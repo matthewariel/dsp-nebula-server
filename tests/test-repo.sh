@@ -241,6 +241,10 @@ for what in "migrated_at" "previous.restore/" "ionice -c2 -n7" "world apply --fi
 done
 check "template: SAVE also names a save in the Save folder" '[[ "$(tpl_attr SAVE Description)" == *"save name in the running world"* ]]'
 check "compose: the WebUI stays on this machine by default" 'grep -qE "^      - \"127\.0\.0\.1:8479:6080/tcp\"" docker-compose.yml'
+check "setup page: says why a Steam sign-in is needed (real Steam, no emulator)" 'grep -q "id=\"why-steam\"" web/index.html && grep -q "no Steam emulator, no" web/index.html'
+check "setup page: that note stands out while Steam asks for the sign-in" 'grep -qF "classList.toggle('"'"'spotlight'"'"', status.state === '"'"'waiting-for-sign-in'"'"')" web/app.js && grep -q "\.note\.spotlight" web/index.html'
+check "setup page: a place for the time estimate under the title" 'grep -q "<p id=\"setup-eta\"" web/index.html && grep -q "setup-eta" web/app.js'
+check "setup page: the Needs you badge is drawn" 'grep -qF "row.needs ? h('"'"'span'"'"', { class: '"'"'needs-you'"'"' }, '"'"'Needs you'"'"')" web/app.js && grep -q "\.needs-you" web/index.html'
 check "README: other hosts say it is tested on Unraid" 'grep -q "^\*\*Tested on Unraid.\*\* " README.md'
 check "README: docker run gives the stop the same 150 s as Compose" 'grep -q -- "--stop-timeout 150" README.md && grep -q "stop_grace_period: 150s" docker-compose.yml'
 check "README: docker run keeps the WebUI on this machine" 'grep -q -- "-p 127.0.0.1:8479:6080/tcp" README.md'
@@ -266,8 +270,8 @@ check "no exclusive-shares advice anywhere" '! grep -rniE "exclusive share|Permi
 check "README: install step points to the storage advice" 'grep -qF "See [Storage on Unraid](#storage-on-unraid)." README.md'
 check "README: troubleshooting row for the Storage: line" 'grep -qE "^\| The first start takes a long time .*Storage:" README.md'
 # The log line and the page say the same thing.
-for what in "$pool_path" "when the appdata share is kept on that pool only" "That works, but"; do
-  check "log line names '$what'" 'grep "^STORAGE_NOTE=" bin/lib.sh | grep -qF -- "$what"'
+for what in "the same folder under /mnt/cache instead of /mnt/user" "when the appdata share is kept on that pool only" "That works, but" "It is the same folder, so nothing is lost or downloaded again."; do
+  check "log line names '$what'" 'sed -n "/^storage_note() {/,/^}/p" bin/lib.sh | grep -qF -- "$what"'
   check "page note names '$what'" 'grep -qF -- "$what" web/tracker.js'
 done
 

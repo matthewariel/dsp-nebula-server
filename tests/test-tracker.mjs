@@ -121,7 +121,12 @@ eq('page: checking', 'wwwwwwwwww', marks(view({ state: 'checking' }, now)));
 // --- storage on an Unraid user share (status.storage "shfs"): a calm note, and a word in the "taking longer" note
 v = view(st('starting', { storage: 'shfs' }), now);
 eq('shfs: notice title', 'Slower on /mnt/user', v.notice && v.notice.title);
-eq('shfs: notice names the pool path', true, v.notice.text.includes('/mnt/cache/appdata/dyson-sphere-program-nebula'));
+eq('shfs: without a path, no folder named', true, v.notice.text.includes('the same folder under /mnt/cache instead of /mnt/user') && !v.notice.text.includes('dyson-sphere-program-nebula'));
+eq('shfs: names the own folder', true, view(st('starting', { storage: 'shfs', storage_path: '/mnt/cache/appdata/dsp-nebula-test' }), now).notice.text.includes('set the Appdata path to /mnt/cache/appdata/dsp-nebula-test (your'));
+eq('shfs: says nothing is lost', true, v.notice.text.includes('It is the same folder, so nothing is lost'));
+for (const bad of ['/etc/passwd', '/mnt/cache/<b>x', 1, null, '/mnt/a"b']) {
+  eq(`shfs: odd path ${String(bad)} not used`, true, view(st('starting', { storage: 'shfs', storage_path: bad }), now).notice.text.includes('the same folder under /mnt/cache'));
+}
 eq('shfs: notice names the caveat', true, v.notice.text.includes('when the appdata share is kept on that pool only'));
 eq('shfs: notice gives only the pool path', false, /exclusive|stop the array/i.test(v.notice.text));
 eq('shfs: notice says it works', true, v.notice.text.includes('That works, but'));
@@ -183,6 +188,19 @@ eq('duration s', '45 s', duration(45));
 eq('duration min', '3 min 05 s', duration(185));
 eq('duration h', '1 h 02 min', duration(3720));
 eq('duration negative', '0 s', duration(-3));
+
+// --- "Needs you" on the sign-in step until it is done, and the whole first start under the title
+const needs = (s) => view(st(s), now).rows.filter((r) => r.needs).map((r) => r.id).join(',');
+eq('needs you: before the sign-in', 'sign-in', needs('wine-prefix'));
+eq('needs you: at the sign-in', 'sign-in', needs('waiting-for-sign-in'));
+eq('needs you: gone once signed in', '', needs('game-download'));
+eq('needs you: gone when running', '', needs('server-running'));
+eq('eta: shown while setting up', true, /^A first start takes about 10 minutes/.test(view(st('wine-prefix'), now).eta));
+eq('eta: names the download', true, view(st('game-download'), now).eta.includes('about 17 GB'));
+eq('eta: on shfs it says more', true, view(st('wine-prefix', { storage: 'shfs' }), now).eta.includes('On /mnt/user'));
+eq('eta: not without shfs', false, view(st('wine-prefix'), now).eta.includes('/mnt/user'));
+eq('eta: gone when running', '', view(st('server-running'), now).eta);
+eq('eta: not for a sign-in only run', '', view(st('waiting-for-sign-in', { last: 'save-sign-in' }), now).eta);
 
 if (fails) { console.log(`${fails} of ${checks} checks failed`); process.exit(1); }
 console.log(`All ${checks} checks passed`);

@@ -115,6 +115,9 @@ function renderSetup(m) {
 
 function drawSteps(status) {
   const v = view(status, now());
+  // The Steam window asks for the sign-in: the note on why it is needed stands out next to it.
+  const why = $('why-steam');
+  if (why) why.classList.toggle('spotlight', status.state === 'waiting-for-sign-in');
   const time = [v.elapsed, v.usually].filter(Boolean).join(' · ');
   const key = JSON.stringify({ ...v, elapsed: !!v.elapsed, state: status.state });
   if (key === drawn) {
@@ -123,6 +126,8 @@ function drawSteps(status) {
     return;
   }
   drawn = key;
+  $('setup-eta').textContent = v.eta;
+  $('setup-eta').hidden = !v.eta;
   $('track').replaceChildren(...trackRows(v, time));
   if (v.stepNo === 0 && !v.final) {
     $('track').prepend(h('li', { class: `t-step ${({ bad: 'failed', lost: 'stopped' })[v.tone] || 'current'}` },
@@ -146,7 +151,8 @@ function drawSteps(status) {
 function trackRows(v, time) {
   return v.rows.map((row) => {
     const li = h('li', { class: `t-step ${row.mark}`, 'aria-current': row.mark === 'current' ? 'step' : null },
-      h('span', { class: 'mark', 'aria-hidden': 'true' }), h('span', { class: 't-label' }, row.label));
+      h('span', { class: 'mark', 'aria-hidden': 'true' }), h('span', { class: 't-label' }, row.label,
+        row.needs ? h('span', { class: 'needs-you' }, 'Needs you') : null));
     const more = (cls, text) => { if (text) li.append(h('div', { class: `t-more ${cls}` }, text)); };
     if (row.mark === 'done') more('t-note', row.note);
     if (['current', 'failed', 'stopped'].includes(row.mark)) {
