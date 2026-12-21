@@ -254,13 +254,28 @@ eq('speed: not known yet', 'not known yet (it needs two autosaves of this run)',
 eq('speed: paused', 'paused (nobody connected)', V.speedText({ ups: 0, paused: true, at: now }));
 const at = new Date(now * 1000);
 const hhmm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
-eq('speed: full', `about 60 ticks per second (60 is full speed), from the last two autosaves, ${hhmm}`, V.speedText({ ups: 59.8, paused: false, at: now }));
+eq('speed: full', `about 60 ticks per second (60 is full speed), from the last two autosaves, ${hhmm}`, V.speedText({ ups: 59.8, paused: false, at: now }, 1, now));
 eq('speed: slow, one decimal', true, V.speedText({ ups: 7.04, paused: false, at: now }).startsWith('about 7 ticks'));
 eq('speed: slower', true, V.speedText({ ups: 4.26, paused: false, at: now }).startsWith('about 4.3 ticks'));
-const run = V.serverView(S('server-running', { speed: { ups: 30, paused: false, at: now, running_since: now - 3 * 3600 - 20 * 60 } }), now, list);
+const run = V.serverView(S('server-running', { players: 1, speed: { ups: 30, paused: false, at: now, running_since: now - 3 * 3600 - 20 * 60 } }), now, list);
 eq('server: game speed line', true, run.speed.startsWith('about 30 ticks per second'));
 eq('server: running for', true, run.uptime.startsWith('3 h 20 min (since '));
 eq('server: no speed while loading', ['', ''], ((v) => [v.speed, v.uptime])(V.serverView(S('server-loading'), now, list)));
+// Nobody connected: Nebula pauses the game and no autosave comes, so the last number is shown as an old one.
+eq('speed: nobody connected, last measured', `paused while nobody is connected (last measured: about 60 ticks per second, ${hhmm})`,
+  V.speedText({ ups: 59.8, paused: false, at: now }, 0, now));
+eq('speed: nobody connected, nothing measured', 'paused while nobody is connected', V.speedText({ ups: null, paused: false, at: null }, 0, now));
+eq('speed: an old measurement has its date', true, V.speedText({ ups: 59.8, paused: false, at: now - 2 * 86400 }, 0, now)
+  .endsWith(`, ${V.fmtWhen(now - 2 * 86400)})`));
+eq('speed: players connected', true, V.speedText({ ups: 59.8, paused: false, at: now }, 2, now).startsWith('about 60 ticks'));
+const idle = V.serverView(S('server-running', { players: 0, speed: { ups: 57, paused: false, at: now - 3600, running_since: now - 7200 } }), now, list);
+eq('server: speed with nobody connected', true, idle.speed.startsWith('paused while nobody is connected (last measured: about 57'));
+// The tab's redraw key: the clock alone (every poll) does not redraw it; the minute and real changes do.
+const k0 = V.tabKey('saves', { now: 600, rev: 1 }, null);
+eq('tabKey: same minute, no redraw', k0, V.tabKey('saves', { now: 659, rev: 1 }, null));
+eq('tabKey: next minute redraws', false, k0 === V.tabKey('saves', { now: 660, rev: 1 }, null));
+eq('tabKey: a change redraws', false, k0 === V.tabKey('saves', { now: 600, rev: 2 }, null));
+eq('tabKey: no state', JSON.stringify(['server', null]), V.tabKey('server', null));
 eq('fmtDuration', ['1 min', '45 min', '2 h', '3 h 5 min', '1 day', '2 days 4 h', ''], [10, 2700, 7200, 11100, 86400, 187200, -1].map(V.fmtDuration));
 
 // --- the Server log panel
@@ -268,6 +283,8 @@ eq('log: loading', { lines: [], empty: 'Loading…' }, V.logView(null, 'server')
 eq('log: server lines', { lines: ['[10:00:00] a', 'b'], empty: '' }, V.logView({ server: ['[10:00:00] a', 'b'], game: [] }, 'server'));
 eq('log: game empty', 'The game has not written anything yet.', V.logView({ server: ['x'], game: [] }, 'game').empty);
 eq('log: server empty', 'Nothing logged yet.', V.logView({ server: [], game: [] }, 'server').empty);
+eq('log: needs the PIN', { lines: [], empty: 'Enter the PIN to see the log.' }, V.logView({ ok: false, error: 'pin-required' }, 'server'));
+eq('log: read-only address', V.READONLY.host, V.logView({ ok: false, error: 'host', message: 'x' }, 'server').empty);
 
 // --- uploads: which files go, in which order, and why not
 const P = (files, inImport, free) => V.uploadPlan(files.map(([name, size]) => ({ name, size })), inImport, free);
@@ -281,7 +298,18 @@ eq('upload: refusals', ['not a plain file name', 'not a plain file name', 'not a
 eq('upload: a .server next to a .dsv already in the import folder', '', P([['old.server', 5]], ['old.dsv'], 50e9).items[0].error);
 eq('upload: already there', 'in the import folder already', P([['x.dsv', 5]], ['x.dsv'], 50e9).items[0].error);
 eq('upload: no room for it', true, P([['big.dsv', 10e9]], [], 10.5e9).items[0].error.startsWith('not enough free disk space'));
-eq('upload: room for it', '', P([['big.dsv', 10e9]], [], 12e9).items[0].error);
+// Room for the upload, its copy at the import, and 5 GB that stays free.
+eq('upload: no room for the import after it', 'not enough free disk space: 25.0 GB is needed (the upload, its copy when it is imported, and 5 GB that stays free for the game\'s saves), 24.0 GB is free',
+  P([['big.dsv', 10e9]], [], 24e9).items[0].error);
+eq('upload: room for it', '', P([['big.dsv', 10e9]], [], 26e9).items[0].error);
+eq('upload: a file next to a save over 2 GB', 'larger than 2 GB; the files next to a save are small', P([['x.dsv', 5], ['x.server', 3e9]], [], 50e9).items[1].error);
+// Files next to a save that went in while their .dsv did not.
+const U = (...rows) => rows.map(([name, stem, dsv, state]) => ({ name, stem, dsv, state }));
+eq('upload leftovers: none', '', V.uploadLeftovers(U(['a.server', 'a', false, 'done'], ['a.dsv', 'a', true, 'done'])));
+eq('upload leftovers: the .dsv cancelled', 'a.server, a.moddsv are still in saves/import without a.dsv: drop the .dsv again, or delete them there.',
+  V.uploadLeftovers(U(['a.server', 'a', false, 'done'], ['a.moddsv', 'a', false, 'done'], ['a.dsv', 'a', true, 'cancelled'], ['b.dsv', 'b', true, 'done'])));
+eq('upload leftovers: one', 'a.server is still in saves/import without a.dsv: drop the .dsv again, or delete it there.',
+  V.uploadLeftovers(U(['a.server', 'a', false, 'done'], ['a.dsv', 'a', true, 'failed'])));
 eq('upload: free unknown', '', P([['big.dsv', 10e9]], [], undefined).items[0].error);
 eq('upload: nothing', { items: [], send: [], total: 0 }, V.uploadPlan([], [], 1));
 eq('error: upload codes', ['That file is not a Dyson Sphere Program save.', 'The upload stopped before the whole file arrived.'], [V.errorText('not-a-save', ''), V.errorText('cut-short', '')]);

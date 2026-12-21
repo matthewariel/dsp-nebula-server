@@ -1782,7 +1782,7 @@ class SettingsStore(Base):
         quiet(self.s().change, {"set": {"backups_on": True}})
         self.assertEqual((bk.Config().on, bk.Config().keep), (True, 12))
         quiet(self.s().change, {"set": {"backups_on": False}})
-        self.assertIn("turned off in the WebUI", bk.status_line(bk.Config()))
+        self.assertIn("turned off in the WebUI (Backups tab)", bk.status_line(bk.Config()))
         # A mode without backups (a hook): off, whatever is stored.
         quiet(self.s().change, {"set": {"backups_on": True}})
         os.environ["DSP_BACKUPS_OFF"] = "1"

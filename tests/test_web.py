@@ -899,8 +899,44 @@ class Hardening(Web):
         self.assertEqual((st, body["error"]), (400, "bad-request"))
         self.assertNotIn("forged", self.log())
 
+    def test_starts_with_a_broken_settings_file(self):
+        (self.data / "settings.json").write_text("{not json")
+        self.start()
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["auth"]["writable"], s["auth"]["why_readonly"]), (False, "settings"))
+        self.assertIn("the settings file cannot be read", self.log())
+
 
 class LogAndSpeed(Web):
+    def test_log_needs_write_access(self):
+        # The log names client addresses and every action: with a PIN set, only a session reads it, also by IP.
+        self.set_pin("8642")
+        self.start()
+        for host in (f"127.0.0.1:{self.port}", f"203.0.113.7:{self.port}", f"dsp.local:{self.port}"):
+            st, _, body = self.req("GET", "/api/log", host=host)
+            self.assertEqual((st, body["error"]), (401, "pin-required"), host)
+        _, h, _ = self.post("/api/login", {"pin": "8642"})
+        st, _, body = self.req("GET", "/api/log", headers={"Cookie": h["set-cookie"].split(";")[0]})
+        self.assertEqual((st, body["ok"]), (200, True))
+
+    def test_log_moves_aside_and_refusals_are_counted(self):
+        slog = self.b / "logs" / "server.log"
+        slog.parent.mkdir()
+        slog.write_bytes(b"x" * ((4 << 20) + 10))
+        self.start(DSP_LOG_FILE=slog)
+        self.assertEqual(slog.with_name("server.log.1").stat().st_size, (4 << 20) + 10)
+        self.assertLess(slog.stat().st_size, 1000)
+        for _ in range(60):  # refused before any check of who it is: at most 20 lines a minute from one address
+            self.post("/api/worlds/new", {"id": "x"}, headers={"X-DSP-Request": None})
+        self.assertEqual(slog.read_text().count("new -> csrf"), 20)
+        # An upload's name is not logged before it passes the checks.
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", "/api/upload?name=INJECTED%20TEXT.dsv", body=b"VFSAVE",
+                  headers={"Content-Type": "application/octet-stream", "Origin": "http://evil.example"})
+        self.assertEqual(c.getresponse().status, 403)
+        c.close()
+        self.assertNotIn("INJECTED", self.log())
+
     def test_server_log_tail_noise_and_secrets(self):
         slog = self.b / "logs" / "server.log"
         slog.parent.mkdir()
@@ -947,6 +983,8 @@ class LogAndSpeed(Web):
 
 
 class Upload(Web):
+    env_extra = {"DSP_UPLOAD_MARGIN": str(1 << 20)}  # the 5 GB that stay free: 1 MiB here (a test disk is small)
+
     def up(self, name, data, headers=None, host=None, mtime=None, step=1 << 20, gap=0.0, stop_after=None, length=None):
         """POST /api/upload as the page sends it: (status, JSON). STOP_AFTER bytes: the connection is closed there
         (a cancel); then (None, None)."""
@@ -1045,6 +1083,77 @@ class Upload(Web):
         self.assertEqual((st, body["error"]), (507, "no-room"))
         self.assertEqual(self.imp(), [])
 
+    def test_room_for_the_import_too(self):
+        # The import copies the save into saves/worlds (same disk here): the upload needs twice its size, plus the
+        # room that stays free. 1 GiB announced, with room for 1.5 GiB: refused before any byte is read.
+        (self.worlds / "worlds").mkdir()
+        st = os.statvfs(self.worlds / "import")
+        free = st.f_bavail * st.f_frsize
+        if free < 2 << 30:
+            self.skipTest("needs 2 GiB free on the test disk")
+        self.start(DSP_UPLOAD_MARGIN=free - (3 << 29))
+        st, body = self.up("big.dsv", b"", length=1 << 30)
+        self.assertEqual((st, body["error"]), (507, "no-room"), body)
+        self.assertIn("its copy when it is imported", body["message"])
+        # The files next to a save are capped lower than the .dsv.
+        self.stop()
+        self.start()
+        st, body = self.up("big.server", b"", length=(2 << 30) + 1)
+        self.assertEqual((st, body["error"]), (413, "too-large"))
+
+    def test_refusal_reaches_a_sender_still_sending(self):
+        (self.worlds / "import" / "dup.dsv").write_bytes(b"mine")
+        self.start()
+        data = self.save_bytes(64 << 20)
+        # As a browser sends: the whole body first (a send that fails is what the page sees), then the answer.
+        c = socket.create_connection(("127.0.0.1", self.port))
+        c.sendall(f"POST /api/upload?name=dup.dsv HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://127.0.0.1:"
+                  f"{self.port}\r\nX-DSP-Request: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+                  f"{len(data)}\r\n\r\n".encode())
+        c.settimeout(15)
+        c.sendall(data)  # raised ConnectionResetError / BrokenPipeError when the rest was not read
+        answer = b""
+        while chunk := c.recv(65536):
+            answer += chunk
+        c.close()
+        self.assertTrue(answer.startswith(b"HTTP/1.1 409"), answer[:100])
+        self.assertIn(b'"error":"exists"', answer)
+        self.assertEqual((self.worlds / "import" / "dup.dsv").read_bytes(), b"mine")
+
+    def test_time_from_the_browser_is_clamped(self):
+        self.start()
+        data = self.save_bytes(4096)
+        ahead = int((time.time() + 5 * 3600) * 1000)
+        self.assertEqual(self.up("a.dsv", data, mtime=ahead)[0], 200)
+        self.assertLessEqual((self.worlds / "import" / "a.dsv").stat().st_mtime, time.time() + 1)
+        self.assertEqual(self.up("b.dsv", data, mtime=1000)[0], 200)  # 1970: not a real time, the upload's own
+        self.assertGreater((self.worlds / "import" / "b.dsv").stat().st_mtime, time.time() - 60)
+
+    def test_a_dripping_sender_is_dropped(self):
+        self.start(DSP_UPLOAD_IDLE_S=3, DSP_UPLOAD_GRACE_S=2, DSP_UPLOAD_MIN_RATE=65536)
+        c = socket.create_connection(("127.0.0.1", self.port))
+        c.sendall(f"POST /api/upload?name=drip.dsv HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://127.0.0.1:"
+                  f"{self.port}\r\nX-DSP-Request: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000"
+                  "\r\n\r\nVFSAVE".encode())
+        c.setblocking(False)
+        t0, answer = time.monotonic(), b""
+        while time.monotonic() - t0 < 12 and b"cut-short" not in answer:
+            try:
+                c.send(b"x")
+            except OSError:
+                pass
+            time.sleep(0.5)
+            try:
+                answer += c.recv(4096)
+            except BlockingIOError:
+                pass
+            except OSError:
+                break
+        c.close()
+        self.assertIn(b"cut-short", answer)
+        self.assertLess(time.monotonic() - t0, 8)
+        self.assertEqual(self.up("next.dsv", self.save_bytes(4096))[0], 200)  # the slot is free again
+
     def test_cancel_one_at_a_time_and_slow_bodies(self):
         # Only the headers have the request time-out (here 2 s); the body may take longer, with pauses under the
         # idle time-out (here 3 s).
@@ -1109,6 +1218,18 @@ class Units(unittest.TestCase):
             self.assertTrue(self.web.client_is_home(ip), ip)
         for ip in ("8.8.8.8", "2001:4860::1", "::ffff:8.8.8.8", "100.128.0.1", "", "nonsense"):
             self.assertFalse(self.web.client_is_home(ip), ip)
+
+    def test_move_never_replaces(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, dest = Path(d) / "a", Path(d) / "b"
+            src.write_text("upload")
+            dest.write_text("copied in meanwhile")
+            with self.assertRaises(FileExistsError):
+                self.web.move_no_replace(src, dest)
+            self.assertEqual((dest.read_text(), src.exists()), ("copied in meanwhile", True))
+            dest.unlink()
+            self.web.move_no_replace(src, dest)
+            self.assertEqual((dest.read_text(), src.exists()), ("upload", False))
 
     def test_limiter_counts_before_the_check(self):
         lim = self.web.Limiter()

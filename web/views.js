@@ -184,7 +184,7 @@ export function serverView(state, now, list) {
     disk,
     versions: [['Image', v.image], ['Game', v.game], ['Nebula', v.nebula]].filter((x) => x[1])
       .map(([k, x]) => `${k} ${x}`).join(' · '),
-    speed: speedText(state && state.speed),
+    speed: speedText(state && state.speed, state && typeof state.players === 'number' ? state.players : null, now),
     uptime: s === 'server-running' && state.speed ? fmtUptime(state.speed.running_since, now) : '',
   };
 }
@@ -205,17 +205,29 @@ export function fmtUptime(since, now) {
 }
 
 // The game's speed from its last two autosaves (state.speed, from dsp-web), as one line; '' while it does not run.
-export function speedText(sp) {
+// PLAYERS 0: Nebula pauses the game and it stops autosaving, so the last number is old; it is shown as such. The
+// time is the clock time when it is from today (NOW), else the date too.
+export function speedText(sp, players, now) {
   if (!sp) return '';
+  const n = typeof sp.ups === 'number' ? (sp.ups >= 10 ? Math.round(sp.ups) : Math.round(sp.ups * 10) / 10) : null;
+  const when = sp.at ? fmtWhen(sp.at) : '';
+  const at = when && now && when.slice(0, 10) === fmtWhen(now).slice(0, 10) ? when.slice(11) : when;
+  if (players === 0) {
+    return n && !sp.paused ? `paused while nobody is connected (last measured: about ${n} ticks per second, ${at})`
+      : 'paused while nobody is connected';
+  }
   if (sp.paused) return 'paused (nobody connected)';
-  if (typeof sp.ups !== 'number') return 'not known yet (it needs two autosaves of this run)';
-  const n = sp.ups >= 10 ? Math.round(sp.ups) : Math.round(sp.ups * 10) / 10;
-  const at = sp.at ? fmtWhen(sp.at).slice(11) : '';
+  if (n === null) return 'not known yet (it needs two autosaves of this run)';
   return `about ${n} ticks per second (60 is full speed), from the last two autosaves${at ? `, ${at}` : ''}`;
 }
 
 // The Server log panel (GET /api/log): WHICH is 'server' (the container's own lines) or 'game' (the game's log).
+// LOG may be a refusal ({ ok: false, error }): the log is only for those who may change things.
 export function logView(log, which) {
+  if (log && log.ok === false) {
+    return { lines: [], empty: log.error === 'pin-required' ? 'Enter the PIN to see the log.'
+      : READONLY[log.error] || errorText(log.error, log.message) };
+  }
   const lines = (log && Array.isArray(log[which]) ? log[which] : []).map(String);
   return {
     lines,
@@ -224,12 +236,20 @@ export function logView(log, which) {
   };
 }
 
+// The key a tab is redrawn by: the state without its clock (it changes at every poll; a redraw takes the keyboard
+// focus and the scroll away), but with the minute, so "5 min ago" and "Running for" still move.
+export function tabKey(tab, state, ...parts) {
+  const s = state && typeof state === 'object' ? { ...state, now: Math.floor((state.now || 0) / 60) } : state;
+  return JSON.stringify([tab, s, ...parts]);
+}
+
 // Files picked or dropped on the Saves tab: what will be uploaded into saves/import, and in which order (the files
 // next to a .dsv first, the .dsv last: the import list sees a save once its .dsv is there). FILES: [{ name, size }];
 // INIMPORT: names already in the import folder; FREE: free bytes on the saves disk (state.disk.saves.free).
 const UPLOAD_KIND = /^(.+)\.(dsv|server|moddsv)$|^(.+)\.dsv\.[A-Za-z0-9_-]{1,40}$/;
 const UPLOAD_BAD = /[/\\\x00-\x1f\x7f:*?"<>|]/;
-export const UPLOAD_MARGIN = 1 << 30;
+export const UPLOAD_KEEP = 5e9;            // free room that stays on the saves disk (dsp-backup's SAVE_DISK_MIN)
+export const UPLOAD_SIDE_MAX = 2 ** 31;    // a .server, .moddsv or .dsv.<mod>
 export function uploadPlan(files, inImport, free) {
   const have = new Set(inImport || []);
   const items = (files || []).map((f, i) => {
@@ -239,6 +259,7 @@ export function uploadPlan(files, inImport, free) {
     if (!name || name.length > 200 || UPLOAD_BAD.test(name) || /^[.\- ]|[. ]$/.test(name)) it.error = 'not a plain file name';
     else if (!m) it.error = 'not a file of a save (NAME.dsv, NAME.server, NAME.moddsv)';
     else if (!f.size) it.error = 'empty';
+    else if (!it.dsv && f.size > UPLOAD_SIDE_MAX) it.error = 'larger than 2 GB; the files next to a save are small';
     else if (have.has(name)) it.error = 'in the import folder already';
     return it;
   });
@@ -250,11 +271,28 @@ export function uploadPlan(files, inImport, free) {
   }
   const ok = items.filter((x) => !x.error);
   const total = ok.reduce((n, x) => n + (x.size || 0), 0);
-  if (ok.length && typeof free === 'number' && total + UPLOAD_MARGIN > free) {
-    for (const x of ok) x.error = `not enough free disk space (${fmtBytes(total)} plus 1 GB to spare, ${fmtBytes(free)} free)`;
+  // The upload, then its copy into saves/worlds at the import, and 5 GB left for the game's autosaves.
+  if (ok.length && typeof free === 'number' && 2 * total + UPLOAD_KEEP > free) {
+    for (const x of ok) {
+      x.error = `not enough free disk space: ${fmtBytes(2 * total + UPLOAD_KEEP)} is needed (the upload, its copy `
+        + `when it is imported, and 5 GB that stays free for the game's saves), ${fmtBytes(free)} is free`;
+    }
   }
   const send = items.filter((x) => !x.error).sort((a, b) => (a.stem.localeCompare(b.stem)) || (a.dsv - b.dsv));
   return { items, send, total: send.reduce((n, x) => n + (x.size || 0), 0) };
+}
+
+// After a batch of uploads: the files next to a save that went in while their .dsv did not (cancelled, refused).
+// They wait alone in saves/import, where the import list does not show them. UPLOADS: [{ name, stem, dsv, state }].
+// Returns a sentence, or ''.
+export function uploadLeftovers(uploads) {
+  const list = uploads || [];
+  const lost = new Set(list.filter((u) => u.dsv && ['failed', 'cancelled'].includes(u.state)).map((u) => u.stem));
+  const left = list.filter((u) => !u.dsv && u.state === 'done' && lost.has(u.stem)).map((u) => u.name);
+  if (!left.length) return '';
+  const stems = [...new Set(list.filter((u) => left.includes(u.name)).map((u) => u.stem))];
+  return `${left.join(', ')} ${left.length === 1 ? 'is' : 'are'} still in saves/import without `
+    + `${stems.map((s) => `${s}.dsv`).join(', ')}: drop the .dsv again, or delete ${left.length === 1 ? 'it' : 'them'} there.`;
 }
 
 // Whether an action can be done now: { ok, why }.

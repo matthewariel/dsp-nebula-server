@@ -9,7 +9,11 @@ log() {
   local line
   line="[$(date +%H:%M:%S)] $*"
   printf '%s\n' "$line"
-  if [[ -n "${DSP_LOG_FILE:-}" ]]; then { printf '%s\n' "$line" >>"$DSP_LOG_FILE"; } 2>/dev/null || true; fi
+  if [[ -n "${DSP_LOG_FILE:-}" ]]; then
+    # Past 4 MiB it moves to .1, as dsp-backup and dsp-web do.
+    { if (( $(stat -c %s "$DSP_LOG_FILE" 2>/dev/null || echo 0) > 4194304 )); then mv -f "$DSP_LOG_FILE" "$DSP_LOG_FILE.1"; fi
+      printf '%s\n' "$line" >>"$DSP_LOG_FILE"; } 2>/dev/null || true
+  fi
 }
 die() { log "ERROR: $*" >&2; exit 1; }
 

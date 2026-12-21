@@ -33,10 +33,12 @@ Environment (tests change all of these): NOVNC_PORT (6080), DSP_WEB_BIND (0.0.0.
 DSP_NOVNC_ROOT (/opt/novnc), DSP_STATUS_FILE (/tmp/dsp-login/status.json), DSP_VNC_WS (127.0.0.1:6081, websockify),
 DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
 DSP_WEB_PIDFILE (/tmp/dsp-web.pid), DSP_GAME_LOG, DSP_GAME_DIR, DSP_MODS_DIR, DSP_IMAGE_VERSION, DSP_LOG_FILE (the
-server log: data/logs/server.log), DSP_UPLOAD_MARGIN (free room an upload leaves, 1 GiB), DSP_UPLOAD_IDLE_S (60), and
+server log: data/logs/server.log), DSP_UPLOAD_MARGIN (free room an upload must leave; dsp-backup's 5 GB),
+DSP_UPLOAD_IDLE_S (60), DSP_UPLOAD_GRACE_S (120) and DSP_UPLOAD_MIN_RATE (64 kB/s), and
 dsp-backup's own (DSP_WORLDS, DSP_BACKUPS, DSP_SAVES, DSP_SERVER_PIDFILE, ...).
 """
 import base64
+import errno
 import collections
 import hashlib
 import hmac
@@ -91,15 +93,24 @@ REQUEST_S = float(E.get("DSP_WEB_REQUEST_S") or 10)  # the whole request (line, 
 CANCELLABLE = {"backup", "verify"}  # jobs that stop cleanly on SIGTERM (nothing half-moved)
 SESSION_S = 30 * 86400
 UPLOAD_MAX = 64 << 30   # the largest save upload (a very late game is about 12 GB)
-UPLOAD_MARGIN = int(E.get("DSP_UPLOAD_MARGIN") or (1 << 30))  # free room left on the disk after an upload
+UPLOAD_SIDE_MAX = 2 << 30  # a .server, .moddsv or .dsv.<mod> (they are small next to the .dsv)
+# Free room that must stay on the saves disk (the running game's autosaves need it): dsp-backup's SAVE_DISK_MIN.
+UPLOAD_KEEP = int(E["DSP_UPLOAD_MARGIN"]) if (E.get("DSP_UPLOAD_MARGIN") or "").isdigit() else None
 UPLOAD_IDLE_S = int(E.get("DSP_UPLOAD_IDLE_S") or 60)  # an upload that sends nothing this long is dropped
+# An upload slower than this on average, once past its grace time, is dropped (a sender that drips a byte now and
+# then would hold the one upload slot forever).
+UPLOAD_GRACE_S = float(E.get("DSP_UPLOAD_GRACE_S") or 120)
+UPLOAD_MIN_RATE = int(E.get("DSP_UPLOAD_MIN_RATE") or (64 << 10))
 UPLOAD_CHUNK = 1 << 20
 UPLOAD_STALE_S = 6 * 3600
+DRAIN_MAX, DRAIN_S = 64 << 20, 5  # a refused upload's body is read and dropped up to this, so the sender sees why
+REFUSALS_PER_MIN = 20  # refusals logged per client address and minute; the rest are counted
 # A file of a save, by its plain name: NAME.dsv, NAME.server (players' mechas), NAME.moddsv and NAME.dsv.<mod>.
 UPLOAD_NAME = re.compile(r"[^/\\\x00-\x1f\x7f:*?\"<>|]{1,200}")
 UPLOAD_KIND = re.compile(r".+\.(?:dsv|server|moddsv|dsv\.[A-Za-z0-9_-]{1,40})", re.S)
 LOG_LINES = 150
 LOG_TAIL = 256 << 10    # bytes read from the end of a log
+LOG_MAX = 4 << 20       # the server log moves to .1 past this (as in dsp-backup)
 # Lines of the game's log that say nothing to a person: Nebula lists every packet type it knows at each start.
 LOG_NOISE = re.compile(r"Registering .*PacketProcessor|^\s*$")
 LOG_SECRET = re.compile(r"(?i)pass(word|wd)?\b|\bpin\b|token|secret|credential")
@@ -145,15 +156,58 @@ NOVNC_PATH = re.compile(r"/(core|vendor)/[A-Za-z0-9_./-]+")
 def log(msg):
     line = f"[{time.strftime('%H:%M:%S')}] WebUI: {msg}"
     print(line, file=sys.stderr, flush=True)
-    if E.get("DSP_LOG_FILE"):
+    path = E.get("DSP_LOG_FILE")
+    if path:
         try:
-            fd = os.open(E["DSP_LOG_FILE"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            if os.fstat(fd).st_size > LOG_MAX:
+                os.close(fd)
+                os.replace(path, path + ".1")
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
             try:
                 os.write(fd, (line + "\n").encode("utf-8", "replace"))
             finally:
                 os.close(fd)
         except OSError:
             pass
+
+
+class Refusals:
+    """Refused requests are logged at most PER_MIN times a minute per client address (anyone who reaches the port
+    can send them); the next line logged says how many were left out."""
+
+    def __init__(self, per_min=REFUSALS_PER_MIN):
+        self.per_min, self.lock, self.seen = per_min, threading.Lock(), {}
+
+    def log(self, ip, msg):
+        now = time.monotonic()
+        with self.lock:
+            if len(self.seen) > 1000:
+                self.seen = {k: v for k, v in self.seen.items() if now - v[0] < 60}
+            start, n, left_out = self.seen.get(ip, (now, 0, 0))
+            if now - start >= 60:
+                start, n = now, 0
+            n += 1
+            if n > self.per_min:
+                self.seen[ip] = (start, n, left_out + 1)
+                return
+            self.seen[ip] = (start, n, 0)
+        log(msg + (f" (and {left_out} more refused before this, not logged)" if left_out else ""))
+
+
+def move_no_replace(src, dest):
+    """SRC to DEST on the same filesystem, never over a file that is there (os.rename would replace it): a hard link
+    (FileExistsError when DEST exists), then SRC removed. A filesystem without hard links: a check, then rename."""
+    try:
+        os.link(src, dest, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except OSError:
+        if os.path.lexists(dest):
+            raise FileExistsError(errno.EEXIST, "exists", str(dest))
+        os.rename(src, dest)
+        return
+    os.unlink(src)
 
 
 def tail_lines(path, limit=LOG_LINES, tail=LOG_TAIL):
@@ -406,6 +460,7 @@ class App:
         self.settings_path = self.data / "settings.json"
         self.secret = self.load_secret()
         self.upload_lock = threading.Lock()
+        self.refusals = Refusals()
         if not setup_only:
             self.clean_uploads(0)
 
@@ -811,10 +866,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             if urlsplit(self.path).path == "/api/upload" and self.app.mode != "setup-only":
-                return self.upload()
+                self.unread = 0
+                try:
+                    return self.upload()
+                except Refuse as err:
+                    self.refuse(err)
+                    self.drain()
+                    return
             self.post()
         except Refuse as err:
             self.refuse(err)
+
+    def drain(self):
+        """After a refused upload: the rest of its body is read and dropped (up to DRAIN_MAX, for DRAIN_S), so the
+        sender gets to read the answer. Closing with unread data resets the connection, and the answer is lost."""
+        left = min(getattr(self, "unread", 0), DRAIN_MAX)
+        if left <= 0:
+            return
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(1)
+            end = time.monotonic() + DRAIN_S
+            while left > 0 and time.monotonic() < end:
+                b = self.rfile.read1(min(left, UPLOAD_CHUNK))
+                if not b:
+                    break
+                left -= len(b)
+        except OSError:
+            pass
 
     def not_allowed(self):
         self.send_json(405, {"ok": False, "error": "method", "message": "GET and POST only"}, (("Allow", "GET, POST"),))
@@ -852,6 +932,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, **app.cached("import", app.counter, lambda: app.worlds().scan(),
                                                                      max_age=5)})
             if path == "/api/log":
+                # The log names client addresses, saves and every action: only for those who may change things
+                # (with a PIN set: its session; without one: a home-network Host and client).
+                self.need_writable()
                 return self.send_json(200, {"ok": True, **app.server_log()})
             if path == "/api/settings":
                 try:
@@ -1007,7 +1090,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.need_writable()
             getattr(self, "act_" + action.replace("-", "_"))(body)
         except Refuse as err:
-            log(f"{self.ip} {action} -> {err.code}")
+            self.app.refusals.log(self.ip, f"{self.ip} {action} -> {err.code}")
             raise
 
     # -- an upload of one file of a save, into saves/import (the import list then takes it from there)
@@ -1037,6 +1120,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if length > UPLOAD_MAX:
                 raise Refuse(413, "too-large", f"Larger than {UPLOAD_MAX >> 30} GiB: copy it into saves/import "
                                                "over the network share instead.")
+            self.unread = length
             if (not UPLOAD_NAME.fullmatch(name) or name.startswith((".", "-", " ")) or name.endswith((" ", "."))
                     or not name.isprintable()):
                 raise Refuse(400, "bad-request", "Not a plain file name.", field="name")
@@ -1045,11 +1129,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                  "NAME.moddsv or NAME.dsv.<mod> next to it.", field="name")
             if length == 0:
                 raise Refuse(400, "bad-request", f"{name} is empty.")
+            if not name.endswith(".dsv") and length > UPLOAD_SIDE_MAX:
+                raise Refuse(413, "too-large", f"{name} is larger than {UPLOAD_SIDE_MAX >> 30} GiB; the files next "
+                                               "to a save are small.")
             mtime = (q.get("mtime") or [""])[0]
             mtime = int(mtime) / 1000 if mtime.isdigit() and 0 < int(mtime) < 10 ** 14 else None
+            # The browser's clock may be ahead (a dual-boot PC is hours off): a time to come would keep the import
+            # waiting ("may still be being copied"). Times before 2015 are no file's real time.
+            if mtime is not None:
+                mtime = min(mtime, time.time()) if mtime >= 1420070400 else None
             self.need_writable()
         except Refuse as err:
-            log(f"{self.ip} upload {shown(name) or '-'} -> {err.code}")
+            # The name is not logged before the checks pass: anyone who reaches the port can send one.
+            self.app.refusals.log(self.ip, f"{self.ip} upload -> {err.code}")
             raise
         if not self.app.upload_lock.acquire(blocking=False):
             log(f"{self.ip} upload {shown(name)} -> busy")
@@ -1065,28 +1157,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if dest.exists() or dest.is_symlink():
                 raise Refuse(409, "exists", f"{name} is in the import folder already. Import it, or delete it there "
                                             "first.", field="name")
+            # Room for the upload, and then for the import's copy into saves/worlds (when that is the same disk),
+            # with the free room the game's autosaves need left over: the import refuses otherwise.
+            keep = self.app.bk.SAVE_DISK_MIN if UPLOAD_KEEP is None else UPLOAD_KEEP
+            wdir = self.app.cfg().worlds / "worlds"
+            twice = not wdir.exists() or self.app.bk.same_disk(imp, wdir)
+            need = length * (2 if twice else 1) + keep
             st = os.statvfs(imp)
             free = st.f_bavail * st.f_frsize
-            if free < length + UPLOAD_MARGIN:
+            if free < need:
                 human = self.app.bk.human
-                raise Refuse(507, "no-room", f"Not enough free disk space for {name}: {human(length)} plus "
-                                             f"{human(UPLOAD_MARGIN)} to spare is needed, {human(free)} is free.")
+                raise Refuse(507, "no-room", f"Not enough free disk space for {name}: {human(need)} is needed ("
+                                             + ("the upload, its copy when it is imported" if twice else "the upload")
+                                             + f", and {human(keep)} that stays free for the game's saves), "
+                                             f"{human(free)} is free.")
             idle_io()
             stage = imp / f".uploading-{secrets.token_hex(8)}"
             stage.mkdir(mode=0o700)
             tmp = stage / name
             t0 = time.monotonic()
             with open(tmp, "xb") as f:
-                got, synced = 0, 0
+                got, synced, head = 0, 0, b""
                 while got < length:
-                    chunk = self.rfile.read(min(UPLOAD_CHUNK, length - got))
+                    # read1: what has arrived, at most one recv; a 1 MiB read() would wait for the whole MiB, and a
+                    # byte now and then would keep it going without the rate check below.
+                    chunk = self.rfile.read1(min(UPLOAD_CHUNK, length - got))
                     if not chunk:
                         raise Refuse(400, "cut-short", f"The upload of {name} stopped before the whole file "
                                                        "arrived.")
-                    if got == 0 and name.endswith(".dsv") and not chunk.startswith(b"VFSAVE"):
-                        raise Refuse(415, "not-a-save", f"{name} is not a Dyson Sphere Program save.", field="name")
+                    if name.endswith(".dsv") and len(head) < 6:
+                        head += chunk[:6 - len(head)]
+                        if not b"VFSAVE".startswith(head):
+                            raise Refuse(415, "not-a-save", f"{name} is not a Dyson Sphere Program save.",
+                                         field="name")
                     f.write(chunk)
                     got += len(chunk)
+                    self.unread = length - got
+                    spent = time.monotonic() - t0
+                    if spent > UPLOAD_GRACE_S and got / spent < UPLOAD_MIN_RATE:
+                        raise Refuse(408, "cut-short", f"The upload of {name} was too slow (under "
+                                                       f"{UPLOAD_MIN_RATE >> 10} kB/s) and was stopped.")
                     if got - synced >= 256 << 20:  # keep the dirty pages few, and look at the room again
                         f.flush()
                         os.fdatasync(f.fileno())
@@ -1096,16 +1206,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             pass
                         synced = got
                         st = os.statvfs(imp)
-                        if st.f_bavail * st.f_frsize < (length - got) + UPLOAD_MARGIN // 2:
+                        if st.f_bavail * st.f_frsize < (length - got) + keep:
                             raise Refuse(507, "no-room", f"The disk filled up while {name} arrived; the upload "
                                                          "was stopped.")
                 f.flush()
                 os.fsync(f.fileno())
             if mtime is not None:
                 os.utime(tmp, (mtime, mtime))  # the file's own time: the import checks .server against .dsv by it
-            if dest.exists() or dest.is_symlink():
+            try:
+                move_no_replace(tmp, dest)  # a file of that name copied in meanwhile is never written over
+            except FileExistsError:
                 raise Refuse(409, "exists", f"{name} is in the import folder already.", field="name")
-            os.rename(tmp, dest)
             try:
                 fd = os.open(imp, os.O_RDONLY)
                 try:
@@ -1512,8 +1623,11 @@ def main(argv):
         except OSError:
             pass
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    log(f"listening on port {PORT}" + (" (setup page only)" if setup_only else "")
-        + ("; PIN set" if app.pin_rec() else ""))
+    try:
+        pin = "; PIN set" if app.pin_rec() else ""
+    except app.bk.SettingsUnreadable:
+        pin = "; the settings file cannot be read, so changes are off (dsp-backup settings reset pin fixes it)"
+    log(f"listening on port {PORT}" + (" (setup page only)" if setup_only else "") + pin)
     try:
         server.serve_forever(poll_interval=None)
     except KeyboardInterrupt:

@@ -209,7 +209,7 @@ for what in "Strongly recommended" "Docker stop timeout 150" "Shutdown time-out"
   check "template: Stop wait help names '$what'" '[[ "$stopdesc" == *"$what"* ]]'
 done
 # Slim template (1.1.0): shown are the game port, the WebUI port, Appdata and Backups; everything else is under
-# "Show more settings", as an override or a first value (the WebUI's Settings win).
+# "Show more settings", as an override or a first value (the WebUI wins: Backups tab, Settings tab).
 always="$(python3 -c 'import sys, xml.etree.ElementTree as E
 print("|".join(c.get("Target") for c in E.parse(sys.argv[1]).getroot().findall("Config") if c.get("Display") == "always"))' "$tpl")"
 check "template: only the game port, WebUI port, Appdata and Backups are always shown ($always)" '[[ "$always" == "8469|6080|/appdata|/backups" ]]'
@@ -220,6 +220,11 @@ for var in TRASH_DAYS WORLD_LOAD_TIMEOUT_MIN; do check "template has $var" '[[ "
 for var in BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION MODS; do
   check "template: $var says it is a first value only" '[[ "$(tpl_attr "$var" Description)" == *"First value only"* ]]'
 done
+for var in BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION; do
+  check "template: $var points to the Backups tab" '[[ "$(tpl_attr "$var" Description)" == *"the WebUI'"'"'s Backups tab wins"* ]]'
+done
+check "template: MODS points to Settings" '[[ "$(tpl_attr MODS Description)" == *"the WebUI'"'"'s Settings win"* ]]'
+check "compose: backup settings on the Backups tab" 'grep -qF "backup settings on" docker-compose.yml && grep -qF "its Backups tab" docker-compose.yml'
 check "template: the WebUI port is the WebUI" '[[ "$(tpl_attr 6080 Default)" == 8479 ]] && grep -qF "<WebUI>http://[IP]:[PORT:6080]/</WebUI>" "$tpl"'
 over="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().findtext("Overview"))' "$tpl")"
 check "template: Overview mentions the WebUI" '[[ "$over" == *WebUI* ]]'
@@ -314,6 +319,13 @@ check "no \"world\" in shown text (${wording//$'\n'/ })" '[[ -z "$wording" ]]'
 check "page: a Saves tab, no Worlds tab" 'grep -qF ">Saves</button>" web/index.html && ! grep -qF ">Worlds<" web/index.html'
 check "page: backup settings on the Backups tab, not Settings" 'grep -qF "out.push(backupSettings());" web/app.js && ! sed -n "/^function drawSettings/,/^}/p" web/app.js | grep -q "v.backups"'
 check "page: drop zone and file picker on the Saves tab" 'grep -qF "Drop a save here" web/app.js && grep -qF "type: '"'"'file'"'"', multiple: true" web/app.js'
+check "page: the file picker hides no file of a save (no accept filter)" '! grep -qE "type: .file.*accept:|accept: .\.dsv" web/app.js'
+check "page: the Server log sits outside the redrawn tab" 'grep -qF "<div id=\"server-log\" hidden></div>" web/index.html && ! sed -n "/^function drawServer/,/^}/p" web/app.js | grep -q "logCard"'
+check "page: the redraw key leaves out the clock" 'grep -qF "const key = tabKey(tab, state" web/app.js'
+check "page: links in the theme color" 'grep -qF "a, a:visited { color: var(--accent); }" web/index.html'
+check "README: the import folder is not called a drop zone" '! grep -q "drop zone" README.md && grep -qF "uploads from the WebUI land here too" README.md'
+check "README: the upload names .dsv.<mod> files and the room it needs" 'grep -qF "\`.moddsv\` and \`.dsv.<mod>\` files on the page" README.md && grep -qF "the upload, then its copy when it is imported" README.md'
+check "README: game speed with nobody connected" 'grep -qF "With nobody connected, Nebula pauses the game and the line says so" README.md'
 check "page: the Server log panel and the game speed" 'grep -qF "h('"'"'h2'"'"', {}, '"'"'Server log'"'"')" web/app.js && grep -qF "fact('"'"'Game speed'"'"', v.speed)" web/app.js'
 check "README: the Saves section explains the upload and the folders" 'grep -qF "## Saves" README.md && grep -qF "its own folder in \`saves/worlds/\`" README.md && grep -qF "drop the \`.dsv\` and, if they are there, its \`.server\` file" README.md'
 check "entrypoint: the server log for the WebUI" 'grep -qF "export DSP_LOG_FILE=" bin/entrypoint.sh && grep -qF "DSP_LOG_FILE" bin/lib.sh'

@@ -178,6 +178,7 @@
   .drop.off { opacity: .6; }
   .drop p { margin: 2px 0; }
   .linkish { color: var(--accent); text-decoration: underline; cursor: pointer; }
+  a, a:visited { color: var(--accent); }
   .drop.off .linkish { cursor: not-allowed; }
   .upload { padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px; }
   .upload-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
@@ -270,6 +271,7 @@
   </nav>
   <p id="note" class="note-line" role="status" hidden></p>
   <section id="tab-server" role="tabpanel"></section>
+  <div id="server-log" hidden></div>
   <section id="tab-saves" role="tabpanel" hidden></section>
   <section id="tab-backups" role="tabpanel" hidden></section>
   <section id="tab-settings" role="tabpanel" hidden></section>

@@ -462,7 +462,11 @@ The server log is `DSP_LOG_FILE` (`data/logs/server.log`, exported by `entrypoin
 `entrypoint.sh` moves it to `server.log.1` at a start past 1 MiB, `dsp-backup` past 4 MiB (`server.log.1` fills up a
 short file). The game's own output stays in the container log only. From the game's log, Nebula's list of packet
 processors and empty lines are dropped, and any line mentioning a password, PIN or token is replaced (a mod could
-log one; the server's own lines never hold one). Same rule as the other lists (home-network `Host` or a session).
+log one; the server's own lines never hold one). It names client addresses, saves and every action, so it needs
+the right to change things (`need_writable`: with a PIN a session, without one a home-network `Host` and client),
+not just the lists' rule. `dsp-web` moves the file to `.1` past 4 MiB too, as `lib.sh`'s `log()` does, and logs
+refused requests at most 20 times a minute per client address (the next line says how many were left out); an
+upload's name is logged only once it passed the checks.
 
 **Game speed** (`speed` in `/api/state`, while `server-running`). `dsp-backup game_speed`: the two newest complete
 autosaves (`_autosave_0`-`_3`, `_autosave_errored`, and `_lastexit_`) whose modification time is after the game had
@@ -477,12 +481,18 @@ application/octet-stream`). The same rules as every change (`X-DSP-Request: 1`, 
 the home-network rule). `NAME` is a plain file name (no `/`, `\`, control characters, leading `.` or `-`) of a
 save's file: `NAME.dsv`, `.server`, `.moddsv` or `.dsv.<mod>`; a `.dsv` must start with `VFSAVE` (else 415
 `not-a-save`). `Content-Length` is required, up to 64 GiB (413). One upload at a time (409 `busy`); a name already
-in `saves/import/` is 409 `exists`. Free room is checked before (the file plus `DSP_UPLOAD_MARGIN`, 1 GiB; else 507
-`no-room`) and every 256 MiB while it arrives. Only the request's headers have the 10 s watchdog; the body has an
-idle time-out of 60 s per read (`DSP_UPLOAD_IDLE_S`). It is written in 1 MiB pieces by a thread at `ionice -c3`,
+in `saves/import/` is 409 `exists`. A `.server`, `.moddsv` or `.dsv.<mod>` is capped at 2 GiB. Free room is checked
+before: twice the file (the upload, then the import's copy into `saves/worlds/` when that is the same disk) plus
+`SAVE_DISK_MIN` (5 GB, which the import also keeps; `DSP_UPLOAD_MARGIN` in tests), else 507 `no-room`; and every
+256 MiB while it arrives (the rest of the file plus `SAVE_DISK_MIN`). Only the request's headers have the 10 s
+watchdog; the body has an idle time-out of 60 s per read (`DSP_UPLOAD_IDLE_S`), and past 120 s it must average
+64 kB/s (`DSP_UPLOAD_GRACE_S`, `DSP_UPLOAD_MIN_RATE`; reads take what has arrived, so a byte now and then cannot hold
+the slot). A refusal while the body still arrives reads and drops the rest (up to 64 MiB or 5 s) after the answer,
+so the browser sees it instead of a reset connection. It is written in 1 MiB pieces by a thread at `ionice -c3`,
 synced and dropped from the page cache every 256 MiB, fsynced at the end, given the file's own time (`mtime`, from
-the browser: the import compares the `.server` file's time to the `.dsv`'s), and only then renamed from
-`saves/import/.uploading-<random>/` into `saves/import/`. Anything cut short (a cancel, a time-out, an error) is
+the browser: the import compares the `.server` file's time to the `.dsv`'s; a time to come is cut to now, one before
+2015 is ignored), and only then moved from `saves/import/.uploading-<random>/` into `saves/import/` with a hard link
+(never over a file of that name copied in meanwhile). Anything cut short (a cancel, a time-out, an error) is
 removed at once; `.uploading-*` left by a dsp-web that ended is removed when dsp-web starts, and those older than
 6 hours at each upload. The import scan ignores dot-folders. The page sends a save's other files first and the `.dsv`
 last, one at a time with progress and *Cancel* (XHR), and checks names, sizes, room and the `.dsv`'s first bytes

@@ -4,7 +4,7 @@
 import { view, STEP_OF, STICKY } from './tracker.js';
 import {
   mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
-  jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes,
+  jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -234,6 +234,7 @@ function showTab(t) {
   try { localStorage.setItem('dsp-tab', t); } catch (err) { /* no storage */ }
   history.replaceState(null, '', `#${t}`);
   listRev.worlds = listRev.backups = listRev.settings = -1;  // a tab opened is read again
+  logJump = true;
   render();
   logPoll();
 }
@@ -261,6 +262,10 @@ function renderTabs() {
   $('login-btn').hidden = !(a.pin_set && !a.authed);
   $('logout-btn').hidden = !(a.pin_set && a.authed);
   $('banners').replaceChildren(...banners(state).map(drawBanner));
+  // The Server log sits under the Server tab, outside it: the tab is redrawn, the log keeps its place.
+  const sl = $('server-log');
+  if (!sl.firstChild) sl.append(logCard());
+  sl.hidden = tab !== 'server';
   drawTab();
   refreshLists();
 }
@@ -277,15 +282,29 @@ function drawBanner(b) {
     b.actions.length ? h('span', { class: 'actions' }, b.actions.map((x) => h('button', { type: 'button', onclick: act[x.id] }, x.label))) : null);
 }
 
-// Redraws the open tab, unless an input in it has the focus (the next poll does it then).
+// Redraws the open tab when what it shows changed, unless an input in it has the focus (the next poll does it then).
+// A button or link that had the focus gets it back after the redraw.
 function drawTab() {
   const box = $(`tab-${tab}`);
   if (box.contains(document.activeElement) && document.activeElement.matches('input:not([type=file]), textarea, select')) return;
-  const key = JSON.stringify([tab, state, lists[{ server: 'worlds', saves: 'worlds' }[tab] || tab],
-    tab === 'backups' ? [lists.worlds, lists.settings] : 0, tab === 'saves' ? lists.scan : 0, backupFilter]);
+  const key = tabKey(tab, state, lists[{ server: 'worlds', saves: 'worlds' }[tab] || tab],
+    tab === 'backups' ? [lists.worlds, lists.settings] : 0, tab === 'saves' ? lists.scan : 0, backupFilter);
   if (key === lastTabsKey) return;
   lastTabsKey = key;
+  const had = box.contains(document.activeElement) ? focusSig(box, document.activeElement) : null;
   box.replaceChildren(...{ server: drawServer, saves: drawWorlds, backups: drawBackups, settings: drawSettings }[tab]());
+  if (had) {
+    const again = [...box.querySelectorAll(had.tag)].filter((el) => focusSig(box, el).text === had.text)[had.nth];
+    if (again && !again.disabled) again.focus({ preventScroll: true });
+  }
+}
+// What finds a focused element again after a redraw: its tag, id or text, and which of those it was.
+function focusSig(box, el) {
+  const tag = el.tagName.toLowerCase();
+  const text = `${el.id}|${el.getAttribute('aria-label') || ''}|${el.textContent.trim().slice(0, 80)}`;
+  const nth = [...box.querySelectorAll(tag)].filter((x) => x === el
+    || `${x.id}|${x.getAttribute('aria-label') || ''}|${x.textContent.trim().slice(0, 80)}` === text).indexOf(el);
+  return { tag, text, nth };
 }
 
 // An action: shows its error (or OK note) under the tabs, then reads the state again.
@@ -344,13 +363,13 @@ function drawServer() {
   out.push(jobCard());
   out.push(h('div', { class: 'card' }, h('p', { class: 'muted' }, 'A backup of the newest save, at once, at the lowest priority.'),
     disabledBtn('Back up now', can(state, 'backup'), () => run(() => post('/api/backups/now', {}), 'Backup started.'))));
-  out.push(logCard());
   return out.filter(Boolean);
 }
 
-// The Server log panel: one element kept across redraws (the tab is redrawn at every poll), filled by logPoll every
-// 5 s while the Server tab is open and the page visible. Read-only.
-let logWhich = 'server', logData = null, logTimer = null, logEl = null, logPre = null, logEmpty = null;
+// The Server log panel: one element, in #server-log under the Server tab (never redrawn with it, so it keeps its
+// scroll place and focus), filled by logPoll every 5 s while the Server tab is open and the page visible. Read-only.
+// It opens at the newest lines, and follows them while it is scrolled to the end.
+let logWhich = 'server', logData = null, logTimer = null, logEl = null, logPre = null, logEmpty = null, logJump = true;
 try { if (localStorage.getItem('dsp-log') === 'game') logWhich = 'game'; } catch (err) { /* no storage */ }
 function logCard() {
   if (!logEl) {
@@ -386,7 +405,11 @@ async function logPoll() {
   logTimer = null;
   if (tab !== 'server' || document.hidden || $('tabs-view').hidden) return;
   const r = await getJSON('/api/log').catch(() => null);
-  if (r && r.ok) { logData = r; drawLog(false); }
+  if (r && (r.ok || r.error !== 'network')) {
+    logData = r;
+    drawLog(logJump);
+    if (r.ok) logJump = false;
+  }
   if (tab === 'server' && !document.hidden) logTimer = setTimeout(logPoll, 5000);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) logPoll(); else clearTimeout(logTimer); });
@@ -484,15 +507,16 @@ let uploadEl = null, uploadsBusy = false;
 
 function dropZone() {
   const c = can(state, 'upload');
-  const input = h('input', { type: 'file', multiple: true, accept: '.dsv,.server,.moddsv', class: 'sr-only',
+  // No accept filter: it would hide the NAME.dsv.<mod> files (the page checks every name anyway).
+  const input = h('input', { type: 'file', multiple: true, class: 'sr-only',
     id: 'upload-input', disabled: !c.ok, onchange: (ev) => { pickFiles(ev.target.files); ev.target.value = ''; } });
   const zone = h('div', { class: `drop${c.ok ? '' : ' off'}`, title: c.ok ? null : c.why },
     h('p', {}, h('b', {}, 'Drop a save here'), ', or ',
-      h('label', { for: 'upload-input', class: 'linkish', role: 'button', tabindex: c.ok ? '0' : '-1',
+      h('label', { for: 'upload-input', id: 'upload-pick', class: 'linkish', role: 'button', tabindex: c.ok ? '0' : '-1',
         onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); input.click(); } } },
       'choose a file'), '.'),
-    h('p', { class: 'muted small' }, c.ok ? 'The .dsv, plus its .server and .moddsv files. Large saves take a while; '
-      + 'keep this page open until they are in.' : c.why),
+    h('p', { class: 'muted small' }, c.ok ? 'The .dsv, plus its .server, .moddsv and .dsv.<mod> files if it has them. '
+      + 'Large saves take a while; keep this page open until they are in.' : c.why),
     input);
   if (c.ok) {
     zone.addEventListener('dragover', (ev) => { ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; zone.classList.add('over'); });
@@ -548,7 +572,7 @@ async function pickFiles(fileList) {
     uploads.push({ name: it.name, size: it.size, sent: 0, state: 'failed', error: it.error });
   }
   for (const it of plan.send.filter((x) => !x.error)) {
-    uploads.push({ name: it.name, size: it.size, sent: 0, state: 'waiting', error: '', file: files[it.i] });
+    uploads.push({ name: it.name, size: it.size, sent: 0, state: 'waiting', error: '', file: files[it.i], stem: it.stem, dsv: it.dsv });
   }
   drawUploads();
   runUploads();
@@ -566,10 +590,10 @@ async function runUploads() {
   } finally {
     uploadsBusy = false;
   }
-  if (any) {
-    note('Uploaded. The save is in the import list below: check it, then Import.', 'ok');
-    checkImport();
-  }
+  const left = uploadLeftovers(uploads);
+  if (left) note(left, 'bad');
+  else if (any) note('Uploaded. The save is in the import list below: check it, then Import.', 'ok');
+  if (any) checkImport();
 }
 
 function sendUpload(u) {
@@ -599,7 +623,14 @@ function sendUpload(u) {
       if (r && r.error === 'pin-required') askPin();
       end('failed', errorText(r && r.error, r && r.message) || `failed (${xhr.status})`);
     };
-    xhr.onerror = () => end('failed', 'the connection broke off; the container log says why');
+    xhr.onerror = async () => {
+      // The answer may be lost when the server refused while the file was still on its way: the state says why.
+      const s = await getJSON('/api/state').catch(() => null);
+      const a = (s && s.auth) || {};
+      if (a.pin_set && !a.authed) { end('failed', 'the PIN is needed: enter it, then drop the file again'); askPin(); return; }
+      if (s && s.auth && !a.writable) { end('failed', READONLY[a.why_readonly] || 'read-only'); return; }
+      end('failed', 'the connection broke off; the container log says why');
+    };
     xhr.onabort = () => end('cancelled');
     xhr.send(u.file);
   });

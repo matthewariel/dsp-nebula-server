@@ -131,8 +131,11 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
 
 **Game speed** on the Server tab is worked out from the game's last two autosaves: about 60 ticks per second is
 full speed. It says *not known yet* until there are two autosaves since the start (the game autosaves every few
-minutes while someone plays), and *paused* when the game did not move between them (Nebula pauses the game while
-nobody is connected).
+minutes while someone plays). With nobody connected, Nebula pauses the game and the line says so; the number next
+to it is from the last time someone played.
+
+The **Server log** on the Server tab needs the same right as changes: the PIN when one is set, and without one the
+home network.
 
 During the first start, a Steam sign-in or a game download, the setup view takes the whole page as before: the
 list of steps and the Steam window.
@@ -284,7 +287,7 @@ Everything you touch is in `saves/` inside your appdata folder (`saves/README.tx
 ```
 saves/
 ├── README.txt     which save runs, and what goes where
-├── import/        drop zone for saves from your PC (done/ and rejected/ inside)
+├── import/        saves from your PC wait here (uploads from the WebUI land here too; done/ and rejected/ inside)
 ├── worlds/<id>/   one folder per save; the folder name is the save's id
 └── trash/         deleted saves, removed after TRASH_DAYS days
 ```
@@ -304,7 +307,8 @@ saves/
   1. On the PC, open `%USERPROFILE%\Documents\Dyson Sphere Program\Save\` and pick the newest save (recent
      progress is often `_lastexit_` or `_autosave_0`).
   2. WebUI > *Saves* > *Import a save from your PC*: drop the `.dsv` and, if they are there, its `.server` file
-     (the players' mechas) and `.moddsv` file on the page, or press *choose a file* and pick them. Each file shows
+     (the players' mechas), `.moddsv` and `.dsv.<mod>` files on the page, or press *choose a file* and pick them.
+     It needs free room for the save twice (the upload, then its copy when it is imported) plus 5 GB. Each file shows
      its progress and can be cancelled; keep the page open until they are in. This works from any PC that opens the
      WebUI, also a gaming PC in another room. The server can keep running.
   3. Or copy every file with that name (`.dsv`, plus `.server`, `.moddsv`, `.dsv.<mod>` when there) into

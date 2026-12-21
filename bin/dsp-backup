@@ -193,7 +193,7 @@ class Config:
         if self.env.get("DSP_BACKUPS_OFF") == "1":
             on, on_from = False, "mode"
         self.off_why = "" if on else {"template": "BACKUP_KEEP=0", "mode": "not in this mode"}.get(
-            on_from, "turned off in the WebUI's Settings")
+            on_from, "turned off in the WebUI (Backups tab)")
         self.keep = self.keep_setting if on else 0
         if LEVELS[step] is not None and zstd is None:
             step = 0
@@ -478,8 +478,9 @@ class Settings:
                         lines.append(f"Settings: {var}={raw!r} in the template is not valid; using "
                                      f"{setting_text(key, self.effective(key, d)[0])}")
                 elif ok and v != cur:
+                    where = "Backups" if key.startswith("backup") else "Settings"
                     lines.append(f"Settings: {var}={raw} in the template is ignored; the WebUI's value "
-                                 f"{setting_text(key, cur)} is used (Settings, Use template value)")
+                                 f"{setting_text(key, cur)} is used ({where} tab, Use template value)")
         self.update(go)
         for line in dict.fromkeys(lines):
             log(line)

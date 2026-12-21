@@ -734,7 +734,9 @@ eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply
 eq "worlds: a pending request is applied before SAVE" yes "$(before '  if [[ -f /data/.world-request.json ]]; then world_apply; fi' 'dsp-backup world save-var "$SAVE"')"
 eq "worlds: the final apply comes after SAVE" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply --final')"
 eq "worlds: world_apply passes its flag on" 1 "$(grep -cF 'out="$(dsp-backup world apply --json "$@")"' "$srv")"
-eq "settings: no WEBUI_PIN anywhere in the scripts (the PIN is set in the WebUI only)" 0 "$(cat "$here"/../bin/*.sh "$here"/../bin/dsp-backup "$here"/../bin/dsp-web | grep -c WEBUI_PIN)"
+eq "settings: WEBUI_PIN is only warned about and unset (the PIN is set in the WebUI only)" 3 "$(cat "$here"/../bin/*.sh "$here"/../bin/dsp-backup "$here"/../bin/dsp-web | grep -c WEBUI_PIN)"
+eq "settings: WEBUI_PIN leaves the environment before the game starts" yes "$(before 'unset WEBUI_PIN' '  first_run')"
+eq "settings: a set WEBUI_PIN is named in the log" 1 "$(grep -cF 'log "WebUI: WEBUI_PIN in the template is no longer used' "$srv")"
 eq "every restart keeps the setup page's pids" "$(grep -c 'DSP_RESTART=' "$srv")" "$(grep -A1 'DSP_RESTART=' "$srv" | grep -c 'SETUP_WEB_PID=')"
 eq "health check: needs-attention is healthy" 1 "$(grep -cE '^ *needs-attention\).*exit 0 ;;$' "$here/../bin/entrypoint.sh")"
 
@@ -886,6 +888,9 @@ eq "log: and in DSP_LOG_FILE" "$out" "$(cat "$tmp/server.log")"
 out="$(DSP_LOG_FILE="$tmp/no/such/dir/server.log" bash -c 'set -euo pipefail; source "$1"; log "still goes"; echo rc=$?' _ "$here/../bin/lib.sh" 2>&1)"
 eq "log: a file that cannot be written is left out, nothing else" "rc=0" "$(tail -n 1 <<<"$out")"
 eq "log: no error text for it" "2 0" "$(wc -l <<<"$out" | tr -d ' ') $(grep -c 'No such' <<<"$out" || true)"
+head -c 4194400 /dev/zero >"$tmp/server.log"
+DSP_LOG_FILE="$tmp/server.log" log "after the move" >/dev/null
+eq "log: past 4 MiB the file moves to .1" "4194400 1" "$(stat -c %s "$tmp/server.log.1") $(wc -l <"$tmp/server.log" | tr -d ' ')"
 
 if ((fails)); then echo "$fails of $checks checks failed"; exit 1; fi
 echo "All $checks checks passed"

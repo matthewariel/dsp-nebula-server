@@ -109,6 +109,12 @@ if [[ "$mode" == server ]]; then
   dsp-backup settings seed || log "WARNING: Settings: could not read or write data/settings.json"
   MODS="$(dsp-backup settings get mods || printf '%s' "${MODS:-}")"; export MODS
 fi
+# The first 1.1 test builds had a PIN variable in the template. It is not read any more, and the game, Steam and the mods get
+# no copy of it.
+if [[ -n "${WEBUI_PIN:-}" ]]; then
+  log "WebUI: WEBUI_PIN in the template is no longer used; set the PIN in the WebUI (Settings, Access) and remove the variable"
+fi
+unset WEBUI_PIN
 if [[ "$worlds" != off ]]; then
   printf '%s\n' "$$" >/tmp/dsp-server.pid
   dsp-backup world init >/dev/null || log "WARNING: Saves: could not set up the saves folder (see the line above)"
