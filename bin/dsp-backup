@@ -4130,6 +4130,9 @@ class Multiplayer:
         fd = self.lock()
         try:
             text = self.read_text()
+            # Values already in effect (in the file, or waiting for the next start) are no change: no restart mark.
+            now = dict(self.values(text), **self.pending())
+            clean = {k: v for k, v in clean.items() if now.get(k) != v}
             after = dict(self.values(text), **clean)
             if after["commands_on"] and not mp_password_set(after["commands_password"]):
                 raise Fail("bad-request", "Set a password for player commands, or leave them off.",

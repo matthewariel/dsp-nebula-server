@@ -2781,6 +2781,16 @@ class MultiplayerCfg(Base):
         self.assertEqual(bk.cfg_unescape(r"C:\games\dsp"), r"C:\games\dsp")
         self.assertEqual(bk.cfg_unescape(bk.cfg_escape(r"C:\x")), r"C:\x")
 
+    def test_unchanged_values_are_no_change(self):
+        # Saving what is already in effect marks no restart and logs nothing.
+        self.path.write_text(NEBULA_CFG)
+        r, err = quiet(self.mp().change, {"set": {"auto_pause": self.mp().show()["values"]["auto_pause"]}})
+        self.assertFalse(r.get("restart_needed"), r)
+        self.assertNotIn("Multiplayer:", err)
+        quiet(self.mp().change, {"set": {"invincible": True}})
+        r, err = quiet(self.mp().change, {"set": {"invincible": True}})
+        self.assertNotIn("Multiplayer:", err)
+
     def test_newer_change_wins_over_waiting_values(self):
         # Saved before the file exists, then the game makes the file, then a newer change: the newer one is shown,
         # written and applied at the next start; the older one never comes back.

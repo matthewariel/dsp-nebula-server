@@ -1386,6 +1386,8 @@ class LogBundle(Web):
         (logs / "server.log").write_text("[10:00:00] Saves: main is the running save now\n")
         self.glog.write_text("[Info   :   BepInEx] Loading [Nebula 0.9.27]\n"
                              "[Info   : Nebula] Server password: hunter2\n"
+                             "[Info   :NebulaMultiplayerMod] >> RemoteAccessPassword: Protected\n"
+                             "[Info   :NebulaMultiplayerMod] >> RemoteAccessPassword: hunter2\n"
                              "[Message: Nebula] Listening server on port 8469\n")
         cfg = self.glog.parent / "config"
         cfg.mkdir()
@@ -1428,6 +1430,8 @@ class LogBundle(Web):
         self.assertIn("[10:00:00] Saves: main is the running save now", f["server.log"])
         self.assertIn("Listening server on port 8469", f["LogOutput.log"])
         self.assertIn("(a line about a password or key, removed)", f["LogOutput.log"])
+        # Nebula's own "is a password set" line stays: it never holds a password and helps support.
+        self.assertIn(">> RemoteAccessPassword: Protected", f["LogOutput.log"])
         # No secret anywhere in the bundle.
         blob = raw.decode("latin-1") + "".join(f.values())
         for secret in ("hunter2", "sw0rdfish", "r3mote", "letmein", "adm1n", "tok3n", "deep-secret", "2468",
