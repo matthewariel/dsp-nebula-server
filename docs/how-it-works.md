@@ -621,7 +621,8 @@ the backup at the first finished autosave after it. Null while backups are off o
 
 The Server tab is drawn from two fields of `/api/state` that a stats plugin (planned for 1.2) can fill with more
 detail without any change to the page (the player names already come from the game's log); `web/views.js`
-(`playersCard`, `speedCard`) shows whatever rows and values come, and tests/test-views.mjs checks both shapes, with and without the optional parts.
+(`playersCard`, `speedCard`) shows whatever rows and values come, and tests/test-views.mjs checks both shapes,
+with and without the optional parts.
 
 ```
 players: null                                   (the game does not run, or the count cannot be read)
