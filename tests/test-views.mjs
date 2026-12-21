@@ -341,6 +341,12 @@ eq('log: loading', { lines: [], empty: 'Loading…' }, V.logView(null, 'server')
 eq('log: server lines', { lines: ['[10:00:00] a', 'b'], empty: '' }, V.logView({ server: ['[10:00:00] a', 'b'], game: [] }, 'server'));
 eq('log: game empty', 'The game has not written anything yet.', V.logView({ server: ['x'], game: [] }, 'game').empty);
 eq('log: server empty', 'Nothing logged yet.', V.logView({ server: [], game: [] }, 'server').empty);
+eq('bundle name: from the header', 'dsp-nebula-logs-tower-20261221-101500Z.tar.gz',
+  V.bundleFileName('attachment; filename="dsp-nebula-logs-tower-20261221-101500Z.tar.gz"'));
+eq('bundle name: nothing odd gets through', 'dsp-nebula-logs.tar.gz', V.bundleFileName('attachment; filename="../x/evil.tar.gz"'));
+eq('bundle name: no header', 'dsp-nebula-logs.tar.gz', V.bundleFileName(null));
+eq('download logs: with write access', true, V.can(S('server-running'), 'logs').ok);
+eq('download logs: read-only', false, V.can(S('server-running', { auth: auth({ pin_set: true, writable: false, why_readonly: 'pin' }) }), 'logs').ok);
 eq('log: needs the PIN', { lines: [], empty: 'Enter the PIN to see the log.' }, V.logView({ ok: false, error: 'pin-required' }, 'server'));
 eq('log: read-only address', V.READONLY.host, V.logView({ ok: false, error: 'host', message: 'x' }, 'server').empty);
 

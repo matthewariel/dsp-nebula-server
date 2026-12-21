@@ -321,6 +321,8 @@ check "page: backup settings on the Backups tab, not Settings" 'grep -qF "out.pu
 check "page: drop zone and file picker on the Saves tab" 'grep -qF "Drop a save here" web/app.js && grep -qF "type: '"'"'file'"'"', multiple: true" web/app.js'
 check "page: the file picker hides no file of a save (no accept filter)" '! grep -qE "type: .file.*accept:|accept: .\.dsv" web/app.js'
 check "page: the Server log sits outside the redrawn tab" 'grep -qF "<div id=\"server-log\" hidden></div>" web/index.html && ! sed -n "/^function drawServer/,/^}/p" web/app.js | grep -q "logCard"'
+check "page: Download logs in the Server log panel" 'grep -qF "dlBtn, backupBtn)" web/app.js && grep -qF "fetch('"'"'/api/logs.tar.gz'"'"'" web/app.js && grep -qF "\"/api/logs.tar.gz\"" bin/dsp-web'
+check "README: support asks for the logs download" 'grep -qF "WebUI > Server > *Download logs*, and attach the file" README.md'
 check "page: the redraw key leaves out the clock" 'grep -qF "const key = tabKey(tab, state" web/app.js'
 check "page: links in the theme color" 'grep -qF "a, a:visited { color: var(--accent); }" web/index.html'
 check "README: the import folder is not called a drop zone" '! grep -q "drop zone" README.md && grep -qF "uploads from the WebUI land here too" README.md'

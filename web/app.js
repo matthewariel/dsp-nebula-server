@@ -5,7 +5,7 @@ import { view, STEP_OF, STICKY } from './tracker.js';
 import {
   mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
-  headerView, sparkPoints, playerCount, multiplayerView, multiplayerChange,
+  headerView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -417,7 +417,10 @@ function playersCardEl(c) {
 // scroll place and focus), filled by logPoll every 5 s while the Server tab is open and the page visible. Read-only.
 // It opens at the newest lines, and follows them while it is scrolled to the end.
 let logWhich = 'server', logData = null, logTimer = null, logEl = null, logPre = null, logEmpty = null, logJump = true;
-let logPaused = false, pauseBtn = null, backupBtn = null, logTag = null;
+let logPaused = false, pauseBtn = null, backupBtn = null, logTag = null, dlBtn = null, dlBusy = false;
+const DL_TITLE = 'One file with the logs, versions and settings (passwords and the PIN removed), '
+  + 'to attach when you ask for help. '
+  + 'It holds player names and IP addresses: share it only with people you trust.';
 try { if (localStorage.getItem('dsp-log') === 'game') logWhich = 'game'; } catch (err) { /* no storage */ }
 function logCard() {
   if (!logEl) {
@@ -436,10 +439,11 @@ function logCard() {
     } }, 'Pause');
     backupBtn = h('button', { type: 'button', class: 'primary',
       onclick: () => run(() => post('/api/backups/now', {}), 'Backup started.') }, 'Back up now');
+    dlBtn = h('button', { type: 'button', onclick: downloadLogs }, 'Download logs');
     logPre = h('pre', { class: 'log', tabindex: '0', 'aria-label': 'Server log', 'aria-live': 'off' });
     logEmpty = h('p', { class: 'muted' }, 'Loading…');
     logEl = h('section', { class: 'log-panel' },
-      h('div', { class: 'log-head' }, h('h2', {}, 'Server log'), h('div', { class: 'actions' }, sel, pauseBtn, backupBtn)),
+      h('div', { class: 'log-head' }, h('h2', {}, 'Server log'), h('div', { class: 'actions' }, sel, pauseBtn, dlBtn, backupBtn)),
       h('div', { class: 'log-body' }, logEmpty, logPre,
         h('p', { class: 'muted small' }, 'The newest lines, read-only. The full log: the container log (Unraid: the '
           + 'container\'s Logs), and data/logs/ in the Appdata folder.')));
@@ -447,6 +451,9 @@ function logCard() {
   const c = can(state, 'backup');
   backupBtn.disabled = !c.ok;
   backupBtn.title = c.ok ? '' : c.why;
+  const d = can(state, 'logs');
+  dlBtn.disabled = dlBusy || !d.ok;
+  dlBtn.title = d.ok ? DL_TITLE : d.why;
   drawLog(false);
   return logEl;
 }
@@ -460,6 +467,47 @@ function drawLog(jump, force) {
   logEmpty.textContent = v.empty;
   logEmpty.hidden = !v.empty;
   if (jump || atEnd) logPre.scrollTop = logPre.scrollHeight;
+}
+// Download logs: the support bundle (GET /api/logs.tar.gz, made on the server as it is sent), saved as a file. Read
+// as a blob first, so a refusal shows as a note instead of a downloaded error.
+async function downloadLogs() {
+  if (dlBusy) return;
+  dlBusy = true;
+  dlBtn.disabled = true;
+  dlBtn.textContent = 'Preparing…';
+  try {
+    let res;
+    try {
+      res = await fetch('/api/logs.tar.gz', { cache: 'no-store', credentials: 'same-origin' });
+    } catch (err) {
+      res = null;
+    }
+    if (!res || !res.ok) {
+      const r = res ? await res.json().catch(() => ({ ok: false, error: 'network' })) : { ok: false, error: 'network' };
+      if (r.error === 'pin-required') askPin();
+      note(errorText(r.error, r.message), 'bad');
+      return;
+    }
+    let blob;
+    try {
+      blob = await res.blob();
+    } catch (err) {
+      // Sent in chunks: a download that stops early fails here, so a broken file is never saved.
+      note('The download broke off; try again.', 'bad');
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = h('a', { href: url, download: bundleFileName(res.headers.get('Content-Disposition')), hidden: true });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    note(`Saved ${a.download} (${fmtBytes(blob.size)}). Attach it when you ask for help.`, 'ok');
+  } finally {
+    dlBusy = false;
+    dlBtn.textContent = 'Download logs';
+    dlBtn.disabled = !can(state, 'logs').ok;
+  }
 }
 async function logPoll() {
   clearTimeout(logTimer);

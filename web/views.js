@@ -464,6 +464,12 @@ export function can(state, action, world) {
   return { ok: true, why: '' };
 }
 
+// The support bundle's file name (GET /api/logs.tar.gz) from its Content-Disposition header: only safe characters.
+export function bundleFileName(disposition) {
+  const m = /filename="([A-Za-z0-9_.-]{1,120}\.tar\.gz)"/.exec(String(disposition || ''));
+  return m ? m[1] : 'dsp-nebula-logs.tar.gz';
+}
+
 const facts = (save) => {
   if (!save) return [];
   const out = [];

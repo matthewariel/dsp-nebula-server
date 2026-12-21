@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline checks for bin/dsp-web, the WebUI: static files and path tricks, security headers and ETags, /api/state,
 the CSRF rules, the Host rule (DNS rebinding), the PIN (set in the WebUI only, sessions, rate limits, a change
-ending old sessions), the server log and the game speed, uploads of saves (auth, names, limits, cut short), every action's exact dsp-backup command line and the mapping of its answer, input checks,
+ending old sessions), the server log, the support bundle (logs download) and the game speed, uploads of saves (auth, names, limits, cut short), every action's exact dsp-backup command line and the mapping of its answer, input checks,
 long jobs, the real dsp-backup end to end (a switch request and SIGHUP to a stand-in server.sh, players connected,
 cancel, rename, delete, settings), the relay to the Steam window, --setup-only, and what it costs at rest (cpu,
 wake-ups, memory, nice 19, too many connections, a connection that never sends).
@@ -1348,6 +1348,295 @@ class Upload(Web):
         self.assertEqual(st, 404)
 
 
+class LogBundle(Web):
+    """GET /api/logs.tar.gz: the support bundle (logs, versions, summary, settings and nebula.cfg without secrets)."""
+
+    def bundle(self, **kw):
+        st, hd, body = self.req("GET", "/api/logs.tar.gz", **kw)
+        if st != 200:
+            return st, hd, body, None
+        import io
+        import tarfile
+        files = {}
+        with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as t:
+            for m in t.getmembers():
+                files[m.name] = t.extractfile(m).read()
+        return st, hd, body, files
+
+    def fill(self):
+        logs = self.data / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "server.log.1").write_text("[09:00:00] older part\n")
+        (logs / "server.log").write_text("[10:00:00] Saves: main is the running save now\n")
+        self.glog.write_text("[Info   :   BepInEx] Loading [Nebula 0.9.27]\n"
+                             "[Info   : Nebula] Server password: hunter2\n"
+                             "[Message: Nebula] Listening server on port 8469\n")
+        cfg = self.glog.parent / "config"
+        cfg.mkdir()
+        (cfg / "nebula.cfg").write_text("[Server]\n\n## The password\n# Setting type: String\n"
+                                        "ServerPassword = sw0rdfish\nRemoteAccessPassword = r3mote\n"
+                                        "Port = 8469\nEnableUPnp = false\n")
+        mods = self.b / "mods"
+        (mods / "user").mkdir(parents=True)
+        (mods / "profile.lock").write_text("xiaoye97-BepInEx-5.4.17\nnebula-NebulaMultiplayerMod-0.9.27\n")
+        (mods / "user" / "MyMod.dll").write_bytes(b"MZ")
+
+    def test_contents_and_redaction(self):
+        self.fill()
+        self.set_pin("13579")
+        # Values a future version may add (the Multiplayer settings): every secret name goes, whatever its place.
+        s = json.loads((self.data / "settings.json").read_text())
+        pin_rec = s["pin"]
+        s.setdefault("values", {}).update({"server_password": "letmein", "remote_access_password": "adm1n",
+                                           "ServerPassword": "letmein2", "api_token": "tok3n", "empty_password": "",
+                                           "backup_keep": 7})
+        s["extra"] = {"nested": [{"RemoteAccessPassword": "deep-secret", "webuiPin": "2468", "Ping": 42}]}
+        (self.data / "settings.json").write_text(json.dumps(s))
+        self.start(DSP_LOG_FILE=self.data / "logs" / "server.log")
+        st, _, body = self.req("GET", "/api/logs.tar.gz")
+        self.assertEqual((st, body["error"]), (401, "pin-required"))
+        _, h, _ = self.post("/api/login", {"pin": "13579"})
+        cookie = {"Cookie": h["set-cookie"].split(";")[0]}
+        st, hd, raw, files = self.bundle(headers=cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(hd["content-type"], "application/gzip")
+        self.assertRegex(hd["content-disposition"],
+                         r'^attachment; filename="dsp-nebula-logs-[A-Za-z0-9_.-]+-\d{8}-\d{6}Z\.tar\.gz"$')
+        top = hd["content-disposition"].split('"')[1][:-len(".tar.gz")]
+        names = sorted(n.split("/", 1)[1] for n in files)
+        self.assertTrue(all(n.startswith(top + "/") for n in files))
+        self.assertEqual(names, ["LogOutput.log", "README.txt", "nebula.cfg", "server.log", "server.log.1",
+                                 "settings.json", "summary.txt", "versions.txt"])
+        f = {n.split("/", 1)[1]: v.decode() for n, v in files.items()}
+        self.assertEqual(f["server.log.1"], "[09:00:00] older part\n")
+        self.assertIn("[10:00:00] Saves: main is the running save now", f["server.log"])
+        self.assertIn("Listening server on port 8469", f["LogOutput.log"])
+        self.assertIn("(a line about a password or key, removed)", f["LogOutput.log"])
+        # No secret anywhere in the bundle.
+        blob = raw.decode("latin-1") + "".join(f.values())
+        for secret in ("hunter2", "sw0rdfish", "r3mote", "letmein", "adm1n", "tok3n", "deep-secret", "2468",
+                       pin_rec["hash"], pin_rec["salt"]):
+            self.assertNotIn(secret, blob, secret)
+        self.assertIn("ServerPassword = (removed)", f["nebula.cfg"])
+        self.assertIn("RemoteAccessPassword = (removed)", f["nebula.cfg"])
+        self.assertIn("Port = 8469", f["nebula.cfg"])
+        js = json.loads(f["settings.json"])
+        self.assertEqual(js["pin"]["state"], "set")
+        self.assertTrue(all(v == "(removed)" for k, v in js["pin"].items() if k != "state"), js["pin"])
+        for k in ("server_password", "remote_access_password", "ServerPassword", "api_token"):
+            self.assertEqual(js["values"][k], "(removed)", k)
+        self.assertEqual((js["values"]["empty_password"], js["values"]["backup_keep"]), ("", 7))
+        self.assertEqual(js["extra"]["nested"][0], {"RemoteAccessPassword": "(removed)", "webuiPin": "(removed)",
+                                                    "Ping": 42})
+        # versions.txt and summary.txt.
+        for want in ("image: dsp-nebula 1.1.0", "nebula: 0.9.27", "wine: ", "nebula-NebulaMultiplayerMod-0.9.27",
+                     "MyMod.dll"):
+            self.assertIn(want, f["versions.txt"])
+        for want in ("running save: ", "players: ", "free disk, saves: ", "free disk, backups: ", "memory: ",
+                     "cpus: ", "uptime: "):
+            self.assertIn(want, f["summary.txt"])
+        self.assertIn("available", f["summary.txt"])
+        # One line in the server log, with the address (written once the last byte is sent).
+        for _ in range(50):
+            if "WebUI: logs downloaded by 127.0.0.1" in (self.data / "logs" / "server.log").read_text():
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("no log line")
+
+    def test_home_network_rule_without_a_pin(self):
+        self.fill()
+        self.start()
+        self.assertEqual(self.bundle()[0], 200)
+        for host in (f"evil.example:{self.port}", f"dsp.example.com:{self.port}"):
+            st, _, body, _ = self.bundle(host=host)
+            self.assertEqual((st, body["error"]), (403, "host"), host)
+        # Only GET.
+        self.assertEqual(self.post("/api/logs.tar.gz")[0], 404)
+
+    def test_broken_settings_and_missing_files(self):
+        (self.data / "settings.json").write_text('{"pin": {"state": "set", "hash": "abc"')
+        self.start()
+        # A settings file that cannot be read makes everything read-only, the bundle too.
+        self.assertEqual(self.bundle()[0], 503)
+        self.stop()
+        (self.data / "settings.json").unlink()
+        self.start()
+        st, _, _, files = self.bundle()
+        names = sorted(n.split("/", 1)[1] for n in files)
+        self.assertEqual(names, ["README.txt", "summary.txt", "versions.txt"])
+        readme = next(v for n, v in files.items() if n.endswith("README.txt")).decode()
+        self.assertIn("settings.json: not there", readme)
+
+    def test_caps(self):
+        self.fill()
+        logs = self.data / "logs"
+        line = "[10:00:00] Backups: " + "x" * 80 + "\n"
+        (logs / "server.log").write_text("FIRST LINE\n" + line * 30000 + "[10:00:01] the last line\n")  # about 3 MB
+        self.glog.write_text("[Info] game start\n" + line * 30000 + "[Info] game end\n")
+        (logs / "server.log.1").write_text(line * 30000)
+        self.start(DSP_LOGS_FILE_MAX=1 << 20, DSP_LOGS_TOTAL_MAX=(2 << 20) + (512 << 10))
+        st, _, raw, files = self.bundle()
+        f = {n.split("/", 1)[1]: v for n, v in files.items()}
+        self.assertLessEqual(len(f["server.log"]), 1 << 20)
+        self.assertGreater(len(f["server.log"]), 1000 << 10)
+        s = f["server.log"].decode()
+        self.assertTrue(s.startswith("(the start of this log is left out"))
+        self.assertNotIn("FIRST LINE", s)
+        self.assertTrue(s.endswith("[10:00:01] the last line\n"))
+        self.assertTrue(all(x == "" or x.startswith("[10:00:0") or x.startswith("(the start") for x in s.split("\n")))
+        self.assertTrue(f["LogOutput.log"].decode().endswith("[Info] game end\n"))
+        # The whole bundle is capped: the oldest part gets what is left.
+        logs_total = sum(len(f[n]) for n in f if ".log" in n)
+        self.assertLessEqual(logs_total, (2 << 20) + (512 << 10))
+        self.assertLess(len(f.get("server.log.1", b"")), 600 << 10)
+        self.assertLess(len(raw), 1 << 20)  # it is compressed
+
+    def test_one_at_a_time_and_streamed(self):
+        self.fill()
+        (self.data / "logs" / "server.log").write_bytes(os.urandom(3 << 20).hex().encode()[:6 << 20])
+        self.start(DSP_LOGS_FILE_MAX=6 << 20)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        c.putrequest("GET", "/api/logs.tar.gz", skip_host=True, skip_accept_encoding=True)
+        c.putheader("Host", f"127.0.0.1:{self.port}")
+        c.endheaders()
+        r = c.getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertIsNone(r.getheader("Content-Length"))  # streamed, no size up front
+        self.assertEqual(r.getheader("Transfer-Encoding"), "chunked")
+        r.read(1000)
+        st, _, body = self.req("GET", "/api/logs.tar.gz")
+        self.assertEqual((st, body["error"]), (409, "busy"))
+        r.read()
+        c.close()
+        for _ in range(50):
+            if self.bundle()[0] == 200:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the second download was refused")
+
+
+    def files_of(self, files):
+        return {n.split("/", 1)[1]: v.decode("utf-8", "replace") for n, v in files.items()}
+
+    def test_server_log_secrets(self):
+        """The server's own logs: a line with a secret name and a value goes, and a configured secret value goes
+        from every log, wherever it shows; other lines about the PIN stay (they help)."""
+        self.fill()
+        s = {"values": {}}
+        s["values"].update({"server_password": "letmein-77", "remote_access_password": "adm1n-88",
+                                           "pin": "2468"})
+        (self.data / "settings.json").write_text(json.dumps(s))
+        logs = self.data / "logs"
+        (logs / "server.log").write_text("[10:00:00] WebUI: 3 wrong PINs from 10.0.0.5\n"
+                                         "[10:00:01] Settings: ServerPassword=hunter3 saved\n"
+                                         "[10:00:02] Settings: remote_access_password: 'x9y8z7'\n"
+                                         "[10:00:03] Nebula: joined with letmein-77 by mistake\n"
+                                         "[10:00:04] Nebula: admin adm1n-88\n"
+                                         "[10:00:05] Saves: main is the running save now\n")
+        (logs / "server.log.1").write_text("[09:00:00] api_token = abcdef\n[09:00:01] older part\n")
+        self.glog.write_text("[Info   : Nebula] remote: adm1n-88\n[Message: Nebula] Listening server on port 8469\n")
+        self.start(DSP_LOG_FILE=logs / "server.log")
+        _, _, raw, files = self.bundle()
+        f = self.files_of(files)
+        blob = raw.decode("latin-1") + "".join(f.values())
+        for secret in ("hunter3", "x9y8z7", "letmein-77", "adm1n-88", "abcdef", "sw0rdfish", "r3mote"):
+            self.assertNotIn(secret, blob, secret)
+        self.assertIn("WebUI: 3 wrong PINs from 10.0.0.5", f["server.log"])
+        self.assertIn("Nebula: joined with (removed) by mistake", f["server.log"])
+        self.assertIn("Saves: main is the running save now", f["server.log"])
+        self.assertEqual(f["server.log"].count("(a line about a password or key, removed)"), 2)
+        self.assertEqual(f["server.log.1"], "(a line about a password or key, removed)\n[09:00:01] older part\n")
+        self.assertIn("Listening server on port 8469", f["LogOutput.log"])
+
+    def test_links_and_odd_files_are_left_out(self):
+        """A symbolic link (or a FIFO) where a log or nebula.cfg should be is left out, never followed."""
+        self.fill()
+        steam = self.b / "config.vdf"
+        steam.write_text('"ConnectCache" { "1" "SteamSecretToken123" }\n')
+        logs = self.data / "logs"
+        (logs / "server.log.1").unlink()
+        os.symlink(steam, logs / "server.log.1")
+        cfg = self.glog.parent / "config" / "nebula.cfg"
+        cfg.unlink()
+        os.symlink(steam, cfg)
+        os.mkfifo(str(self.glog) + ".1")
+        self.start(DSP_LOG_FILE=logs / "server.log")
+        t0 = time.monotonic()
+        st, _, raw, files = self.bundle()
+        self.assertEqual(st, 200)
+        self.assertLess(time.monotonic() - t0, 10)  # the FIFO is not waited on
+        f = self.files_of(files)
+        self.assertNotIn("SteamSecretToken123", raw.decode("latin-1") + "".join(f.values()))
+        self.assertNotIn("server.log.1", f)
+        self.assertNotIn("LogOutput.log.1", f)
+        self.assertIn("server.log.1: cannot be read (a symbolic link, left out)", f["README.txt"])
+        self.assertIn("LogOutput.log.1: cannot be read (not a regular file, left out)", f["README.txt"])
+        self.assertIn("a symbolic link, left out", f["nebula.cfg"])
+
+    def test_full_bundle_keeps_the_readme_and_newest_lines(self):
+        self.fill()
+        logs = self.data / "logs"
+        # Short lines that grow when replaced: the cut still comes at the start, the newest line stays.
+        (logs / "server.log").write_text("FIRST\n" + "[10:00:00] token=a\n" * 20000 + "[10:00:01] the last line\n")
+        self.glog.write_text("[Info] g\n" * 2000)
+        self.start(DSP_LOGS_FILE_MAX=64 << 10)
+        _, _, _, files = self.bundle()
+        f = self.files_of(files)
+        sl = f["server.log"]
+        self.assertLessEqual(len(sl.encode()), 64 << 10)
+        self.assertTrue(sl.startswith("(the start of this log is left out"), sl[:80])
+        self.assertTrue(sl.endswith("[10:00:01] the last line\n"))
+        self.assertNotIn("token=a", sl)
+        # The budget is used up: the logs are left out, and README.txt (outside the budget) still says so.
+        self.stop()
+        self.start(DSP_LOGS_TOTAL_MAX=500)
+        _, _, _, files = self.bundle()
+        f = self.files_of(files)
+        for n in ("server.log", "server.log.1", "LogOutput.log"):
+            self.assertIn(f"{n}: left out (the bundle is full)", f["README.txt"])
+        self.assertIn("player names and IP addresses", f["README.txt"])
+        self.assertLessEqual(sum(len(v.encode()) for n, v in f.items() if n != "README.txt"), 500)
+
+    def test_stalled_client_loses_the_slot(self):
+        """A client that stops reading is cut off at the deadline; the last chunk never comes, so it cannot take
+        the cut file for a whole one."""
+        self.fill()
+        hexed = os.urandom(12 << 20).hex()  # about 12 MB compressed: more than the socket buffers hold
+        self.glog.write_text("\n".join(hexed[i:i + 100] for i in range(0, len(hexed), 100)) + "\n")
+        self.start(DSP_LOGS_FILE_MAX=24 << 20, DSP_LOGS_TOTAL_MAX=30 << 20, DSP_LOGS_DEADLINE_S=2)
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.settimeout(20)
+        c.connect(("127.0.0.1", self.port))
+        c.sendall(f"GET /api/logs.tar.gz HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode())
+        head = c.recv(1024)
+        self.assertIn(b"200 OK", head)
+        self.assertIn(b"Transfer-Encoding: chunked", head)
+        t0 = time.monotonic()
+        for _ in range(100):
+            if "cut short" in self.log():
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("not cut off")
+        self.assertLess(time.monotonic() - t0, 9)
+        data = b""
+        while True:
+            try:
+                b = c.recv(1 << 20)
+            except (ConnectionResetError, TimeoutError):
+                break
+            if not b:
+                break
+            data += b
+        c.close()
+        self.assertFalse(data.endswith(b"\r\n0\r\n\r\n"))  # no last chunk
+        self.glog.write_text("[Info] small\n")
+        self.assertEqual(self.bundle()[0], 200)  # the slot is free again
+
+
 class Units(unittest.TestCase):
     """dsp-web's pieces that a test cannot reach over the loopback: client addresses and the PIN limiter."""
 
@@ -1384,6 +1673,97 @@ class Units(unittest.TestCase):
             if t is not None:
                 lim.right("a", t)
         self.assertEqual(lim.begin("a")[0], 0)  # right PINs are given back
+
+    def test_secret_names(self):
+        for n in ("ServerPassword", "RemoteAccessPassword", "NgrokAuthtoken", "join_password", "commands_password",
+                  "pin", "hash", "salt", "pwd", "Pwd", "pincode", "webpin", "webuipin", "WEBUIPIN", "WEB_PIN",
+                  "webuiPin", "key", "Key", "AuthKey", "license_key", "auth", "otp", "GuardCode", "SteamLoginSecure",
+                  "api_key", "token", "secret", "cookie", "passphrase", "pass"):
+            self.assertTrue(self.web.secret_name(n), n)
+        for n in ("Ping", "Shipping", "Passive", "Compass", "Bypass", "hashrate", "Salty", "Port", "EnableUPnp",
+                  "backup_keep", "state", "Pinned", "players", "SaveName"):
+            self.assertFalse(self.web.secret_name(n), n)
+
+    def test_redact_json(self):
+        r = self.web.redact_json({
+            "pin": {"state": "set", "hash": "h1", "salt": "s1"},
+            "password": {"state": "hunter2"},
+            "values": {"pin": {"state": "x1"}, "args": ["--password", "pw1", "--port", "8469", "--token=t1"],
+                       "url": "https://u:pw2@host/x?token=t2&n=1", "cmd": "run --pwd pw3 --name y", "Ping": 42,
+                       "empty_password": ""}})
+        self.assertEqual(r["pin"], {"state": "set", "hash": "(removed)", "salt": "(removed)"})
+        self.assertEqual(r["password"], {"state": "(removed)"})
+        v = r["values"]
+        self.assertEqual(v["pin"], {"state": "(removed)"})
+        self.assertEqual(v["args"], ["--password", "(removed)", "--port", "8469", "--token=(removed)"])
+        self.assertEqual(v["url"], "https://u:(removed)@host/x?token=(removed)&n=1")
+        self.assertEqual(v["cmd"], "run --pwd (removed) --name y")
+        self.assertEqual((v["Ping"], v["empty_password"]), (42, ""))
+        cfg = self.web.redact_cfg("[S]\nServerPassword = a\nUrl = http://h/?api_key=k1&p=2\nPort = 8469\n")
+        self.assertEqual(cfg, "[S]\nServerPassword = (removed)\nUrl = http://h/?api_key=(removed)&p=2\nPort = 8469\n")
+
+    def test_bundle_thread_keeps_its_cpu_class(self):
+        """Not SCHED_IDLE: the thread would hold the GIL while it waits for cpu, and the whole WebUI with it."""
+        got = []
+
+        def run():
+            self.web.lower_thread_priority()
+            got.append(os.sched_getscheduler(0))
+        t = threading.Thread(target=run)
+        t.start()
+        t.join()
+        self.assertEqual(got, [os.sched_getscheduler(0)])
+        self.assertNotIn("SCHED_IDLE", WEB.read_text().split("def lower_thread_priority", 1)[1].split("def ", 1)[0]
+                         .split('"""', 2)[2])
+
+    def test_tar_out_chunks_and_deadline(self):
+        import io
+        buf = io.BytesIO()
+        out = self.web.TarOut(buf, time.monotonic() + 60)
+        self.assertEqual((out.write(b"abc"), out.write(b""), out.write(b"x" * 20)), (3, 0, 20))
+        out.end()
+        self.assertEqual(buf.getvalue(), b"3\r\nabc\r\n14\r\n" + b"x" * 20 + b"\r\n0\r\n\r\n")
+        self.assertEqual(out.sent, 23)
+        late = self.web.TarOut(io.BytesIO(), time.monotonic() - 1)
+        with self.assertRaises(TimeoutError):
+            late.write(b"abc")
+
+    def test_bundle_error_is_logged_and_never_whole(self):
+        """Any error once the headers are out (not only OSError): a log line, no last chunk, the slot freed."""
+        import io
+        web, lines = self.web, []
+
+        class FakeApp:
+            bundle_lock = threading.Lock()
+            deadlines = web.Deadlines()
+
+            def bundle_name(self):
+                return "dsp-nebula-logs-x"
+
+            def support_bundle(self, out, name):
+                out.write(b"part")
+                raise RuntimeError("boom")
+
+        class H:
+            pass
+        h = H()
+        a, b = socket.socketpair()
+        h.app, h.ip, h.connection, h.wfile, h.close_connection = FakeApp(), "10.0.0.9", a, io.BytesIO(), False
+        h.send_response = lambda code: h.wfile.write(b"HTTP/1.1 %d\r\n" % code)
+        h.send_header = lambda k, v: h.wfile.write(f"{k}: {v}\r\n".encode())
+        h.end_headers = lambda: h.wfile.write(b"\r\n")
+        old = web.log
+        web.log = lines.append
+        try:
+            web.Handler.send_bundle(h)
+        finally:
+            web.log = old
+            a.close()
+            b.close()
+        self.assertEqual(lines, ["logs download by 10.0.0.9 cut short (RuntimeError)"])
+        self.assertTrue(h.close_connection)
+        self.assertTrue(h.wfile.getvalue().endswith(b"4\r\npart\r\n"))
+        self.assertFalse(FakeApp.bundle_lock.locked())
 
 
 if __name__ == "__main__":

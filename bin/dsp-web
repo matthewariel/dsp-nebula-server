@@ -38,25 +38,32 @@ DSP_UPLOAD_IDLE_S (60), DSP_UPLOAD_GRACE_S (120) and DSP_UPLOAD_MIN_RATE (64 kB/
 dsp-backup's own (DSP_WORLDS, DSP_BACKUPS, DSP_SAVES, DSP_SERVER_PIDFILE, ...).
 """
 import base64
+import ctypes
 import errno
+import functools
 import collections
 import hashlib
 import hmac
 import http.server
 import importlib.machinery
 import importlib.util
+import io
 import ipaddress
 import json
 import math
 import os
+import platform
 import re
 import secrets
 import selectors
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 import zlib
@@ -114,6 +121,36 @@ LOG_MAX = 4 << 20       # the server log moves to .1 past this (as in dsp-backup
 # Lines of the game's log that say nothing to a person: Nebula lists every packet type it knows at each start.
 LOG_NOISE = re.compile(r"Registering .*PacketProcessor|^\s*$")
 LOG_SECRET = re.compile(r"(?i)pass(word|wd)?\b|\bpin\b|token|secret|credential")
+# The support bundle (GET /api/logs.tar.gz): each log's last LOGS_FILE_MAX bytes, at most LOGS_TOTAL_MAX in all
+# (before compression); only tests change them.
+LOGS_FILE_MAX = int(E.get("DSP_LOGS_FILE_MAX") or (20 << 20))
+LOGS_TOTAL_MAX = int(E.get("DSP_LOGS_TOTAL_MAX") or (60 << 20))
+# A support bundle download ends after this many seconds, sent or not (a client that stops reading, or reads a byte
+# at a time, cannot keep the one download slot).
+LOGS_DEADLINE_S = float(E.get("DSP_LOGS_DEADLINE_S") or 600)
+# A "name: value" or "name=value" in a line of the server's own log: the line goes when the name is a secret one.
+LOG_NAME_VALUE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]{0,63})[\"']?[ \t]{0,8}[:=][ \t]{0,8}[\"']?"
+                            r"(?=[^\s\"'])")
+LOG_HIDDEN = b"(a line about a password or key, removed)\n"
+LOG_LINE_MAX = 1 << 20  # a longer run with no line end is filtered in parts (memory stays small)
+REMOVED = "(removed)"
+# Setting names whose values never leave the server in the bundle (see secret_name): a name is cut into words
+# (camelCase, snake_case, WEBUIPIN...), and it is secret when a word is one of SECRET_WORDS, ends with one of
+# SECRET_ENDS, or the whole name run together holds one of SECRET_PARTS. Not Ping, Shipping, Passive, Bypass, Compass,
+# hashrate, Salty.
+SECRET_WORDS = {"pass", "pwd", "pin", "pins", "key", "keys", "auth", "otp", "totp", "hash", "salt", "guard",
+                "session", "sid", "cookie", "cookies", "secret", "secrets", "token", "tokens", "credential",
+                "credentials", "passcode", "pincode"}
+SECRET_ENDS = ("pin", "pwd", "password", "passwd", "passphrase", "token", "secret", "hash", "salt", "otp", "apikey",
+               "authkey", "privatekey", "secretkey", "accesskey", "licensekey", "sessionid", "sessionkey")
+SECRET_PARTS = ("password", "passwd", "passphrase", "passcode", "pincode", "token", "secret", "credential", "apikey",
+                "authkey", "privatekey", "accesskey", "licensekey", "loginsecure", "guardcode", "cookie", "webpin",
+                "webuipin", "sessionid")
+NAME_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+# Secrets inside a value: credentials in a URL (user:pass@, ?token=...) and "--password x" / "--password=x".
+VALUE_URL_USER = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]*:)[^@\s/]+@")
+VALUE_QUERY = re.compile(r"([?&;#]([A-Za-z0-9_.-]{1,64})=)([^&#\s\"']*)")
+VALUE_FLAG = re.compile(r"(?<![A-Za-z0-9_-])(--?([A-Za-z][A-Za-z0-9_-]{0,63}))(=|\s+)(\"[^\"]*\"|'[^']*'|[^\s\"']+)")
 # States with a Steam window to look at (the relay to it is open only then).
 SIGN_IN_STATES = {"wine-prefix", "steam-install", "starting", "waiting-for-sign-in", "steam-stopped"}
 LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".fritz.box")
@@ -331,6 +368,165 @@ def client_is_home(ip):
     return any(a in n for n in HOME_NETS if n.version == a.version)
 
 
+@functools.lru_cache(maxsize=4096)
+def secret_name(name):
+    """A setting's name that says its value is a secret (ServerPassword, RemoteAccessPassword, NgrokAuthtoken, pin,
+    WEB_PIN, webuiPin, WEBUIPIN, pincode, pwd, api_key, AuthKey, otp, GuardCode, hash, salt...)."""
+    name = str(name)
+    words = [w.lower() for w in NAME_WORD.findall(name)]
+    if any(w in SECRET_WORDS or w.endswith(SECRET_ENDS) for w in words):
+        return True
+    joined = re.sub(r"[^a-z0-9]", "", name.lower())
+    return any(p in joined for p in SECRET_PARTS)
+
+
+def redact_text(text):
+    """A string value with the secrets inside it removed: a URL's user:password@ and its secret query values, and
+    the value after a secret-named flag (--password x, --token=x)."""
+    if not isinstance(text, str) or not text:
+        return text
+    text = VALUE_URL_USER.sub(lambda m: m.group(1) + REMOVED + "@", text)
+    text = VALUE_QUERY.sub(lambda m: m.group(1) + REMOVED if secret_name(m.group(2)) and m.group(3) else m.group(0),
+                           text)
+    return VALUE_FLAG.sub(lambda m: m.group(1) + m.group(3) + REMOVED if secret_name(m.group(2)) else m.group(0), text)
+
+
+def redact_json(value, secret=False, top=True):
+    """VALUE with every value under a secret name replaced by REMOVED (empty ones stay empty: "no password" helps
+    to know). Only the top-level "pin" record keeps its "state" (set / none). A list like ["--password", "x"] loses
+    the value after the flag; secrets inside strings go too (redact_text)."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if top and k == "pin" and isinstance(v, dict):
+                out[k] = {kk: (vv if kk == "state" and isinstance(vv, str) and len(vv) < 20 else
+                               redact_json(vv, True, False)) for kk, vv in v.items()}
+            else:
+                out[k] = redact_json(v, secret or secret_name(k), False)
+        return out
+    if isinstance(value, list):
+        out, after_flag = [], False
+        for v in value:
+            out.append(redact_json(v, secret or after_flag, False))
+            after_flag = (isinstance(v, str) and v.startswith("-") and "=" not in v and
+                          secret_name(v.lstrip("-")))
+        return out
+    if secret and value not in (None, "", False):
+        return REMOVED
+    return redact_text(value)
+
+
+CFG_LINE = re.compile(r"^(\s*)([^#;=\[\s][^=]*?)(\s*=\s*)(.*?)(\r?)$")
+
+
+def redact_cfg(text):
+    """A BepInEx .cfg file (Name = value lines) with every secret value replaced by REMOVED."""
+    out = []
+    for line in text.split("\n"):
+        m = CFG_LINE.match(line)
+        if m and m.group(4).strip() and secret_name(m.group(2)):
+            line = f"{m.group(1)}{m.group(2)}{m.group(3)}{REMOVED}{m.group(5)}"
+        elif m:
+            line = f"{m.group(1)}{m.group(2)}{m.group(3)}{redact_text(m.group(4))}{m.group(5)}"
+        out.append(line)
+    return "\n".join(out)
+
+
+def human_bytes(n):
+    if not isinstance(n, (int, float)):
+        return "unknown"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def human_secs(s):
+    s = int(s)
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    return (f"{d} d " if d else "") + f"{h} h {m} min" if (d or h or m) else f"{s} s"
+
+
+def cpu_list(cpus):
+    """[0,1,2,3,8,9] -> "0-3,8-9"."""
+    out, run = [], []
+    for c in sorted(cpus):
+        if run and c == run[-1] + 1:
+            run.append(c)
+            continue
+        if run:
+            out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+        run = [c]
+    if run:
+        out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+    return ",".join(out)
+
+
+def lower_thread_priority():
+    """For a support bundle's thread only (it ends with the request): the idle disk class, so its reads wait for the
+    game's. Not the idle cpu class (SCHED_IDLE): the thread holds Python's lock (the GIL) while it waits for cpu, so on
+    a busy server the whole WebUI would wait with it; the process already runs at nice 19."""
+    tid = threading.get_native_id()
+    nr = {"x86_64": 251, "aarch64": 30, "i686": 289}.get(platform.machine())
+    if nr:
+        try:
+            ctypes.CDLL(None, use_errno=True).syscall(nr, 1, tid, 3 << 13)  # ioprio_set(WHO_PROCESS, tid, IDLE)
+        except (OSError, AttributeError):
+            pass
+
+
+def open_regular(path):
+    """PATH opened to read, only when it is a regular file itself: not a symbolic link (a link in the data folder
+    could point at a Steam config file), a FIFO or a device. OSError with a short reason otherwise."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise OSError(errno.ELOOP, "a symbolic link, left out") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file, left out")
+        os.set_blocking(fd, True)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_regular(path, limit):
+    """The bytes of the regular file PATH (see open_regular); OSError when it is larger than LIMIT."""
+    with open_regular(path) as f:
+        if os.fstat(f.fileno()).st_size > limit:
+            raise OSError(errno.EFBIG, f"larger than {human_bytes(limit)}, left out")
+        return f.read(limit + 1)[:limit]
+
+
+class TarOut:
+    """The file object tarfile streams into: the response's socket, in HTTP chunks (a download that breaks off has
+    no last chunk, so the browser knows it is not whole), counting what was sent. Past DEADLINE it raises."""
+
+    def __init__(self, w, deadline):
+        self.w, self.deadline, self.sent = w, deadline, 0
+
+    def write(self, b):
+        if not b:
+            return 0  # an empty chunk would end the response
+        if time.monotonic() > self.deadline:
+            raise TimeoutError(errno.ETIMEDOUT, "the download took too long")
+        self.w.write(b"%x\r\n" % len(b) + bytes(b) + b"\r\n")
+        self.sent += len(b)
+        return len(b)
+
+    def end(self):
+        self.w.write(b"0\r\n\r\n")
+
+    def flush(self):
+        pass
+
+
 class Deadlines:
     """Closes a connection whose request has not arrived whole by its deadline (slow clients cannot keep the 16
     handler threads). One thread, started at the first connection: it sleeps until the next deadline, and blocks
@@ -465,6 +661,7 @@ class App:
         self.settings_path = self.data / "settings.json"
         self.secret = self.load_secret()
         self.upload_lock = threading.Lock()
+        self.bundle_lock = threading.Lock()
         self.refusals = Refusals()
         # The game speeds measured in this run of the game (one per autosave pair), for the Server tab's trend line.
         self.speed_lock, self.speed_run, self.speed_hist = threading.Lock(), None, []
@@ -696,6 +893,305 @@ class App:
         return {"server": self.cached("log-server", (stat_key(LOG_FILE), stat_key(LOG_FILE + ".1")), read_server),
                 "game": self.cached("log-game", stat_key(GAME_LOG), lambda: clean_log(tail_lines(GAME_LOG, 400), hide=True)),
                 "now": int(time.time())}
+
+    # -- the support bundle (GET /api/logs.tar.gz)
+
+    def bundle_name(self):
+        host = re.sub(r"[^A-Za-z0-9_.-]+", "-", socket.gethostname() or "server").strip("-.")[:40] or "server"
+        return f"dsp-nebula-logs-{host}-{time.strftime('%Y%m%d-%H%M%SZ', time.gmtime())}"
+
+    def wine_version(self):
+        def read():
+            try:
+                p = subprocess.run(["wine", "--version"], capture_output=True, text=True, timeout=10, check=False)
+                return p.stdout.strip() or p.stderr.strip()[:200] or f"(wine --version: exit {p.returncode})"
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return f"(not found: {e.__class__.__name__})"
+        return self.cached("wine-version", stat_key("/usr/bin/wine"), read)
+
+    def bundle_versions(self):
+        v = self.versions()
+        lines = [f"image: dsp-nebula {v.get('image') or '(unknown)'}", f"nebula: {v.get('nebula') or '(unknown)'}",
+                 f"game: {v.get('game') or '(unknown)'}", f"wine: {self.wine_version()}",
+                 f"python: {platform.python_version()}", f"kernel: {platform.release()}", "",
+                 f"mods (profile.lock in {MODS_DIR}):"]
+        try:
+            mods = [x.strip() for x in (Path(MODS_DIR) / "profile.lock").read_text(errors="replace").splitlines()]
+            lines += [f"  {x}" for x in mods if x] or ["  (none)"]
+        except OSError as e:
+            lines.append(f"  (cannot be read: {e.strerror or e})")
+        lines += ["", f"own mods ({MODS_DIR}/user):"]
+        try:
+            names = sorted(p.name for p in (Path(MODS_DIR) / "user").iterdir())
+            lines += [f"  {n}" for n in names[:200]] or ["  (none)"]
+        except OSError:
+            lines.append("  (none)")
+        try:
+            extra = self.bk.Settings(self.data).values().get("mods") or []
+            lines += ["", "extra mods (Settings): " + (" ".join(map(str, extra)) or "(none)")]
+        except Exception as e:  # a broken settings file is in the bundle's notes anyway
+            lines += ["", f"extra mods (Settings): (cannot be read: {e})"]
+        return "\n".join(lines) + "\n"
+
+    def bundle_summary(self):
+        lines = [f"made: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}"]
+
+        def add(label, fn):
+            try:
+                lines.append(f"{label}: {fn()}")
+            except Exception as e:  # one part that cannot be read never stops the bundle
+                lines.append(f"{label}: (cannot be read: {e})")
+        status = self.status()
+
+        def state():
+            if not status:
+                return "(no status yet)"
+            since = status.get("since")
+            ago = f", for {human_secs(time.time() - since)}" if isinstance(since, (int, float)) and since > 0 else ""
+            return f"{status.get('state')}{ago}" + (f" ({status.get('detail')})" if status.get("detail") else "")
+
+        def save():
+            w = self.world_status() or {}
+            return (w.get("active") or "(none)") + (" (server running)" if w.get("server_running") else "") + (
+                f"; switch requested: {w['request']}" if w.get("request") else "") + (
+                "; needs attention" if w.get("needs_attention") else "")
+
+        def players():
+            p = self.players(status)
+            return p["count"] if p else "unknown (the game is not running)"
+
+        def disk(name):
+            def read():
+                d = self.disk().get(name)
+                if not d:
+                    return "(cannot be read)"
+                same = " (same disk as the saves)" if d.get("same_disk") else ""
+                return f"{human_bytes(d['free'])} free of {human_bytes(d['total'])}{same}"
+            return read
+
+        def memory():
+            info = {}
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    k, _, v = line.partition(":")
+                    if k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                        info[k] = int(v.split()[0]) * 1024
+            out = (f"{human_bytes(info.get('MemTotal'))} total, {human_bytes(info.get('MemAvailable'))} available, "
+                   f"swap {human_bytes(info.get('SwapFree'))} free of {human_bytes(info.get('SwapTotal'))}")
+            try:
+                limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+                used = Path("/sys/fs/cgroup/memory.current").read_text().strip()
+                out += (f"; container limit {'none' if limit == 'max' else human_bytes(int(limit))}, "
+                        f"container uses {human_bytes(int(used))}")
+            except (OSError, ValueError):
+                pass
+            return out
+
+        def cpus():
+            mine = os.sched_getaffinity(0)
+            return f"{len(mine)} allowed ({cpu_list(mine)}) of {os.cpu_count()}"
+
+        def uptime():
+            with open("/proc/uptime") as f:
+                up = float(f.read().split()[0])
+            out = f"host {human_secs(up)}"
+            try:
+                start = int(Path("/proc/1/stat").read_text().rsplit(")", 1)[1].split()[19])
+                out += f", container {human_secs(up - start / os.sysconf('SC_CLK_TCK'))}"
+            except (OSError, ValueError, IndexError):
+                pass
+            return out
+        add("state", state)
+        add("running save", save)
+        add("players", players)
+        add("game port", self.port)
+        add("free disk, saves", disk("saves"))
+        add("free disk, backups", disk("backups"))
+        add("memory", memory)
+        add("cpus", cpus)
+        add("uptime", uptime)
+        return "\n".join(lines) + "\n"
+
+    def bundle_settings(self):
+        """settings.json with every secret value REMOVED; None when there is none."""
+        try:
+            raw = read_regular(self.settings_path, 4 << 20)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            return f"(settings.json cannot be read: {e.strerror or e})\n"
+        try:
+            d = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as e:
+            return f"(settings.json is not valid JSON, so it is left out (it may hold a PIN): {e})\n"
+        return json.dumps(redact_json(d), indent=2, sort_keys=True) + "\n"
+
+    def nebula_cfg_paths(self):
+        return (Path(GAME_LOG).parent / "config" / "nebula.cfg", Path(MODS_DIR) / "BepInEx" / "config" / "nebula.cfg")
+
+    def bundle_nebula_cfg(self):
+        for p in self.nebula_cfg_paths():
+            try:
+                return redact_cfg(read_regular(p, 1 << 20).decode("utf-8", "replace"))
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                return f"(nebula.cfg cannot be read: {e.strerror or e})\n"
+        return None
+
+    def secret_values(self):
+        """The secret values the settings and nebula.cfg hold (4 characters or more), as bytes, longest first: they
+        are cut out of every log in the bundle, should a line ever show one."""
+        vals = set()
+
+        def walk(v, secret):
+            if isinstance(v, dict):
+                for k, x in v.items():
+                    walk(x, secret or secret_name(k))
+            elif isinstance(v, list):
+                for x in v:
+                    walk(x, secret)
+            elif secret and isinstance(v, (str, int, float)) and not isinstance(v, bool):
+                vals.add(str(v))
+        try:
+            walk(json.loads(read_regular(self.settings_path, 4 << 20)), False)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            pass
+        for p in self.nebula_cfg_paths():
+            try:
+                text = read_regular(p, 1 << 20).decode("utf-8", "replace")
+            except OSError:
+                continue
+            for line in text.split("\n"):
+                m = CFG_LINE.match(line)
+                if m and secret_name(m.group(2)):
+                    vals.add(m.group(4).strip())
+        return sorted({v.encode("utf-8", "replace") for v in vals if len(v.strip()) >= 4}, key=len, reverse=True)
+
+    def bundle_logs(self):
+        """(name in the bundle, path, hide every line that mentions a secret) for each log that is there. The game's
+        log is filtered as on the Server tab; the server's own logs lose only lines with a secret name and a value.
+        Known secret values go from all of them."""
+        return [(name, path, hide) for name, path, hide in (
+            ("server.log.1", LOG_FILE + ".1", False), ("server.log", LOG_FILE, False),
+            ("LogOutput.log.1", GAME_LOG + ".1", True), ("LogOutput.log", GAME_LOG, True)) if os.path.lexists(path)]
+
+    @staticmethod
+    def log_filter(hide, secrets):
+        """A function from a line (bytes) to the line kept in the bundle."""
+        def keep(line):
+            for v in secrets:
+                if v in line:
+                    line = line.replace(v, REMOVED.encode())
+            text = line.decode("utf-8", "replace")
+            if (hide and LOG_SECRET.search(text)) or any(secret_name(m.group(1))
+                                                         for m in LOG_NAME_VALUE.finditer(text)):
+                return LOG_HIDDEN
+            return line
+        return keep
+
+    def copy_log(self, f, cap, keep, dest):
+        """The end of the open log F into the open file DEST, at most CAP bytes in all (whole lines; a note first when
+        the start is cut), each line through KEEP. A line KEEP makes longer takes room: then it starts again a bit
+        later in the log, so the cut stays at the start and the newest lines are always there."""
+        size = os.fstat(f.fileno()).st_size
+        note = (f"(the start of this log is left out: the bundle holds its last {human_bytes(cap)})\n").encode()
+        want = cap
+        for _ in range(4):
+            dest.seek(0)
+            dest.truncate()
+            self.copy_tail(f, size, want, note, keep, dest)
+            if dest.tell() <= cap:
+                return
+            want = min(want - 4096, int(want * cap / dest.tell()) - 4096)  # lines grew by about this much
+            if want <= len(note):
+                break
+        dest.seek(0)
+        dest.truncate()
+        dest.write(note[:cap])
+
+    @staticmethod
+    def copy_tail(f, size, want, note, keep, dest):
+        start = 0 if size <= want else size - max(0, want - len(note))
+        f.seek(start)
+        left, rest, first = size - start, b"", start > 0
+        if first:
+            dest.write(note)
+        while left > 0:
+            b = f.read(min(left, 1 << 20))
+            if not b:
+                break
+            left -= len(b)
+            b = rest + b
+            if first:
+                cut = b.find(b"\n")
+                if cut < 0:
+                    rest = b""
+                    continue
+                b, first = b[cut + 1:], False
+            cut = b.rfind(b"\n")
+            b, rest = (b[:cut + 1], b[cut + 1:]) if cut >= 0 else (b"", b)
+            if len(rest) > LOG_LINE_MAX:
+                b, rest = b + rest, b""
+            if b:
+                dest.write(b"".join(keep(line) for line in b.splitlines(keepends=True)))
+        if rest and not first:
+            dest.write(keep(rest))
+
+    def support_bundle(self, out, name):
+        """Streams the support bundle as a .tar.gz into OUT (a file object): each part is made just before it is
+        sent, a log through a temporary file on disk (its size must be known first), never the whole in memory.
+        LOGS_TOTAL_MAX holds everything but README.txt (small, so its notes always get there)."""
+        now = int(time.time())
+        budget = LOGS_TOTAL_MAX
+        with tarfile.open(fileobj=out, mode="w|gz", format=tarfile.PAX_FORMAT, compresslevel=6) as tar:
+            def add_bytes(member, data, counted=True):
+                nonlocal budget
+                if isinstance(data, str):
+                    data = data.encode("utf-8", "replace")
+                if counted:
+                    data = data[:max(0, budget)]
+                    budget -= len(data)
+                info = tarfile.TarInfo(f"{name}/{member}")
+                info.size, info.mtime, info.mode = len(data), now, 0o644
+                tar.addfile(info, io.BytesIO(data))
+            notes = []
+            add_bytes("summary.txt", self.bundle_summary())
+            add_bytes("versions.txt", self.bundle_versions())
+            for member, fn in (("settings.json", self.bundle_settings), ("nebula.cfg", self.bundle_nebula_cfg)):
+                try:
+                    text = fn()
+                except Exception as e:  # never stops the bundle
+                    text = f"(cannot be read: {e})\n"
+                if text is None:
+                    notes.append(f"{member}: not there")
+                else:
+                    add_bytes(member, text)
+            secrets = self.secret_values()
+            JOBS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for member, path, hide in reversed(self.bundle_logs()):  # newest first: they get the room
+                cap = min(LOGS_FILE_MAX, budget)
+                if cap <= 0:
+                    notes.append(f"{member}: left out (the bundle is full)")
+                    continue
+                try:
+                    with open_regular(path) as f, tempfile.TemporaryFile(dir=JOBS_DIR) as tmp:
+                        self.copy_log(f, cap, self.log_filter(hide, secrets), tmp)
+                        size = min(tmp.tell(), cap)
+                        tmp.seek(0)
+                        info = tarfile.TarInfo(f"{name}/{member}")
+                        info.size, info.mode = size, 0o644
+                        info.mtime = int(os.fstat(f.fileno()).st_mtime)
+                        tar.addfile(info, tmp)
+                        budget -= size
+                except OSError as e:
+                    notes.append(f"{member}: cannot be read ({e.strerror or e})")
+            notes.append(f"each log: its last {human_bytes(LOGS_FILE_MAX)} at most; secret values: {REMOVED}")
+            add_bytes("README.txt", "A support bundle from the dsp-nebula server: attach it to your question.\n"
+                      "It holds player names and IP addresses: share it only with people you trust.\n"
+                      "summary.txt: state, save, players, disk, memory, cpus. versions.txt: image, Nebula, game,\n"
+                      "Wine, mods. server.log: the container's own lines. LogOutput.log: the game's log.\n\n"
+                      + "\n".join(notes[:50]) + "\n", counted=False)
 
     # -- sessions
 
@@ -997,6 +1493,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if self.headers.get("If-None-Match") == tag:
                     return self.send_body(304, b"", "application/json", (("ETag", tag),))
                 return self.send_json(200, {"ok": True, **app.server_log()}, (("ETag", tag),))
+            if path == "/api/logs.tar.gz":
+                # The support bundle: the same right as the log (no state changes; a GET is safe to send from
+                # anywhere, and only a page that may read the log gets an answer to read).
+                self.need_writable()
+                return self.send_bundle()
             if path == "/api/settings":
                 try:
                     out = {"ok": True, **app.bk.Settings(app.data).show(MODS_DIR)}
@@ -1008,6 +1509,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except app.bk.SettingsUnreadable:
                     raise Refuse(503, "settings-unreadable", READONLY_TEXT["settings"])
         raise Refuse(404, "not-found", "no such page")
+
+    def send_bundle(self):
+        app = self.app
+        if not app.bundle_lock.acquire(blocking=False):
+            raise Refuse(409, "busy", "A log download is being made; try again in a moment.")
+        # Past LOGS_DEADLINE_S the socket is shut (a send that waits for a stalled client ends too).
+        stop = app.deadlines.add(self.connection, LOGS_DEADLINE_S)
+        try:
+            lower_thread_priority()
+            name = app.bundle_name()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Disposition", f'attachment; filename="{name}.tar.gz"')
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            out = TarOut(self.wfile, time.monotonic() + LOGS_DEADLINE_S)
+            try:
+                app.support_bundle(out, name)
+                out.end()
+                self.wfile.flush()
+            except Exception as e:  # headers are out: only the missing last chunk tells the browser
+                self.close_connection = True
+                why = e.strerror if isinstance(e, OSError) and e.strerror else e.__class__.__name__
+                log(f"logs download by {self.ip} cut short ({why})")
+                return
+            log(f"logs downloaded by {self.ip} ({human_bytes(out.sent)})")
+        finally:
+            app.deadlines.done(stop)
+            app.bundle_lock.release()
 
     def static(self, path, root, cache):
         try:
