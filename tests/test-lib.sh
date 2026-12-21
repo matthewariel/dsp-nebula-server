@@ -185,6 +185,24 @@ eq "status json" 'game-download|40% of 1.9 GB' "$(python -c 'import json, sys; d
 login_status starting
 eq "status without detail" 'starting|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"])' "$LOGIN_STATUS_FILE")"
 
+# --- the Wine prefix counts as made only once wineboot finished (a stop while it is made is redone)
+pf="$tmp/pfx"
+pf_run() {  # pf_run: init_prefix with a stand-in wineboot; prints what happened
+  ( WINEPREFIX="$pf/prefix"; PREFIX_READY="$WINEPREFIX/.dsp-prefix-ready"; STEAM_DIR="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+    wineboot() { echo wineboot >>"$pf/calls"; : >"$WINEPREFIX/system.reg"; mkdir -p "$WINEPREFIX/drive_c/windows"; }
+    wineserver() { :; }
+    init_prefix >/dev/null 2>&1; echo "calls=$(cat "$pf/calls" 2>/dev/null | wc -l) ready=$([[ -f "$PREFIX_READY" ]] && echo y || echo n) old=$([[ -e "$WINEPREFIX/old" ]] && echo y || echo n)" )
+}
+rm -rf "$pf"; mkdir -p "$pf"
+eq "prefix: a new one is made and marked" "calls=1 ready=y old=n" "$(pf_run)"
+eq "prefix: a marked one is left alone" "calls=1 ready=y old=n" "$(pf_run)"
+rm -rf "$pf"; mkdir -p "$pf/prefix"; : >"$pf/prefix/system.reg"; : >"$pf/prefix/old"
+eq "prefix: cut short (no marker, no Steam) is made again" "calls=1 ready=y old=n" "$(pf_run)"
+rm -rf "$pf"; mkdir -p "$pf/prefix/drive_c/Program Files (x86)/Steam"; : >"$pf/prefix/system.reg"; : >"$pf/prefix/old"
+: >"$pf/prefix/drive_c/Program Files (x86)/Steam/steam.exe"
+eq "prefix: from before the marker, with Steam: kept and marked" "calls=0 ready=y old=y" "$(pf_run)"
+rm -rf "$pf"
+
 # --- storage on an Unraid user share (shfs): found from a made-up mountinfo in the kernel's format
 mi="$tmp/mountinfo"
 # What a container sees: its own root, /proc, and the volumes. Unraid's /mnt/user is fuse.shfs; /mnt/cache is the

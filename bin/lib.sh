@@ -16,14 +16,27 @@ start_display() {
   die "Xvfb did not start: $(tail -n 3 /tmp/xvfb.log 2>/dev/null)"
 }
 
+# The prefix counts as made once PREFIX_READY exists, written after wineboot finished. A stop while it was being
+# made can leave system.reg behind with the rest missing: without Steam in it nothing there is worth keeping, so it
+# is made again. A prefix from before this marker that has Steam in it is taken as it is.
+PREFIX_READY="$WINEPREFIX/.dsp-prefix-ready"
+prefix_ready() {
+  [[ -f "$PREFIX_READY" ]] && return 0
+  [[ -f "$WINEPREFIX/system.reg" && -n "$(steam_exe)" ]] || return 1
+  : >"$PREFIX_READY"
+}
 init_prefix() {
-  if [[ ! -f "$WINEPREFIX/system.reg" ]]; then
-    log "Creating Wine prefix at $WINEPREFIX"
-    mkdir -p "$WINEPREFIX"
-    # No Wine Mono or Gecko: neither Steam nor the game uses them, and their install prompt blocks headless.
-    WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init >/tmp/wineboot.log 2>&1 || die "wineboot failed, see /tmp/wineboot.log"
-    wineserver -w
+  prefix_ready && return 0
+  if [[ -e "$WINEPREFIX/system.reg" ]]; then
+    log "The Wine prefix at $WINEPREFIX was not finished (a stop while it was being made); making it again"
+    rm -rf "${WINEPREFIX:?}"
   fi
+  log "Creating Wine prefix at $WINEPREFIX"
+  mkdir -p "$WINEPREFIX"
+  # No Wine Mono or Gecko: neither Steam nor the game uses them, and their install prompt blocks headless.
+  WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init >/tmp/wineboot.log 2>&1 || die "wineboot failed, see /tmp/wineboot.log"
+  wineserver -w
+  : >"$PREFIX_READY"
 }
 
 # The installer names it Steam.exe; Linux paths are case-sensitive.

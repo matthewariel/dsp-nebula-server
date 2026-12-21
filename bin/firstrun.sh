@@ -75,7 +75,7 @@ steam_sign_in() {
   # The step comes first, so the page has something to show during the Wine calls below (status.json may not
   # exist yet, or still hold the server's last state after an expired sign-in).
   # The first start makes the Wine prefix and installs Steam; the page shows both as steps of their own.
-  if [[ ! -f "$WINEPREFIX/system.reg" ]]; then login_status wine-prefix
+  if ! prefix_ready; then login_status wine-prefix
   elif [[ -z "$(steam_exe)" ]]; then login_status steam-install
   else login_status starting
   fi
