@@ -235,6 +235,7 @@ $('pin-form').addEventListener('submit', async (ev) => {
 const TABS = ['server', 'saves', 'backups', 'settings'];
 const OLD_TAB = { worlds: 'saves' };  // the tab's earlier name, in old links
 let tab = 'server';
+let jumpTo = null;         // a setting row to scroll to and focus once the Settings tab has drawn it (Other port?)
 try { const t = localStorage.getItem('dsp-tab'); if (TABS.includes(OLD_TAB[t] || t)) tab = OLD_TAB[t] || t; } catch (err) { /* no storage */ }
 { const t = location.hash.slice(1); if (TABS.includes(OLD_TAB[t] || t)) tab = OLD_TAB[t] || t; }
 for (const t of TABS) {
@@ -319,6 +320,13 @@ function drawTab() {
     const again = [...box.querySelectorAll(had.tag)].filter((el) => focusSig(box, el).text === had.text)[had.nth];
     if (again && !again.disabled) again.focus({ preventScroll: true });
   }
+  const row = jumpTo && tab === 'settings' ? document.getElementById(`setting-${jumpTo}`) : null;
+  if (row) {
+    jumpTo = null;
+    row.scrollIntoView({ block: 'center' });
+    const inp = row.querySelector('input');
+    if (inp && !inp.disabled) inp.focus({ preventScroll: true });
+  }
 }
 // What finds a focused element again after a redraw: its tag, id or text, and which of those it was.
 function focusSig(box, el) {
@@ -387,7 +395,7 @@ function joinCard() {
     h('p', { class: 'kicker' }, 'Join address'),
     h('div', { class: 'join-row' }, addr, btn),
     h('p', { class: 'card-note' }, j.note, ' ',
-      h('a', { href: '#setting-join_port', onclick: (ev) => { ev.preventDefault(); showTab('settings'); } }, 'Other port?')));
+      h('a', { href: '#setting-join_port', onclick: (ev) => { ev.preventDefault(); jumpTo = 'join_port'; showTab('settings'); } }, 'Other port?')));
 }
 
 // Copies TEXT. The clipboard API needs HTTPS, and this page is plain HTTP on most networks: then the text in EL is

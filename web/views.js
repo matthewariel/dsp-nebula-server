@@ -215,13 +215,15 @@ export function joinView(state, host) {
   let h = String(host || '').trim();
   if (h.includes(':') && !h.startsWith('[')) h = `[${h}]`;  // an IPv6 address
   const local = !h || /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/i.test(h);
+  const name = !local && !h.startsWith('[') && !/^\d+\.\d+\.\d+\.\d+$/.test(h);
   return {
     address: local ? `<server IP>:${port}` : `${h}:${port}`,
     port,
     copyable: !local,
     note: local ? 'Open this page by the server\'s address on your network to see the full address.'
       : 'Players type this in Nebula\'s Join Game. From outside your network they use your public IP, with this '
-        + 'port forwarded on your router.',
+        + 'port forwarded on your router.'
+        + (name ? ' If this name points at a proxy, use the server\'s LAN IP instead.' : ''),
   };
 }
 
@@ -750,12 +752,14 @@ const EXTRA_ARGS_MAX = 1000;
 const LABEL_OF = Object.fromEntries(SERVER_CARDS.flatMap(([, , rows]) => rows.map(([k, l]) => [k, l])));
 
 // One setting row: value, limits, the origin chip and the template's value when it differs (env.differs).
-function settingRow(settings, [key, label, type, help], restartKeys) {
+function settingRow(settings, [key, label, type, help], restartKeys, state) {
   const v = settings.values, o = settings.origin || {}, env = (settings.env || {})[key] || {};
   const r = (settings.ranges || {})[key];
   const from = (o[key] && o[key].from) || 'default';
   const restart = restartKeys.includes(key);
   let value = v[key];
+  // Join port not set: the same fallback as the Server tab (joinPort), so a game port other than 8469 shows here too.
+  if (key === 'join_port' && from === 'default') value = joinPort(state);
   if (type === 'workers') {
     const w = String(value == null ? 'auto' : value);
     value = w === 'auto' || w === 'game' ? { mode: w, number: '' } : { mode: 'number', number: w };
@@ -785,7 +789,7 @@ export function serverSettingsView(settings, state) {
   const pending = Array.isArray(settings.pending_restart) ? settings.pending_restart : [];
   const req = settings.restart || null;
   const cards = SERVER_CARDS.map(([id, title, defs]) => {
-    const rows = defs.map((d) => settingRow(settings, d, restartKeys));
+    const rows = defs.map((d) => settingRow(settings, d, restartKeys, state));
     const waiting = rows.filter((r) => r.restart && pending.includes(r.key)).map((r) => r.label);
     if (id === 'game' && settings.restart_needed) waiting.push('Extra mods');
     return { id, title, rows, waiting };

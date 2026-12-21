@@ -333,6 +333,9 @@ eq('join: localhost is not an address for players', [false, '<server IP>:8469'],
   ((j) => [j.copyable, j.address])(V.joinView({ port: 8469 }, 'localhost')));
 eq('join: 127.0.0.1 and [::1] too', [false, false],
   [V.joinView(null, '127.0.0.1').copyable, V.joinView(null, '[::1]').copyable]);
+eq('join: a name gets the proxy hint, an IP does not', [true, false, false],
+  [/proxy/.test(V.joinView(null, 'dsp.example.com').note), /proxy/.test(V.joinView(null, '192.168.1.10').note),
+    /proxy/.test(V.joinView(null, 'fd00::5').note)]);
 eq('join: note says Join Game', true, /Join Game/.test(V.joinView(null, '10.0.0.2').note));
 eq('header: backup due', 'next backup at the next autosave', V.headerView(S('server-running', { backup: { every: 60, due: null } }), now, 'h').facts.split(' · ').pop());
 eq('header: badges', ['Starting', 'Switching', 'Needs attention', 'Stopped', 'Stopped', 'Needs attention'],
@@ -454,6 +457,15 @@ eq('server settings: join port is a number from 1 to 65535, no restart', [8469, 
 eq('server settings: join port help names the host port', true, /host port in your template/.test(scards[0].rows[2].help));
 eq('server settings: join port change', { set: { join_port: 8460 } }, V.serverSettingsChange(scards[0], { join_port: '8460' }));
 eq('server settings: join port out of range', 'join_port', V.serverSettingsChange(scards[0], { join_port: '70000' }).key);
+// Join port not set: the row shows the same port as the Server tab (the game's own, from the log); a stored one wins.
+eq('server settings: join port default follows the game port', [8471, 8471],
+  [V.serverSettingsView(SRV(), S('server-running', { port: 8471 }))[0].rows[2].value,
+    V.joinView(S('server-running', { port: 8471 }), '10.0.0.2').port]);
+eq('server settings: a stored join port wins over the game port', 8460,
+  V.serverSettingsView(SRV({ values: { join_port: 8460 }, origin: { join_port: { from: 'webui', stored: true } } }),
+    S('server-running', { port: 8471 }))[0].rows[2].value);
+eq('server settings: join port default unchanged is no change', { error: '' },
+  ((c) => V.serverSettingsChange(c, { join_port: '8471' }))(V.serverSettingsView(SRV(), S('server-running', { port: 8471 }))[0]));
 eq('server settings: workers help says more workers cost CPU', true, /cost CPU, not speed/.test(scards[0].rows[0].help));
 // Ticks per second is gone (Nebula's -ups never holds on a dedicated server): no field for it on any card.
 eq('server settings: no ticks per second field', [false, false, 'ups'],
