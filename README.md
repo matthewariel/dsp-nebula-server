@@ -106,7 +106,9 @@ When the container finds its folders on the share layer, the log says so in one 
 
 | Variable | What it does |
 |---|---|
-| `SAVE` | Name of a save to load, without `.dsv`. It is loaded on **every** start while it is set. Empty (normal): load the newest save, or create a new game when there is none. |
+| `SAVE` | A world id to switch to (see [Saves and worlds](#saves-and-worlds)), or the name of a save in the Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. Empty (normal): the running world goes on from its newest save. |
+| `TRASH_DAYS` | Days a deleted world stays in `saves/trash/` before it is removed for good. Default 14. |
+| `WORLD_LOAD_TIMEOUT_MIN` | Minutes a world may take to load after a switch before the server switches back to the world before. Default 30. |
 | `UPS` | Simulation speed in ticks per second. Empty: the game's default of 60. |
 | `NEBULA_VERSION` | Empty (normal): the newest Nebula, kept up to date. A version number pins Nebula; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
 | `MODS` | More mods from Thunderstore, as `Author-Name` (kept at the newest version) or `Author-Name-1.2.3` (that version), separated by spaces. Their dependencies are added too. |
@@ -141,17 +143,36 @@ Save folder, and start again.
 - Players need the same mods as the server, in the same versions. Mods named without a version in `MODS`
   follow the newest version, like Nebula; pin one (`Author-Name-1.2.3`) to keep it where it is.
 
-## Saves
+## Saves and worlds
 
-Saves are in `data/docs/Dyson Sphere Program/Save/` inside your appdata folder.
+Everything you touch is in `saves/` inside your appdata folder (`saves/README.txt` there says the same):
 
-- Stopping the server saves the game as `_lastexit_`, and keeps the one before as `_lastexit_prev`. With
-  `SAVE` empty, the next start loads the newest complete save (one cut short by a stop is skipped: see
-  [Stopping](#stopping-and-unraids-time-outs)).
-- To use your own save, copy the `.dsv` file into that folder, set `SAVE` to its name and start the
-  server once. Then clear `SAVE` again. While it is set, every start loads that same file and the
-  progress since then is not used.
-- The server backs the saves up by itself: see [Backups](#backups).
+```
+saves/
+├── README.txt     which world runs, and what goes where
+├── import/        drop zone for saves from your PC (done/ and rejected/ inside)
+├── worlds/<id>/   one folder per world; the folder name is the world's id
+└── trash/         deleted worlds, removed after TRASH_DAYS days
+```
+
+- **The running world** plays in the game's own folder, `data/docs/Dyson Sphere Program/Save/`; leave it alone.
+  Stopping the server saves the game as `_lastexit_` and keeps the one before as `_lastexit_prev`; the next start
+  loads the newest complete save (one cut short by a stop is skipped: see [Stopping](#stopping-and-unraids-time-outs)).
+- **Coming from 1.0:** the first start of 1.1 makes your saves world `main` where they are. Nothing moves, so going
+  back to 1.0.0 still works.
+- **Bring in a save from your PC:** on the PC, open `Documents\Dyson Sphere Program\Save\` and pick the newest save
+  (recent progress is often `_lastexit_` or `_autosave_0`). Copy every file with that name (`.dsv`, plus `.server`,
+  `.moddsv`, `.dsv.<mod>` when there) into `saves/import/`, then use the WebUI's Worlds tab, or restart the
+  container: each good save becomes a world of its own and the log names it. Refused files go to
+  `import/rejected/` with a `.why.txt`.
+- **Switch worlds:** WebUI, Worlds tab, Load. Or set `SAVE` to a world id and apply: it is applied once, so you do
+  not have to clear it again. Or in the container's console: `dsp-backup world load <id>` (add `--now` to switch at
+  once; without it the switch waits until nobody has been connected for 5 minutes). If the new world does not load,
+  the server switches back by itself and shows why.
+- **Delete a world:** WebUI, or `dsp-backup world delete <id> --confirm <id>`: it moves to `saves/trash/`. Its
+  backups are kept. By hand: stop the server, then delete `saves/worlds/<id>/`. Never change `data/` by hand.
+- Mods (`MODS`) are the same for every world.
+- The server backs up the running world by itself: see [Backups](#backups).
 
 Give the server time to save when it stops: see [Stopping and Unraid's time-outs](#stopping-and-unraids-time-outs).
 
@@ -248,11 +269,12 @@ the newest one made before an update.
 2. Set *Restore backup* (`RESTORE`) to that name and start (or restart) the server.
 3. The server first backs up the current save, then puts the backup in the Save folder as a new save named
    `restored-<date>_<time>`, and loads it. Nothing is overwritten.
-4. Clear *Restore backup* again. While it stays set, later starts do not restore again (unlike `SAVE`), but
-   setting it to another name does.
+4. Clear *Restore backup* again. While it stays set, later starts do not restore again, but setting it to another
+   name does. `RESTORE` takes backups of the running world (and those from 1.0).
 
-By hand: `dsp-backup extract NAME /data/restore-here` in the console unpacks a backup; or stop the server, copy the
-files into the Save folder, set `SAVE` to their name once, and start.
+Backups are kept per world, in `backups/<world>/`; those from 1.0 stay where they are and count as `main`'s.
+Another world's backup, or a backup as a world of its own: `dsp-backup world restore <world>/<name> --new` in the
+console (or the WebUI's Backups tab). By hand: `dsp-backup extract NAME /data/restore-here` unpacks a backup.
 
 ## Memory (RAM)
 
@@ -359,7 +381,7 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 | The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory-ram). |
 | The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory-ram). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
-| Progress is missing after a restart | The stop was cut short: the log then has a line `Saves: skipped _lastexit_.dsv ...`; see [Stopping](#stopping-and-unraids-time-outs). Or `SAVE` is still set, see [Saves](#saves). |
+| Progress is missing after a restart | The stop was cut short: the log then has a line `Saves: skipped _lastexit_.dsv ...`; see [Stopping](#stopping-and-unraids-time-outs). |
 | The log says `Saves: ERROR: SAVE names ...` or `no save in the Save folder is complete` and the server does not start | That save was cut short by a stop. Set `SAVE` to the newest complete save the line names, clear `SAVE`, or restore a backup: see [Restore](#restore). |
 
 When a setup step fails, the message is in the log and on the setup page. The container waits 5 minutes

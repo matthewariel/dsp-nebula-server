@@ -27,6 +27,10 @@ if [[ "${1:-}" == health ]]; then
     waiting-for-nebula) echo "waiting for a Nebula release for this game build"; exit 0 ;;
     # The setup has just finished and the server is loading; the start period is long gone after a long setup.
     server-starting|server-loading|rolled-back) if (($(date +%s) - ${since:-0} < 1800)); then echo "server starting after setup"; exit 0; fi ;;
+    # A switch of worlds: the stop's save, then the next world's load (large worlds take minutes).
+    switching) if (($(date +%s) - ${since:-0} < 1800)); then echo "switching worlds"; exit 0; fi ;;
+    # No world could be loaded; the server waits for another to be picked (WebUI, or dsp-backup world load).
+    needs-attention) echo "needs attention: no world could be loaded; see the WebUI or the log"; exit 1 ;;
   esac
   echo "server does not listen on $port"
   exit 1

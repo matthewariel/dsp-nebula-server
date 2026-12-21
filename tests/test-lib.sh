@@ -253,7 +253,7 @@ for s in failed steam-stopped lost ""; do
 done
 # The page's own table (web/tracker.js, STEP_OF) says the same.
 page_map="$(sed -n "/^export const STEP_OF = {/,/^};/s/^ *'\([a-z-]*\)': '\([a-z-]*\)',\$/\1 \2/p" "$here/../web/tracker.js")"
-eq "page table: every state" 17 "$(wc -l <<<"$page_map")"
+eq "page table: every state" 19 "$(wc -l <<<"$page_map")"
 while read -r s step; do eq "page table: $s" "$(status_step "$s")" "$step"; done <<<"$page_map"
 rm -f "$LOGIN_STATUS_FILE"
 login_status wine-prefix
@@ -576,6 +576,51 @@ eq "server.sh: the earlier exit save is kept before the save request" 1 "$(awk '
 eq "server.sh: the game never picks the save itself" 0 "$(grep -c 'args+=(-load-latest)' "$here/../bin/server.sh")"
 eq "server.sh: the save is picked by its header, before Steam starts" 1 "$(awk '/loaded_stem="\$\(dsp-backup pick\)"/ { p = NR } /^start_steam / { s = NR } END { print (p && s && p < s) ? 1 : 0 }' "$here/../bin/server.sh")"
 eq "server.sh: a named SAVE is checked too" 1 "$(grep -c 'loaded_stem="$(dsp-backup pick "$SAVE")" || die' "$here/../bin/server.sh")"
+
+# --- worlds in server.sh: the order at the start, SAVE once per value, the switch (SIGHUP) branch
+srv="$here/../bin/server.sh"
+line_of() { grep -n -m1 -F -- "$1" "$srv" | cut -d: -f1; }
+before() { local a b; a="$(line_of "$1")"; b="$(line_of "$2")"; [[ -n "$a" && -n "$b" ]] && ((a < b)) && echo yes || echo "no ($1 @${a:-none} / $2 @${b:-none})"; }
+eq "worlds: the HUP trap is set first" yes "$(before "trap 'restart_for=switch' HUP" 'source /usr/local/bin/lib.sh')"
+eq "worlds: pid file after the trap" yes "$(before "trap 'restart_for=switch' HUP" 'printf '"'"'%s\n'"'"' "$$" >/tmp/dsp-server.pid')"
+eq "worlds: init before SAVE" yes "$(before 'dsp-backup world init' 'dsp-backup world save-var "$SAVE"')"
+eq "worlds: SAVE before the switch is applied" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply')"
+eq "worlds: applied before the setup (Steam)" yes "$(before '  world_apply' '  first_run')"
+eq "worlds: applied before RESTORE" yes "$(before '  world_apply' 'dsp-backup restore "$RESTORE"')"
+eq "worlds: applied before the save is picked" yes "$(before '  world_apply' 'loaded_stem="$(dsp-backup pick)"')"
+eq "worlds: a request while getting ready restarts before Steam" yes "$(before 'if [[ "$restart_for" == switch ]]; then' 'start_steam "${steam_args[@]}"')"
+eq "worlds: SAVE empty clears the marker" 1 "$(grep -c '^    rm -f /data/.save-applied$' "$srv")"
+eq "worlds: a SAVE that cannot load stops the start" 1 "$(grep -cF '((save_rc != 2)) || die' "$srv")"
+eq "worlds: SAVE once comes before the 1.0 SAVE" yes "$(before 'elif [[ -n "$save_stem" ]]; then' 'elif [[ -n "${SAVE:-}" && "$worlds" == off ]]; then')"
+eq "worlds: the early HUP is not reset later" 0 "$(grep -c '^restart_for=""$' <(sed -n '/^trap .restart_for=update. USR1/,$p' "$srv"))"
+eq "worlds: the wait loop sees an early request" 1 "$(grep -c '^while \[\[ -z "\$restart_for" \]\]; do$' "$srv")"
+sw="$(sed -n '/^  switch)$/,/;;$/p' "$srv")"
+eq "worlds: switch branch ends the keeper, saves, then starts again" yes "$(awk '/keeper_end/ { k = NR } /save_and_stop/ { s = NR } /exec \/usr\/local\/bin\/server.sh/ { e = NR } END { print (k && s && e && k < s && s < e) ? "yes" : "no" }' <<<"$sw")"
+eq "worlds: switch branch marks the status" 1 "$(grep -c 'login_status switching' <<<"$sw")"
+eq "worlds: every switch exec ignores HUP until the new trap" 4 "$(grep -c "trap '' HUP" "$srv")"
+eq "worlds: a failed load after a switch goes back or waits" 1 "$(grep -c 'dsp-backup world failed' "$srv")"
+eq "worlds: the keeper runs with worlds on" 1 "$(grep -cF '|| "$worlds" != off ]]; then' "$srv")"
+eq "worlds: off outside mode server" 1 "$(grep -cF 'update=off; backups=off; worlds=off; fi' "$srv")"
+# needs_attention: waits without cpu, a HUP starts the script again, a TERM ends it with 0
+na="$(sed -n '/^needs_attention() {$/,/^}$/p' "$srv")"
+fake_bin="$tmp/na-bin"; mkdir -p "$fake_bin"
+out="$( (
+  LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=()
+  eval "${na//\/usr\/local\/bin\/server.sh/$fake_bin/again}"
+  printf '#!/bin/bash\necho "again attention=[$DSP_NEEDS_ATTENTION] restart=$DSP_RESTART"\n' >"$fake_bin/again"; chmod +x "$fake_bin/again"
+  me=$BASHPID; ( sleep 0.5; kill -HUP "$me" ) &
+  needs_attention "world x did not load"
+) 2>&1)"
+eq "needs attention: HUP starts again" "again attention=[] restart=switch" "$(tail -n 1 <<<"$out")"
+eq "needs attention: on the page" "needs-attention|world x did not load|world x did not load" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"] + "|" + d["needs_attention"])' "$tmp/na/status.json")"
+rc=0; ( LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=(); eval "$na"; me=$BASHPID; ( sleep 0.5; kill -TERM "$me" ) & needs_attention "x" ) >/dev/null 2>&1 || rc=$?
+eq "needs attention: a stop ends it" 0 "$rc"
+# status.json carries the world fields, as valid JSON whatever the text
+( DSP_WORLD=main DSP_SWITCHING=two DSP_SWITCH_FAILED=$'b did not load: "x"\\y\nz' DSP_NEEDS_ATTENTION="" login_status switching "Saving" )
+eq "status: world fields" 'switching|server-start|main|two|b did not load: xy z|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print("|".join(str(d[k]) for k in ("state", "step", "world", "switching", "switch_failed", "needs_attention")))' "$LOGIN_STATUS_FILE")"
+for s in switching needs-attention; do
+  eq "health check: $s" 1 "$(grep -cE "^ *[a-z|-]*\b$s\b[a-z|-]*\)" "$here/../bin/entrypoint.sh")"
+done
 
 # --- the record of tried pairs
 UPDATE_RECORD="$tmp/updates.json"

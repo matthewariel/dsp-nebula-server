@@ -35,6 +35,8 @@ export const STEP_OF = {
   'server-starting': 'server-start',
   'server-loading': 'server-start',
   'rolled-back': 'server-start',
+  'switching': 'server-start',
+  'needs-attention': 'server-start',
   'server-running': 'server-running',
 };
 
@@ -61,6 +63,8 @@ export const TEXT = {
   'server-loading': ['Server is starting', 'Loading the game.'],
   'rolled-back': ['The update did not load; went back',
     'The previous game and mods are back, and the server starts with them. The next Nebula release is tried by itself.'],
+  'switching': ['Switching worlds', 'Saving this world, then loading the next one. Large worlds take a few minutes.'],
+  'needs-attention': ['No world could be loaded', 'Pick another world on the Worlds tab, or look at the container log.'],
   'server-running': ['Server is running', 'Players can join now. You can close this page.'],
   'failed': ['Setup stopped', 'Look at the container log, then start the container again.'],
   'steam-stopped': ['Steam stopped before anyone signed in',

@@ -181,8 +181,9 @@ does not touch them. Two guards keep a cut-short exit save from costing more tha
 - **`SAVE` names an incomplete save:** the start stops with an error naming the newest complete save. It does not
   fall back to another save: a named save is a deliberate choice (a test world, a restored copy), and loading a
   different world in its place, then autosaving it, would be a bigger surprise than a server that does not start.
-  A `SAVE` with no `.dsv` is passed on as before (Nebula says it cannot find it). `RESTORE` saves come from
-  backups, which are only made from complete saves.
+  With worlds on (mode server), a `SAVE` that names neither a world nor a `.dsv` in the Save folder is ignored with
+  a log line, and `SAVE` applies once per value (see Worlds). `RESTORE` saves come from backups, which are only made
+  from complete saves.
 - `dsp-backup now` / `restore` / `status` use the same rule (`newest_save` passes over incomplete files).
 
 ## Versions
@@ -257,6 +258,97 @@ which cannot happen next to the running game's offline Steam, so it is downloade
 |---|---|
 | `AUTO_UPDATE` | `on` (default) or `off`. |
 | `UPDATE_CHECK_HOURS` | While running, default 6; `0` = only at container start. |
+
+## Worlds
+
+`bin/dsp-backup world ...`, on in mode server (`worlds=on` in `server.sh`; an image built on this one can turn it
+off in its hook, and then everything behaves as in 1.0). One folder for the user, the game's `Save/` for the
+running world only.
+
+| Path | What |
+|---|---|
+| `saves/` | `DSP_WORLDS`; default `/appdata/saves`, else `/data/saves` (Compose with separate volumes) |
+| `saves/README.txt` | written at every start: which world runs, what goes where |
+| `saves/import/` (`done/`, `rejected/`) | drop zone; sources move to `done/` after an import, refused ones to `rejected/` with `<name>.why.txt` |
+| `saves/worlds/<id>/` | `world.json` (`id`, `name`, `created`, `source`, `last_played`), `<id>.dsv` + its other files while the world is not running, `previous/` (the Save folder's other files from its last switch-out, one generation), `RUNNING.txt` on the running world |
+| `saves/trash/<time>_<id>/` | deleted worlds, purged at a start after `TRASH_DAYS` (14) days |
+| `backups/<id>/` | that world's backups (the 1.0 ones stay in `backups/` and count as `legacy_world`'s, `main`) |
+| `data/.world-state.json` | `{active, since, previous, legacy_world, pending_load, switch_failed, needs_attention}` |
+| `data/.world-request.json` | the pending request, `{action: switch, to, when: idle\|now, by, created}` or `{action: restore, backup, when}`; plus `journal` once `world apply` has begun |
+| `data/.save-applied` | `{value, identity}`: SAVE applies once per value and file |
+| `data/.worlds.lock` | `flock`: every command that changes worlds takes it (10 s, then `busy`); `world apply` waits for it |
+| `/tmp/dsp-server.pid` | `server.sh`'s pid (the same across its `exec`s); `world load --now` sends SIGHUP to it, only when `/proc/<pid>/cmdline` names `server.sh` |
+
+World id: `[a-z0-9][a-z0-9_-]{0,39}`, not `import`, `previous`, `trash`, `worlds`, `done`, `rejected`, `saves` or
+`restored-*`. It is the folder name and the name passed to `-load`, and never changes; the display name is in
+`world.json`.
+
+**Start** (`server.sh`, before the setup and Steam, the game stopped): `world init` (folders, README, stale staging
+folders, trash purge; with no state yet, migration: the saves in `Save/` become world `main` in place, nothing
+moves; then every good set in `import/` is imported; with still no world running, the first imported world, else
+an existing one, else a new empty `main`), then SAVE (`world save-var`), then `world apply`.
+
+**Switch** (`world apply`, journal steps in the request, each written before the next step starts):
+`picked` (the running world's newest complete regular `.dsv` and its set; none complete while `.dsv` files exist:
+refused, nothing moves, `switch_failed`), `filed` (that set renamed to `worlds/<from>/<from>.*`, the `.dsv` last),
+`cleared` (everything else in `Save/` to `previous.new/`), `swapped` (`previous.new/` becomes `previous/`),
+`moved-in` (`worlds/<to>/<to>.*` into `Save/`, the `.dsv` last), then the records: `RUNNING.txt`, `last_played`,
+state (`active`, `pending_load`), the request deleted. A container stopped at any point, or a disk error (exit 3:
+`server.sh` waits on needs-attention; the next try goes on), resumes from the journal. Renames only; across file
+systems (EXDEV) a copy checked by sha256, then the source is deleted. A world with no `.dsv` starts a new game.
+
+**Signals.** `world load ID --now` writes the request and sends SIGHUP to `server.sh`; `when: idle` leaves it to the
+keeper (world loaded, nobody connected for 5 minutes, a backup under way finishes first). SIGHUP sets
+`restart_for=switch` (trapped at the very top of `server.sh`): before Steam starts the script starts again at once;
+once the game runs, the switch branch does `keeper_end`, `save_and_stop`, then `exec server.sh`, whose `world apply`
+carries it out. An update restart pending at the same time is done by the same restart.
+
+**A world that does not load.** After a switch, `pending_load` is set until the keeper sees
+`==== Game load completed ====` (`world loaded`; status.json then says `server-running`). The game ending before
+that (`server.sh` greps the log) or `WORLD_LOAD_TIMEOUT_MIN` (30) passing (the keeper) runs `world failed`: a
+request back to the world before (`back: true`), `switch_failed` with the log's last error line. When the world gone
+back to fails too, or there was none: `needs_attention`, and `server.sh` waits (no cpu, no restart loop) for a new
+request (SIGHUP) or a stop. The health check is unhealthy while it waits.
+
+**SAVE** (`world save-var`): a world id that is not running becomes a switch request; a stem in `Save/` is loaded
+at this start (1.0 behaviour) when its `.dsv` is complete; either is recorded in `.save-applied` with its identity
+(the world's `created`, or the save's header time, tick and size) and not applied again until SAVE changes, the file
+is replaced, or SAVE is emptied (which clears the record).
+
+**Backups per world.** `Config.world` is `DSP_WORLD` (set by `server.sh`) or the state's `active`; backups go to
+`backups/<world>/`, `backup.json` and the small `.<name>.meta.json` next to each backup carry `world`. Prune keeps
+`BACKUP_KEEP` per world (plus the 1.0 ones for `main`); other worlds get no new backups, and the disk-fit warning
+counts what their backups take. `RESTORE` takes the running world's backups (and 1.0 ones); `world restore` the rest.
+
+### Interface for the WebUI (stable)
+
+Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}`, or
+`{"ok": false, "error": CODE, "message": TEXT, ...}`. Log lines go to stderr. Exit codes: 0 done, 2 refused
+(`bad-request`, `not-found`, `exists`, `running`, `refused`, `no-room`, `copying`, `needs-confirm`, `io`),
+4 `players-connected` (with `players`), 5 `busy`. Ids and names are checked here; no command takes a path.
+
+| Command | Result fields |
+|---|---|
+| `world list` | `active`, `since`, `worlds_folder`, `save_override` (SAVE as set), `request`, `pending_load`, `switch_failed`, `needs_attention`, `ignored` [{`name`, `why`}], `worlds` [{`id`, `name`, `running`, `created`, `source`, `last_played`, `size`, `large` (>= 1 GB), `has_save`, `has_server`, `mod_files`, `backups` (count), `save`: {`file`, `game_name`, `saved_with`, `game_tick`, `play_time_h`, `save_time_utc`, `galaxy_seed`, `star_count`, `dark_fog`, `resource_multiplier`, `length_ok`} or null}] |
+| `world status` | `active`, `since`, `previous`, `request`, `pending_load`, `switch_failed` {`world`, `back_to`, `error`, `at`}, `needs_attention` {`world`, `error`, `at`}, `save_override`, `server_running` |
+| `world scan` | `folder`, `installed_game`, `ignored`, `sets` [{`name`, `source` (import or save-folder), `files`, `size`, `save` {header fields}, `status` (ok, warn, needs-confirm, copying, refused), `refused` [text], `warnings` [{`code` (older, no-server, server-mismatch, mods), `text`}], `mod_files`, `suggested_id`}] |
+| `world import NAME [--id ID] [--name TEXT] [--source import\|save-folder] [--allow-server-mismatch] [--load [--now [--force]]]` | `id`, `name`, `warnings`, `load` (as `world load`) |
+| `world load ID [--now [--force]] [--by web]` | `requested` (the request), `signalled` |
+| `world cancel` | `cancelled`, `request` |
+| `world new ID [--name TEXT]` / `world rename ID TEXT` | `id` (, `name`) |
+| `world delete ID --confirm ID` | `id`, `trash` |
+| `world restore BACKUP --new [--id ID] [--name TEXT]` | `id`, `backup`, `from_world` |
+| `world restore BACKUP --over [--now [--force]]` | `id`, `backup`, `done` (true: an idle world, done now; false: a request for the running one), `signalled` |
+| `world backups` | `folder`, `keep`, `backups` [{`name`, `world`, `legacy`, `reason`, `time`, `size`, `compressed`, `game_version`, `stem`, `play_time_h`}] |
+| `now manual` | (no JSON) "Back up now": the running world's newest save, read as the keeper's worker does |
+
+A backup is named as `dsp-backup list` shows it, or `<world>/<name>` when two worlds have one of that name.
+Internal (server.sh and the keeper): `world init`, `world apply`, `world save-var VALUE`, `world failed WHY`,
+`world loaded`, `world active`.
+
+status.json (`login_status`, `bin/lib.sh`) also carries `world`, `switching` (the world a switch goes to while it
+is under way), `switch_failed` and `needs_attention` (texts, empty when none), and the states `switching` and
+`needs-attention`.
 
 ## Backups
 
@@ -347,7 +439,9 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
 - `python3 tests/test_mods.py`: the mod tool against a made-up Thunderstore, offline, with the update decision
   table row by row.
 - `python3 tests/test_backup.py`: save headers, settling, the exit-save guard (a truncated `_lastexit_` next to a good autosave, `keep-exit`, `pick`), backups, restore, keeping, disk checks, the worker's stop,
-  the keeper's steps; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
+  the keeper's steps; worlds: the full header parser, ids, migration, import checks, `world apply` with a disk error
+  injected at every file operation and a stop after every journal step (then resumed), the switch back, SAVE once,
+  per-world prune, trash, the JSON commands and the SIGHUP to a stand-in `server.sh`; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
 - `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.
 - `scripts/inspect-image.sh IMAGE`: a built image, without starting it.

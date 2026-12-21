@@ -15,13 +15,17 @@
                                 .dsv (a cut-short exit save is skipped, with a log line); see cmd_pick
   dsp-backup keep-exit          before the stop's exit save: _lastexit_.* to _lastexit_prev.* (see keep_exit)
   dsp-backup worker JOB         (internal) write one backup at the lowest CPU and disk priority
+  dsp-backup world ...          the worlds (saves/worlds/<id>): list, load, import, ...; see WORLD_USAGE and
+                                docs/how-it-works.md, Worlds
 
 A save is a set of files with one name: <name>.dsv (the game), <name>.server (Nebula's players), <name>.moddsv and
 any other <name>.<something> a mod adds. Links are skipped (the lab links its seed saves in).
 A backup is <time>_<reason>_<name>.tar.zst (zstd in a tar, with backup.json inside), or a plain folder of the same
 name at compression 0. Reasons: start (the save the server loaded), hourly (the game's newest autosave, every
-BACKUP_EVERY minutes), update (before an update), restore (before a restore). Only names of that form are ever
-deleted from the backups folder; the newest BACKUP_KEEP of start/hourly/restore are kept, plus the newest update one.
+BACKUP_EVERY minutes), update (before an update), restore (before a restore), manual (`now manual`, "Back up now").
+Only names of that form are ever deleted from the backups folder; the newest BACKUP_KEEP of start/hourly/restore/
+manual are kept, plus the newest update one, per world: with worlds, each world's backups are in backups/<world>/
+(the 1.0 ones, in the folder itself, count as the world made from the 1.0 saves, main).
 
 The game writes an autosave to _autosave_tmp and then renames it; a renamed _autosave_N file is never written again.
 Once the game has shown an error (GameMain.errored: any exception it reports, such as one in its UI on a headless
@@ -37,11 +41,14 @@ READ_MB_S MB/s, drops what it read from the page cache, and pauses while the gam
 
 Environment: BACKUP_KEEP (12; 0 = no backups), BACKUP_EVERY (minutes, 60; 0 = only at start and before updates),
   BACKUP_COMPRESSION (0-4, default 2: see LEVELS), DSP_BACKUPS (the folder; default /backups when it is mounted, else
-  /appdata/backups, else /data/backups), DSP_SAVES (the Save folder).
+  /appdata/backups, else /data/backups), DSP_SAVES (the Save folder), DSP_WORLDS (saves/: /appdata/saves, else
+  /data/saves), DSP_WORLD (the running world; default: data/.world-state.json), DSP_DATA (/data), TRASH_DAYS (14).
   For the keeper (set by server.sh): DSP_SERVER_PID, DSP_GAME_LOG, DSP_LOADED_SAVE, AUTO_UPDATE, UPDATE_CHECK_HOURS,
-  DSP_UPDATE_SPEC, DSP_UPDATE_RECORD, DSP_GAME_DIR.
+  DSP_UPDATE_SPEC, DSP_UPDATE_RECORD, DSP_GAME_DIR, WORLD_LOAD_TIMEOUT_MIN (30).
 """
 import datetime
+import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -65,8 +72,8 @@ except ImportError:  # Python before 3.14: only compression 0 works (the image h
 # (docs/how-it-works.md, Backups): the save matters far more than the level.
 LEVELS = {0: None, 1: 1, 2: 3, 3: 9, 4: 19}
 DEFAULT_STEP = 2
-REASONS = ("start", "hourly", "update", "restore")
-NAME = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_(start|hourly|update|restore)_(.+?)(\.tar\.zst)?$")
+REASONS = ("start", "hourly", "update", "restore", "manual")
+NAME = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_(start|hourly|update|restore|manual)_(.+?)(\.tar\.zst)?$")
 CHUNK = 4 << 20
 SYNC_EVERY = 64 << 20
 READ_MB_S = 100
@@ -124,15 +131,52 @@ class Config:
             step = 0
         self.step, self.level = step, LEVELS[step]
         self.saves = Path(get("DSP_SAVES", "/data/docs/Dyson Sphere Program/Save"))
-        self.state = Path(get("DSP_BACKUP_STATE", "/data/.backup-state.json"))
+        self.data = Path(get("DSP_DATA", "/data"))
+        self.state = Path(get("DSP_BACKUP_STATE", str(self.data / ".backup-state.json")))
         b = get("DSP_BACKUPS")
         if not b:
-            b = next((p for p in ("/backups", "/appdata/backups") if os.path.isdir(p)), "/data/backups")
-        self.backups = Path(b)
+            b = next((p for p in ("/backups", "/appdata/backups") if os.path.isdir(p)), str(self.data / "backups"))
+        # backup_root: the backups folder; backups: this world's folder in it (backups/<world>/), or the root itself
+        # when there are no worlds (an image built on this one with worlds off, as in 1.0).
+        self.backup_root = Path(b)
+        w = get("DSP_WORLDS")
+        if not w:
+            w = "/appdata/saves" if os.path.isdir("/appdata") else str(self.data / "saves")
+        self.worlds = Path(w)
+        self.game_dir = Path(get("DSP_GAME_DIR", "/game"))
+        self.trash_days = env_int("TRASH_DAYS", 14, 0, 100000)
+        wstate = read_json(self.data / ".world-state.json")
+        self.legacy_world = str(wstate.get("legacy_world") or "main")
+        self.world = get("DSP_WORLD") or str(wstate.get("active") or "")
+        if self.world and not WORLD_ID.fullmatch(self.world):
+            self.world = ""
+        self.backups = self.backup_root / self.world if self.world else self.backup_root
 
     @property
     def on(self):
         return self.keep > 0
+
+
+def read_json(path):
+    """A JSON object from PATH, {} when it is missing or not an object."""
+    try:
+        data = json.loads(Path(path).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path, data):
+    """Writes PATH whole or not at all (a temporary file, then a rename)."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=1) + "\n")
+    os.replace(tmp, path)
+
+
+# World ids: the folder name and the name passed to -load. No dots (a save's name ends at its first dot), no spaces
+# (untested in Wine's argument quoting), lower case (Wine looks names up without case).
+WORLD_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 
 
 # --- Saves
@@ -346,6 +390,34 @@ def entries(folder):
     return sorted(out, key=lambda e: (e[3], e[0]), reverse=True)
 
 
+def own_entries(cfg):
+    """The backups of this world, newest first: its own folder, plus the 1.0 backups (in the root of the backups
+    folder) when this is the world they belong to (main, made from the 1.0 saves)."""
+    have = entries(cfg.backups)
+    if cfg.world and cfg.world == cfg.legacy_world:
+        have = sorted(have + entries(cfg.backup_root), key=lambda e: (e[3], e[0]), reverse=True)
+    return have
+
+
+def all_entries(cfg):
+    """Every backup: [(world, legacy, entry)], newest first. legacy: a 1.0 backup in the root of the folder."""
+    legacy = str(read_json(cfg.data / ".world-state.json").get("legacy_world") or "")
+    out = [(legacy, True, e) for e in entries(cfg.backup_root)]
+    try:
+        subs = sorted(p for p in cfg.backup_root.iterdir() if p.is_dir() and WORLD_ID.fullmatch(p.name))
+    except OSError:
+        subs = []
+    for d in subs:
+        out += [(d.name, False, e) for e in entries(d)]
+    return sorted(out, key=lambda x: (x[2][3], x[2][0]), reverse=True)
+
+
+def meta_path(path):
+    """The small record next to a backup (.<name>.meta.json): its backup.json without opening the archive."""
+    name = path.name[:-len(".tar.zst")] if path.name.endswith(".tar.zst") else path.name
+    return path.with_name(f".{name}.meta.json")
+
+
 def size_of(path):
     p = Path(path)
     if p.is_dir():
@@ -359,7 +431,8 @@ def size_of(path):
 def prune(cfg):
     """Keeps the newest BACKUP_KEEP of start/hourly/restore and the newest update backup; deletes the rest of ours."""
     kept, update_kept, gone = 0, False, []
-    for name, path, reason, _ in entries(cfg.backups):
+    # Per world: one world's hourly backups never push out another's.
+    for name, path, reason, _ in own_entries(cfg):
         if reason == "update" and not update_kept:
             update_kept = True
             continue
@@ -367,6 +440,7 @@ def prune(cfg):
             kept += 1
             continue
         shutil.rmtree(path) if path.is_dir() else path.unlink()
+        meta_path(path).unlink(missing_ok=True)
         gone.append(name)
     return gone
 
@@ -390,7 +464,7 @@ def same_disk(a, b):
 
 def estimate_one(cfg, dsv_size):
     """Expected size of one backup: the newest one, else the save at the worst ratio measured."""
-    have = entries(cfg.backups)
+    have = own_entries(cfg)
     if have:
         return size_of(have[0][1])
     return int(dsv_size * (WORST_RATIO if cfg.level is not None else 1))
@@ -398,16 +472,21 @@ def estimate_one(cfg, dsv_size):
 
 def space_warning(cfg, dsv_size, free=None):
     """A warning line when BACKUP_KEEP backups would leave less than 10 GB free on the backups disk (on a small disk:
-    less than half of what is free there now, counting our own backups as free); else ""."""
+    less than half of what is free there now, counting our own backups as free); else "". Summed over the worlds:
+    the running world's BACKUP_KEEP backups, plus what the other worlds' backups take now (they get no new ones)."""
     if not cfg.on or not dsv_size:
         return ""
     one = estimate_one(cfg, dsv_size)
-    total = cfg.keep * one
-    ours = sum(size_of(e[1]) for e in entries(cfg.backups))
+    mine = {e[1] for e in own_entries(cfg)}
+    every = [e[2][1] for e in all_entries(cfg)]
+    others = sum(size_of(p) for p in every if p not in mine)
+    total = cfg.keep * one + others
+    ours = sum(size_of(p) for p in every)
     free = free_bytes(cfg.backups) if free is None else free
     if free + ours - total >= min(WARN_FREE, (free + ours) / 2):
         return ""
-    return (f"Backups: {cfg.keep} backups of about {human(one)} need about {human(total)}; the backups disk has "
+    return (f"Backups: {cfg.keep} backups of about {human(one)}" + (f" plus {human(others)} of other worlds" if others else "")
+            + f" need about {human(total)}; the backups disk has "
             f"{human(free)} free. Keep fewer, or point Backups at a bigger disk.")
 
 
@@ -539,7 +618,7 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
         if expect is not None and identity(header) != expect:
             raise Stop("the save changed before it was read")
         meta = {"created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "reason": reason, "stem": stem, "compression": cfg.step, "zstd_level": cfg.level,
+                "reason": reason, "stem": stem, "world": cfg.world, "compression": cfg.step, "zstd_level": cfg.level,
                 "game_version": header["version"] if header else "", "game_tick": header["tick"] if header else None,
                 "saved_utc_ticks": header["utc"] if header else None, "files": {}}
         meta.update(extra or {})
@@ -583,6 +662,12 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
                         tar.addfile(info, io.BytesIO(data))
                 sink.sync()
         os.replace(partial, final)
+        try:
+            small = {k: v for k, v in meta.items() if k != "files"}
+            small["size"] = size_of(final)
+            write_json(meta_path(final), small)
+        except OSError:
+            pass
         try:
             fd = os.open(cfg.backups, os.O_RDONLY)
             os.fsync(fd)
@@ -628,11 +713,7 @@ def stage_copy(files, folder, rate=0, pause=None):
 
 
 def state_read(cfg):
-    try:
-        data = json.loads(cfg.state.read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return read_json(cfg.state)
 
 
 def state_write(cfg, **fields):
@@ -702,12 +783,23 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False):
 
 # --- Reading backups
 
-def find(cfg, name):
+def find_entry(cfg, name):
+    """(world, legacy, entry) of backup NAME (with or without .tar.zst; "<world>/<name>" when two worlds have one of
+    that name). SystemExit when there is none, or more than one."""
     name = name.strip()
-    for n, path, _, _ in entries(cfg.backups):
-        if name in (n, path.name):
-            return path
-    raise SystemExit(f"Backups: no backup named {name!r} in {cfg.backups}. `dsp-backup list` shows them.")
+    world = ""
+    if "/" in name:
+        world, name = name.split("/", 1)
+    hits = [x for x in all_entries(cfg) if name in (x[2][0], x[2][1].name) and (not world or x[0] == world)]
+    if not hits:
+        raise SystemExit(f"Backups: no backup named {name!r} in {cfg.backup_root}. `dsp-backup list` shows them.")
+    if len(hits) > 1:
+        raise SystemExit(f"Backups: more than one backup is named {name!r}; name it as <world>/{name}.")
+    return hits[0]
+
+
+def find(cfg, name):
+    return find_entry(cfg, name)[2][1]
 
 
 SAFE_MEMBER = re.compile(r"[A-Za-z0-9 _.()+,'&!#@-]{1,200}")
@@ -782,15 +874,16 @@ def unpack(cfg, path, dest):
 
 
 def cmd_list(cfg):
-    have = entries(cfg.backups)
+    have = all_entries(cfg)
     if not have:
-        print(f"No backups in {cfg.backups}.")
-    for name, path, _, _ in have:
-        print(f"{name}  {human(size_of(path))}")
+        print(f"No backups in {cfg.backup_root}.")
+    for world, legacy, (name, path, _, _) in have:
+        where = f"{world} (from 1.0)" if legacy and world else (world or "")
+        print(f"{name}  {human(size_of(path))}" + (f"  {where}" if where else ""))
 
 
 def status_line(cfg):
-    have = entries(cfg.backups)
+    have = own_entries(cfg)
     if not cfg.on:
         return f"Backups: off (BACKUP_KEEP=0); {len(have)} older ones in {cfg.backups}" if have else "Backups: off (BACKUP_KEEP=0)"
     level = f"compression {cfg.step}" + (f" (zstd {cfg.level})" if cfg.level is not None else " (plain copies)")
@@ -802,8 +895,13 @@ def status_line(cfg):
 
 
 def restore(cfg, name):
-    """Puts backup NAME into the Save folder as restored-<time>.<ext>. Backs up the newest save first."""
-    path = find(cfg, name)
+    """Puts backup NAME into the Save folder as restored-<time>.<ext>. Backs up the newest save first.
+    Only a backup of the running world (or a 1.0 one): another world's backup goes through `world restore`."""
+    world, legacy, entry = find_entry(cfg, name)
+    path = entry[1]
+    if cfg.world and world and world != cfg.world:
+        raise SystemExit(f"Backups: {entry[0]} is a backup of world {world}, and {cfg.world} is running. "
+                         f"`dsp-backup world restore {world}/{entry[0]} --new` makes it a world of its own.")
     newest = newest_save(cfg.saves)
     if newest and cfg.on:
         try:
@@ -941,6 +1039,23 @@ class Keeper:
         self.ready = None
         self.idle_since = None
         self.next_reminder = 0
+        # Worlds (server.sh passes DSP_WORLD when they are on): the load after a switch, and a switch request.
+        self.worlds = Worlds(cfg, e) if e.get("DSP_WORLD") else None
+        try:
+            self.load_timeout = float(e.get("WORLD_LOAD_TIMEOUT_MIN") or 30) * 60
+        except ValueError:
+            self.load_timeout = 1800
+        self.started = now
+        self.load_seen = False
+        self.load_given_up = False
+        self.switch_idle_since = None
+        self.switch_logged = None
+
+    def game_loaded(self):
+        """The game has loaded its world (remembered once seen)."""
+        if not self.load_seen and self.log_loaded():
+            self.load_seen = True
+        return self.load_seen
 
     def log_loaded(self):
         try:
@@ -973,7 +1088,7 @@ class Keeper:
         if not self.cfg.on or self.busy():
             return
         if not self.loaded:
-            if not self.log_loaded():
+            if not self.game_loaded():
                 return
             self.loaded = True
             stem = self.loaded_stem or newest_save(self.cfg.saves)
@@ -1032,6 +1147,55 @@ class Keeper:
             os.kill(self.server_pid, signal.SIGUSR1)
         return True
 
+    def hup(self, why):
+        log(why)
+        self.stop_worker()
+        if self.server_pid:
+            os.kill(self.server_pid, signal.SIGHUP)
+        return True
+
+    def step_world(self):
+        """The load after a switch: confirmed once the log says loaded, or given up after WORLD_LOAD_TIMEOUT_MIN
+        (30) minutes (then back to the world before, through a restart). A switch request: at once for "now", else
+        once the world has loaded and nobody has been connected for 5 minutes. Returns True when server.sh was asked
+        to restart (SIGHUP)."""
+        w = self.worlds
+        if w is None:
+            return False
+        now = self.clock()
+        if not self.load_seen:
+            if self.game_loaded():
+                w.loaded()
+                status_running()
+            elif not self.load_given_up and self.load_timeout and now - self.started > self.load_timeout:
+                self.load_given_up = True
+                why = f"it had not finished loading after {self.load_timeout / 60:.0f} minutes"
+                if w.failed(why) == 0:
+                    return self.hup("Worlds: restarting to switch back")
+        req = w.request()
+        if not req or req.get("journal"):
+            self.switch_idle_since = None
+            return False
+        what = f"switch to {req.get('to')}" if req.get("action") == "switch" else "restore"
+        if req.get("when") == "now":
+            return self.hup(f"Worlds: saving and restarting for the {what}")
+        if not self.load_seen:
+            return False
+        count = players(listen_port(self.game_log))
+        if self.switch_logged != req.get("created"):
+            self.switch_logged = req.get("created")
+            log(f"Worlds: the {what} happens once nobody has been connected for 5 minutes")
+        if count is None or count > 0:
+            self.switch_idle_since = None
+            return False
+        if self.switch_idle_since is None:
+            self.switch_idle_since = now
+        if now - self.switch_idle_since < self.idle_s:
+            return False
+        if self.busy() and now - self.last_at < 1800:
+            return False  # a backup under way finishes first
+        return self.hup(f"Worlds: nobody has been connected for 5 minutes: saving and restarting for the {what}")
+
     def run(self):
         def end(*_):
             self.stop_worker()
@@ -1047,9 +1211,1383 @@ class Keeper:
                 except ProcessLookupError:
                     end()
             self.step_backup()
-            if self.step_update():
+            if self.step_world() or self.step_update():
                 return
             time.sleep(min(POLL_S, max(1.0, self.idle_s / 5)))
+
+
+# --- Save details: the whole header, for the world list and the import checks
+
+class _Head:
+    """Reads the header fields of a .dsv the way the game writes them (.NET BinaryWriter)."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def take(self, n):
+        b = self.f.read(n)
+        if len(b) != n:
+            raise EOFError("the file ends inside its header")
+        return b
+
+    def i32(self):
+        return struct.unpack("<i", self.take(4))[0]
+
+    def i64(self):
+        return struct.unpack("<q", self.take(8))[0]
+
+    def u64(self):
+        return struct.unpack("<Q", self.take(8))[0]
+
+    def f32(self):
+        return struct.unpack("<f", self.take(4))[0]
+
+    def flag(self):
+        return self.take(1) != b"\0"
+
+    def text(self):  # 7-bit length, then UTF-8
+        n = shift = 0
+        while True:
+            c = self.take(1)[0]
+            n |= (c & 0x7F) << shift
+            shift += 7
+            if not c & 0x80:
+                break
+            if shift > 28:
+                raise ValueError("bad string length")
+        if n > 1 << 16:
+            raise ValueError(f"implausible string length {n}")
+        return self.take(n).decode("utf-8", "replace")
+
+    def account(self):
+        self.i32()
+        self.i32()
+        self.u64()
+        self.text()
+
+
+def net_time(ticks):
+    """A .NET DateTime (100 ns ticks since year 1) as "YYYY-MM-DD HH:MM:SS", "" when out of range."""
+    try:
+        return (datetime.datetime(1, 1, 1) + datetime.timedelta(microseconds=ticks // 10)).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, ValueError):
+        return ""
+
+
+def save_details(path):
+    """Everything the header of a .dsv says (GameSave.SaveCurrentGame / ReadHeader, GameData.ImportGameDesc /
+    GameDesc.Import of game 0.10.35): reads the first few kilobytes, never the factory data, never follows a link.
+    Keys: file, size, magic_ok, stored_length, length_ok, header_version, saved_with, game_tick, play_time_h,
+    save_time_utc, dyson_gen_gw, game_name, created_utc, created_with, galaxy_seed, star_count, resource_multiplier,
+    peace, sandbox, dark_fog; "error" when the header cannot be read (the keys read so far are kept)."""
+    path = Path(path)
+    out = {"file": path.name, "size": 0}
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as err:
+        out["error"] = err.strerror or str(err)
+        return out
+    with os.fdopen(fd, "rb") as f:
+        out["size"] = os.fstat(f.fileno()).st_size
+        r = _Head(f)
+        try:
+            magic = r.take(6)
+            out["magic_ok"] = magic == b"VFSAVE"
+            if not out["magic_ok"]:
+                out["error"] = "not a Dyson Sphere Program save"
+                return out
+            out["stored_length"] = r.i64()
+            out["length_ok"] = out["stored_length"] == out["size"]
+            hv = out["header_version"] = r.i32()
+            sandbox = peace = None
+            if hv >= 7:
+                sandbox, peace = r.flag(), r.flag()
+            if hv >= 8:
+                r.flag()  # environment damage
+            v = [r.i32(), r.i32(), r.i32()] + ([r.i32()] if hv >= 6 else [])
+            out["saved_with"] = ".".join(map(str, v))
+            tick = r.i64()
+            out["game_tick"] = tick
+            out["play_time_h"] = round(tick / 60 / 3600, 1)
+            out["save_time_utc"] = net_time(r.i64())
+            img = r.i32()
+            if not 0 <= img <= 64 << 20:
+                raise ValueError(f"implausible thumbnail size {img}")
+            f.seek(img, 1)
+            if hv >= 5:
+                r.account()
+                out["dyson_gen_gw"] = round(r.u64() * 60 / 1e9, 1)
+            gdv = r.i32()
+            if gdv >= 4:
+                r.i32()
+            if gdv >= 3:
+                r.account()
+            out["game_name"] = r.text()
+            dv = r.i32()
+            out["created_utc"] = net_time(r.i64()) if dv >= 3 else ""
+            if dv >= 6:
+                out["created_with"] = ".".join(str(r.i32()) for _ in range(4))
+            elif dv >= 5:
+                out["created_with"] = f"build {r.i32()}"
+            r.i32()  # galaxy algorithm
+            out["galaxy_seed"] = r.i32()
+            out["star_count"] = r.i32()
+            if dv >= 10:
+                r.i32()
+            r.i32()  # player proto
+            out["resource_multiplier"] = round(r.f32(), 3) if dv >= 2 else 1.0
+            if dv >= 1:
+                n = r.i32()
+                if not 0 <= n <= 4096:
+                    raise ValueError(f"implausible theme count {n}")
+                r.take(4 * n)
+            if dv >= 4:
+                r.flag()  # achievements
+            desc_peace, desc_sandbox = (r.flag(), r.flag()) if dv >= 7 else (True, False)
+            out["peace"] = peace if peace is not None else desc_peace
+            out["sandbox"] = sandbox if sandbox is not None else desc_sandbox
+            out["dark_fog"] = not out["peace"]
+        except (EOFError, ValueError, struct.error, OSError) as err:
+            out.setdefault("error", str(err))
+    return out
+
+
+def version_tuple(text):
+    try:
+        return tuple(int(x) for x in str(text).split("."))
+    except ValueError:
+        return ()
+
+
+# --- Worlds
+#
+# saves/ (DSP_WORLDS: /appdata/saves, else /data/saves) holds README.txt, import/ (with done/ and rejected/),
+# worlds/<id>/ (world.json, <id>.dsv and its other files while the world is not running, previous/) and trash/.
+# The game's Save folder holds only the running world. A switch is a request file (data/.world-request.json) that
+# `world apply` carries out at the top of server.sh, while the game is stopped, step by step with a journal in the
+# request, so a container stopped halfway finishes the switch at its next start. Renames only, no copies (a copy,
+# checked by sha256, only when a rename crosses file systems). data/.world-state.json: {active, since, previous,
+# legacy_world, pending_load, switch_failed, needs_attention}. data/.save-applied: SAVE applies once per value.
+
+RESERVED_IDS = {"import", "previous", "trash", "worlds", "done", "rejected", "saves"}
+LARGE_WORLD = 1 * GB
+READY_AFTER_S = 60  # a file in import/ changed in the last minute may still be being copied in
+EXIT = {"bad-request": 2, "refused": 2, "not-found": 2, "exists": 2, "running": 2, "no-room": 2, "copying": 2,
+        "needs-confirm": 2, "busy": 5, "players-connected": 4}
+
+
+class Fail(Exception):
+    """A world command that cannot be done: a short code for the WebUI, a sentence for people, and more fields."""
+
+    def __init__(self, code, message, **extra):
+        super().__init__(message)
+        self.code, self.message, self.extra = code, message, extra
+
+
+def id_problem(wid):
+    """Why WID cannot be a world id, or ""."""
+    if not isinstance(wid, str) or not WORLD_ID.fullmatch(wid):
+        return ("a world id is 1 to 40 characters: lower-case letters, digits, - and _, starting with a letter or "
+                "digit")
+    if wid in RESERVED_IDS or wid.startswith("restored-"):
+        return f"{wid} is a reserved name"
+    return ""
+
+
+def slug(text):
+    s = re.sub(r"[^a-z0-9_-]+", "-", str(text).lower()).strip("-_")
+    return s[:40].strip("-_")
+
+
+def clean_text(text, limit=80):
+    """A display name: one line, no control characters, at most LIMIT characters."""
+    s = "".join(c for c in str(text) if c.isprintable()).strip()
+    return s[:limit]
+
+
+def fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def file_sha(path, rate=0):
+    with open(path, "rb") as f:
+        src = Source(f, os.fstat(f.fileno()).st_size, rate)
+        while src.read(CHUNK):
+            pass
+        return src.sha.hexdigest()
+
+
+def copy_verified(src, dst, rate=0):
+    """Copies SRC to DST (time kept), then reads the copy back and compares sha256. Raises OSError on a mismatch."""
+    with open(src, "rb") as f:
+        st = os.fstat(f.fileno())
+        source = Source(f, st.st_size, rate, None, st)
+        with open(dst, "wb") as o:
+            sink = Sink(o)
+            while chunk := source.read(CHUNK):
+                sink.write(chunk)
+            sink.sync()
+    os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+    if file_sha(dst, rate) != source.sha.hexdigest():
+        Path(dst).unlink(missing_ok=True)
+        raise OSError(f"the copy of {Path(src).name} does not match the original")
+
+
+def move_file(src, dst):
+    """Renames SRC to DST (over it). Across file systems (EXDEV): copy, check by sha256, then delete SRC; run again
+    after a stop halfway, it simply does it again."""
+    src, dst = Path(src), Path(dst)
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as err:
+        if err.errno != errno.EXDEV:
+            raise
+    if src.is_symlink():
+        dst.unlink(missing_ok=True)
+        os.symlink(os.readlink(src), dst)
+    else:
+        partial = dst.with_name(f".{dst.name}.partial")
+        copy_verified(src, partial)
+        os.replace(partial, dst)
+        fsync_dir(dst.parent)
+    src.unlink()
+
+
+def newest_complete(folder):
+    """The stem of the newest complete regular .dsv in FOLDER (an _autosave_tmp left by a crash counts), or ""."""
+    for p in by_time(folder, links=False, tmp=True):
+        if not why_not(read_header(p)):
+            return p.name[:-4]
+    return ""
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+class Worlds:
+    def __init__(self, cfg, env=None):
+        e = os.environ if env is None else env
+        self.cfg, self.saves = cfg, cfg.saves
+        self.root = cfg.worlds
+        self.imp, self.dir, self.trash = self.root / "import", self.root / "worlds", self.root / "trash"
+        self.done, self.rejected = self.imp / "done", self.imp / "rejected"
+        self.state_path = cfg.data / ".world-state.json"
+        self.req_path = cfg.data / ".world-request.json"
+        self.applied_path = cfg.data / ".save-applied"
+        self.lock_path = cfg.data / ".worlds.lock"
+        self.pid_file = Path(e.get("DSP_SERVER_PIDFILE") or "/tmp/dsp-server.pid")
+        self.game_log = e.get("DSP_GAME_LOG") or "/data/game/BepInEx/LogOutput.log"
+        self.rate = READ_MB_S * 1e6
+        self.lock_fd = None
+
+    # -- small things
+
+    def lock(self, wait=10.0):
+        """The worlds lock (data/.worlds.lock), shared by every command that changes worlds. WAIT None: as long as it
+        takes (world apply at the start); else Fail("busy") after WAIT seconds."""
+        if self.lock_fd is not None:
+            return self
+        self.cfg.data.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        t0 = time.monotonic()
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait is None else fcntl.LOCK_NB))
+                break
+            except BlockingIOError:
+                if time.monotonic() - t0 >= wait:
+                    os.close(fd)
+                    raise Fail("busy", "Another change to the worlds is under way; try again in a moment.")
+                time.sleep(0.2)
+        self.lock_fd = fd
+        return self
+
+    def unlock(self):
+        if self.lock_fd is not None:
+            os.close(self.lock_fd)
+            self.lock_fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.unlock()
+        return False
+
+    def state(self):
+        return read_json(self.state_path)
+
+    def set_state(self, **fields):
+        d = self.state()
+        for k, v in fields.items():
+            if v is None:
+                d.pop(k, None)
+            else:
+                d[k] = v
+        write_json(self.state_path, d)
+        return d
+
+    def active(self):
+        a = self.state().get("active") or ""
+        return a if WORLD_ID.fullmatch(a) else ""
+
+    def request(self):
+        return read_json(self.req_path) or None
+
+    def put_request(self, req):
+        write_json(self.req_path, req)
+
+    def drop_request(self):
+        self.req_path.unlink(missing_ok=True)
+
+    def ids(self):
+        try:
+            return sorted(p.name for p in self.dir.iterdir()
+                          if p.is_dir() and not p.is_symlink() and not id_problem(p.name))
+        except OSError:
+            return []
+
+    def info(self, wid):
+        return read_json(self.dir / wid / "world.json")
+
+    def set_info(self, wid, **fields):
+        d = self.info(wid)
+        d.setdefault("id", wid)
+        d.update({k: v for k, v in fields.items() if v is not None})
+        write_json(self.dir / wid / "world.json", d)
+
+    def make_world(self, wid, name, source, folder=None):
+        folder = folder or self.dir / wid
+        folder.mkdir(parents=True, exist_ok=True)
+        write_json(folder / "world.json", {"id": wid, "name": clean_text(name) or wid, "created": int(time.time()),
+                                           "source": source})
+
+    def free_id(self, base):
+        base = base if not id_problem(base) else (slug(base) or "world")
+        if id_problem(base):
+            base = "world"
+        taken = set(self.ids()) | {self.active()}
+        wid, n = base, 1
+        while wid in taken or (self.dir / wid).exists():
+            n += 1
+            tail = f"-{n}"
+            wid = base[:40 - len(tail)] + tail
+        return wid
+
+    def mark_running(self, wid):
+        (self.dir / wid).mkdir(parents=True, exist_ok=True)
+        (self.dir / wid / "RUNNING.txt").write_text(
+            f"{wid} is the running world. Its live files are in data/docs/Dyson Sphere Program/Save (the game's own "
+            "folder), not here. Leave them alone while the server runs: a switch to another world files them back "
+            "into this folder.\n")
+
+    def server_pid(self):
+        """The pid of server.sh (it writes /tmp/dsp-server.pid; exec keeps it), when it runs; else 0."""
+        try:
+            pid = int(self.pid_file.read_text().strip())
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except (OSError, ValueError):
+            return 0
+        return pid if b"server.sh" in cmd and pid_alive(pid) else 0
+
+    def signal_server(self):
+        pid = self.server_pid()
+        if not pid:
+            return False
+        try:
+            os.kill(pid, signal.SIGHUP)
+            return True
+        except OSError:
+            return False
+
+    def players_now(self):
+        if not self.server_pid():
+            return 0
+        n = players(listen_port(self.game_log))
+        return n or 0
+
+    # -- folders and the README
+
+    def layout(self):
+        for d in (self.root, self.imp, self.done, self.rejected, self.dir, self.trash):
+            d.mkdir(parents=True, exist_ok=True)
+
+    def write_readme(self):
+        a = self.active()
+        name = self.info(a).get("name", a) if a else ""
+        running = (f"Running now: {a}" + (f" ({name})" if name and name != a else "") + ".\n"
+                   "Its live files are in data/docs/Dyson Sphere Program/Save. Leave them alone while the server runs."
+                   if a else "No world is running yet.")
+        text = f"""Your Dyson Sphere Program worlds
+{running}
+
+import/     To bring in a save from your PC, copy every file with its name here: <name>.dsv, plus <name>.server,
+            <name>.moddsv and <name>.dsv.<mod> when they exist. On the PC they are in
+            Documents\\Dyson Sphere Program\\Save; recent progress is often in _lastexit_ or _autosave_0.
+            Then use Worlds in the WebUI, or restart the container: each good save becomes a world of its own.
+            The files you copied move to import/done/. Refused ones move to import/rejected/ with a .why.txt.
+worlds/     One folder per world. The folder name is the world's id. A world that is not running keeps its save
+            here as <id>.dsv; previous/ holds the autosaves from its last time running.
+trash/      Deleted worlds. They are removed for good after {self.cfg.trash_days} days (TRASH_DAYS).
+
+To switch worlds: WebUI, Worlds tab, Load. Or set the template variable SAVE to a world id (it is applied once;
+later restarts carry on from the newest progress). Or in the container's console: dsp-backup world load <id>
+Backups are in the backups folder, one subfolder per world. Never change anything in data/ by hand.
+"""
+        try:
+            tmp = self.root / ".README.txt.tmp"
+            tmp.write_text(text)
+            os.replace(tmp, self.root / "README.txt")
+        except OSError:
+            pass
+
+    def purge_trash(self, now=None):
+        now = time.time() if now is None else now
+        gone = []
+        try:
+            items = list(self.trash.iterdir())
+        except OSError:
+            return gone
+        for p in items:
+            m = re.match(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_", p.name)
+            if not m or p.is_symlink():
+                continue
+            try:
+                t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d_%H-%M-%S"))
+            except ValueError:
+                continue
+            if now - t >= self.cfg.trash_days * 86400:
+                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+                gone.append(p.name)
+        if gone:
+            log(f"Worlds: removed {len(gone)} deleted world(s) from trash/ after {self.cfg.trash_days} days")
+        return gone
+
+    def clean_staging(self):
+        """Staging folders of imports or restores that were cut short (their process is gone)."""
+        for p in list(self.dir.glob(".import-*")) + list(self.dir.glob(".restore-*")):
+            m = re.search(r"-(\d+)$", p.name)
+            if m and pid_alive(int(m.group(1))) and int(m.group(1)) != os.getpid():
+                continue
+            shutil.rmtree(p, ignore_errors=True)
+
+    # -- start: folders, migration from 1.0, the import folder, a world to run
+
+    def init(self):
+        """At every start (server.sh, before Steam): the folders and README, migration from 1.0 (world main, made
+        where the saves are: nothing moves), the import folder, the trash. Returns the imported world ids."""
+        self.layout()
+        with self.lock(None):
+            self.clean_staging()
+            self.purge_trash()
+            if not self.active() and not self.request():
+                self.migrate()
+        imported = self.import_all()
+        with self.lock(None):
+            if not self.active() and not self.request():
+                self.pick_first(imported)
+            a = self.active()
+            if a and not (self.dir / a).is_dir():
+                self.make_world(a, a, "made again: its folder was missing")
+                self.mark_running(a)
+        self.write_readme()
+        return imported
+
+    def migrate(self):
+        """1.0 to 1.1: the saves in the Save folder become world main, where they are."""
+        dsvs = [p for p in by_time(self.saves, links=True, tmp=True)]
+        if not dsvs:
+            return ""
+        stem, _ = pick_save(self.saves)
+        name = save_details(self.saves / f"{stem}.dsv").get("game_name", "") if stem else ""
+        wid = self.free_id("main")
+        self.make_world(wid, name or "Main world", "the Save folder of version 1.0")
+        self.mark_running(wid)
+        self.set_state(active=wid, since=int(time.time()), legacy_world=wid)
+        log(f"Worlds: the saves in the Save folder are now world {wid} (nothing was moved). Backups from version "
+            f"1.0 are listed under it. New worlds go in {self.root}/import/.")
+        return wid
+
+    def pick_first(self, imported):
+        """No world runs yet (a new install, or the state file is gone): the first imported world, else an existing
+        one, else a new empty world main (the server makes a new game in it)."""
+        candidates = list(imported) or sorted(self.ids(), key=lambda w: (self.dir / w).stat().st_mtime, reverse=True)
+        for wid in candidates:
+            if (self.dir / wid / f"{wid}.dsv").is_file():
+                self.put_request({"action": "switch", "to": wid, "when": "now", "by": "start",
+                                  "created": int(time.time())})
+                log(f"Worlds: no world was running; starting with {wid}")
+                return wid
+        wid = candidates[0] if candidates else "main"
+        if not (self.dir / wid).is_dir():
+            self.make_world(wid, "Main world", "new")
+        self.mark_running(wid)
+        self.set_state(active=wid, since=int(time.time()))
+        return wid
+
+    # -- the import folder
+
+    def check_set(self, folder, stem, installed, source):
+        files = save_set(folder, stem)
+        now = time.time()
+        e = {"name": stem, "source": source, "files": [p.name for p in files],
+             "size": sum(p.stat().st_size for p in files), "refused": [], "warnings": []}
+        d = save_details(folder / f"{stem}.dsv")
+        e["save"] = {k: d.get(k) for k in ("game_name", "saved_with", "game_tick", "play_time_h", "save_time_utc",
+                                           "galaxy_seed", "star_count", "dark_fog", "resource_multiplier",
+                                           "created_utc", "header_version") if k in d}
+        young = files and now - max(p.stat().st_mtime for p in files) < READY_AFTER_S
+        if not d.get("magic_ok"):
+            e["refused"].append("not a Dyson Sphere Program save")
+        elif not d.get("length_ok"):
+            e["refused"].append(f"incomplete: {human(d['size'])} of {human(max(0, d.get('stored_length') or 0))} "
+                                "(cut short, or still being copied)")
+        elif d.get("header_version", 0) < 4:
+            e["refused"].append("saved with a game too old to read here (save header version below 4)")
+        elif "error" in d:
+            e["refused"].append(f"its header cannot be read ({d['error']})")
+        else:
+            saved, have = version_tuple(d.get("saved_with")), version_tuple(installed)
+            if have and saved > have:
+                e["refused"].append(
+                    f"saved with game {d['saved_with']}, newer than the {installed} installed here. The server keeps "
+                    "the game at the version Nebula supports; it loads this save once Nebula supports a newer game.")
+            elif have and saved < have:
+                e["warnings"].append({"code": "older", "text": f"saved with game {d['saved_with']}: it is upgraded "
+                                      "when it loads, and may then not open in an older game on a PC"})
+        names = set(e["files"])
+        server = folder / f"{stem}.server"
+        if f"{stem}.server" not in names:
+            e["warnings"].append({"code": "no-server", "text": "no .server file: players join with fresh mechas; "
+                                  "factories, research and the galaxy are kept"})
+        elif f"{stem}.dsv" in names:
+            dm, sm = (folder / f"{stem}.dsv").stat().st_mtime, server.stat().st_mtime
+            if not dm - 600 <= sm <= dm + 5:
+                e["warnings"].append({"code": "server-mismatch", "text": "the .server file was saved at another time "
+                                      "than the .dsv, so it may belong to another save (players' mechas)"})
+        mods = sorted(n[len(stem):] for n in names if n not in (f"{stem}.dsv", f"{stem}.server"))
+        if mods:
+            e["mod_files"] = mods
+            e["warnings"].append({"code": "mods", "text": "mods saved data in it (" + ", ".join(mods) + "). Mods are "
+                                  "the same for every world (MODS); without those mods their part of the save is "
+                                  "lost when it loads"})
+        e["suggested_id"] = self.free_id(slug(d.get("game_name") or "") or slug(stem) or "world")
+        if e["refused"]:
+            e["status"] = "copying" if young else "refused"
+        elif young:
+            e["status"] = "copying"
+        elif any(w["code"] == "server-mismatch" for w in e["warnings"]):
+            e["status"] = "needs-confirm"
+        else:
+            e["status"] = "warn" if e["warnings"] else "ok"
+        return e
+
+    def scan(self):
+        """What import/ holds (and old named saves in the Save folder), checked; nothing is changed."""
+        installed = game_version(self.cfg.game_dir)
+        out, ignored = [], []
+        try:
+            items = sorted(self.imp.iterdir())
+        except OSError:
+            items = []
+        for p in items:
+            if p.is_symlink():
+                ignored.append({"name": p.name, "why": "a link (links are never followed)"})
+            elif p.is_file() and p.name.endswith(".dsv") and not p.name.startswith("."):
+                out.append(self.check_set(self.imp, p.name[:-4], installed, "import"))
+        a = self.active()
+        for p in by_time(self.saves):
+            stem = p.name[:-4]
+            if stem.startswith("_") or stem == a:
+                continue
+            out.append(self.check_set(self.saves, stem, installed, "save-folder"))
+        return {"folder": str(self.imp), "installed_game": installed, "sets": out, "ignored": ignored}
+
+    def reject(self, stem, why_lines):
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        for p in save_set(self.imp, stem):
+            dst = self.rejected / p.name
+            if dst.exists():
+                dst = self.rejected / f"{stamp}_{p.name}"
+            os.replace(p, dst)
+        (self.rejected / f"{stem}.why.txt").write_text(
+            f"{stem}.dsv was not imported ({time.strftime('%Y-%m-%d %H:%M')}):\n" + "".join(f"- {w}\n" for w in why_lines))
+
+    def import_set(self, name, source="import", wid=None, display=None, allow_mismatch=False):
+        """Makes save NAME of import/ (or of the Save folder: source save-folder) a world. Copies (as this user),
+        checks the copy (header, sha256), then puts it in place in one rename; the files in import/ move to done/."""
+        if not isinstance(name, str) or not name or name.startswith(".") or "/" in name or name != Path(name).name:
+            raise Fail("bad-request", "name a save by its file name without .dsv")
+        folder = self.imp if source == "import" else self.saves
+        if source not in ("import", "save-folder"):
+            raise Fail("bad-request", "source is import or save-folder")
+        dsv = folder / f"{name}.dsv"
+        if dsv.is_symlink() or not dsv.is_file():
+            raise Fail("not-found", f"there is no {name}.dsv in {folder}")
+        if source == "save-folder" and (name.startswith("_") or name == self.active()):
+            raise Fail("refused", f"{name} is the running world's own save")
+        e = self.check_set(folder, name, game_version(self.cfg.game_dir), source)
+        if e["status"] == "copying":
+            raise Fail("copying", f"{name}.dsv changed in the last minute; it may still be being copied")
+        if e["status"] == "refused":
+            if source == "import":
+                self.reject(name, e["refused"])
+            raise Fail("refused", f"{name}.dsv was not imported: " + "; ".join(e["refused"]), check=e)
+        if e["status"] == "needs-confirm" and not allow_mismatch:
+            raise Fail("needs-confirm", f"{name}.server may belong to another save; confirm to import it anyway",
+                       check=e)
+        wid = wid or e["suggested_id"]
+        why = id_problem(wid)
+        if why:
+            raise Fail("bad-request", why)
+        if (self.dir / wid).exists() or wid == self.active():
+            raise Fail("exists", f"there is a world {wid} already")
+        files = save_set(folder, name)
+        need = sum(p.stat().st_size for p in files)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        if free_bytes(self.dir) - need < SAVE_DISK_MIN:
+            raise Fail("no-room", f"importing needs {human(need)} and leaves less than {human(SAVE_DISK_MIN)} free")
+        stage = self.dir / f".import-{wid}-{os.getpid()}"
+        shutil.rmtree(stage, ignore_errors=True)
+        stage.mkdir()
+        t0 = time.monotonic()
+        try:
+            for p in files:
+                copy_verified(p, stage / (wid + p.name[len(name):]), self.rate)
+            if why_not(read_header(stage / f"{wid}.dsv")):
+                raise Fail("refused", f"the copy of {name}.dsv is not complete")
+            self.make_world(wid, display or (e["save"].get("game_name") or name),
+                            f"imported from {name}.dsv" + (" (Save folder)" if source == "save-folder" else ""),
+                            folder=stage)
+            with self.lock():
+                if (self.dir / wid).exists():
+                    raise Fail("exists", f"there is a world {wid} already")
+                os.rename(stage, self.dir / wid)
+                fsync_dir(self.dir)
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        if source == "import":
+            stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+            self.done.mkdir(parents=True, exist_ok=True)
+            for p in files:
+                dst = self.done / p.name
+                os.replace(p, dst if not dst.exists() else self.done / f"{stamp}_{p.name}")
+        log(f"Worlds: imported {name}.dsv as world {wid} ({human(need)}, {time.monotonic() - t0:.0f} s)"
+            + "".join(f"; note: {w['text']}" for w in e["warnings"]))
+        return {"id": wid, "name": self.info(wid).get("name", wid), "warnings": e["warnings"]}
+
+    def import_all(self):
+        """At the start: every good set in import/ becomes a world; refused ones go to rejected/."""
+        try:
+            got = self.scan()
+        except OSError:
+            return []
+        done = []
+        for item in got["ignored"]:
+            log(f"Worlds: import/{item['name']} is {item['why']}; left alone")
+        for e in got["sets"]:
+            if e["source"] != "import":
+                continue
+            try:
+                done.append(self.import_set(e["name"])["id"])
+            except Fail as f:
+                if f.code == "copying":
+                    log(f"Worlds: import/{e['name']}.dsv is still being copied; it is imported at the next start "
+                        "(or from the WebUI)")
+                elif f.code == "needs-confirm":
+                    log(f"Worlds: import/{e['name']}.dsv is left there: {f.message} (WebUI, or `dsp-backup world "
+                        f"import {e['name']} --allow-server-mismatch`)")
+                else:
+                    log(f"Worlds: {f.message}" + (" (moved to import/rejected/)" if f.code == "refused" else ""))
+            except OSError as err:
+                log(f"Worlds: could not import {e['name']}.dsv: {err.strerror or err}")
+        return done
+
+    # -- switching
+
+    def refuse_switch(self, req, why):
+        to = req.get("to", "")
+        self.set_state(switch_failed={"world": to, "back_to": self.active(), "error": why, "at": int(time.time())})
+        self.drop_request()
+        log(f"Worlds: ERROR: did not switch to {to}: {why}. {self.active() or 'The world'} keeps running.")
+        return {"applied": False, "error": why}
+
+    def journal(self, req, step):
+        req["journal"]["step"] = step
+        self.put_request(req)
+
+    def apply(self):
+        """Carries out the pending request at the top of server.sh, with the game stopped. Each step is written to
+        the request's journal first, so a container stopped halfway finishes it at its next start."""
+        with self.lock(None):
+            req = self.request()
+            if not req:
+                return {"applied": False}
+            if req.get("action") == "restore":
+                return self.apply_restore(req)
+            to = req.get("to")
+            if req.get("action") != "switch" or id_problem(to):
+                self.drop_request()
+                log("Worlds: dropped a request that is not a switch to a valid world id")
+                return {"applied": False, "error": "bad request"}
+            if not req.get("journal"):
+                started = self.switch_begin(req)
+                if started is not None:
+                    return started
+            return self.switch_steps(req)
+
+    def switch_begin(self, req):
+        """Checks, then picks what to file away. Returns a result when the switch stops here (nothing moved)."""
+        to, frm = req["to"], self.active()
+        if to == frm:
+            self.drop_request()
+            return {"applied": False, "note": f"{to} is running already"}
+        tdir = self.dir / to
+        if not tdir.is_dir() or tdir.is_symlink():
+            return self.refuse_switch(req, f"there is no world {to}")
+        tdsv = tdir / f"{to}.dsv"
+        if tdsv.exists():
+            why = why_not(read_header(tdsv))
+            if why:
+                return self.refuse_switch(req, f"{to}.dsv is {why}")
+        stem, suffixes = "", []
+        if frm:
+            stem = newest_complete(self.saves)
+            if not stem and by_time(self.saves, tmp=True):
+                return self.refuse_switch(req, f"the running world {frm} has no complete save to file away; nothing "
+                                               "was changed")
+            suffixes = [p.name[len(stem):] for p in save_set(self.saves, stem)] if stem else []
+            adir = self.dir / frm
+            adir.mkdir(parents=True, exist_ok=True)
+            strays = save_set(adir, frm)
+            if strays:  # a save of the running world in its folder (put there by hand): kept with previous/
+                (adir / "previous.new").mkdir(exist_ok=True)
+                for p in strays:
+                    os.replace(p, adir / "previous.new" / p.name)
+        req["journal"] = {"from": frm, "set": stem, "files": suffixes, "step": "picked"}
+        self.put_request(req)
+        log(f"Worlds: switching from {frm or 'no world'} to {to}"
+            + (f" (filing {stem} as {frm}.dsv)" if stem else ""))
+        return None
+
+    def switch_steps(self, req):
+        j, to = req["journal"], req["to"]
+        frm, stem = j.get("from") or "", j.get("set") or ""
+        adir = self.dir / frm if frm else None
+        if j["step"] == "picked":
+            # a. the newest complete save of the running world into its folder, as <id>.*, the .dsv last
+            for suf in sorted(j.get("files") or [], key=lambda s: s == ".dsv"):
+                src = self.saves / f"{stem}{suf}"
+                if src.is_file() and not src.is_symlink():
+                    move_file(src, adir / f"{frm}{suf}")
+            self.journal(req, "filed")
+        if j["step"] == "filed":
+            # b. everything else in the Save folder (autosaves, older exit saves) into previous.new/
+            if frm:
+                new = adir / "previous.new"
+                new.mkdir(exist_ok=True)
+                for p in list(self.saves.iterdir()):
+                    if p.is_symlink() or p.is_file():
+                        move_file(p, new / p.name)
+            self.journal(req, "cleared")
+        if j["step"] == "cleared":
+            # c. previous.new/ becomes previous/ (one generation)
+            if frm:
+                new, cur, old = adir / "previous.new", adir / "previous", adir / "previous.old"
+                if new.is_dir():
+                    if cur.is_dir():
+                        shutil.rmtree(old, ignore_errors=True)
+                        os.rename(cur, old)
+                    os.rename(new, cur)
+                shutil.rmtree(old, ignore_errors=True)
+            self.journal(req, "swapped")
+        if j["step"] == "swapped":
+            # d. the new world's save into the Save folder, the .dsv last
+            tdir = self.dir / to
+            for p in sorted(save_set(tdir, to), key=lambda p: p.name == f"{to}.dsv"):
+                move_file(p, self.saves / p.name)
+            self.journal(req, "moved-in")
+        # e. the records
+        now = int(time.time())
+        if frm and adir.is_dir():
+            (adir / "RUNNING.txt").unlink(missing_ok=True)
+            self.set_info(frm, last_played=now)
+        self.mark_running(to)
+        back = bool(req.get("back"))
+        self.set_state(active=to, since=now, previous=frm or None, needs_attention=None,
+                       pending_load={"world": to, "from": frm, "back": back, "since": now},
+                       switch_failed=({"world": req.get("failed_world", ""), "back_to": to,
+                                       "error": req.get("error", ""), "at": now} if back else None))
+        self.drop_request()
+        self.write_readme()
+        new_game = not (self.saves / f"{to}.dsv").exists()
+        log(f"Worlds: {to} is the running world now" + (" (a new game: it has no save yet)" if new_game else ""))
+        return {"applied": True, "from": frm, "to": to, "new_game": new_game}
+
+    def apply_restore(self, req):
+        """Restore over the running world: the 1.0 restore (the newest save is backed up first, then the backup goes
+        into the Save folder as restored-<time>, which is the newest save and is loaded)."""
+        self.drop_request()
+        try:
+            new = restore(self.cfg, str(req.get("backup", "")))
+        except SystemExit as err:
+            why = str(err.code if err.code is not None else "")
+            self.set_state(switch_failed={"world": self.active(), "back_to": self.active(), "error": why,
+                                          "at": int(time.time())})
+            log(f"Worlds: ERROR: the restore did not happen: {why}")
+            return {"applied": False, "error": why}
+        return {"applied": True, "restored": new, "to": self.active()}
+
+    def loaded(self):
+        """The game has loaded the running world (the keeper saw it in the log)."""
+        st = self.state()
+        a = self.active()
+        if not a:
+            return
+        fields = {"needs_attention": None}
+        if (st.get("pending_load") or {}).get("world") == a:
+            fields["pending_load"] = None
+        self.set_state(**fields)
+        if (self.dir / a).is_dir():
+            self.set_info(a, last_played=int(time.time()))
+
+    def failed(self, why):
+        """The game ended (or hung) before the running world finished loading. After a switch: back to the world
+        before it (a request; exit 0). When that one fails too, or there was no switch: needs attention (exit 3).
+        Exit 1: no switch was pending, so this is an ordinary failed start."""
+        with self.lock(None):
+            st = self.state()
+            a, pl = self.active(), st.get("pending_load") or {}
+            if not a or pl.get("world") != a:
+                return 1
+            frm = pl.get("from") or ""
+            now = int(time.time())
+            if frm and not pl.get("back") and (self.dir / frm).is_dir():
+                self.put_request({"action": "switch", "to": frm, "when": "now", "by": "switch-back", "back": True,
+                                  "failed_world": a, "error": f"{a} did not load: {why}", "created": now})
+                self.set_state(pending_load=None, switch_failed={"world": a, "back_to": frm,
+                                                                 "error": f"{a} did not load: {why}", "at": now})
+                log(f"Worlds: ERROR: {a} did not load ({why}). Switching back to {frm}.")
+                return 0
+            self.set_state(pending_load=None, needs_attention={"world": a, "error": f"{a} did not load: {why}",
+                                                               "at": now})
+            log(f"Worlds: ERROR: {a} did not load ({why}). Pick another world (WebUI, or `dsp-backup world load "
+                "<id>` in the console).")
+            return 3
+
+    def save_var(self, value):
+        """SAVE, applied once per value (and file): returns (code, stem). 0: load STEM at this start (a save in the
+        Save folder, as in 1.0); 1: nothing to do here (a switch was requested, or it was applied before); 2: SAVE
+        names a save that cannot be loaded."""
+        value = value.strip()
+        stem = value[:-4] if value.endswith(".dsv") else value
+        done = read_json(self.applied_path)
+        if not id_problem(stem) and (self.dir / stem).is_dir():
+            ident = ["world", self.info(stem).get("created")]
+            if done.get("value") == value and done.get("identity") == ident:
+                log(f"Worlds: SAVE={value} was applied at an earlier start; carrying on from the newest progress")
+                return 1, ""
+            write_json(self.applied_path, {"value": value, "identity": ident, "at": int(time.time())})
+            if self.active() == stem:
+                return 1, ""
+            with self.lock(None):
+                self.put_request({"action": "switch", "to": stem, "when": "now", "by": "SAVE",
+                                  "created": int(time.time())})
+            log(f"Worlds: SAVE={value}: switching to world {stem} (once; later starts carry on from its newest "
+                "progress)")
+            return 1, ""
+        path = self.saves / f"{stem}.dsv"
+        if path.is_file():
+            ident = identity(read_header(path))
+            if done.get("value") == value and done.get("identity") == ident:
+                log(f"Worlds: SAVE={value} was loaded at an earlier start; carrying on from the newest progress")
+                return 1, ""
+            why = why_not(read_header(path))
+            if why:
+                log(f"Saves: ERROR: SAVE names {stem}, and {path.name} is {why}. Clear SAVE to load the newest "
+                    "complete save, or restore a backup.")
+                return 2, ""
+            write_json(self.applied_path, {"value": value, "identity": ident, "at": int(time.time())})
+            log(f"Worlds: SAVE={value}: loading {stem} once; later starts carry on from the newest progress")
+            return 0, stem
+        log(f"Worlds: SAVE={value} names no world and no save in the Save folder; ignored. `dsp-backup world list` "
+            "lists the worlds.")
+        return 1, ""
+
+    # -- commands
+
+    def world_entry(self, wid, active):
+        folder = self.dir / wid
+        info = self.info(wid)
+        running = wid == active
+        if running:
+            stem = newest_complete(self.saves)
+            files = save_set(self.saves, stem) if stem else []
+            dsv = self.saves / f"{stem}.dsv" if stem else None
+        else:
+            stem = wid
+            files = save_set(folder, wid)
+            dsv = folder / f"{wid}.dsv" if (folder / f"{wid}.dsv") in files else None
+        d = save_details(dsv) if dsv else None
+        size = sum(p.stat().st_size for p in files)
+        names = {p.name[len(stem):] for p in files}
+        e = {"id": wid, "name": info.get("name") or wid, "running": running, "created": info.get("created"),
+             "source": info.get("source", ""), "last_played": info.get("last_played"), "size": size,
+             "large": size >= LARGE_WORLD, "has_save": d is not None, "has_server": ".server" in names,
+             "mod_files": sorted(n for n in names if n not in (".dsv", ".server")),
+             "save": None if d is None else {k: d.get(k) for k in (
+                 "file", "game_name", "saved_with", "game_tick", "play_time_h", "save_time_utc", "galaxy_seed",
+                 "star_count", "dark_fog", "resource_multiplier", "length_ok")},
+             "backups": len(entries(self.cfg.backup_root / wid))
+             + (len(entries(self.cfg.backup_root)) if wid == self.cfg.legacy_world else 0)}
+        return e
+
+    def list(self):
+        st = self.state()
+        a = self.active()
+        ids = self.ids()
+        if a and a not in ids:
+            ids.append(a)
+        ignored = []
+        try:
+            for p in self.dir.iterdir():
+                if not p.name.startswith(".") and p.name not in ids:
+                    ignored.append({"name": p.name, "why": id_problem(p.name) or "not a folder"})
+        except OSError:
+            pass
+        return {"active": a, "since": st.get("since"), "worlds_folder": str(self.root),
+                "save_override": os.environ.get("SAVE", ""), "request": self.request(),
+                "pending_load": st.get("pending_load"), "switch_failed": st.get("switch_failed"),
+                "needs_attention": st.get("needs_attention"),
+                "worlds": [self.world_entry(w, a) for w in sorted(ids)], "ignored": ignored}
+
+    def status(self):
+        st = self.state()
+        return {"active": self.active(), "since": st.get("since"), "previous": st.get("previous"),
+                "request": self.request(), "pending_load": st.get("pending_load"),
+                "switch_failed": st.get("switch_failed"), "needs_attention": st.get("needs_attention"),
+                "save_override": os.environ.get("SAVE", ""), "server_running": bool(self.server_pid())}
+
+    def load(self, wid, now=False, force=False, by="console"):
+        """Asks for a switch to WID: when nobody is connected (the keeper waits 5 minutes with nobody on), or NOW.
+        With NOW and players on: Fail players-connected unless FORCE."""
+        why = id_problem(wid)
+        if why:
+            raise Fail("bad-request", why)
+        with self.lock():
+            if not (self.dir / wid).is_dir():
+                raise Fail("not-found", f"there is no world {wid}")
+            if wid == self.active():
+                raise Fail("running", f"{wid} is running already")
+            old = self.request()
+            if old and old.get("journal"):
+                raise Fail("busy", "a switch is under way")
+            dsv = self.dir / wid / f"{wid}.dsv"
+            if dsv.exists() and why_not(read_header(dsv)):
+                raise Fail("refused", f"{wid}.dsv is {why_not(read_header(dsv))}")
+            if now and not force:
+                n = self.players_now()
+                if n:
+                    raise Fail("players-connected", f"{n} player(s) are connected; they are disconnected by a switch "
+                               "now", players=n)
+            req = {"action": "switch", "to": wid, "when": "now" if now else "idle", "by": by,
+                   "created": int(time.time())}
+            self.put_request(req)
+            self.set_state(switch_failed=None)
+        signalled = self.signal_server() if now else False
+        log(f"Worlds: switch to {wid} requested by {by}, " + (
+            "now" if now else "once nobody has been connected for 5 minutes")
+            + ("" if signalled or not now else " (the server is not running: at its next start)"))
+        return {"requested": req, "signalled": signalled}
+
+    def cancel(self):
+        with self.lock():
+            req = self.request()
+            if not req:
+                return {"cancelled": False}
+            if req.get("journal"):
+                raise Fail("busy", "the switch is under way and cannot be cancelled now")
+            self.drop_request()
+        log(f"Worlds: cancelled the pending {req.get('action', 'request')}" + (f" to {req['to']}" if req.get("to") else ""))
+        return {"cancelled": True, "request": req}
+
+    def new(self, wid, name=""):
+        why = id_problem(wid)
+        if why:
+            raise Fail("bad-request", why)
+        with self.lock():
+            if (self.dir / wid).exists():
+                raise Fail("exists", f"there is a world {wid} already")
+            self.make_world(wid, name or wid, "new: the server makes a new game when it loads")
+        log(f"Worlds: made the empty world {wid}")
+        return {"id": wid}
+
+    def rename(self, wid, name):
+        why = id_problem(wid)
+        if why:
+            raise Fail("bad-request", why)
+        name = clean_text(name)
+        if not name:
+            raise Fail("bad-request", "a display name needs at least one character")
+        with self.lock():
+            if not (self.dir / wid).is_dir():
+                raise Fail("not-found", f"there is no world {wid}")
+            self.set_info(wid, name=name)
+        if wid == self.active():
+            self.write_readme()
+        log(f"Worlds: {wid} is now called {name!r}")
+        return {"id": wid, "name": name}
+
+    def delete(self, wid, confirm):
+        why = id_problem(wid)
+        if why:
+            raise Fail("bad-request", why)
+        if confirm != wid:
+            raise Fail("bad-request", "type the world's id to confirm")
+        with self.lock():
+            if wid == self.active():
+                raise Fail("running", f"{wid} is running; load another world first")
+            req = self.request()
+            if req and req.get("to") == wid:
+                raise Fail("busy", f"a switch to {wid} is pending; cancel it first")
+            src = self.dir / wid
+            if not src.is_dir() or src.is_symlink():
+                raise Fail("not-found", f"there is no world {wid}")
+            self.trash.mkdir(parents=True, exist_ok=True)
+            dst = self.trash / f"{time.strftime('%Y-%m-%d_%H-%M-%S')}_{wid}"
+            os.rename(src, dst)
+        log(f"Worlds: moved world {wid} to trash/ (removed for good after {self.cfg.trash_days} days); its backups "
+            "are kept")
+        return {"id": wid, "trash": dst.name}
+
+    def restore_new(self, backup, wid=None, display=None):
+        """A backup becomes a new world (default id <world>-restored-<time>); nothing running is touched."""
+        world, legacy, entry = find_entry(self.cfg, backup)
+        if not wid:
+            stamp = time.strftime("%Y%m%d-%H%M")
+            base = (world or "world")[:40 - len("-restored-") - len(stamp)]
+            wid = self.free_id(f"{base}-restored-{stamp}")
+        why = id_problem(wid)
+        if why:
+            raise Fail("bad-request", why)
+        if (self.dir / wid).exists():
+            raise Fail("exists", f"there is a world {wid} already")
+        size = size_of(entry[1])
+        if free_bytes(self.dir) - 3 * size < SAVE_DISK_MIN:
+            raise Fail("no-room", "not enough room to unpack the backup")
+        stage = self.dir / f".restore-{wid}-{os.getpid()}"
+        shutil.rmtree(stage, ignore_errors=True)
+        stage.mkdir(parents=True)
+        try:
+            tmp = stage / ".unpack"
+            tmp.mkdir()
+            meta = unpack(self.cfg, entry[1], tmp)
+            stem = meta["stem"]
+            for p in sorted(tmp.iterdir(), key=lambda p: p.name == f"{stem}.dsv"):
+                os.replace(p, stage / (wid + p.name[len(stem):]))
+            tmp.rmdir()
+            src_name = self.info(world).get("name") if world else ""
+            self.make_world(wid, display or f"{src_name or world or 'world'} (restored {entry[3][:16]})",
+                            f"restored from backup {entry[0]}" + (f" of {world}" if world else ""), folder=stage)
+            with self.lock():
+                if (self.dir / wid).exists():
+                    raise Fail("exists", f"there is a world {wid} already")
+                os.rename(stage, self.dir / wid)
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        log(f"Worlds: restored backup {entry[0]} as the new world {wid}")
+        return {"id": wid, "backup": entry[0], "from_world": world}
+
+    def restore_over(self, backup, now=False, force=False):
+        """Restore over the world the backup belongs to. Not running: done here (its current save goes to
+        previous/). Running: a request (like a switch, when idle or NOW); the newest save is backed up first."""
+        world, legacy, entry = find_entry(self.cfg, backup)
+        world = world or self.active()
+        if world != self.active():
+            if not (self.dir / world).is_dir():
+                raise Fail("not-found", f"the world {world} of that backup is gone; restore it as a new world")
+            with self.lock():
+                folder = self.dir / world
+                stage = self.dir / f".restore-{world}-{os.getpid()}"
+                shutil.rmtree(stage, ignore_errors=True)
+                stage.mkdir()
+                try:
+                    meta = unpack(self.cfg, entry[1], stage)
+                    stem = meta["stem"]
+                    prev = folder / "previous.new"
+                    shutil.rmtree(prev, ignore_errors=True)
+                    prev.mkdir()
+                    for p in save_set(folder, world):
+                        os.replace(p, prev / p.name)
+                    for p in sorted(stage.iterdir(), key=lambda p: p.name == f"{stem}.dsv"):
+                        os.replace(p, folder / (world + p.name[len(stem):]))
+                    cur, old = folder / "previous", folder / "previous.old"
+                    if cur.is_dir():
+                        shutil.rmtree(old, ignore_errors=True)
+                        os.rename(cur, old)
+                    os.rename(prev, cur)
+                    shutil.rmtree(old, ignore_errors=True)
+                finally:
+                    shutil.rmtree(stage, ignore_errors=True)
+            log(f"Worlds: restored backup {entry[0]} over world {world} (its save before is in previous/)")
+            return {"id": world, "backup": entry[0], "done": True}
+        with self.lock():
+            old = self.request()
+            if old and old.get("journal"):
+                raise Fail("busy", "a switch is under way")
+            if now and not force:
+                n = self.players_now()
+                if n:
+                    raise Fail("players-connected", f"{n} player(s) are connected", players=n)
+            self.put_request({"action": "restore", "backup": f"{world}/{entry[0]}" if not legacy else entry[0],
+                              "when": "now" if now else "idle", "by": "console", "created": int(time.time())})
+        signalled = self.signal_server() if now else False
+        return {"id": world, "backup": entry[0], "done": False, "signalled": signalled}
+
+    def backups(self):
+        out = []
+        for world, legacy, (name, path, reason, when) in all_entries(self.cfg):
+            meta = read_json(meta_path(path))
+            tick = meta.get("game_tick")
+            out.append({"name": name, "world": world, "legacy": legacy, "reason": reason, "time": when,
+                        "size": size_of(path), "compressed": path.name.endswith(".tar.zst"),
+                        "game_version": meta.get("game_version"), "stem": meta.get("stem"),
+                        "play_time_h": round(tick / 60 / 3600, 1) if isinstance(tick, int) else None})
+        return {"folder": str(self.cfg.backup_root), "keep": self.cfg.keep, "backups": out}
+
+
+def status_running(path=None):
+    """The game has loaded: status.json says server-running (also when no setup page is open, for the WebUI and
+    the health check). The other fields stay."""
+    path = Path(path or os.environ.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json")
+    d = read_json(path)
+    if not d or d.get("state") not in ("server-starting", "server-loading", "switching"):
+        return
+    now = int(time.time())
+    d.update(state="server-running", detail="", since=now, step="server-running", step_since=now)
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(d, separators=(",", ":")) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def last_error(game_log, limit=300):
+    """The last error-like line of the mod loader's log, for "did not load" messages ("" when none)."""
+    try:
+        with open(game_log, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - (256 << 10)))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        if re.search(r"Exception|\[(Error|Fatal)", line):
+            return clean_text(line.replace('"', "'").replace("\\", "/"), limit)
+    return ""
+
+
+WORLD_USAGE = """dsp-backup world COMMAND [--json]   (worlds: see the top of this file and docs/how-it-works.md)
+  list                                  the worlds, with what their saves' headers say
+  status                                the running world, a pending request, a failed switch
+  scan                                  check the import folder (and old named saves in the Save folder)
+  import NAME [--id ID] [--name TEXT] [--source import|save-folder] [--allow-server-mismatch] [--load [--now]]
+  load ID [--now [--force]]             switch: once nobody is connected for 5 minutes, or now
+  cancel                                cancel a pending switch or restore
+  new ID [--name TEXT]                  an empty world (a new game, made with nebulaGameDescSettings.cfg)
+  rename ID TEXT                        the display name (the id never changes)
+  delete ID --confirm ID                to saves/trash/ (removed after TRASH_DAYS); not the running world
+  restore BACKUP (--new [--id ID] [--name TEXT] | --over [--now [--force]])
+  backups                               every backup, by world (1.0 ones as legacy)
+ internal (server.sh, the keeper): init, apply, save-var VALUE, failed WHY, loaded, active"""
+
+
+def world_main(cfg, argv):
+    import argparse
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            raise Fail("bad-request", message)
+
+    ap = Parser(prog="dsp-backup world", add_help=False)
+    ap.add_argument("cmd")
+    ap.add_argument("args", nargs="*")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--now", action="store_true")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--load", action="store_true")
+    ap.add_argument("--new", action="store_true")
+    ap.add_argument("--over", action="store_true")
+    ap.add_argument("--allow-server-mismatch", action="store_true")
+    ap.add_argument("--id")
+    ap.add_argument("--name")
+    ap.add_argument("--confirm")
+    ap.add_argument("--source", default="import")
+    ap.add_argument("--by", default="console")
+    as_json = "--json" in argv
+    w = Worlds(cfg)
+
+    def out(result, text=None, code=0):
+        if as_json:
+            print(json.dumps({"ok": code == 0, **result}))
+        elif text is not None:
+            print(text)
+        return code
+
+    try:
+        a = ap.parse_args(argv)
+        c, rest = a.cmd, a.args
+
+        def need(n):
+            if len(rest) != n:
+                raise Fail("bad-request", WORLD_USAGE)
+        if c in ("init", "apply", "loaded", "failed", "save-var", "import", "load", "delete", "restore", "new",
+                 "rename", "cancel"):
+            w.layout()
+        if c == "list":
+            need(0)
+            r = w.list()
+            lines = [f"{'*' if x['running'] else ' '} {x['id']:<20} {x['name'][:30]:<30} "
+                     + (f"{x['save']['play_time_h']} h, seed {x['save']['galaxy_seed']}, {x['save']['star_count']} "
+                        f"stars, {human(x['size'])}" if x["save"] else "no save yet (a new game)")
+                     for x in r["worlds"]]
+            return out(r, "\n".join(lines) or "No worlds yet.")
+        if c == "status":
+            need(0)
+            r = w.status()
+            return out(r, json.dumps(r, indent=1))
+        if c == "active":
+            need(0)
+            return out({"active": w.active()}, w.active())
+        if c == "scan":
+            need(0)
+            r = w.scan()
+            lines = [f"{e['name']}: {e['status']}" + "".join(f"; {x}" for x in e["refused"])
+                     + "".join(f"; {x['text']}" for x in e["warnings"]) for e in r["sets"]]
+            return out(r, "\n".join(lines) or f"Nothing to import in {w.imp}.")
+        if c == "import":
+            need(1)
+            lower_priority()
+            r = w.import_set(rest[0], a.source, a.id, a.name, a.allow_server_mismatch)
+            if a.load:
+                r["load"] = w.load(r["id"], a.now, a.force, a.by)
+            return out(r, f"Imported as world {r['id']}")
+        if c == "load":
+            need(1)
+            r = w.load(rest[0], a.now, a.force, a.by)
+            return out(r, f"Switch to {rest[0]} requested" + (" (server signalled)" if r["signalled"] else ""))
+        if c == "cancel":
+            need(0)
+            r = w.cancel()
+            return out(r, "Cancelled" if r["cancelled"] else "Nothing was pending")
+        if c == "new":
+            need(1)
+            r = w.new(rest[0], a.name or "")
+            return out(r, f"Made world {rest[0]}")
+        if c == "rename":
+            need(2)
+            r = w.rename(rest[0], rest[1])
+            return out(r, f"Renamed {rest[0]}")
+        if c == "delete":
+            need(1)
+            r = w.delete(rest[0], a.confirm)
+            return out(r, f"Moved {rest[0]} to trash/{r['trash']}")
+        if c == "restore":
+            need(1)
+            if a.new == a.over:
+                raise Fail("bad-request", "restore needs --new or --over")
+            lower_priority()
+            if a.new:
+                r = w.restore_new(rest[0], a.id, a.name)
+                return out(r, f"Restored as world {r['id']}")
+            r = w.restore_over(rest[0], a.now, a.force)
+            return out(r, "Restored" if r["done"] else "Restore requested (applied at the switch)")
+        if c == "backups":
+            need(0)
+            r = w.backups()
+            return out(r, "\n".join(f"{b['world'] or '-':<20} {b['name']}" + (" (from 1.0)" if b["legacy"] else "")
+                                    for b in r["backups"]) or "No backups.")
+        if c == "init":
+            need(0)
+            r = {"imported": w.init(), "active": w.active()}
+            return out(r, w.active())
+        if c == "apply":
+            need(0)
+            try:
+                r = w.apply()
+            except Exception as err:
+                # Stopped halfway (a full disk, a folder with the wrong owner): the journal stays, and the next try
+                # goes on from where it stopped. server.sh waits on the needs-attention page meanwhile, so the game
+                # never starts on a Save folder that is half switched.
+                if isinstance(err, OSError):
+                    why = f"the switch stopped halfway: {err.strerror or err}" + (
+                        f" ({err.filename})" if err.filename else "")
+                else:
+                    why = f"the switch stopped halfway: {type(err).__name__}: {err}"
+                w.unlock()
+                w.set_state(needs_attention={"world": (w.request() or {}).get("to", ""), "error": why,
+                                             "at": int(time.time())})
+                log(f"Worlds: ERROR: {why}. It goes on from there at the next try (a restart, or a new request).")
+                return out({"applied": False, "error": why, "active": w.active()}, None, 3)
+            st = w.state()
+            r.update(active=w.active(), switch_failed=(st.get("switch_failed") or {}).get("error", ""))
+            return out(r, w.active())
+        if c == "save-var":
+            need(1)
+            code, stem = w.save_var(rest[0])
+            if code == 0:
+                print(stem)
+            return code
+        if c == "failed":
+            need(1)
+            why = rest[0] or "the game ended before it finished loading"
+            err = last_error(w.game_log)
+            return w.failed(why + (f"; the log's last error: {err}" if err else ""))
+        if c == "loaded":
+            need(0)
+            w.loaded()
+            return 0
+        raise Fail("bad-request", WORLD_USAGE)
+    except Fail as f:
+        if as_json:
+            print(json.dumps({"ok": False, "error": f.code, "message": f.message, **f.extra}))
+        else:
+            log(f"Worlds: {f.message}")
+        return EXIT.get(f.code, 2)
+    except SystemExit as err:
+        if isinstance(err.code, str):
+            if as_json:
+                print(json.dumps({"ok": False, "error": "refused", "message": err.code}))
+            else:
+                log(err.code)
+            return 2
+        raise
+    except OSError as err:
+        msg = f"{err.strerror or err}" + (f" ({err.filename})" if getattr(err, "filename", None) else "")
+        if as_json:
+            print(json.dumps({"ok": False, "error": "io", "message": msg}))
+        else:
+            log(f"Worlds: ERROR: {msg}")
+        return 2
+    finally:
+        w.unlock()
 
 
 def cmd_pick(saves, name):
@@ -1098,7 +2636,11 @@ def main(argv):
             return 0
         lower_priority()
         try:
-            backup_set(cfg, argv[1], stem)
+            if argv[1] == "manual":  # "Back up now" while the game may run: read as the keeper's worker does
+                backup_set(cfg, "manual", stem, rate=READ_MB_S * 1e6, pause=lambda: saving_now(cfg.saves),
+                           stage=stem in IN_PLACE)
+            else:
+                backup_set(cfg, argv[1], stem)
         except Stop:
             return 1
     elif cmd == "status" and len(argv) == 1:
@@ -1131,6 +2673,8 @@ def main(argv):
         print(f"Extracted {len(meta['files'])} files of save {meta['stem']} into {dest}")
     elif cmd == "restore" and len(argv) == 2:
         print(restore(cfg, argv[1]))
+    elif cmd == "world":
+        return world_main(cfg, argv[1:])
     else:
         sys.exit(__doc__)
     return 0

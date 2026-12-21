@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Offline checks for bin/dsp-backup: save headers, when an autosave counts as finished, the save set, writing,
 reading and restoring backups, keeping the newest N, the disk checks, the worker's stop, and the keeper's backup
-and update steps (with stand-ins for the clock, the players and dsp-mods).
+and update steps (with stand-ins for the clock, the players and dsp-mods). Worlds: the full header parser, world ids,
+migration from 1.0, the import folder, world apply (happy path, a failure injected at each step, a stop after each
+journal step, then resume), switch back and needs attention, SAVE once per value, per-world backups and prune,
+trash, restore, the JSON commands, and the request plus SIGHUP against a stand-in server.sh.
 Compression needs Python 3.14 (compression.zstd, as in the image); with an older Python those checks are skipped.
 Usage: python3 tests/test_backup.py"""
 import importlib.machinery
@@ -58,7 +61,9 @@ class Base(unittest.TestCase):
         self.saves.mkdir()
         self.backups.mkdir()
         self.env = {"DSP_SAVES": str(self.saves), "DSP_BACKUPS": str(self.backups),
-                    "DSP_BACKUP_STATE": str(base / "state.json"), "BACKUP_COMPRESSION": "2", "BACKUP_KEEP": "12"}
+                    "DSP_BACKUP_STATE": str(base / "state.json"), "BACKUP_COMPRESSION": "2", "BACKUP_KEEP": "12",
+                    "DSP_DATA": str(base / "data"), "DSP_WORLDS": str(base / "saves"),
+                    "DSP_GAME_DIR": str(base / "game"), "DSP_SERVER_PIDFILE": str(base / "server.pid")}
         self.old_env = dict(os.environ)
         os.environ.update(self.env)
         # Plenty of room unless a test says otherwise.
@@ -532,7 +537,8 @@ class RoundTrip(Base):
             bk.write_backup = real
         self.assertTrue(name, err)
         self.assertEqual(seen[0], [str(self.backups / ".stage-_autosave_errored.partial")] * 3)
-        self.assertEqual(sorted(p.name for p in self.backups.iterdir()), [name])
+        # The backup and its small record (.<name>.meta.json); no staged copy is left.
+        self.assertEqual(sorted(p.name for p in self.backups.iterdir()), sorted([name, f".{name[:-8]}.meta.json"]))
         out = Path(self.tmp.name) / "out"
         out.mkdir()
         meta = bk.unpack(bk.Config(), self.backups / name, out)
@@ -898,6 +904,729 @@ class Commands(Base):
         self.assertEqual(quiet(bk.main, ["now", "update"])[0], 0)
         self.assertEqual(list(self.backups.iterdir()), [])
 
+
+def text7(s):
+    b = s.encode()
+    out, n = b"", len(b)
+    while True:
+        c = n & 0x7F
+        n >>= 7
+        out += bytes([c | (0x80 if n else 0)])
+        if not n:
+            return out + b
+
+
+def full_dsv(path, name="My Cluster", seed=12345, stars=64, tick=3600 * 60 * 5, peace=False, hv=7, dv=7,
+             version=(0, 10, 35, 29659), size=6000, complete=True, age=120):
+    """A save with every header field save_details reads (GameSave.SaveCurrentGame, GameData.ImportGameDesc,
+    GameDesc.Import), then filler."""
+    flags = (b"\0" + (b"\1" if peace else b"\0")) if hv >= 7 else b""
+    flags += b"\0" if hv >= 8 else b""
+    account = struct.pack("<iiQ", 0, 1, 76561198000000000) + text7("someone")
+    head = flags + struct.pack(f"<{4 if hv >= 6 else 3}i", *version[:4 if hv >= 6 else 3]) \
+        + struct.pack("<qq", tick, 638700000000000000) + struct.pack("<i", 3) + b"img"
+    if hv >= 5:
+        head += account + struct.pack("<Q", 1000)
+    head += struct.pack("<i", 4) + struct.pack("<i", 0) + account + text7(name)
+    head += struct.pack("<i", dv) + struct.pack("<q", 638600000000000000)
+    if dv >= 6:
+        head += struct.pack("<4i", 0, 10, 35, 29659)
+    head += struct.pack("<iii", 0, seed, stars) + struct.pack("<i", 1) + struct.pack("<f", 1.5)
+    head += struct.pack("<i", 2) + struct.pack("<2i", 1, 2) + b"\1"
+    if dv >= 7:
+        head += (b"\1" if peace else b"\0") + b"\0"
+    pre = b"VFSAVE"
+    total = len(pre) + 12 + len(head)
+    size = max(size, total)
+    data = pre + struct.pack("<qi", size if complete else 0, hv) + head
+    data += (b"factory" * (size // 7 + 1))[: size - len(data)]
+    Path(path).write_bytes(data)
+    old = time.time() - age
+    os.utime(path, (old, old))
+    return Path(path)
+
+
+class SaveDetails(Base):
+    def test_every_field(self):
+        d = bk.save_details(full_dsv(self.saves / "a.dsv", name="Café", seed=777, stars=32, peace=True))
+        self.assertNotIn("error", d)
+        self.assertEqual((d["game_name"], d["galaxy_seed"], d["star_count"], d["saved_with"], d["dark_fog"],
+                          d["resource_multiplier"], d["play_time_h"], d["length_ok"], d["created_with"]),
+                         ("Café", 777, 32, "0.10.35.29659", False, 1.5, 5.0, True, "0.10.35.29659"))
+        d = bk.save_details(full_dsv(self.saves / "b.dsv", hv=8))
+        self.assertEqual((d["dark_fog"], d["header_version"]), (True, 8))
+        old = bk.save_details(full_dsv(self.saves / "c.dsv", hv=5, dv=5, version=(0, 9, 27)))
+        self.assertEqual((old["saved_with"], old["created_with"], old["dark_fog"]), ("0.9.27", "build 0", False))
+
+    def test_bad_files(self):
+        (self.saves / "x.dsv").write_bytes(b"PK\3\4 nothing like a save")
+        self.assertFalse(bk.save_details(self.saves / "x.dsv")["magic_ok"])
+        p = full_dsv(self.saves / "y.dsv")
+        p.write_bytes(p.read_bytes()[:60])
+        self.assertIn("ends inside", bk.save_details(p)["error"])
+        os.symlink(p, self.saves / "z.dsv")
+        self.assertIn("error", bk.save_details(self.saves / "z.dsv"))  # never follows a link
+        self.assertFalse(bk.save_details(full_dsv(self.saves / "w.dsv", complete=False))["length_ok"])
+
+
+class Ids(unittest.TestCase):
+    def test_rules(self):
+        for good in ("main", "jasons-run", "a", "w_2", "x" * 40, "9lives"):
+            self.assertEqual(bk.id_problem(good), "", good)
+        for bad in ("", "Main", "a.b", "a b", "_x", "-x", "x" * 41, "import", "previous", "restored-1", "../x",
+                    "a/b", None, "é"):
+            self.assertTrue(bk.id_problem(bad), bad)
+        self.assertEqual(bk.slug("  Jason's Run!! 2 "), "jason-s-run-2")
+        self.assertEqual(bk.slug("_lastexit_"), "lastexit")
+        self.assertEqual(bk.clean_text("a\nb\x00c" + "d" * 100, 10), "abcddddddd")
+
+
+class WBase(Base):
+    def setUp(self):
+        super().setUp()
+        base = Path(self.tmp.name)
+        self.data, self.root = base / "data", base / "saves"
+        self.data.mkdir()
+        g = base / "game" / "Updates"
+        g.mkdir(parents=True)
+        (g / "Versions.txt").write_text("0.10.35.29659,False,2026-12-07\n")
+        self.pidfile = base / "server.pid"
+
+    def w(self):
+        return bk.Worlds(bk.Config())
+
+    def set_of(self, folder, stem, sidecars=(".server",), **kw):
+        full_dsv(Path(folder) / f"{stem}.dsv", **kw)
+        for ext in sidecars:
+            p = Path(folder) / f"{stem}{ext}"
+            p.write_bytes(b"side" + stem.encode() + ext.encode())
+            os.utime(p, (time.time() - 120, time.time() - 120))
+
+    def layout(self):
+        """{relative path: bytes} of the Save folder and saves/worlds (world.json left out)."""
+        out = {}
+        for top in (self.saves, self.root / "worlds"):
+            for p in sorted(top.rglob("*")):
+                if p.is_file() and p.name not in ("world.json",):
+                    out[str(p.relative_to(top.parent))] = p.read_bytes()
+        return out
+
+
+class Migration(WBase):
+    def test_saves_become_main_in_place(self):
+        self.set_of(self.saves, "_lastexit_", name="Old Cluster")
+        self.set_of(self.saves, "_autosave_0", age=500)
+        before = sorted(p.name for p in self.saves.iterdir())
+        legacy = self.backups / "2026-12-01_10-00-00_start__lastexit_.tar.zst"
+        legacy.write_bytes(b"x" * 10)
+        w = self.w()
+        quiet(w.init)
+        self.assertEqual(sorted(p.name for p in self.saves.iterdir()), before)  # nothing moved
+        st = w.state()
+        self.assertEqual((st["active"], st["legacy_world"]), ("main", "main"))
+        self.assertEqual(w.info("main")["name"], "Old Cluster")
+        self.assertTrue((self.root / "worlds" / "main" / "RUNNING.txt").exists())
+        self.assertIn("Running now: main (Old Cluster)", (self.root / "README.txt").read_text())
+        for d in ("import", "import/done", "import/rejected", "trash"):
+            self.assertTrue((self.root / d).is_dir(), d)
+        b = w.backups()["backups"]
+        self.assertEqual([(x["world"], x["legacy"]) for x in b], [("main", True)])
+        cfg = bk.Config()
+        self.assertEqual((cfg.world, cfg.backups), ("main", self.backups / "main"))
+        quiet(w.init)  # a second start changes nothing
+        self.assertEqual(w.state()["active"], "main")
+
+    def test_no_saves_new_main(self):
+        w = self.w()
+        quiet(w.init)
+        self.assertEqual(w.active(), "main")
+        self.assertIsNone(w.request())
+        self.assertEqual(w.list()["worlds"][0]["has_save"], False)
+
+    def test_first_import_runs_when_nothing_else(self):
+        self.set_of(self.root / "import" if (self.root / "import").mkdir(parents=True) is None else None, "pcsave",
+                    name="From PC")
+        w = self.w()
+        _, err = quiet(w.init)
+        self.assertIn("imported pcsave.dsv as world from-pc", err)
+        self.assertEqual(w.request()["to"], "from-pc")
+        r, _ = quiet(w.apply)
+        self.assertEqual((r["applied"], r["to"], r["from"]), (True, "from-pc", ""))
+        self.assertTrue((self.saves / "from-pc.dsv").exists())
+        self.assertEqual(w.active(), "from-pc")
+
+
+class Import(WBase):
+    def setUp(self):
+        super().setUp()
+        self.w_ = self.w()
+        self.w_.layout()
+        quiet(self.w_.init)
+        self.imp = self.root / "import"
+
+    def test_good_set(self):
+        self.set_of(self.imp, "_lastexit_", sidecars=(".server", ".moddsv"), name="Jason's Run")
+        got = self.w_.scan()
+        e = got["sets"][0]
+        self.assertEqual((e["status"], e["suggested_id"], e["save"]["galaxy_seed"]), ("warn", "jason-s-run", 12345))
+        self.assertEqual([x["code"] for x in e["warnings"]], ["mods"])
+        r, err = quiet(self.w_.import_set, "_lastexit_")
+        self.assertEqual(r["id"], "jason-s-run")
+        world = self.root / "worlds" / "jason-s-run"
+        self.assertEqual(sorted(p.name for p in world.iterdir()),
+                         ["jason-s-run.dsv", "jason-s-run.moddsv", "jason-s-run.server", "world.json"])
+        self.assertEqual(sorted(p.name for p in (self.imp / "done").iterdir()),
+                         ["_lastexit_.dsv", "_lastexit_.moddsv", "_lastexit_.server"])
+        self.assertEqual(self.w_.info("jason-s-run")["name"], "Jason's Run")
+        self.assertEqual([p.name for p in self.root.joinpath("worlds").iterdir() if p.name.startswith(".")], [])
+        with self.assertRaises(bk.Fail) as f:
+            self.set_of(self.imp, "again")
+            self.w_.import_set("again", wid="jason-s-run")
+        self.assertEqual(f.exception.code, "exists")
+
+    def test_refused_sets_go_to_rejected(self):
+        (self.imp / "junk.dsv").write_bytes(b"not a save, but long enough to look at" * 4)
+        os.utime(self.imp / "junk.dsv", (time.time() - 300, time.time() - 300))
+        self.set_of(self.imp, "future", version=(0, 10, 99, 1))
+        self.set_of(self.imp, "cut", complete=False)
+        _, err = quiet(self.w_.import_all)
+        rej = sorted(p.name for p in (self.imp / "rejected").iterdir())
+        self.assertEqual(rej, ["cut.dsv", "cut.server", "cut.why.txt", "future.dsv", "future.server", "future.why.txt",
+                               "junk.dsv", "junk.why.txt"])
+        self.assertIn("newer than the 0.10.35.29659", (self.imp / "rejected" / "future.why.txt").read_text())
+        self.assertIn("incomplete", (self.imp / "rejected" / "cut.why.txt").read_text())
+        self.assertEqual(self.w_.ids(), ["main"])
+
+    def test_copying_mismatch_and_links_stay(self):
+        self.set_of(self.imp, "young", age=5)
+        self.set_of(self.imp, "odd")
+        os.utime(self.imp / "odd.server", (time.time() - 5000, time.time() - 5000))
+        os.symlink("/etc/passwd", self.imp / "link.dsv")
+        _, err = quiet(self.w_.import_all)
+        self.assertIn("still being copied", err)
+        self.assertIn("--allow-server-mismatch", err)
+        self.assertIn("link.dsv is a link", err)
+        self.assertEqual(sorted(p.name for p in self.imp.iterdir() if p.is_file() or p.is_symlink()),
+                         ["link.dsv", "odd.dsv", "odd.server", "young.dsv", "young.server"])
+        with self.assertRaises(bk.Fail) as f:
+            self.w_.import_set("link")
+        self.assertEqual(f.exception.code, "not-found")
+        r, _ = quiet(self.w_.import_set, "odd", wid="odd", allow_mismatch=True)
+        self.assertEqual(r["id"], "odd")
+        for bad in ("../x", ".hidden", "a/b", ""):
+            with self.assertRaises(bk.Fail):
+                self.w_.import_set(bad)
+
+    def test_old_named_save_in_save_folder(self):
+        self.set_of(self.saves, "_lastexit_")
+        self.set_of(self.saves, "my-pc-save", name="PC")
+        got = [e for e in self.w_.scan()["sets"] if e["source"] == "save-folder"]
+        self.assertEqual([e["name"] for e in got], ["my-pc-save"])
+        r, _ = quiet(self.w_.import_set, "my-pc-save", source="save-folder")
+        self.assertTrue((self.saves / "my-pc-save.dsv").exists())  # copied, the 1.0 files stay
+        self.assertEqual(r["id"], "pc")
+
+    def test_room(self):
+        self.set_of(self.imp, "big")
+        bk.free_bytes = lambda path: bk.SAVE_DISK_MIN
+        with self.assertRaises(bk.Fail) as f:
+            self.w_.import_set("big")
+        self.assertEqual(f.exception.code, "no-room")
+
+
+class Switch(WBase):
+    """main runs (Save: its exit save, autosaves, the start file); world b waits in saves/worlds/b."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_of(self.saves, "main", age=900)
+        self.set_of(self.saves, "_autosave_0", age=600)
+        self.set_of(self.saves, "_lastexit_", sidecars=(".server", ".moddsv"), tick=999, age=60)
+        w = self.w()
+        quiet(w.init)
+        bdir = self.root / "worlds" / "b"
+        w.make_world("b", "World B", "test")
+        self.set_of(bdir, "b", name="B")
+        self.lastexit = (self.saves / "_lastexit_.dsv").read_bytes()
+
+    def request(self):
+        w = self.w()
+        quiet(w.load, "b")
+        return w
+
+    def check_done(self, w):
+        self.assertEqual(sorted(p.name for p in self.saves.iterdir()), ["b.dsv", "b.server"])
+        mdir = self.root / "worlds" / "main"
+        self.assertEqual(sorted(p.name for p in mdir.iterdir()),
+                         ["main.dsv", "main.moddsv", "main.server", "previous", "world.json"])
+        self.assertEqual((mdir / "main.dsv").read_bytes(), self.lastexit)
+        self.assertEqual(sorted(p.name for p in (mdir / "previous").iterdir()),
+                         ["_autosave_0.dsv", "_autosave_0.server", "main.dsv", "main.server"])
+        self.assertTrue((self.root / "worlds" / "b" / "RUNNING.txt").exists())
+        st = w.state()
+        self.assertEqual((st["active"], st["previous"], st["pending_load"]["world"], st["pending_load"]["from"]),
+                         ("b", "main", "b", "main"))
+        self.assertIsNone(w.request())
+        self.assertEqual(bk.Config().backups, self.backups / "b")
+
+    def test_happy_path(self):
+        w = self.request()
+        self.assertEqual(w.request()["when"], "idle")
+        r, err = quiet(w.apply)
+        self.assertEqual((r["applied"], r["from"], r["to"], r["new_game"]), (True, "main", "b", False))
+        self.check_done(w)
+        self.assertIn("filing _lastexit_ as main.dsv", err)
+        self.assertEqual(self.w().world_entry("main", "b")["save"]["game_tick"], 999)
+        # and back: b's newest save (b.dsv itself, nothing newer) is filed; main's exit save comes back as main.dsv
+        quiet(w.load, "main")
+        r, _ = quiet(w.apply)
+        self.assertEqual(sorted(p.name for p in self.saves.iterdir()), ["main.dsv", "main.moddsv", "main.server"])
+        self.assertEqual((self.saves / "main.dsv").read_bytes(), self.lastexit)
+        self.assertTrue((self.root / "worlds" / "b" / "b.dsv").exists())
+
+    def test_failure_at_each_step_then_resume(self):
+        """A disk error at the n-th file operation (rename, copy), for every n: the switch stops, and the next
+        world apply finishes it with the same result."""
+        n = 0
+        while True:
+            n += 1
+            self.tearDown()
+            self.setUp()
+            w = self.request()
+            calls = [0]
+            real_replace, real_rename = bk.os.replace, bk.os.rename
+
+            def boom(fn):
+                def f(*a, **k):
+                    calls[0] += 1
+                    if calls[0] == n:
+                        raise OSError(28, "No space left on device")
+                    return fn(*a, **k)
+                return f
+            bk.os.replace, bk.os.rename = boom(real_replace), boom(real_rename)
+            try:
+                quiet(w.apply)
+                failed = False
+            except OSError:
+                failed = True
+            finally:
+                bk.os.replace, bk.os.rename = real_replace, real_rename
+            if not failed:
+                self.check_done(w)
+                break
+            self.assertIsNotNone(w.request(), n)
+            r, _ = quiet(self.w().apply)
+            self.assertTrue(r["applied"], n)
+            self.check_done(w)
+        self.assertGreater(n, 10)
+
+    def test_stop_after_each_journal_step(self):
+        """The container stopped right after each journal step was written: the next start goes on from it."""
+        for stop_at in ("picked", "filed", "cleared", "swapped", "moved-in"):
+            self.tearDown()
+            self.setUp()
+            w = self.request()
+            real = bk.Worlds.journal
+
+            class Killed(BaseException):
+                pass
+
+            def journal(self_, req, step, _real=real, _stop=stop_at):
+                _real(self_, req, step)
+                if step == _stop:
+                    raise Killed()
+            bk.Worlds.journal = journal
+            try:
+                if stop_at == "picked":
+                    real_steps = bk.Worlds.switch_steps
+                    bk.Worlds.switch_steps = lambda *a: (_ for _ in ()).throw(Killed())
+                with self.assertRaises(Killed):
+                    quiet(w.apply)
+            finally:
+                bk.Worlds.journal = real
+                if stop_at == "picked":
+                    bk.Worlds.switch_steps = real_steps
+            w.unlock()
+            req = self.w().request()
+            self.assertEqual(req["journal"]["step"], stop_at)
+            with self.assertRaises(bk.Fail):
+                self.w().cancel()  # under way: cannot be cancelled
+            r, _ = quiet(self.w().apply)
+            self.assertTrue(r["applied"], stop_at)
+            self.check_done(self.w())
+
+    def test_cross_filesystem_copy(self):
+        real = bk.os.replace
+        seen = []
+
+        def exdev(src, dst):
+            if Path(src).parent != Path(dst).parent and not str(dst).endswith(".partial") \
+                    and ".partial" not in Path(src).name and Path(src).suffix in (".dsv", ".server", ".moddsv"):
+                seen.append(Path(src).name)
+                raise OSError(bk.errno.EXDEV, "Invalid cross-device link")
+            return real(src, dst)
+        w = self.request()
+        bk.os.replace = exdev
+        try:
+            r, _ = quiet(w.apply)
+        finally:
+            bk.os.replace = real
+        self.assertTrue(r["applied"])
+        self.assertTrue(seen)
+        self.check_done(w)
+
+    def test_nothing_complete_refuses_and_moves_nothing(self):
+        for p in self.saves.glob("*.dsv"):
+            full_dsv(p, complete=False)
+        before = self.layout()
+        w = self.request()
+        r, err = quiet(w.apply)
+        self.assertFalse(r["applied"])
+        self.assertIn("no complete save to file away", err)
+        self.assertEqual(self.layout(), before)
+        self.assertEqual((w.active(), w.state()["switch_failed"]["world"]), ("main", "b"))
+        self.assertIsNone(w.request())
+
+    def test_switch_back_then_needs_attention(self):
+        w = self.request()
+        quiet(w.apply)
+        log = Path(self.tmp.name) / "LogOutput.log"
+        log.write_text("[Error  : Unity Log] NullReferenceException: \"x\"\\boom\n")
+        self.assertEqual(bk.last_error(log), "[Error  : Unity Log] NullReferenceException: 'x'/boom")
+        self.assertEqual(quiet(w.failed, "the game ended before it had loaded (exit 1)")[0], 0)
+        req = w.request()
+        self.assertEqual((req["to"], req["back"], req["failed_world"]), ("main", True, "b"))
+        r, _ = quiet(w.apply)
+        self.assertEqual(w.active(), "main")
+        st = w.state()
+        self.assertEqual((st["switch_failed"]["world"], st["switch_failed"]["back_to"]), ("b", "main"))
+        self.assertTrue(st["pending_load"]["back"])
+        self.assertEqual(sorted(p.name for p in self.saves.iterdir()), ["main.dsv", "main.moddsv", "main.server"])
+        self.assertTrue((self.root / "worlds" / "b" / "b.dsv").exists())  # b's own file went back untouched
+        # main fails too: no loop, the server waits
+        self.assertEqual(quiet(w.failed, "again")[0], 3)
+        self.assertEqual(w.state()["needs_attention"]["world"], "main")
+        self.assertIsNone(w.request())
+        w.loaded()
+        self.assertNotIn("needs_attention", w.state())
+        # an ordinary failed start (no switch pending) is not ours
+        self.assertEqual(quiet(w.failed, "x")[0], 1)
+
+    def test_new_world_and_restore_request(self):
+        w = self.w()
+        quiet(w.new, "fresh", "Fresh start")
+        quiet(w.load, "fresh")
+        r, _ = quiet(w.apply)
+        self.assertTrue(r["new_game"])
+        self.assertEqual(list(self.saves.iterdir()), [])
+
+    def test_load_checks(self):
+        w = self.w()
+        for wid, code in (("main", "running"), ("nope", "not-found"), ("Bad", "bad-request")):
+            with self.assertRaises(bk.Fail) as f:
+                w.load(wid)
+            self.assertEqual(f.exception.code, code)
+        full_dsv(self.root / "worlds" / "b" / "b.dsv", complete=False)
+        with self.assertRaises(bk.Fail) as f:
+            w.load("b")
+        self.assertEqual(f.exception.code, "refused")
+
+
+class SaveOnce(WBase):
+    def setUp(self):
+        super().setUp()
+        self.set_of(self.saves, "_lastexit_", age=60)
+        self.set_of(self.saves, "my-pc-save", age=900)
+        quiet(self.w().init)
+        self.w().make_world("other", "Other", "test")
+        self.set_of(self.root / "worlds" / "other", "other")
+
+    def test_save_folder_stem_once(self):
+        w = self.w()
+        self.assertEqual(quiet(w.save_var, "my-pc-save")[0], (0, "my-pc-save"))
+        self.assertEqual(quiet(w.save_var, "my-pc-save")[0], (1, ""))  # an update restart: newest progress
+        self.assertEqual(quiet(w.save_var, "my-pc-save.dsv")[0], (0, "my-pc-save"))  # another value
+        self.set_of(self.saves, "my-pc-save", tick=5, age=30)  # a new file under the same name
+        self.assertEqual(quiet(w.save_var, "my-pc-save.dsv")[0], (0, "my-pc-save"))
+        full_dsv(self.saves / "cut.dsv", complete=False)
+        self.assertEqual(quiet(w.save_var, "cut")[0], (2, ""))
+        r, err = quiet(w.save_var, "nothing-here")
+        self.assertEqual(r, (1, ""))
+        self.assertIn("names no world", err)
+
+    def test_world_id_once(self):
+        w = self.w()
+        self.assertEqual(quiet(w.save_var, "other")[0], (1, ""))
+        self.assertEqual(w.request()["to"], "other")
+        self.assertEqual(w.request()["by"], "SAVE")
+        quiet(w.apply)
+        self.assertEqual(w.active(), "other")
+        r, err = quiet(w.save_var, "other")
+        self.assertEqual(r, (1, ""))
+        self.assertIsNone(w.request())
+        self.assertIn("applied at an earlier start", err)
+
+
+class WorldBackups(WBase):
+    def setUp(self):
+        super().setUp()
+        self.set_of(self.saves, "_lastexit_")
+        quiet(self.w().init)
+
+    def mk(self, folder, n, reason="hourly", size=1000, start=1):
+        folder.mkdir(parents=True, exist_ok=True)
+        for i in range(start, start + n):
+            p = folder / f"2026-12-{i:02d}_10-00-00_{reason}__lastexit_.tar.zst"
+            with open(p, "wb") as f:
+                f.truncate(size)  # sparse: the size is what counts
+
+    def test_prune_per_world_and_legacy(self):
+        self.mk(self.backups, 3)                   # 1.0, main's
+        self.mk(self.backups / "main", 2, start=10)
+        self.mk(self.backups / "other", 5, start=1)
+        gone = bk.prune(self.cfg(BACKUP_KEEP=3))
+        self.assertEqual(len(gone), 2)             # main: 5 (3 legacy + 2) -> 3; the two oldest legacy ones
+        self.assertEqual(len(list((self.backups / "other").iterdir())), 5)
+        self.assertEqual(len(bk.entries(self.backups)), 1)
+        os.environ["DSP_WORLD"] = "other"
+        bk.prune(self.cfg(BACKUP_KEEP=3))
+        self.assertEqual(len(list((self.backups / "other").iterdir())), 3)
+        self.assertEqual(len(bk.entries(self.backups)), 1)  # legacy is main's, not other's
+
+    def test_space_warning_sums_worlds(self):
+        self.mk(self.backups / "main", 1, size=int(1e3))
+        self.mk(self.backups / "other", 4, size=int(5e9))
+        cfg = self.cfg(BACKUP_KEEP=2)
+        # Other worlds' backups get no new ones: they stay as they are, and the message counts them in.
+        bk.free_bytes = lambda path: int(5e9)
+        warn = bk.space_warning(cfg, 10_000)
+        self.assertIn("plus 20.0 GB of other worlds", warn)
+        bk.free_bytes = lambda path: int(500e9)
+        self.assertEqual(bk.space_warning(cfg, 10_000), "")
+
+    @needs_zstd
+    def test_backup_lands_in_world_folder_and_restore(self):
+        name, _ = quiet(bk.backup_set, bk.Config(), "manual", "_lastexit_")
+        self.assertTrue((self.backups / "main" / name).exists())
+        self.assertTrue((self.backups / "main" / f".{name[:-8]}.meta.json").exists())
+        listing = self.w().backups()["backups"]
+        self.assertEqual((listing[0]["world"], listing[0]["reason"], listing[0]["legacy"], listing[0]["play_time_h"]),
+                         ("main", "manual", False, 5.0))
+        r, _ = quiet(self.w().restore_new, name, "copy")
+        self.assertEqual(r["id"], "copy")
+        self.assertEqual(sorted(p.name for p in (self.root / "worlds" / "copy").iterdir()),
+                         ["copy.dsv", "copy.server", "world.json"])
+        # over a world that is not running: done at once, its old save kept in previous/
+        full_dsv(self.root / "worlds" / "copy" / "copy.dsv", tick=1)
+        r, _ = quiet(self.w().restore_over, f"main/{name}")
+        self.assertFalse(r["done"])  # main runs: a request
+        self.assertEqual(self.w().request()["action"], "restore")
+        quiet(self.w().cancel)
+        # 1.0 RESTORE refuses another world's backup
+        os.environ["DSP_WORLD"] = "copy"
+        with self.assertRaises(SystemExit):
+            bk.restore(bk.Config(), name)
+
+    @needs_zstd
+    def test_restore_over_inactive_world(self):
+        name, _ = quiet(bk.backup_set, bk.Config(), "manual", "_lastexit_")
+        w = self.w()
+        w.make_world("main2", "x", "t")
+        (self.backups / "main2").mkdir()
+        shutil.move(str(self.backups / "main" / name), self.backups / "main2" / name)
+        self.set_of(self.root / "worlds" / "main2", "main2", tick=7)
+        r, _ = quiet(w.restore_over, name)
+        self.assertTrue(r["done"])
+        folder = self.root / "worlds" / "main2"
+        self.assertEqual(bk.read_header(folder / "main2.dsv")["tick"], 5 * 3600 * 60)
+        self.assertEqual(bk.read_header(folder / "previous" / "main2.dsv")["tick"], 7)
+
+
+class WorldCommands(WBase):
+    def setUp(self):
+        super().setUp()
+        self.set_of(self.saves, "_lastexit_")
+        quiet(self.w().init)
+
+    def run_cli(self, *args):
+        env = dict(os.environ)
+        p = subprocess.run([sys.executable, "-I", PATH, "world", *args], capture_output=True, text=True, env=env,
+                           timeout=60)
+        return p.returncode, json.loads(p.stdout) if p.stdout.strip().startswith("{") else p.stdout, p.stderr
+
+    def test_json_interface(self):
+        rc, out, _ = self.run_cli("list", "--json")
+        self.assertEqual((rc, out["ok"], out["active"], out["worlds"][0]["id"], out["worlds"][0]["running"]),
+                         (0, True, "main", "main", True))
+        self.assertEqual(set(out), {"ok", "active", "since", "worlds_folder", "save_override", "request",
+                                    "pending_load", "switch_failed", "needs_attention", "worlds", "ignored"})
+        rc, out, _ = self.run_cli("new", "two", "--name", "Second", "--json")
+        self.assertEqual((rc, out), (0, {"ok": True, "id": "two"}))
+        rc, out, _ = self.run_cli("rename", "two", "Zweite Welt", "--json")
+        self.assertEqual(out["name"], "Zweite Welt")
+        rc, out, _ = self.run_cli("load", "nope", "--json")
+        self.assertEqual((rc, out["ok"], out["error"]), (2, False, "not-found"))
+        rc, out, _ = self.run_cli("load", "two", "--json")
+        self.assertEqual((rc, out["requested"]["when"], out["signalled"]), (0, "idle", False))
+        rc, out, _ = self.run_cli("delete", "two", "--confirm", "two", "--json")
+        self.assertEqual(out["error"], "busy")
+        rc, out, _ = self.run_cli("cancel", "--json")
+        self.assertTrue(out["cancelled"])
+        rc, out, _ = self.run_cli("delete", "main", "--confirm", "main", "--json")
+        self.assertEqual(out["error"], "running")
+        rc, out, _ = self.run_cli("delete", "two", "--confirm", "nope", "--json")
+        self.assertEqual(out["error"], "bad-request")
+        rc, out, _ = self.run_cli("delete", "two", "--confirm", "two", "--json")
+        self.assertEqual(rc, 0)
+        self.assertTrue((self.root / "trash" / out["trash"]).is_dir())
+        rc, out, _ = self.run_cli("scan", "--json")
+        self.assertEqual((rc, out["sets"], out["installed_game"]), (0, [], "0.10.35.29659"))
+        rc, out, _ = self.run_cli("status", "--json")
+        self.assertEqual((out["active"], out["server_running"]), ("main", False))
+        rc, out, _ = self.run_cli("bogus", "--json")
+        self.assertEqual(out["error"], "bad-request")
+
+    def test_apply_stopped_halfway_waits_then_resumes(self):
+        """world apply hits a folder it cannot write: exit 3 (server.sh waits on needs-attention), the journal stays,
+        and the next world apply finishes the switch."""
+        w = self.w()
+        w.make_world("two", "Two", "t")
+        self.set_of(self.root / "worlds" / "two", "two")
+        quiet(w.load, "two")
+        self.saves.chmod(0o555)
+        try:
+            rc, out, _ = self.run_cli("apply", "--json")
+        finally:
+            self.saves.chmod(0o755)
+        if os.geteuid() == 0:
+            self.skipTest("root writes anyway")
+        self.assertEqual((rc, out["ok"], out["active"]), (3, False, "main"))
+        self.assertIn("stopped halfway", out["error"])
+        self.assertEqual(self.w().state()["needs_attention"]["world"], "two")
+        self.assertEqual(self.w().request()["journal"]["step"], "picked")
+        rc, out, _ = self.run_cli("apply", "--json")
+        self.assertEqual((rc, out["applied"], out["active"]), (0, True, "two"))
+        self.assertNotIn("needs_attention", self.w().state())
+
+    def test_trash_purge(self):
+        w = self.w()
+        old = self.root / "trash" / "2020-01-01_00-00-00_gone"
+        new = self.root / "trash" / f"{time.strftime('%Y-%m-%d_%H-%M-%S')}_kept"
+        old.mkdir()
+        new.mkdir()
+        quiet(w.purge_trash)
+        self.assertEqual([p.name for p in (self.root / "trash").iterdir()], [new.name])
+        os.environ["TRASH_DAYS"] = "0"
+        quiet(self.w().purge_trash)
+        self.assertEqual(list((self.root / "trash").iterdir()), [])
+
+    def test_request_and_sighup_to_server(self):
+        """load --now against a stand-in server.sh: the request file, then SIGHUP; with players on, refused."""
+        fake = Path(self.tmp.name) / "server.sh"
+        mark = Path(self.tmp.name) / "hup"
+        ready = Path(self.tmp.name) / "ready"
+        fake.write_text(f"#!/bin/bash\ntrap 'echo hup >{mark}; exit 0' HUP\n: >{ready}\nwhile :; do sleep 0.1; done\n")
+        fake.chmod(0o755)
+        proc = subprocess.Popen([str(fake)])
+        for _ in range(200):
+            if ready.exists():
+                break
+            time.sleep(0.05)
+        try:
+            self.pidfile.write_text(f"{proc.pid}\n")
+            w = self.w()
+            w.make_world("two", "Two", "t")
+            real = bk.players
+            bk.players = lambda port: 2
+            try:
+                with self.assertRaises(bk.Fail) as f:
+                    w.load("two", now=True)
+                self.assertEqual((f.exception.code, f.exception.extra), ("players-connected", {"players": 2}))
+                self.assertIsNone(w.request())
+                r, _ = quiet(w.load, "two", now=True, force=True)
+            finally:
+                bk.players = real
+            self.assertTrue(r["signalled"])
+            proc.wait(10)
+            self.assertEqual(mark.read_text(), "hup\n")
+            self.assertEqual(w.request()["when"], "now")
+        finally:
+            proc.kill()
+        self.pidfile.write_text(f"{os.getpid()}\n")  # a pid that is not server.sh is never signalled
+        self.assertEqual(self.w().server_pid(), 0)
+
+
+class KeeperWorlds(WBase):
+    def setUp(self):
+        super().setUp()
+        self.set_of(self.saves, "_lastexit_")
+        quiet(self.w().init)
+        self.w().make_world("two", "Two", "t")
+        self.set_of(self.root / "worlds" / "two", "two")
+
+    def keeper(self):
+        self.now = [1_000_000.0]
+        self.glog = Path(self.tmp.name) / "LogOutput.log"
+        self.glog.write_text("Listening server on port 8470\n")
+        e = dict(os.environ, DSP_GAME_LOG=str(self.glog), DSP_SERVER_PID="424242", DSP_WORLD="main",
+                 BACKUP_KEEP="0", UPDATE_IDLE_SECONDS="300", WORLD_LOAD_TIMEOUT_MIN="30")
+        k = bk.Keeper(bk.Config(), env=e, clock=lambda: self.now[0])
+        self.hups = []
+        k.hup = lambda why: self.hups.append(why) or True
+        return k
+
+    def test_idle_switch_waits_for_load_and_nobody(self):
+        k = self.keeper()
+        quiet(self.w().load, "two")
+        real = bk.players
+        count = [1]
+        bk.players = lambda port: count[0]
+        try:
+            self.assertFalse(quiet(k.step_world)[0])  # not loaded yet
+            with open(self.glog, "a") as f:
+                f.write("==== Game load completed ====\n")
+            self.assertFalse(quiet(k.step_world)[0])  # a player is on
+            count[0] = 0
+            self.assertFalse(quiet(k.step_world)[0])
+            self.now[0] += 299
+            self.assertFalse(quiet(k.step_world)[0])
+            self.now[0] += 2
+            self.assertTrue(quiet(k.step_world)[0])
+        finally:
+            bk.players = real
+        self.assertIn("switch to two", self.hups[0])
+
+    def test_now_and_load_confirm(self):
+        w = self.w()
+        quiet(w.load, "two")
+        quiet(w.apply)
+        self.assertIn("pending_load", w.state())
+        k = self.keeper()
+        status = Path(self.tmp.name) / "status.json"
+        status.write_text('{"state":"server-loading","detail":"x","since":1,"step":"server-start","step_since":1,'
+                          '"world":"two","notices":[]}\n')
+        os.environ["DSP_STATUS_FILE"] = str(status)
+        with open(self.glog, "a") as f:
+            f.write("==== Game load completed ====\n")
+        quiet(k.step_world)
+        self.assertNotIn("pending_load", w.state())
+        d = json.loads(status.read_text())
+        self.assertEqual((d["state"], d["step"], d["world"]), ("server-running", "server-running", "two"))
+        quiet(w.load, "main", now=True)
+        self.assertTrue(quiet(k.step_world)[0])
+        self.assertIn("switch to main", self.hups[-1])
+
+    def test_load_timeout_switches_back(self):
+        w = self.w()
+        quiet(w.load, "two")
+        quiet(w.apply)
+        k = self.keeper()
+        self.now[0] += 1799
+        self.assertFalse(quiet(k.step_world)[0])
+        self.now[0] += 2
+        self.assertTrue(quiet(k.step_world)[0])
+        self.assertEqual((w.request()["to"], w.request()["back"]), ("main", True))
+        self.assertIn("30 minutes", w.state()["switch_failed"]["error"])
 
 if __name__ == "__main__":
     unittest.main()

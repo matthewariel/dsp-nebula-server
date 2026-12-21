@@ -17,7 +17,7 @@ services:
       PUID: "1000"                 # owner of the files in ./dsp-nebula (Unraid: 99)
       PGID: "1000"                 # (Unraid: 100)
       LOGIN_URL: "http://localhost:8479/"   # only what the log prints; keep it in step with the port above
-      SAVE: ""                     # normally empty = newest save. A name here is loaded on EVERY start
+      SAVE: ""                     # normally empty. A world id switches to that world, once (see README, Saves and worlds)
       UPS: ""                      # ticks per second. Empty = 60
       NEBULA_VERSION: ""           # empty = the newest, kept up to date; a version number pins it
       MODS: ""                     # more Thunderstore mods: "Author-Name" (newest) or "Author-Name-1.2.3" (that version)
