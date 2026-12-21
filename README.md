@@ -146,7 +146,7 @@ to it is from the last time someone played.
 The **Server log** on the Server tab needs the same right as changes: the PIN when one is set, and without one the
 home network. *Download logs* saves one file to attach when you ask for help: the server log, the game's log,
 the versions, a short summary (save, players, disk, memory) and the settings, with every password, PIN and
-token removed.
+token removed. It still holds player names and IP addresses: share it only with people you trust.
 
 During the first start, a Steam sign-in or a game download, the setup view takes the whole page as before: the
 list of steps and the Steam window.
@@ -597,9 +597,9 @@ and prefer the QR code for the Steam sign-in.
 ## Support
 
 Open an issue at https://github.com/matthewariel/dsp-nebula-server/issues. Add the logs: WebUI > Server >
-*Download logs*, and attach the file (passwords and the PIN are removed from it). Without the WebUI: the image
-tag, the `Versions:` line from the log, and the last lines of the log. Please do not ask the Nebula team about
-this container.
+*Download logs*, and attach the file (passwords and the PIN are removed from it; player names and IP addresses
+stay in). Without the WebUI: the image tag, the `Versions:` line from the log, and the last lines of the log.
+Please do not ask the Nebula team about this container.
 
 ## Releases
 

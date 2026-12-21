@@ -418,7 +418,9 @@ function playersCardEl(c) {
 // It opens at the newest lines, and follows them while it is scrolled to the end.
 let logWhich = 'server', logData = null, logTimer = null, logEl = null, logPre = null, logEmpty = null, logJump = true;
 let logPaused = false, pauseBtn = null, backupBtn = null, logTag = null, dlBtn = null, dlBusy = false;
-const DL_TITLE = 'One file with the logs, versions and settings (passwords and the PIN removed), to attach when you ask for help.';
+const DL_TITLE = 'One file with the logs, versions and settings (passwords and the PIN removed), '
+  + 'to attach when you ask for help. '
+  + 'It holds player names and IP addresses: share it only with people you trust.';
 try { if (localStorage.getItem('dsp-log') === 'game') logWhich = 'game'; } catch (err) { /* no storage */ }
 function logCard() {
   if (!logEl) {
@@ -490,6 +492,7 @@ async function downloadLogs() {
     try {
       blob = await res.blob();
     } catch (err) {
+      // Sent in chunks: a download that stops early fails here, so a broken file is never saved.
       note('The download broke off; try again.', 'bad');
       return;
     }
