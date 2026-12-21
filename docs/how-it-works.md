@@ -262,6 +262,10 @@ which cannot happen next to the running game's offline Steam, so it is downloade
 
 ## Worlds
 
+Users call a world a **save**: the WebUI (the *Saves* tab, *New save*, *Load this save*), the README, the template
+and the messages the WebUI shows say save. The code, the `dsp-backup world ...` commands, the API (`/api/worlds`,
+the `world` fields) and the folders (`saves/worlds/<id>/`) keep the word world; this section uses it too.
+
 `bin/dsp-backup world ...`, on in mode server (`worlds=on` in `server.sh`; an image built on this one can turn it
 off in its hook, and then everything behaves as in 1.0). One folder for the user, the game's `Save/` for the
 running world only.
@@ -376,8 +380,8 @@ is under way), `switch_failed` and `needs_attention` (texts, empty when none), a
 
 ## Settings
 
-`data/settings.json` (mode 0600, written whole under the `flock` `data/.settings.lock`) holds what the WebUI's
-Settings tab sets: `backups_on`, `backup_keep` (1-1000), `backup_every` (0-100000 minutes), `backup_compression`
+`data/settings.json` (mode 0600, written whole under the `flock` `data/.settings.lock`) holds what the WebUI sets
+(the backup settings on its Backups tab, the rest on Settings): `backups_on`, `backup_keep` (1-1000), `backup_every` (0-100000 minutes), `backup_compression`
 (0-4), `mods` (up to 30 `Author-Name[-version]`), each with its `origin` (`from`: `template` or `webui`, `at`), and
 the PIN.
 
@@ -385,7 +389,7 @@ the PIN.
 {"version": 1,
  "values": {"backups_on": true, "backup_keep": 12, "backup_every": 60, "backup_compression": 2, "mods": ["A-B"]},
  "origin": {"backup_keep": {"from": "template", "raw": "12", "at": 1766300000}, "mods": {"from": "webui", "at": ...}},
- "pin": {"state": "set", "salt": ..., "hash": ..., "iter": 200000, "from": "template", "at": ..., "ver": 1}}
+ "pin": {"state": "set", "salt": ..., "hash": ..., "iter": 200000, "from": "webui", "at": ..., "ver": 1}}
 ```
 
 One rule, in `Config` (so the keeper, the console and the WebUI agree) and in `settings get`: the stored value when
@@ -402,11 +406,11 @@ environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turn
 - `MODS="$(dsp-backup settings get mods)"` in `server.sh`, before the setup, so the first run and the updates build
   what the Settings tab says. A `MODS` this version cannot read (not stored) is passed on as it is, as in 1.0, and
   `dsp-mods` reports it.
-- The PIN: pbkdf2-sha256, 200 000 rounds, 16-byte salt; `WEBUI_PIN` seeds it once when the file has no `pin` at all
-  (a removed PIN is `{"state": "off"}` and is not seeded again). `ver` goes up at every change. `settings reset pin`
-  deletes it and seeds from `WEBUI_PIN` again (the console recovery). Neither the PIN nor its hash is ever logged
-  or put in argv: `settings set` and `settings pin` read JSON on stdin. `server.sh` unsets `WEBUI_PIN` after the
-  seed, so the game, Steam and mods never see it.
+- The PIN: pbkdf2-sha256, 200 000 rounds, 16-byte salt. It is set in the WebUI only (*Settings > Access*, `settings
+  pin`); no template variable gives one. A removed PIN is `{"state": "off"}`. `ver` goes up at every change.
+  `settings reset pin` (the console recovery) sets it to off, so the WebUI is open on the home network until a new
+  PIN is set there. Neither the PIN nor its hash is ever logged or put in argv: `settings set` and `settings pin`
+  read JSON on stdin.
 - A file that is there but cannot be read (not JSON, a permission error) is never taken for "no PIN": the backup
   settings fall back to the template's values and the defaults, but reading the PIN raises (the WebUI is read-only,
   `settings-unreadable`) and every write refuses; only `settings reset pin` moves it aside
@@ -438,7 +442,7 @@ when the game keeps every cpu busy or writes a save), and long jobs lower themse
 which must arrive whole (line, headers, body) within 10 s of the accept (the watchdog shuts the socket), at most 16
 handler threads and 8 from one address (then a raw 503 with `Retry-After: 2`), at most 4 relays (TCP keepalive:
 a sleeping browser frees its view within about 90 s), a listen queue of 32, POST bodies up to 4096 bytes with a
-`Content-Length`. Quick actions past 30 s get SIGTERM, then SIGKILL 5 s later. A running backup or verify can be
+`Content-Length` (an upload: see below). Quick actions past 30 s get SIGTERM, then SIGKILL 5 s later. A running backup or verify can be
 stopped (`/api/job/cancel`, SIGTERM; import and restore never). No access log. Every read is cached until the
 file it comes from changes (`st_ino`, `st_mtime_ns`, `st_size`): status.json, the world state and request,
 settings; the world list and the import scan for 5 s and backups for 15 s, all dropped after any action; players
@@ -449,7 +453,40 @@ never a shell). Quick actions (load, cancel, new, rename, delete, dismiss, retry
 with a 30 s limit; long ones (import, restore, back up now, verify) run in a single job slot, answer 202 at once,
 and a thread that only waits for the process records the result in `/api/state`'s `job`. The page polls
 `/api/state` every 2 s while something changes and every 10 s otherwise, not while its tab is hidden, and reads the
-lists again only when `rev` changes.
+lists again only when `rev` changes. The Server tab also asks for `/api/log` every 5 s while it is open and visible.
+
+**Server log** (`GET /api/log`). `{server, game, now}`: the last 150 lines of the server log and the last lines of
+the game's `BepInEx/LogOutput.log`, each read from at most the last 256 KB of the file and cached until it changes.
+The server log is `DSP_LOG_FILE` (`data/logs/server.log`, exported by `entrypoint.sh` in mode server): `log()` in
+`lib.sh`, `dsp-backup` and `dsp-web` append each line there as well as printing it, with one `O_APPEND` write;
+`entrypoint.sh` moves it to `server.log.1` at a start past 1 MiB, `dsp-backup` past 4 MiB (`server.log.1` fills up a
+short file). The game's own output stays in the container log only. From the game's log, Nebula's list of packet
+processors and empty lines are dropped, and any line mentioning a password, PIN or token is replaced (a mod could
+log one; the server's own lines never hold one). Same rule as the other lists (home-network `Host` or a session).
+
+**Game speed** (`speed` in `/api/state`, while `server-running`). `dsp-backup game_speed`: the two newest complete
+autosaves (`_autosave_0`-`_3`, `_autosave_errored`, and `_lastexit_`) whose modification time is after the game had
+loaded (status.json's `step_since`), headers only (64 bytes each): ticks between them over the seconds between
+them. `{ups, paused, at, from, running_since}`: `ups` null while there are fewer than two of this run (or they are
+under 20 s apart, or the ticks went back), `paused` when the ticks did not move (Nebula pauses the game while nobody
+is connected). Cached until one of those files changes. The game renames its autosaves (0 to 1 to 2 ...), which
+keeps their times. `running_since` is when the game had loaded: the *Running for* line.
+
+**Uploads** (`POST /api/upload?name=NAME&mtime=MS`, the body the file's bytes, `Content-Type:
+application/octet-stream`). The same rules as every change (`X-DSP-Request: 1`, `Origin`, `Sec-Fetch-Site`, the PIN or
+the home-network rule). `NAME` is a plain file name (no `/`, `\`, control characters, leading `.` or `-`) of a
+save's file: `NAME.dsv`, `.server`, `.moddsv` or `.dsv.<mod>`; a `.dsv` must start with `VFSAVE` (else 415
+`not-a-save`). `Content-Length` is required, up to 64 GiB (413). One upload at a time (409 `busy`); a name already
+in `saves/import/` is 409 `exists`. Free room is checked before (the file plus `DSP_UPLOAD_MARGIN`, 1 GiB; else 507
+`no-room`) and every 256 MiB while it arrives. Only the request's headers have the 10 s watchdog; the body has an
+idle time-out of 60 s per read (`DSP_UPLOAD_IDLE_S`). It is written in 1 MiB pieces by a thread at `ionice -c3`,
+synced and dropped from the page cache every 256 MiB, fsynced at the end, given the file's own time (`mtime`, from
+the browser: the import compares the `.server` file's time to the `.dsv`'s), and only then renamed from
+`saves/import/.uploading-<random>/` into `saves/import/`. Anything cut short (a cancel, a time-out, an error) is
+removed at once; `.uploading-*` left by a dsp-web that ended is removed when dsp-web starts, and those older than
+6 hours at each upload. The import scan ignores dot-folders. The page sends a save's other files first and the `.dsv`
+last, one at a time with progress and *Cancel* (XHR), and checks names, sizes, room and the `.dsv`'s first bytes
+before it sends anything.
 
 **Security.** Every answer carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer` and a Content-Security-Policy without inline script (`script-src 'self'`); `/api/*`
@@ -485,13 +522,15 @@ ends x11vnc, which ends the relays.
 **API.** Errors are `{"ok": false, "error": CODE, "message": TEXT}`; the page keys on the code. `dsp-backup`'s codes
 map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refused`, `needs-confirm`, `copying`,
 `busy`, `players-connected` with `players`), 507 (`no-room`), 500 (`io`); dsp-web's own: 401 `pin-required` /
-`wrong-pin` (with `left`), 403 `csrf` / `host` / `no-sign-in`, 411, 413, 429 `too-many` (with `retry_after`), 502
-`vnc-down`, 503, 504 `timeout`.
+`wrong-pin` (with `left`), 403 `csrf` / `host` / `no-sign-in`, 411, 413, 415 `not-a-save`, 400 `cut-short`, 429
+`too-many` (with `retry_after`), 502 `vnc-down`, 503, 504 `timeout`.
 
 | Endpoint | Body | Runs |
 |---|---|---|
-| `GET /api/state` | | the only polled call: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev}` |
+| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed}` |
 | `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups`, `world scan`, `settings show`, in-process |
+| `GET /api/log` | | the server log and the game's key lines (see Server log) |
+| `POST /api/upload?name=NAME&mtime=MS` | the file's bytes | into `saves/import/` (see Uploads) |
 | `POST /api/login`, `/api/logout` | `{pin}`, `{}` | the session cookie |
 | `POST /api/worlds/load` | `{id, when: idle\|now, force?}` | `world load ID --by web [--now [--force]]` |
 | `POST /api/worlds/cancel`, `dismiss`, `retry` | `{}` | `world cancel` / `dismiss` / `retry` |
@@ -604,9 +643,11 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
 - `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.
 - `node tests/test-views.mjs`: the WebUI's view module (which view, polling, banners, the tabs' contents, what may be
-  done when), offline.
+  done when, the game speed line, the upload plan, no "world" in shown text), offline.
 - `python3 tests/test_web.py`: `bin/dsp-web` on a free port: static files and path tricks, headers, CSRF, the Host
-  rule, the PIN (seeding, sessions, rate limits), each action's exact `dsp-backup` command line and answer mapping,
+  rule, the PIN (set in the WebUI only, sessions, rate limits), the server log, the game speed, uploads (names,
+  limits, room, auth, one at a time, cancel, slow bodies, the idle time-out), each action's exact `dsp-backup`
+  command line and answer mapping,
   input checks, jobs, the real `dsp-backup` end to end (a switch request and SIGHUP to a stand-in `server.sh`),
   the relay, `--setup-only`, and the cost at rest (cpu ticks, wake-ups, memory, nice 19, overload, a connection
   that never sends).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline checks for bin/dsp-web, the WebUI: static files and path tricks, security headers and ETags, /api/state,
-the CSRF rules, the Host rule (DNS rebinding), the PIN (seeded from WEBUI_PIN, sessions, rate limits, a change
-ending old sessions), every action's exact dsp-backup command line and the mapping of its answer, input checks,
+the CSRF rules, the Host rule (DNS rebinding), the PIN (set in the WebUI only, sessions, rate limits, a change
+ending old sessions), the server log and the game speed, uploads of saves (auth, names, limits, cut short), every action's exact dsp-backup command line and the mapping of its answer, input checks,
 long jobs, the real dsp-backup end to end (a switch request and SIGHUP to a stand-in server.sh, players connected,
 cancel, rename, delete, settings), the relay to the Steam window, --setup-only, and what it costs at rest (cpu,
 wake-ups, memory, nice 19, too many connections, a connection that never sends).
@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -31,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "bin" / "dsp-web"
 BACKUP = ROOT / "bin" / "dsp-backup"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_backup import full_dsv  # noqa: E402  (a save with every header field)
+from test_backup import dsv, full_dsv  # noqa: E402  (a save with every header field)
 
 STUB = r'''#!/usr/bin/env python3
 import json, os, sys, time
@@ -177,6 +178,13 @@ class Web(unittest.TestCase):
     def replies(self, *rules):
         (self.stub_dir / "replies.json").write_text(json.dumps(list(rules)))
 
+    def set_pin(self, pin):
+        """A PIN as the WebUI's Settings set it (dsp-backup settings pin), before dsp-web starts."""
+        env = dict(self.env, DSP_DATA=str(self.data))
+        p = subprocess.run([sys.executable, "-I", str(BACKUP), "settings", "pin", "--json"], input=json.dumps({"new": pin}),
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
     def set_status(self, state, **extra):
         self.status.write_text(json.dumps({"state": state, "detail": "", "since": int(time.time()), "step": "",
                                            "step_since": int(time.time()), "notices": [], **extra}) + "\n")
@@ -226,7 +234,7 @@ class State(Web):
         st, h, s = self.req("GET", "/api/state")
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
         self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "disk", "versions", "job",
-                                  "auth", "vnc", "rev"})
+                                  "auth", "vnc", "rev", "speed"})
         self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["job"]),
                          ("on", None, False, None, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
@@ -295,7 +303,6 @@ class HostRule(Web):
 
 class Pin(Web):
     stub = False
-    env_extra = {"WEBUI_PIN": "246810"}
 
     def login(self, pin, **kw):
         return self.post("/api/login", {"pin": pin}, **kw)
@@ -303,10 +310,17 @@ class Pin(Web):
     def cookie_of(self, headers):
         return headers["set-cookie"].split(";")[0]
 
-    def test_seeded_login_cookie_change_and_never_logged(self):
+    def test_no_pin_from_the_environment(self):
+        self.start(WEBUI_PIN="246810")  # the variable of the first 1.1 builds: not read any more
+        self.assertFalse(self.req("GET", "/api/state")[2]["auth"]["pin_set"])
+        self.assertFalse((self.data / "settings.json").exists())
+        self.assertEqual(self.post("/api/worlds/new", {"id": "two"})[0], 200)
+
+    def test_login_cookie_change_and_never_logged(self):
+        self.set_pin("246810")
         self.start()
         settings = json.loads((self.data / "settings.json").read_text())
-        self.assertEqual((settings["pin"]["state"], settings["pin"]["from"]), ("set", "template"))
+        self.assertEqual((settings["pin"]["state"], settings["pin"]["from"]), ("set", "webui"))
         self.assertEqual(oct((self.data / "settings.json").stat().st_mode & 0o777), "0o600")
         st, _, body = self.post("/api/worlds/new", {"id": "two"})
         self.assertEqual((st, body["error"]), (401, "pin-required"))
@@ -361,6 +375,7 @@ class Pin(Web):
         return base64.urlsafe_b64encode(raw + mac).decode().rstrip("=")
 
     def test_rate_limits(self):
+        self.set_pin("246810")
         self.start()
         for left in (4, 3, 2, 1, 0):
             st, _, body = self.login("999999")
@@ -385,6 +400,7 @@ class Pin(Web):
 
     def test_parallel_tries_count_before_the_hash(self):
         """16 wrong PINs sent at once from one address: only 5 are checked, the rest wait (429)."""
+        self.set_pin("246810")
         self.start()
         out = []
         threads = [threading.Thread(target=lambda: out.append(self.login("999999", source="127.0.0.6")[0]))
@@ -743,7 +759,8 @@ class Relay(Web):
     def test_relay_needs_the_pin(self):
         self.env["DSP_VNC_WS"] = f"127.0.0.1:{self.echo_server()}"
         self.env["DSP_BACKUP_CMD"] = str(BACKUP)
-        self.start(WEBUI_PIN="4321")
+        self.set_pin("4321")
+        self.start()
         self.set_status("waiting-for-sign-in")
         c, _ = self.upgrade()
         self.assertIn(b" 401 ", c.recv(4096))
@@ -845,7 +862,8 @@ class Hardening(Web):
     stub = False
 
     def test_settings_unreadable_fails_closed(self):
-        self.start(WEBUI_PIN="1234")
+        self.set_pin("1234")
+        self.start()
         good = (self.data / "settings.json").read_bytes()
         (self.data / "settings.json").write_bytes(good[:-5])  # a write cut short, a hand edit
         s = self.req("GET", "/api/state")[2]
@@ -856,15 +874,16 @@ class Hardening(Web):
         self.assertEqual(self.req("GET", "/api/settings")[0], 503)
         self.assertFalse((self.worlds / "worlds" / "pwned").exists())
         self.assertEqual((self.data / "settings.json").read_bytes(), good[:-5])  # never written over
-        # The console's recovery: moved aside, the template's PIN again.
+        # The console's recovery: moved aside, and no PIN until one is set in the WebUI again.
         env = dict(self.env, DSP_DATA=str(self.data))
         p = subprocess.run([sys.executable, "-I", str(BACKUP), "settings", "reset", "pin"], env=env,
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(list(self.data.glob("settings.json.bad-*")))
         s = self.req("GET", "/api/state")[2]
-        self.assertEqual((s["auth"]["pin_set"], s["auth"]["why_readonly"]), (True, "pin"))
-        self.assertEqual(self.post("/api/login", {"pin": "1234"})[0], 200)
+        self.assertEqual((s["auth"]["pin_set"], s["auth"]["writable"]), (False, True))
+        self.assertEqual(self.post("/api/pin", {"new": "5678"})[0], 200)
+        self.assertTrue(self.req("GET", "/api/state")[2]["auth"]["pin_set"])
 
     def test_lists_follow_the_host_rule_and_control_characters(self):
         self.start()
@@ -879,6 +898,200 @@ class Hardening(Web):
         st, _, body = self.post("/api/worlds/new", {"id": "a", "name": "x\ny"})
         self.assertEqual((st, body["error"]), (400, "bad-request"))
         self.assertNotIn("forged", self.log())
+
+
+class LogAndSpeed(Web):
+    def test_server_log_tail_noise_and_secrets(self):
+        slog = self.b / "logs" / "server.log"
+        slog.parent.mkdir()
+        self.start(DSP_LOG_FILE=slog)
+        self.assertEqual(len(self.req("GET", "/api/log")[2]["server"]), 1)  # only "listening on port"
+        big = "".join(f"[10:00:00] Backups: line {i} {'x' * 60}\n" for i in range(80000))  # about 6 MB
+        slog.write_text(big + "[10:01:00] Saves: main is the running save now\n")
+        self.glog.write_text("[Info   :   BepInEx] Loading [Nebula 0.9.27]\n"
+                             + "".join(f"[Info   : Nebula] Registering {i}PacketProcessor\n" for i in range(300))
+                             + "[Info   : Nebula] Server password: hunter2\n\n[Message: Nebula] Listening server on port 8469\n")
+        t0 = time.monotonic()
+        st, _, body = self.req("GET", "/api/log")
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(body["server"]), 150)
+        self.assertEqual(body["server"][-1], "[10:01:00] Saves: main is the running save now")
+        self.assertEqual(body["game"], ["[Info   :   BepInEx] Loading [Nebula 0.9.27]",
+                                        "(a line about a password or key, not shown here)",
+                                        "[Message: Nebula] Listening server on port 8469"])
+        self.assertNotIn("hunter2", json.dumps(body))
+        # A short log: the one before (server.log.1) fills it up.
+        slog.with_name("server.log.1").write_text("[09:00:00] older\n")
+        slog.write_text("[10:02:00] newer\n")
+        self.assertEqual(self.req("GET", "/api/log")[2]["server"], ["[09:00:00] older", "[10:02:00] newer"])
+        # The lists' Host rule.
+        self.assertEqual(self.req("GET", "/api/log", host=f"evil.example:{self.port}")[0], 403)
+        # dsp-web's own lines land in it too.
+        self.post("/api/worlds/cancel")
+        self.assertIn("WebUI: 127.0.0.1 cancel", slog.read_text())
+
+    def test_game_speed_from_the_autosaves(self):
+        self.start()
+        t = int(time.time()) - 3600
+        self.set_status("server-running", step_since=t)
+        self.assertEqual(self.req("GET", "/api/state")[2]["speed"],
+                         {"ups": None, "paused": False, "at": None, "from": [], "running_since": t})
+        for name, tick, when in (("_autosave_1", 60_000, t + 600), ("_autosave_0", 60_000 + 480 * 60, t + 1080),
+                                 ("_autosave_2", 10, t - 600)):
+            os.utime(dsv(self.saves / f"{name}.dsv", tick=tick), (when, when))
+        sp = self.req("GET", "/api/state")[2]["speed"]
+        self.assertEqual((sp["ups"], sp["paused"], sp["at"], sp["from"]), (60.0, False, t + 1080, ["_autosave_0", "_autosave_1"]))
+        self.set_status("server-loading")
+        self.assertIsNone(self.req("GET", "/api/state")[2]["speed"])
+
+
+class Upload(Web):
+    def up(self, name, data, headers=None, host=None, mtime=None, step=1 << 20, gap=0.0, stop_after=None, length=None):
+        """POST /api/upload as the page sends it: (status, JSON). STOP_AFTER bytes: the connection is closed there
+        (a cancel); then (None, None)."""
+        host = host or f"127.0.0.1:{self.port}"
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        path = f"/api/upload?name={urllib.parse.quote(name)}" + (f"&mtime={mtime}" if mtime else "")
+        c.putrequest("POST", path, skip_host=True, skip_accept_encoding=True)
+        h = {"Host": host, "Origin": f"http://{host}", "X-DSP-Request": "1", "Content-Type": "application/octet-stream",
+             "Content-Length": str(len(data) if length is None else length)}
+        h.update(headers or {})
+        for k, v in h.items():
+            if v is not None:
+                c.putheader(k, v)
+        c.endheaders()
+        try:
+            for i in range(0, len(data), step):
+                if stop_after is not None and i >= stop_after:
+                    c.close()
+                    return None, None
+                c.send(data[i:i + step])
+                if gap:
+                    time.sleep(gap)
+        except OSError:
+            pass
+        try:
+            r = c.getresponse()
+            out = r.read()
+        except OSError:
+            return None, None
+        finally:
+            c.close()
+        return r.status, (json.loads(out) if out else None)
+
+    def save_bytes(self, size=3 << 20):
+        return full_dsv(self.b / "src.dsv", size=size).read_bytes()
+
+    def imp(self):
+        return sorted(p.name for p in (self.worlds / "import").iterdir())
+
+    def test_upload_lands_whole_in_the_import_list(self):
+        (self.worlds / "import" / ".uploading-old").mkdir()  # left by a dsp-web that ended mid-upload
+        self.start()
+        self.assertNotIn(".uploading-old", self.imp())
+        data = self.save_bytes()
+        mtime = 1_700_000_000_123
+        st, body = self.up("My Save.server", b"players' mechas", mtime=mtime)
+        self.assertEqual((st, body), (200, {"ok": True, "name": "My Save.server", "size": 15}))
+        st, body = self.up("My Save.dsv", data, mtime=mtime)
+        self.assertEqual((st, body["ok"], body["size"]), (200, True, len(data)), body)
+        self.assertEqual(self.imp(), ["My Save.dsv", "My Save.server"])
+        self.assertEqual((self.worlds / "import" / "My Save.dsv").read_bytes(), data)
+        self.assertEqual(int((self.worlds / "import" / "My Save.dsv").stat().st_mtime), mtime // 1000)
+        sets = self.req("GET", "/api/import")[2]["sets"]
+        self.assertEqual([(x["name"], x["status"]) for x in sets], [("My Save", "ok")])
+        st, body = self.up("My Save.dsv", data)
+        self.assertEqual((st, body["error"]), (409, "exists"))
+        self.assertIn(f"upload My Save.dsv (3 MB", self.log())
+
+    def test_refusals(self):
+        self.start()
+        data = self.save_bytes(4096)
+        for name in ("../x.dsv", "a/b.dsv", ".x.dsv", "-x.dsv", "x.txt", "x", "x.dsv\x01", "a\\b.dsv", "x" * 201 + ".dsv"):
+            st, body = self.up(name, data)
+            self.assertEqual((st, body["error"]), (400, "bad-request"), name)
+        st, body = self.up("x.dsv", b"PK\x03\x04" + b"\0" * 5000)
+        self.assertEqual((st, body["error"]), (415, "not-a-save"))
+        st, body = self.up("x.dsv", b"", length=(64 << 30) + 1)
+        self.assertEqual((st, body["error"]), (413, "too-large"))
+        st, body = self.up("x.dsv", b"")
+        self.assertEqual((st, body["error"]), (400, "bad-request"))
+        # The page's headers: X-DSP-Request, Origin, the content type; Content-Length.
+        for h in ({"X-DSP-Request": None}, {"Origin": "http://evil.example"}, {"Origin": None},
+                  {"Content-Type": "application/json"}, {"Sec-Fetch-Site": "cross-site"}):
+            st, body = self.up("x.dsv", data, headers=h)
+            self.assertEqual((st, body["error"]), (403, "csrf"), h)
+        st, body = self.up("x.dsv", data, headers={"Content-Length": None, "Transfer-Encoding": "chunked"})
+        self.assertEqual(st, 411)
+        # Who may change things: a Host that is not a home-network name, or a PIN without its session.
+        st, body = self.up("x.dsv", data, host=f"dsp.example.com:{self.port}")
+        self.assertEqual((st, body["error"]), (403, "host"))
+        self.assertEqual([p for p in self.imp() if p not in ("done", "rejected")], [])
+        self.assertEqual(self.req("GET", "/api/state")[2]["auth"]["writable"], True)
+
+    def test_needs_the_pin(self):
+        self.set_pin("97531")
+        self.start()
+        st, body = self.up("x.dsv", self.save_bytes(4096))
+        self.assertEqual((st, body["error"]), (401, "pin-required"))
+        _, h, _ = self.post("/api/login", {"pin": "97531"})
+        st, body = self.up("x.dsv", self.save_bytes(4096), headers={"Cookie": h["set-cookie"].split(";")[0]})
+        self.assertEqual(st, 200)
+
+    def test_no_room(self):
+        self.start(DSP_UPLOAD_MARGIN=10 ** 18)
+        st, body = self.up("x.dsv", self.save_bytes(4096))
+        self.assertEqual((st, body["error"]), (507, "no-room"))
+        self.assertEqual(self.imp(), [])
+
+    def test_cancel_one_at_a_time_and_slow_bodies(self):
+        # Only the headers have the request time-out (here 2 s); the body may take longer, with pauses under the
+        # idle time-out (here 3 s).
+        self.start(DSP_WEB_REQUEST_S=2, DSP_UPLOAD_IDLE_S=3)
+        data = self.save_bytes(2 << 20)
+        results = {}
+        t = threading.Thread(target=lambda: results.update(slow=self.up("slow.dsv", data, step=256 << 10, gap=0.6)))
+        t.start()
+        time.sleep(0.8)
+        st, body = self.up("other.dsv", data)
+        self.assertEqual((st, body["error"]), (409, "busy"))
+        t.join(30)
+        self.assertEqual(results["slow"][0], 200, results)  # about 5 s for the body
+        self.assertIn("slow.dsv", self.imp())
+        # Cancelled halfway: nothing is left, and the next upload goes.
+        self.assertEqual(self.up("cut.dsv", data, step=256 << 10, stop_after=512 << 10), (None, None))
+        for _ in range(50):
+            if "upload cut.dsv -> " in self.log():
+                break
+            time.sleep(0.1)
+        self.assertIn("upload cut.dsv -> cut-short", self.log())
+        self.assertEqual([p for p in self.imp() if p.startswith(".uploading") or p == "cut.dsv"], [])
+        # A body that stops without closing: dropped after the idle time-out, nothing left.
+        c = socket.create_connection(("127.0.0.1", self.port))
+        c.sendall(f"POST /api/upload?name=idle.dsv HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://127.0.0.1:"
+                  f"{self.port}\r\nX-DSP-Request: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000"
+                  "\r\n\r\n".encode() + data[:1000])
+        c.settimeout(10)
+        t0 = time.monotonic()
+        answer = c.recv(4096)
+        c.close()
+        self.assertTrue(2.5 < time.monotonic() - t0 < 8, time.monotonic() - t0)
+        self.assertIn(b"cut-short", answer)
+        self.assertEqual([p for p in self.imp() if p.startswith(".uploading") or p == "idle.dsv"], [])
+        # Headers that do not arrive whole in time are still cut at 2 s.
+        c = socket.create_connection(("127.0.0.1", self.port))
+        c.sendall(b"POST /api/upload?name=h.dsv HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        c.settimeout(10)
+        t0 = time.monotonic()
+        self.assertEqual(c.recv(4096), b"")
+        self.assertLess(time.monotonic() - t0, 4)
+        c.close()
+
+    def test_setup_only_has_no_upload(self):
+        self.start("--setup-only")
+        st, body = self.up("x.dsv", self.save_bytes(4096))
+        self.assertEqual(st, 404)
 
 
 class Units(unittest.TestCase):

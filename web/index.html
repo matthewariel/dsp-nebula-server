@@ -167,6 +167,23 @@
   .setting .label, dialog .label { min-width: 200px; display: inline-block; }
   .setting p { margin: 4px 0; font-size: 13.5px; }
   .pin-fields { display: flex; gap: 12px; flex-wrap: wrap; }
+  .small { font-size: 13px; }
+  /* The Server log: the newest lines, scrolled to the end. */
+  pre.log { margin: 0 0 8px; max-height: 360px; overflow: auto; padding: 8px 10px; background: var(--bg);
+            border: 1px solid var(--line); border-radius: 6px; font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo,
+            Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+  /* Uploads of saves: the drop zone and one line per file. */
+  .drop { margin: 10px 0; padding: 18px 14px; text-align: center; border: 2px dashed var(--line); border-radius: 8px; }
+  .drop.over { border-color: var(--accent); background: rgba(90, 169, 255, .08); }
+  .drop.off { opacity: .6; }
+  .drop p { margin: 2px 0; }
+  .linkish { color: var(--accent); text-decoration: underline; cursor: pointer; }
+  .drop.off .linkish { cursor: not-allowed; }
+  .upload { padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px; }
+  .upload-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .upload-head code { flex: 0 1 auto; }
+  .upload-head .muted, .upload-head .bad-text { flex: 1; }
+  .bad-text { color: var(--bad); }
   .track { list-style: none; margin: 10px 0 0; padding: 0; font-size: 14px; }
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
            padding: 18px 20px; max-width: min(520px, calc(100vw - 32px)); }
@@ -237,7 +254,7 @@
 </main>
 </div>
 
-<!-- The WebUI: Server | Worlds | Backups | Settings. app.js fills the tabs. -->
+<!-- The WebUI: Server | Saves | Backups | Settings. app.js fills the tabs. -->
 <div id="tabs-view" hidden>
   <header>
     <h1>Dyson Sphere Program server</h1>
@@ -247,13 +264,13 @@
   <div id="banners"></div>
   <nav role="tablist" aria-label="Sections">
     <button id="tabbtn-server" role="tab" type="button" aria-controls="tab-server">Server</button>
-    <button id="tabbtn-worlds" role="tab" type="button" aria-controls="tab-worlds">Worlds</button>
+    <button id="tabbtn-saves" role="tab" type="button" aria-controls="tab-saves">Saves</button>
     <button id="tabbtn-backups" role="tab" type="button" aria-controls="tab-backups">Backups</button>
     <button id="tabbtn-settings" role="tab" type="button" aria-controls="tab-settings">Settings</button>
   </nav>
   <p id="note" class="note-line" role="status" hidden></p>
   <section id="tab-server" role="tabpanel"></section>
-  <section id="tab-worlds" role="tabpanel" hidden></section>
+  <section id="tab-saves" role="tabpanel" hidden></section>
   <section id="tab-backups" role="tabpanel" hidden></section>
   <section id="tab-settings" role="tabpanel" hidden></section>
 </div>

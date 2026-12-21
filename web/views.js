@@ -14,7 +14,7 @@ const REASON = { start: 'at start', hourly: 'scheduled', update: 'before an upda
 
 export const validId = (s) => typeof s === 'string' && ID.test(s);
 // The same words as dsp-web's and dsp-backup's message.
-export const ID_RULE = 'A world id is 1 to 40 characters: a-z, 0-9, - and _, starting with a letter or digit.';
+export const ID_RULE = 'A save\'s id is 1 to 40 characters: a-z, 0-9, - and _, starting with a letter or digit.';
 
 // 1.2 GB, 860 MB, 12 kB.
 export function fmtBytes(n) {
@@ -57,7 +57,7 @@ const busySwitch = (state) => {
 };
 
 // Which view: setup (steps and the Steam window), pin (the setup view, but the Steam window needs the PIN first),
-// tabs (Server | Worlds | Backups | Settings), lost (no answer from the container).
+// tabs (Server | Saves | Backups | Settings), lost (no answer from the container).
 export function mode(state) {
   if (!state) return 'lost';
   const s = st(state);
@@ -100,9 +100,9 @@ export function banners(state) {
   const na = w.needs_attention || (s === 'needs-attention' ? { error: state.status.needs_attention
     || state.status.detail } : null);
   if (na) {
-    out.push({ id: 'needs-attention', tone: 'bad', title: 'No world could be loaded',
-      text: `${na.error || 'The server waits for another world to be picked.'} Load another world, or try again.`,
-      actions: [{ id: 'retry', label: 'Try again' }, { id: 'worlds', label: 'Worlds' }] });
+    out.push({ id: 'needs-attention', tone: 'bad', title: 'No save could be loaded',
+      text: `${na.error || 'The server waits for another save to be picked.'} Load another save, or try again.`,
+      actions: [{ id: 'retry', label: 'Try again' }, { id: 'worlds', label: 'Saves' }] });
   }
   if (w.switch_failed) {
     const f = w.switch_failed;
@@ -112,8 +112,8 @@ export function banners(state) {
   }
   if (busySwitch(state)) {
     const to = (state.status && state.status.switching) || (w.request && w.request.to) || '';
-    out.push({ id: 'switching', tone: 'busy', title: to ? `Switching to ${to}` : 'Switching worlds',
-      text: (state.status && state.status.detail) || 'Saving this world, then loading the next one.', actions: [] });
+    out.push({ id: 'switching', tone: 'busy', title: to ? `Switching to ${to}` : 'Switching saves',
+      text: (state.status && state.status.detail) || 'Saving the game, then loading the next save.', actions: [] });
   }
   const a = state.auth || {};
   if (a.why_readonly) {
@@ -140,7 +140,7 @@ export function banners(state) {
 const TONE = { 'server-running': 'ok', 'needs-attention': 'bad', failed: 'bad', 'steam-stopped': 'bad',
   'waiting-for-nebula': 'warn', 'rolled-back': 'warn' };
 
-// The Server tab. LIST (GET /api/worlds) only adds the running world's name and save details when it is there.
+// The Server tab. LIST (GET /api/worlds) only adds the running save's name and details when it is there.
 export function serverView(state, now, list) {
   const status = (state && state.status) || null;
   const s = st(state);
@@ -184,7 +184,77 @@ export function serverView(state, now, list) {
     disk,
     versions: [['Image', v.image], ['Game', v.game], ['Nebula', v.nebula]].filter((x) => x[1])
       .map(([k, x]) => `${k} ${x}`).join(' · '),
+    speed: speedText(state && state.speed),
+    uptime: s === 'server-running' && state.speed ? fmtUptime(state.speed.running_since, now) : '',
   };
+}
+
+// "3 h 20 min", "45 min", "2 days 4 h". THEN and NOW in seconds.
+export function fmtDuration(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
+  const m = Math.floor(seconds / 60), hh = Math.floor(m / 60), d = Math.floor(hh / 24);
+  if (d >= 1) return `${d} day${d === 1 ? '' : 's'}${hh % 24 ? ` ${hh % 24} h` : ''}`;
+  if (hh >= 1) return `${hh} h${m % 60 ? ` ${m % 60} min` : ''}`;
+  return `${Math.max(1, m)} min`;
+}
+
+// How long the game has run since it loaded: "3 h 20 min (since 2026-12-21 10:00)".
+export function fmtUptime(since, now) {
+  if (typeof since !== 'number' || !since || !(now >= since)) return '';
+  return `${fmtDuration(now - since)} (since ${fmtWhen(since)})`;
+}
+
+// The game's speed from its last two autosaves (state.speed, from dsp-web), as one line; '' while it does not run.
+export function speedText(sp) {
+  if (!sp) return '';
+  if (sp.paused) return 'paused (nobody connected)';
+  if (typeof sp.ups !== 'number') return 'not known yet (it needs two autosaves of this run)';
+  const n = sp.ups >= 10 ? Math.round(sp.ups) : Math.round(sp.ups * 10) / 10;
+  const at = sp.at ? fmtWhen(sp.at).slice(11) : '';
+  return `about ${n} ticks per second (60 is full speed), from the last two autosaves${at ? `, ${at}` : ''}`;
+}
+
+// The Server log panel (GET /api/log): WHICH is 'server' (the container's own lines) or 'game' (the game's log).
+export function logView(log, which) {
+  const lines = (log && Array.isArray(log[which]) ? log[which] : []).map(String);
+  return {
+    lines,
+    empty: !log ? 'Loading…' : lines.length ? '' : which === 'game'
+      ? 'The game has not written anything yet.' : 'Nothing logged yet.',
+  };
+}
+
+// Files picked or dropped on the Saves tab: what will be uploaded into saves/import, and in which order (the files
+// next to a .dsv first, the .dsv last: the import list sees a save once its .dsv is there). FILES: [{ name, size }];
+// INIMPORT: names already in the import folder; FREE: free bytes on the saves disk (state.disk.saves.free).
+const UPLOAD_KIND = /^(.+)\.(dsv|server|moddsv)$|^(.+)\.dsv\.[A-Za-z0-9_-]{1,40}$/;
+const UPLOAD_BAD = /[/\\\x00-\x1f\x7f:*?"<>|]/;
+export const UPLOAD_MARGIN = 1 << 30;
+export function uploadPlan(files, inImport, free) {
+  const have = new Set(inImport || []);
+  const items = (files || []).map((f, i) => {
+    const name = String(f.name || '');
+    const m = UPLOAD_KIND.exec(name);
+    const it = { i, name, size: f.size, stem: m ? (m[1] || m[3]) : '', dsv: !!(m && m[2] === 'dsv'), error: '' };
+    if (!name || name.length > 200 || UPLOAD_BAD.test(name) || /^[.\- ]|[. ]$/.test(name)) it.error = 'not a plain file name';
+    else if (!m) it.error = 'not a file of a save (NAME.dsv, NAME.server, NAME.moddsv)';
+    else if (!f.size) it.error = 'empty';
+    else if (have.has(name)) it.error = 'in the import folder already';
+    return it;
+  });
+  const stems = new Set(items.filter((x) => x.dsv && !x.error).map((x) => x.stem));
+  for (const it of items) {
+    if (!it.error && !it.dsv && !stems.has(it.stem) && !have.has(`${it.stem}.dsv`)) {
+      it.error = `no ${it.stem}.dsv with it: drop the .dsv together with it`;
+    }
+  }
+  const ok = items.filter((x) => !x.error);
+  const total = ok.reduce((n, x) => n + (x.size || 0), 0);
+  if (ok.length && typeof free === 'number' && total + UPLOAD_MARGIN > free) {
+    for (const x of ok) x.error = `not enough free disk space (${fmtBytes(total)} plus 1 GB to spare, ${fmtBytes(free)} free)`;
+  }
+  const send = items.filter((x) => !x.error).sort((a, b) => (a.stem.localeCompare(b.stem)) || (a.dsv - b.dsv));
+  return { items, send, total: send.reduce((n, x) => n + (x.size || 0), 0) };
 }
 
 // Whether an action can be done now: { ok, why }.
@@ -204,15 +274,15 @@ export function can(state, action, world) {
   }
   if (action === 'load') {
     if (!world) return no('');
-    if (world.running) return no('This world is running.');
-    if (req && req.to === world.id) return no('A switch to this world is already requested.');
-    if (world.save && world.save.length_ok === false) return no('Its save is incomplete.');
+    if (world.running) return no('This save is running.');
+    if (req && req.to === world.id) return no('A switch to this save is already requested.');
+    if (world.save && world.save.length_ok === false) return no('Its save file is incomplete.');
     return { ok: true, why: '' };
   }
   if (action === 'delete') {
     if (!world) return no('');
-    if (world.running) return no('The running world cannot be deleted; load another one first.');
-    if (req && req.to === world.id) return no('A switch to this world is pending; cancel it first.');
+    if (world.running) return no('The running save cannot be deleted; load another one first.');
+    if (req && req.to === world.id) return no('A switch to this save is pending; cancel it first.');
     return { ok: true, why: '' };
   }
   if (action === 'cancel') return req && !req.journal ? { ok: true, why: '' } : no('Nothing is pending.');
@@ -231,7 +301,7 @@ const facts = (save) => {
   return out;
 };
 
-// One card per world, running first.
+// One card per save (a world folder), running first.
 export function worldCards(list, state) {
   const worlds = ((list && list.worlds) || []).slice();
   worlds.sort((a, b) => (b.running - a.running) || String(a.name).localeCompare(String(b.name)));
@@ -239,7 +309,7 @@ export function worldCards(list, state) {
   return worlds.map((x) => {
     const badges = [];
     if (x.running) badges.push('RUNNING');
-    if (x.large) badges.push('large world');
+    if (x.large) badges.push('large save');
     if (!x.has_save) badges.push('new game');
     const lines = facts(x.save);
     if (x.last_played) lines.push(`Last played ${fmtAgo(x.last_played, now)}`);
@@ -261,14 +331,14 @@ export function worldCards(list, state) {
   });
 }
 
-// The choice the Load button opens. A world loads at a restart of the game: when nobody is connected (the default),
+// The choice the Load button opens. A save loads at a restart of the game: when nobody is connected (the default),
 // or now, which disconnects whoever is on.
 export function loadDialog(world, state) {
   const n = state && typeof state.players === 'number' ? state.players : 0;
   return {
     title: `Load ${world.name || world.id}`,
-    text: `The server saves the running world and restarts with ${world.id}.`
-      + (world.large ? ' It is a large world: loading takes a few minutes.' : ''),
+    text: `The server saves the game it runs now and restarts with ${world.id}.`
+      + (world.large ? ' It is a large save: loading takes a few minutes.' : ''),
     options: [
       { when: 'idle', label: 'When nobody is connected (5 minutes without players)', checked: true },
       { when: 'now', label: n ? `Now (${n} player${n === 1 ? '' : 's'} will be disconnected)` : 'Now', checked: false },
@@ -304,7 +374,7 @@ export function importRows(scan) {
   });
 }
 
-// The Backups tab: a world filter (default: the running world) and the rows, newest first.
+// The Backups tab: a save filter (default: the running save) and the rows, newest first.
 export function backupGroups(backups, worlds, filter) {
   const all = (backups && backups.backups) || [];
   const names = {};
@@ -329,7 +399,7 @@ export function backupGroups(backups, worlds, filter) {
   return {
     filter: pick,
     options: [...ids.map((id) => ({ id, label: names[id] && names[id] !== id ? `${names[id]} (${id})` : id })),
-      { id: 'all', label: 'All worlds' }],
+      { id: 'all', label: 'All saves' }],
     rows,
     keep: backups && backups.keep,
   };
@@ -342,12 +412,12 @@ const SETTING_ROWS = [
   ['backups_on', 'Backups', 'bool', 'Save backups while the server runs, at start and before updates.'],
   ['backup_every', 'Back up every (minutes)', 'number', 'Taken right after the game\'s own autosave. 0: only at start '
     + 'and before updates.'],
-  ['backup_keep', 'Backups to keep', 'number', 'Per world; the newest one before an update is kept as well.'],
+  ['backup_keep', 'Backups to keep', 'number', 'Per save; the newest one before an update is kept as well.'],
   ['backup_compression', 'Compression', 'choice', 'Runs on one core at the lowest priority.'],
 ];
 const BADGE = { template: 'seeded from template', webui: 'set here', default: 'default' };
 
-// The Settings tab (GET /api/settings).
+// The backup settings (Backups tab) and the Settings tab (GET /api/settings).
 export function settingsView(settings) {
   if (!settings || !settings.values) return null;
   const v = settings.values, o = settings.origin || {}, env = settings.env || {};
@@ -396,9 +466,9 @@ export function jobView(job) {
   let text;
   if (job.exit === 0 && r.ok !== false) {
     if (job.kind === 'backup') text = r.backup ? `Made ${r.backup}.` : `No backup made: ${r.skipped || 'see the log'}.`;
-    else if (job.kind === 'import') text = `Imported as world ${r.id}.${r.load ? ' Loading it was requested.' : ''}`;
+    else if (job.kind === 'import') text = `Imported as save ${r.id}.${r.load ? ' Loading it was requested.' : ''}`;
     else if (job.kind === 'restore') {
-      text = !r.world ? `Restored as the new world ${r.id}.` : r.done ? `Restored over ${r.world}.`
+      text = !r.world ? `Restored as the new save ${r.id}.` : r.done ? `Restored over ${r.world}.`
         : `Restore over ${r.world} requested; the server restarts for it as chosen.`;
     }
     else if (job.kind === 'verify') text = `OK: ${r.files} files checked.`;
@@ -421,11 +491,14 @@ const ERRORS = {
   'job-running': 'Another long action is running; wait until it is done.',
   'no-room': 'Not enough free disk space.',
   'no-sign-in': 'The Steam window is only shown while a sign-in needs it.',
+  'not-a-save': 'That file is not a Dyson Sphere Program save.',
+  'cut-short': 'The upload stopped before the whole file arrived.',
+  exists: 'That file is in the import folder already.',
   timeout: 'That took too long; the container log says what happened.',
   network: 'No answer from the container.',
 };
 
-// A sentence for an error code; the server's own message when it has one (it names the world or file).
+// A sentence for an error code; the server's own message when it has one (it names the save or file).
 export function errorText(code, message) {
   if (message && !['csrf', 'pin-required', 'network'].includes(code)) return String(message);
   return ERRORS[code] || (message ? String(message) : 'Something went wrong; the container log says what.');

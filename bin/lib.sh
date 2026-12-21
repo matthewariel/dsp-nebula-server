@@ -3,7 +3,14 @@
 # shellcheck disable=SC2034  # DSP_APP_ID_DEFAULT is used by the scripts that source this file
 DSP_APP_ID_DEFAULT="${DSP_APP_ID:-1366540}"
 STEAM_DIR="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
-log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+# A log line on the container's output; in mode server also in DSP_LOG_FILE (data/logs/server.log, entrypoint.sh),
+# which the WebUI's Server tab shows. A line that cannot be written there is only left out of the file.
+log() {
+  local line
+  line="[$(date +%H:%M:%S)] $*"
+  printf '%s\n' "$line"
+  if [[ -n "${DSP_LOG_FILE:-}" ]]; then { printf '%s\n' "$line" >>"$DSP_LOG_FILE"; } 2>/dev/null || true; fi
+}
 die() { log "ERROR: $*" >&2; exit 1; }
 
 start_display() {

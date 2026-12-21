@@ -734,7 +734,7 @@ eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply
 eq "worlds: a pending request is applied before SAVE" yes "$(before '  if [[ -f /data/.world-request.json ]]; then world_apply; fi' 'dsp-backup world save-var "$SAVE"')"
 eq "worlds: the final apply comes after SAVE" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply --final')"
 eq "worlds: world_apply passes its flag on" 1 "$(grep -cF 'out="$(dsp-backup world apply --json "$@")"' "$srv")"
-eq "settings: WEBUI_PIN leaves the environment after the seed" yes "$(before 'dsp-backup settings seed' '  unset WEBUI_PIN')"
+eq "settings: no WEBUI_PIN anywhere in the scripts (the PIN is set in the WebUI only)" 0 "$(cat "$here"/../bin/*.sh "$here"/../bin/dsp-backup "$here"/../bin/dsp-web | grep -c WEBUI_PIN)"
 eq "every restart keeps the setup page's pids" "$(grep -c 'DSP_RESTART=' "$srv")" "$(grep -A1 'DSP_RESTART=' "$srv" | grep -c 'SETUP_WEB_PID=')"
 eq "health check: needs-attention is healthy" 1 "$(grep -cE '^ *needs-attention\).*exit 0 ;;$' "$here/../bin/entrypoint.sh")"
 
@@ -877,6 +877,15 @@ rc=0; out="$(isolated '
   start_steam() { STEAM_LOG_MARK=0:0; }; steam_set_offline() { :; }; steam_running() { return 1; }; sleep() { :; }
   r=0; GAME_STALL=30 game_download update || r=$?; echo "rc=$r"' 2>&1)" || rc=$?
 eq "update download stalls: dropped, not a setup failure" "0 yes rc=1" "$rc $(grep -q 'Steam is not downloading the game update; staying on the game that is installed' <<<"$out" && echo yes) $(tail -n 1 <<<"$out")"
+
+# --- the server log the WebUI shows: log() also appends to DSP_LOG_FILE when set, and never fails for it
+out="$(log "one line")"
+eq "log: the line on the output" yes "$([[ "$out" =~ ^\[[0-9]{2}:[0-9]{2}:[0-9]{2}\]\ one\ line$ ]] && echo yes)"
+out="$(DSP_LOG_FILE="$tmp/server.log" log "to the file")"
+eq "log: and in DSP_LOG_FILE" "$out" "$(cat "$tmp/server.log")"
+out="$(DSP_LOG_FILE="$tmp/no/such/dir/server.log" bash -c 'set -euo pipefail; source "$1"; log "still goes"; echo rc=$?' _ "$here/../bin/lib.sh" 2>&1)"
+eq "log: a file that cannot be written is left out, nothing else" "rc=0" "$(tail -n 1 <<<"$out")"
+eq "log: no error text for it" "2 0" "$(wc -l <<<"$out" | tr -d ' ') $(grep -c 'No such' <<<"$out" || true)"
 
 if ((fails)); then echo "$fails of $checks checks failed"; exit 1; fi
 echo "All $checks checks passed"

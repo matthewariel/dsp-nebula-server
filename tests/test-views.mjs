@@ -111,7 +111,7 @@ eq('can: read-only says why', false, V.can(ro, 'load', list.worlds[1]).ok);
 eq('can: read-only names the PIN', true, V.can(ro, 'load', list.worlds[1]).why.includes('PIN'));
 const ok = S('server-running');
 eq('can: load another world', true, V.can(ok, 'load', list.worlds[1]).ok);
-eq('can: not the running one', 'This world is running.', V.can(ok, 'load', list.worlds[0]).why);
+eq('can: not the running one', 'This save is running.', V.can(ok, 'load', list.worlds[0]).why);
 eq('can: not one already requested', false, V.can(S('server-running', { world: { active: 'main', request: { to: 'two' } } }), 'load', list.worlds[1]).ok);
 eq('can: not an incomplete save', false, V.can(ok, 'load', { id: 'x', save: { length_ok: false } }).ok);
 eq('can: delete another world', true, V.can(ok, 'delete', list.worlds[1]).ok);
@@ -130,7 +130,7 @@ eq('can: settings when writable', true, V.can(ok, 'settings').ok);
 // --- world cards
 const cards = V.worldCards(list, ok);
 eq('cards: running first, then by name', ['main', 'empty', 'two'], cards.map((c) => c.id));
-eq('cards: badges', [['RUNNING'], ['new game'], ['large world']], cards.map((c) => c.badges));
+eq('cards: badges', [['RUNNING'], ['new game'], ['large save']], cards.map((c) => c.badges));
 eq('cards: in-game name only when it differs', ['Iron Belt', '', ''], cards.map((c) => c.gameName));
 eq('cards: facts of the running world', ['seed 123 · 64 stars · Dark Fog', 'Play time 12.3 h', 'Saved with game 0.10.35.29659', 'Size 250 MB', '3 backups'], cards[0].lines);
 eq('cards: a large world says so, and the missing .server', true, cards[2].lines.some((l) => l.includes('large: loading')) && cards[2].lines.some((l) => l.includes('fresh mechas')));
@@ -143,7 +143,7 @@ eq('cards: no list', [], V.worldCards(null, ok));
 const ld = V.loadDialog(list.worlds[1], S('server-running', { players: 3 }));
 eq('load: idle first and checked', ['idle', true], [ld.options[0].when, ld.options[0].checked]);
 eq('load: now names the players', 'Now (3 players will be disconnected)', ld.options[1].label);
-eq('load: large world note', true, ld.text.includes('large world'));
+eq('load: large save note', true, ld.text.includes('large save'));
 eq('load: confirm text', '1 player is connected and will be disconnected. Load now anyway?', ld.confirmNow(1));
 eq('load: nobody on', 'Now', V.loadDialog(list.worlds[2], ok).options[1].label);
 
@@ -200,7 +200,7 @@ const settings = {
     backup_compression: { var: 'BACKUP_COMPRESSION', raw: '2', valid: true, value: 2, differs: false },
     mods: { var: 'MODS', raw: 'X-Y', valid: true, value: ['X-Y'], differs: true } },
   ranges: { backup_keep: [1, 1000], backup_every: [0, 100000], backup_compression: [0, 4] },
-  pin: { state: 'set', from: 'template' }, mods_installed: ['A-B'], restart_needed: true,
+  pin: { state: 'set', from: 'webui' }, mods_installed: ['A-B'], restart_needed: true,
 };
 const sv2 = V.settingsView(settings);
 eq('settings: rows', ['backups_on', 'backup_every', 'backup_keep', 'backup_compression'], sv2.backups.map((r) => r.key));
@@ -210,24 +210,84 @@ eq('settings: use template value only where it differs', [false, false, true, fa
 eq('settings: ranges', [1, 1000], [sv2.backups[2].min, sv2.backups[2].max]);
 eq('settings: compression has five choices with help', [5, true], [sv2.backups[3].choices.length, sv2.backups[3].choices[0].text.startsWith('0: plain copies')]);
 eq('settings: mods', { text: 'A-B\nC-D-1.2.3', badge: 'set here', installed: ['A-B'], restartNeeded: true, templateSays: 'Template says MODS=X-Y (ignored)', useTemplate: true, stored: true }, sv2.mods);
-eq('settings: pin', { set: true, from: 'template' }, sv2.pin);
+eq('settings: pin', { set: true, from: 'webui' }, sv2.pin);
 eq('settings: none yet', null, V.settingsView(null));
 
 // --- jobs
 eq('job: none', null, V.jobView(null));
 eq('job: running', ['Import: mysave', true, false, 'busy'], ((j) => [j.title, j.running, j.canDismiss, j.tone])(V.jobView({ id: 1, kind: 'import', label: 'mysave', running: true })));
-eq('job: import done', 'Imported as world iron-belt.', V.jobView({ id: 1, kind: 'import', label: 'x', running: false, exit: 0, result: { ok: true, id: 'iron-belt' } }).text);
+eq('job: import done', 'Imported as save iron-belt.', V.jobView({ id: 1, kind: 'import', label: 'x', running: false, exit: 0, result: { ok: true, id: 'iron-belt' } }).text);
 eq('job: backup done', 'Made 2026-12-20_10-00-00_manual_x.', V.jobView({ id: 2, kind: 'backup', label: 'now', running: false, exit: 0, result: { ok: true, backup: '2026-12-20_10-00-00_manual_x', skipped: '' } }).text);
 eq('job: backup skipped', 'No backup made: backups are off.', V.jobView({ id: 2, kind: 'backup', label: 'now', running: false, exit: 0, result: { ok: true, backup: null, skipped: 'backups are off' } }).text);
-eq('job: restore as new', 'Restored as the new world x-restored.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'x-restored', from_world: 'x' } }).text);
+eq('job: restore as new', 'Restored as the new save x-restored.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'x-restored', from_world: 'x' } }).text);
 eq('job: restore over, done', 'Restored over two.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'two', world: 'two', done: true } }).text);
 eq('job: restore over, requested', true, V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'main', world: 'main', done: false } }).text.startsWith('Restore over main requested'));
 const jf = V.jobView({ id: 4, kind: 'import', label: 'x', running: false, exit: 2, result: { ok: false, error: 'no-room', message: 'not enough room for 12 GB' } });
 eq('job: failed', ['bad', 'not enough room for 12 GB', 'no-room', true], [jf.tone, jf.text, jf.error, jf.canDismiss]);
 eq('job: players connected passes the count', 3, V.jobView({ id: 5, kind: 'restore', label: 'b', running: false, exit: 4, result: { ok: false, error: 'players-connected', players: 3 } }).players);
 
+// --- wording: users say save, not world (ids and the API keep world)
+eq('wording: needs attention', ['No save could be loaded', 'Saves'], (([b]) => [b.title, b.actions[1].label])(na));
+eq('wording: id rule', true, V.ID_RULE.startsWith("A save's id"));
+eq('wording: backups filter', 'All saves', g.options[g.options.length - 1].label);
+eq('wording: keep per save', true, sv2.backups[2].help.startsWith('Per save'));
+eq('wording: switching', 'Switching saves', V.banners(S('switching', { status: { state: 'switching' } }))[0].title);
+{
+  // Every string the views give the page, but ids, names from the test data and the API's own keys.
+  const texts = [];
+  const walk = (x, key) => {
+    if (typeof x === 'string') { if (!['id', 'name', 'ref', 'world', 'worldName'].includes(key) && !x.includes('Main world')) texts.push(x); }
+    else if (Array.isArray(x)) x.forEach((y) => walk(y, key));
+    else if (x && typeof x === 'object') for (const [k, v] of Object.entries(x)) walk(v, k);
+  };
+  walk([V.banners(S('needs-attention', { world: { active: 'b', needs_attention: { error: 'x' } } })),
+    V.banners(S('switching', { status: { state: 'switching' } })), V.worldCards(list, ok), V.loadDialog(list.worlds[1], ok),
+    V.backupGroups(backups, list, 'all'), V.settingsView(settings), V.can(ok, 'load', list.worlds[0]),
+    V.can(ok, 'delete', list.worlds[0]), V.can(S('server-running', { world: { active: 'main', request: { to: 'two' } } }), 'load', list.worlds[1]),
+    V.serverView(S('server-running'), now, list), V.jobView({ id: 1, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'x' } })], '');
+  eq('wording: no "world" in any shown text', [], texts.filter((t) => /world/i.test(t)));
+}
+
+// --- game speed and uptime (state.speed from dsp-web)
+eq('speed: not running', '', V.speedText(null));
+eq('speed: not known yet', 'not known yet (it needs two autosaves of this run)', V.speedText({ ups: null, paused: false, at: null }));
+eq('speed: paused', 'paused (nobody connected)', V.speedText({ ups: 0, paused: true, at: now }));
+const at = new Date(now * 1000);
+const hhmm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+eq('speed: full', `about 60 ticks per second (60 is full speed), from the last two autosaves, ${hhmm}`, V.speedText({ ups: 59.8, paused: false, at: now }));
+eq('speed: slow, one decimal', true, V.speedText({ ups: 7.04, paused: false, at: now }).startsWith('about 7 ticks'));
+eq('speed: slower', true, V.speedText({ ups: 4.26, paused: false, at: now }).startsWith('about 4.3 ticks'));
+const run = V.serverView(S('server-running', { speed: { ups: 30, paused: false, at: now, running_since: now - 3 * 3600 - 20 * 60 } }), now, list);
+eq('server: game speed line', true, run.speed.startsWith('about 30 ticks per second'));
+eq('server: running for', true, run.uptime.startsWith('3 h 20 min (since '));
+eq('server: no speed while loading', ['', ''], ((v) => [v.speed, v.uptime])(V.serverView(S('server-loading'), now, list)));
+eq('fmtDuration', ['1 min', '45 min', '2 h', '3 h 5 min', '1 day', '2 days 4 h', ''], [10, 2700, 7200, 11100, 86400, 187200, -1].map(V.fmtDuration));
+
+// --- the Server log panel
+eq('log: loading', { lines: [], empty: 'Loading…' }, V.logView(null, 'server'));
+eq('log: server lines', { lines: ['[10:00:00] a', 'b'], empty: '' }, V.logView({ server: ['[10:00:00] a', 'b'], game: [] }, 'server'));
+eq('log: game empty', 'The game has not written anything yet.', V.logView({ server: ['x'], game: [] }, 'game').empty);
+eq('log: server empty', 'Nothing logged yet.', V.logView({ server: [], game: [] }, 'server').empty);
+
+// --- uploads: which files go, in which order, and why not
+const P = (files, inImport, free) => V.uploadPlan(files.map(([name, size]) => ({ name, size })), inImport, free);
+const up = P([['My Save.dsv', 1e9], ['My Save.server', 2e6], ['My Save.moddsv', 1e5], ['My Save.dsv.mymod', 10]], [], 50e9);
+eq('upload: a whole save goes, the .dsv last', ['My Save.moddsv', 'My Save.server', 'My Save.dsv.mymod', 'My Save.dsv'].sort(), up.send.map((x) => x.name).slice().sort());
+eq('upload: the .dsv is sent last', 'My Save.dsv', up.send[up.send.length - 1].name);
+eq('upload: stems', ['My Save'], [...new Set(up.send.map((x) => x.stem))]);
+eq('upload: total', 1e9 + 2e6 + 1e5 + 10, up.total);
+const bad = P([['../x.dsv', 5], ['a/b.dsv', 5], ['.hidden.dsv', 5], ['notes.txt', 5], ['empty.dsv', 0], ['orphan.server', 5], ['ok.dsv', 5], ['ok.server', 5]], ['ok.dsv.x'], 50e9);
+eq('upload: refusals', ['not a plain file name', 'not a plain file name', 'not a plain file name', 'not a file of a save (NAME.dsv, NAME.server, NAME.moddsv)', 'empty', 'no orphan.dsv with it: drop the .dsv together with it', '', ''], bad.items.map((x) => x.error));
+eq('upload: a .server next to a .dsv already in the import folder', '', P([['old.server', 5]], ['old.dsv'], 50e9).items[0].error);
+eq('upload: already there', 'in the import folder already', P([['x.dsv', 5]], ['x.dsv'], 50e9).items[0].error);
+eq('upload: no room for it', true, P([['big.dsv', 10e9]], [], 10.5e9).items[0].error.startsWith('not enough free disk space'));
+eq('upload: room for it', '', P([['big.dsv', 10e9]], [], 12e9).items[0].error);
+eq('upload: free unknown', '', P([['big.dsv', 10e9]], [], undefined).items[0].error);
+eq('upload: nothing', { items: [], send: [], total: 0 }, V.uploadPlan([], [], 1));
+eq('error: upload codes', ['That file is not a Dyson Sphere Program save.', 'The upload stopped before the whole file arrived.'], [V.errorText('not-a-save', ''), V.errorText('cut-short', '')]);
+
 // --- errors and formatters
-eq('error: the server message wins', 'there is no world x', V.errorText('not-found', 'there is no world x'));
+eq('error: the server message wins', 'there is no save x', V.errorText('not-found', 'there is no save x'));
 eq('error: csrf has its own text', 'Refused: reload the page and try again.', V.errorText('csrf', 'Refused: not sent by this page.'));
 eq('error: known code', 'Not enough free disk space.', V.errorText('no-room', ''));
 eq('error: unknown', 'Something went wrong; the container log says what.', V.errorText('zzz', ''));

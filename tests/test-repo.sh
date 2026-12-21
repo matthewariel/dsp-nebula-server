@@ -30,9 +30,8 @@ for f in files:
         if not cond:
             problems.append(f"{f}: {what}")
     need(r.tag == "Container" and r.get("version") == "2", "not a version 2 Container template")
-    need(t("Name").startswith("Dyson-Sphere-Program-") and re.fullmatch(r"[A-Za-z0-9-]+", t("Name")),
-         "Name must start with Dyson-Sphere-Program- (letters, digits, dashes)")
-    need(t("Name") != "Dyson-Sphere-Program", "Name clashes with a plain Dyson-Sphere-Program template")
+    # The container's name on Unraid: short and lower case, as the compose file's container_name.
+    need(t("Name") == "dsp-nebula", "Name is not dsp-nebula")
     need(t("Name") not in names, "two templates with the same Name"); names.add(t("Name"))
     need(t("Repository") == f"{image}:latest", f"Repository is not {image}:latest")
     need(t("TemplateURL") == f"{raw}/{f}", "TemplateURL is not the raw URL of this file")
@@ -216,15 +215,15 @@ print("|".join(c.get("Target") for c in E.parse(sys.argv[1]).getroot().findall("
 check "template: only the game port, WebUI port, Appdata and Backups are always shown ($always)" '[[ "$always" == "8469|6080|/appdata|/backups" ]]'
 check "template: Stop wait is under more settings" '[[ "$(tpl_attr STOP_WAIT Display)" == advanced ]]'
 check "template: WEBUI on|off" '[[ "$(tpl_attr WEBUI Default)" == "on|off" && "$(tpl_attr WEBUI Display)" == advanced ]]'
-check "template: WEBUI_PIN is masked and empty" '[[ "$(tpl_attr WEBUI_PIN Mask)" == true && -z "$(tpl_attr WEBUI_PIN Default)" ]]'
+check "template: no WEBUI_PIN (the PIN is set in the WebUI only)" '[[ "$(tpl_attr WEBUI_PIN Default)" == MISSING ]] && ! grep -q WEBUI_PIN "$tpl"'
 for var in TRASH_DAYS WORLD_LOAD_TIMEOUT_MIN; do check "template has $var" '[[ "$(tpl_attr "$var" Display)" == advanced ]]'; done
-for var in BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION MODS WEBUI_PIN; do
+for var in BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION MODS; do
   check "template: $var says it is a first value only" '[[ "$(tpl_attr "$var" Description)" == *"First value only"* ]]'
 done
 check "template: the WebUI port is the WebUI" '[[ "$(tpl_attr 6080 Default)" == 8479 ]] && grep -qF "<WebUI>http://[IP]:[PORT:6080]/</WebUI>" "$tpl"'
 over="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().findtext("Overview"))' "$tpl")"
 check "template: Overview mentions the WebUI" '[[ "$over" == *WebUI* ]]'
-for var in WEBUI WEBUI_PIN TRASH_DAYS WORLD_LOAD_TIMEOUT_MIN; do check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'; done
+for var in WEBUI TRASH_DAYS WORLD_LOAD_TIMEOUT_MIN; do check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'; done
 for what in "## WebUI" "### PIN" "WEBUI=off" "seeded from template" "Use template value" "saves/import" "dsp-backup settings reset pin" "Back up now" "Host"; do
   check "README names '$what'" 'grep -qF -- "$what" README.md'
 done
@@ -233,13 +232,13 @@ for what in "## WebUI" "dsp-web --setup-only" "127.0.0.1:6081" "settings.json" "
 done
 # 1.1.0 review: what happens to other named saves, a rollback to 1.0, a world that keeps failing, and the WebUI's
 # limits are written down where users and maintainers look.
-for what in "saves/worlds/main/kept/" "Going back to 1.0.0 after switching worlds" "world unknown" "**Needs attention:**" "previous/failed-<time>/" "only from your home network"; do
+for what in "saves/worlds/main/kept/" "Going back to 1.0.0 after switching saves" "save unknown" "**Needs attention:**" "previous/failed-<time>/" "only from your home network"; do
   check "README names '$what'" 'grep -qF -- "$what" README.md'
 done
 for what in "migrated_at" "previous.restore/" "ionice -c2 -n7" "world apply --final" "settings-unreadable" "100.64.0.0/10"; do
   check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
 done
-check "template: SAVE also names a save in the Save folder" '[[ "$(tpl_attr SAVE Description)" == *"save name in the running world"* ]]'
+check "template: SAVE also names a save in the Save folder" '[[ "$(tpl_attr SAVE Description)" == *"name of a save file in the running save"* ]]'
 check "compose: the WebUI stays on this machine by default" 'grep -qE "^      - \"127\.0\.0\.1:8479:6080/tcp\"" docker-compose.yml'
 check "setup page: says why a Steam sign-in is needed (real Steam, no emulator)" 'grep -q "id=\"why-steam\"" web/index.html && grep -q "no Steam emulator, no" web/index.html'
 check "setup page: that note stands out while Steam asks for the sign-in" 'grep -qF "classList.toggle('"'"'spotlight'"'"', status.state === '"'"'waiting-for-sign-in'"'"')" web/app.js && grep -q "\.note\.spotlight" web/index.html'
@@ -250,7 +249,7 @@ check "README: docker run gives the stop the same 150 s as Compose" 'grep -q -- 
 check "README: docker run keeps the WebUI on this machine" 'grep -q -- "-p 127.0.0.1:8479:6080/tcp" README.md'
 check "README: amd64 only is said" 'grep -q "64-bit x86 CPU (amd64)" README.md'
 check "compose memory comment matches the README plan" 'grep -q "40-45 GB for a late-game save of 8-10 GB" README.md && grep -q "40-45 GB for" docker-compose.yml && grep -q "50-60 GB for 12 GB or more" docker-compose.yml'
-check "compose has WEBUI and WEBUI_PIN" 'grep -qE "^      WEBUI: \"on\" " docker-compose.yml && grep -qE "^      WEBUI_PIN: \"\" " docker-compose.yml'
+check "compose has WEBUI, and no WEBUI_PIN" 'grep -qE "^      WEBUI: \"on\" " docker-compose.yml && ! grep -q WEBUI_PIN docker-compose.yml'
 check "template: ExtraParams keeps --stop-timeout=150" 'grep -qF "<ExtraParams>--init --stop-timeout=150</ExtraParams>" "$tpl"'
 check "template: Requires does not list the time-outs" 'python3 -c "import sys, xml.etree.ElementTree as E; sys.exit(\"timeout\" in E.parse(sys.argv[1]).getroot().findtext(\"Requires\").lower())" "$tpl"'
 for what in "## Stopping and Unraid's time-outs" "Strongly recommended" "Docker stop timeout" "Shutdown time-out" "52 s" "_lastexit_" "## Releases" "v1.0.0" "set the image tag to \`1\`" "\`dev\` is built from" "not for a live server" "0.9.27-r1" "CONTRIBUTING.md"; do
@@ -273,6 +272,53 @@ check "README: troubleshooting row for the Storage: line" 'grep -qE "^\| The fir
 for what in "the same folder under /mnt/cache instead of /mnt/user" "when the appdata share is kept on that pool only" "That works, but" "It is the same folder, so nothing is lost or downloaded again."; do
   check "log line names '$what'" 'sed -n "/^storage_note() {/,/^}/p" bin/lib.sh | grep -qF -- "$what"'
   check "page note names '$what'" 'grep -qF -- "$what" web/tracker.js'
+done
+
+# --- 1.1.0 feedback: the container is dsp-nebula; the PIN only in the WebUI; users say save, not world.
+check "README: no WEBUI_PIN, the PIN is set in the WebUI only" '! grep -q WEBUI_PIN README.md && grep -qF "The PIN lives in the WebUI only" README.md'
+check "README: forgot the PIN, reset in the console" 'grep -qF "\`dsp-backup settings reset pin\`. That removes the PIN" README.md'
+check "README: the install step names dsp-nebula" 'grep -qF "install *dsp-nebula*" README.md'
+check "README: docker run names the container dsp-nebula" 'grep -q -- "--name dsp-nebula " README.md && grep -q "docker logs -f dsp-nebula" README.md'
+check "compose: the container is dsp-nebula" 'grep -qE "^    container_name: dsp-nebula$" docker-compose.yml'
+check "template: Appdata stays /mnt/user/appdata/dyson-sphere-program-nebula" '[[ "$(tpl_attr /appdata Default)" == /mnt/user/appdata/dyson-sphere-program-nebula ]]'
+# Shown text says save: the template's names and help, the compose comments, the README outside code blocks and
+# inline code (folder and command names), and the page's own text. Ids, API paths and folders keep "world".
+wording="$(python3 - "$tpl" <<'PY'
+import re, sys, xml.etree.ElementTree as E
+ok = re.compile(r"^(saves/worlds/?|worlds/<id>/?|saves/worlds/main/kept/)$", re.I)
+def words(where, text):
+    for w in re.findall(r"[A-Za-z_./<>-]*worlds?[A-Za-z_./<>-]*", text, re.I):
+        if not ok.match(w):
+            print(f"{where}:{w}")
+r = E.parse(sys.argv[1]).getroot()
+words("template", r.findtext("Overview") + r.findtext("Requires"))
+for c in r.findall("Config"):
+    words("template", c.get("Name") + " " + c.get("Description"))
+words("compose", "\n".join(l.split("#", 1)[1] for l in open("docker-compose.yml") if "#" in l))
+md = re.sub(r"(?ms)^```.*?^```", "", open("README.md").read())
+md = re.sub(r"`[^`]*`", "", md)
+words("README", md)
+html = open("web/index.html").read()
+words("index.html", " ".join(re.findall(r">([^<]*)<", re.sub(r"(?s)<style>.*?</style>|<!--.*?-->", "", html))))
+for f in ("web/app.js", "web/tracker.js", "web/views.js"):
+    for line in open(f):
+        line = re.sub(r"\$\{[^}]*\}", "", line.split("// ")[0])
+        for lit in re.findall(r"'((?:[^'\\]|\\.)*)'|`([^`]*)`", line):
+            t = lit[0] or lit[1]
+            if " " in t.strip() and "/api/" not in t and not t.startswith("card "):  # text, not an id, class or path
+                for w in re.findall(r"\b[Ww]orlds?\b", t):
+                    print(f"{f}:{t[:60]}")
+PY
+)"
+check "no \"world\" in shown text (${wording//$'\n'/ })" '[[ -z "$wording" ]]'
+check "page: a Saves tab, no Worlds tab" 'grep -qF ">Saves</button>" web/index.html && ! grep -qF ">Worlds<" web/index.html'
+check "page: backup settings on the Backups tab, not Settings" 'grep -qF "out.push(backupSettings());" web/app.js && ! sed -n "/^function drawSettings/,/^}/p" web/app.js | grep -q "v.backups"'
+check "page: drop zone and file picker on the Saves tab" 'grep -qF "Drop a save here" web/app.js && grep -qF "type: '"'"'file'"'"', multiple: true" web/app.js'
+check "page: the Server log panel and the game speed" 'grep -qF "h('"'"'h2'"'"', {}, '"'"'Server log'"'"')" web/app.js && grep -qF "fact('"'"'Game speed'"'"', v.speed)" web/app.js'
+check "README: the Saves section explains the upload and the folders" 'grep -qF "## Saves" README.md && grep -qF "its own folder in \`saves/worlds/\`" README.md && grep -qF "drop the \`.dsv\` and, if they are there, its \`.server\` file" README.md'
+check "entrypoint: the server log for the WebUI" 'grep -qF "export DSP_LOG_FILE=" bin/entrypoint.sh && grep -qF "DSP_LOG_FILE" bin/lib.sh'
+for what in "**Server log**" "**Game speed**" "**Uploads**" "Users call a world a **save**"; do
+  check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
 done
 
 # --- every script parses

@@ -119,6 +119,103 @@ class Header(Base):
         self.assertEqual((h["version"], h["tick"]), ("0.10.32.25783", 90748945))
 
 
+class GameSpeed(Base):
+    """The Server tab's game speed: ticks between the two newest autosaves of this run, over their times."""
+
+    def at(self, name, tick, t, **kw):
+        p = dsv(self.saves / f"{name}.dsv", tick=tick, **kw)
+        os.utime(p, (t, t))
+        return p
+
+    def test_from_the_two_newest_autosaves(self):
+        t = time.time() - 3600
+        self.assertEqual(bk.game_speed(self.saves)["ups"], None)  # nothing yet
+        self.at("_autosave_1", 60_000, t)
+        r = bk.game_speed(self.saves)
+        self.assertEqual((r["ups"], r["paused"], r["at"]), (None, False, int(t)))  # one autosave: not known yet
+        self.at("_autosave_0", 60_000 + 480 * 60, t + 480)  # 8 minutes at full speed
+        self.at("_autosave_2", 1_000, t - 480)  # older: not used
+        r = bk.game_speed(self.saves)
+        self.assertEqual((r["ups"], r["paused"], r["from"]), (60.0, False, ["_autosave_0", "_autosave_1"]))
+        self.at("_autosave_0", 60_000 + 480 * 30, t + 480)  # half speed
+        self.assertEqual(bk.game_speed(self.saves)["ups"], 30.0)
+
+    def test_paused_and_this_run_only(self):
+        t = time.time() - 3600
+        self.at("_autosave_1", 5_000, t)
+        self.at("_autosave_0", 5_000, t + 480)  # the ticks did not move: paused
+        r = bk.game_speed(self.saves)
+        self.assertEqual((r["ups"], r["paused"]), (0.0, True))
+        # Saves from before the game had loaded (SINCE) do not count; then _lastexit_ of this run does.
+        self.at("_lastexit_", 5_000 + 600 * 60, t + 1080)
+        self.assertEqual(bk.game_speed(self.saves, since=t + 500)["ups"], None)  # only _lastexit_ is of this run
+        r = bk.game_speed(self.saves, since=t + 400)
+        self.assertEqual((r["ups"], r["from"]), (60.0, ["_lastexit_", "_autosave_0"]))
+        self.assertEqual(bk.game_speed(self.saves)["from"], ["_autosave_0", "_autosave_1"])  # no SINCE: no _lastexit_
+
+    def test_incomplete_close_or_older_saves_say_nothing(self):
+        t = time.time() - 3600
+        self.at("_autosave_1", 5_000, t)
+        self.at("_autosave_0", 9_000, t + 480, complete=False)  # being written
+        self.assertEqual(bk.game_speed(self.saves)["ups"], None)
+        self.at("_autosave_0", 9_000, t + 5)  # too close to tell
+        self.assertEqual(bk.game_speed(self.saves)["ups"], None)
+        self.at("_autosave_0", 1_000, t + 480)  # an older save was loaded in between
+        self.assertEqual(bk.game_speed(self.saves)["ups"], None)
+
+    def test_headers_only(self):
+        t = time.time() - 3600
+        self.at("_autosave_1", 0, t, size=3 << 20)
+        self.at("_autosave_0", 480 * 60, t + 480, size=3 << 20)
+        real_open, sizes = open, []
+
+        class Spy:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.f.close()
+
+            def read(self, n=-1):
+                b = self.f.read(n)
+                sizes.append(len(b))
+                return b
+
+            def fileno(self):
+                return self.f.fileno()
+        bk.open = lambda path, mode="r", *a, **k: Spy(real_open(path, mode, *a, **k))
+        try:
+            self.assertEqual(bk.game_speed(self.saves)["ups"], 60.0)
+        finally:
+            del bk.open
+        self.assertTrue(sizes and max(sizes) <= 64, sizes)
+
+
+class ServerLog(unittest.TestCase):
+    def test_log_lines_go_to_the_file_when_set(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "server.log"
+            old = os.environ.pop("DSP_LOG_FILE", None)
+            try:
+                quiet(bk.log, "no file set")
+                self.assertFalse(f.exists())
+                os.environ["DSP_LOG_FILE"] = str(f)
+                quiet(bk.log, "Backups: one line")
+                self.assertRegex(f.read_text(), r"^\[\d\d:\d\d:\d\d\] Backups: one line\n$")
+                f.write_bytes(b"x" * (bk.LOG_MAX + 1))  # past the limit: moved to .1, a new file begins
+                quiet(bk.log, "after")
+                self.assertEqual((f.with_name("server.log.1").stat().st_size, f.read_text()[-6:]), (bk.LOG_MAX + 1, "after\n"))
+                os.environ["DSP_LOG_FILE"] = str(Path(d) / "missing" / "server.log")
+                quiet(bk.log, "never fails")
+            finally:
+                os.environ.pop("DSP_LOG_FILE", None)
+                if old is not None:
+                    os.environ["DSP_LOG_FILE"] = old
+
+
 class SaveSet(Base):
     def test_set_and_links(self):
         self.save("x", sidecars=(".server", ".moddsv", ".dsv.frugalframefactory"))
@@ -1051,7 +1148,7 @@ class Migration(WBase):
                     name="From PC")
         w = self.w()
         _, err = quiet(w.init)
-        self.assertIn("imported pcsave.dsv as world from-pc", err)
+        self.assertIn("imported pcsave.dsv as save from-pc", err)
         self.assertEqual(w.request()["to"], "from-pc")
         r, _ = quiet(w.apply)
         self.assertEqual((r["applied"], r["to"], r["from"]), (True, "from-pc", ""))
@@ -1285,7 +1382,7 @@ class Switch(WBase):
         w = self.request()
         r, err = quiet(w.apply)
         self.assertFalse(r["applied"])
-        self.assertIn("no complete save to file away", err)
+        self.assertIn("no complete save file to put away", err)
         self.assertEqual(self.layout(), before)
         self.assertEqual((w.active(), w.state()["switch_failed"]["world"]), ("main", "b"))
         self.assertIsNone(w.request())
@@ -1355,7 +1452,7 @@ class SaveOnce(WBase):
         self.assertEqual(quiet(w.save_var, "cut")[0], (2, ""))
         r, err = quiet(w.save_var, "nothing-here")
         self.assertEqual(r, (1, ""))
-        self.assertIn("names no world", err)
+        self.assertIn("names no save id", err)
 
     def test_world_id_once(self):
         w = self.w()
@@ -1403,7 +1500,7 @@ class WorldBackups(WBase):
         # Other worlds' backups get no new ones: they stay as they are, and the message counts them in.
         bk.free_bytes = lambda path: int(5e9)
         warn = bk.space_warning(cfg, 10_000)
-        self.assertIn("plus 20.0 GB of other worlds", warn)
+        self.assertIn("plus 20.0 GB of other saves", warn)
         bk.free_bytes = lambda path: int(500e9)
         self.assertEqual(bk.space_warning(cfg, 10_000), "")
 
@@ -1724,7 +1821,7 @@ class SettingsStore(Base):
     def test_cli_get_set_show_and_pin(self):
         def cli(*args, stdin=None):
             p = subprocess.run([sys.executable, "-I", PATH, "settings", *args], input=stdin, capture_output=True,
-                               text=True, env=dict(os.environ, MODS="A-B,C-D", WEBUI_PIN=""))
+                               text=True, env=dict(os.environ, MODS="A-B,C-D"))
             return p.returncode, p.stdout, p.stderr
         self.assertEqual(cli("get", "mods")[1], "A-B C-D\n")
         self.assertEqual(cli("get", "backups_on")[1], "on\n")
@@ -1748,25 +1845,24 @@ class SettingsStore(Base):
         self.assertEqual((self.stored()["pin"]["state"], self.stored()["pin"]["ver"]), ("off", 2))
         self.assertIn("pin", cli("show")[1])
 
-    def test_pin_seed_once_and_reset(self):
-        os.environ["WEBUI_PIN"] = "1357"
-        quiet(self.s().seed)
-        rec = self.stored()["pin"]
-        self.assertEqual((rec["state"], rec["from"]), ("set", "template"))
-        quiet(self.s().set_pin, {"remove": True})
-        quiet(self.s().seed)  # removed in the WebUI: the template does not bring it back
-        self.assertEqual(self.stored()["pin"]["state"], "off")
-        r, err = quiet(self.s().reset_pin)  # the console recovery: the template's PIN applies again
-        self.assertEqual(r["pin"]["state"], "set")
-        self.assertTrue(bk.pin_matches("1357", self.stored()["pin"]))
-        self.assertEqual(self.stored()["pin"]["ver"], 3)
-        os.environ["WEBUI_PIN"] = ""
-        quiet(self.s().reset_pin)
-        self.assertNotIn("pin", self.stored())
-        os.environ["WEBUI_PIN"] = "abc"
-        _, err = quiet(self.s().seed)
-        self.assertIn("not 4 to 64", err)
-        self.assertNotIn("pin", self.stored())
+    def test_pin_only_from_the_webui_and_reset(self):
+        os.environ["WEBUI_PIN"] = "1357"  # no longer read: the PIN is set in the WebUI only
+        try:
+            quiet(self.s().seed)
+            self.assertNotIn("pin", self.stored())
+            self.assertEqual(self.s().show()["pin"]["state"], "off")
+        finally:
+            del os.environ["WEBUI_PIN"]
+        quiet(self.s().set_pin, {"new": "2468"})
+        self.assertEqual(self.s().show()["pin"], {"state": "set", "from": "webui"})
+        quiet(self.s().seed)  # a start keeps it
+        self.assertTrue(bk.pin_matches("2468", self.stored()["pin"]))
+        r, err = quiet(self.s().reset_pin)  # the console recovery: no PIN until one is set in the WebUI
+        self.assertEqual(r["pin"]["state"], "off")
+        self.assertEqual((self.stored()["pin"]["state"], self.stored()["pin"]["ver"]), ("off", 2))
+        self.assertIsNone(self.s().pin())
+        self.assertIn("the WebUI has no PIN now", err)
+        self.assertNotIn("2468", err)
 
     def test_keeper_reloads_settings(self):
         k = KeeperSteps.keeper(self)

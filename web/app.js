@@ -1,10 +1,10 @@
 // The WebUI's page code: polls /api/state (bin/dsp-web), draws what web/views.js says, and sends the actions.
-// Text from the container goes in with textContent only (world names come from other people's saves).
+// Text from the container goes in with textContent only (save names come from other people's files).
 // noVNC (./core/rfb.js) is loaded only while a Steam sign-in needs its window.
 import { view, STEP_OF, STICKY } from './tracker.js';
 import {
   mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
-  jobView, errorText, validId, READONLY, ID_RULE,
+  jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -221,10 +221,11 @@ $('pin-form').addEventListener('submit', async (ev) => {
 
 // ---- tabs
 
-const TABS = ['server', 'worlds', 'backups', 'settings'];
+const TABS = ['server', 'saves', 'backups', 'settings'];
+const OLD_TAB = { worlds: 'saves' };  // the tab's earlier name, in old links
 let tab = 'server';
-try { const t = localStorage.getItem('dsp-tab'); if (TABS.includes(t)) tab = t; } catch (err) { /* no storage */ }
-if (TABS.includes(location.hash.slice(1))) tab = location.hash.slice(1);
+try { const t = localStorage.getItem('dsp-tab'); if (TABS.includes(OLD_TAB[t] || t)) tab = OLD_TAB[t] || t; } catch (err) { /* no storage */ }
+{ const t = location.hash.slice(1); if (TABS.includes(OLD_TAB[t] || t)) tab = OLD_TAB[t] || t; }
 for (const t of TABS) {
   $(`tabbtn-${t}`).addEventListener('click', () => showTab(t));
 }
@@ -234,11 +235,12 @@ function showTab(t) {
   history.replaceState(null, '', `#${t}`);
   listRev.worlds = listRev.backups = listRev.settings = -1;  // a tab opened is read again
   render();
+  logPoll();
 }
 
 async function refreshLists() {
   const rev = state ? state.rev : 0;
-  const want = { server: ['worlds'], worlds: ['worlds'], backups: ['backups', 'worlds'], settings: ['settings'] }[tab];
+  const want = { server: ['worlds'], saves: ['worlds'], backups: ['backups', 'worlds', 'settings'], settings: ['settings'] }[tab];
   let got = false;
   for (const name of want) {
     if (listRev[name] === rev) continue;
@@ -267,7 +269,7 @@ function drawBanner(b) {
   const act = {
     retry: () => run(() => post('/api/worlds/retry', {})),
     dismiss: () => run(() => post('/api/worlds/dismiss', {})),
-    worlds: () => showTab('worlds'),
+    worlds: () => showTab('saves'),
     login: askPin,
   };
   return h('div', { class: `banner ${b.tone}`, role: b.tone === 'bad' ? 'alert' : null },
@@ -278,12 +280,12 @@ function drawBanner(b) {
 // Redraws the open tab, unless an input in it has the focus (the next poll does it then).
 function drawTab() {
   const box = $(`tab-${tab}`);
-  if (box.contains(document.activeElement) && document.activeElement.matches('input, textarea, select')) return;
-  const key = JSON.stringify([tab, state, lists[tab === 'server' ? 'worlds' : tab], tab === 'backups' ? lists.worlds : 0,
-    tab === 'worlds' ? lists.scan : 0, backupFilter]);
+  if (box.contains(document.activeElement) && document.activeElement.matches('input:not([type=file]), textarea, select')) return;
+  const key = JSON.stringify([tab, state, lists[{ server: 'worlds', saves: 'worlds' }[tab] || tab],
+    tab === 'backups' ? [lists.worlds, lists.settings] : 0, tab === 'saves' ? lists.scan : 0, backupFilter]);
   if (key === lastTabsKey) return;
   lastTabsKey = key;
-  box.replaceChildren(...{ server: drawServer, worlds: drawWorlds, backups: drawBackups, settings: drawSettings }[tab]());
+  box.replaceChildren(...{ server: drawServer, saves: drawWorlds, backups: drawBackups, settings: drawSettings }[tab]());
 }
 
 // An action: shows its error (or OK note) under the tabs, then reads the state again.
@@ -324,11 +326,13 @@ function drawServer() {
     v.rows.length ? h('ol', { id: 'track-tabs', class: 'track' }, trackRows(t, v.elapsed)) : null));
   const facts = h('dl', { class: 'facts' });
   const fact = (k, val) => { if (val !== '' && val !== null && val !== undefined) facts.append(h('dt', {}, k), h('dd', {}, String(val))); };
-  if (v.world) fact('World', v.world.name === v.world.id ? v.world.id : `${v.world.name} (${v.world.id})`);
+  if (v.world) fact('Save', v.world.name === v.world.id ? v.world.id : `${v.world.name} (${v.world.id})`);
   if (v.world && v.world.gameName) fact('In-game name', v.world.gameName);
   fact('Play time', v.playTime);
   fact('Last save', v.lastSave);
   fact('Players online', v.players === null ? (v.running ? '' : 'not running') : v.players);
+  fact('Game speed', v.speed);
+  fact('Running for', v.uptime);
   fact('Game port', v.port);
   for (const d of v.disk) fact(`Free disk (${d.label.toLowerCase()})`, d.text);
   fact('Versions', v.versions);
@@ -340,18 +344,62 @@ function drawServer() {
   out.push(jobCard());
   out.push(h('div', { class: 'card' }, h('p', { class: 'muted' }, 'A backup of the newest save, at once, at the lowest priority.'),
     disabledBtn('Back up now', can(state, 'backup'), () => run(() => post('/api/backups/now', {}), 'Backup started.'))));
+  out.push(logCard());
   return out.filter(Boolean);
 }
 
-// -- Worlds
+// The Server log panel: one element kept across redraws (the tab is redrawn at every poll), filled by logPoll every
+// 5 s while the Server tab is open and the page visible. Read-only.
+let logWhich = 'server', logData = null, logTimer = null, logEl = null, logPre = null, logEmpty = null;
+try { if (localStorage.getItem('dsp-log') === 'game') logWhich = 'game'; } catch (err) { /* no storage */ }
+function logCard() {
+  if (!logEl) {
+    const sel = h('select', { 'aria-label': 'Which log', onchange: (ev) => {
+      logWhich = ev.target.value;
+      try { localStorage.setItem('dsp-log', logWhich); } catch (err) { /* no storage */ }
+      drawLog(true);
+    } }, h('option', { value: 'server', selected: logWhich === 'server' ? true : null }, 'Server'),
+    h('option', { value: 'game', selected: logWhich === 'game' ? true : null }, 'Game (key lines)'));
+    logPre = h('pre', { class: 'log', tabindex: '0', 'aria-label': 'Server log', 'aria-live': 'off' });
+    logEmpty = h('p', { class: 'muted' }, 'Loading…');
+    logEl = h('section', { class: 'card' }, h('div', { class: 'row-head' }, h('h2', {}, 'Server log'), sel),
+      logEmpty, logPre,
+      h('p', { class: 'muted small' }, 'The newest lines, read-only. The full log: the container log (Unraid: the '
+        + 'container\'s Logs), and data/logs/ in the Appdata folder.'));
+  }
+  drawLog(false);
+  return logEl;
+}
+function drawLog(jump) {
+  if (!logPre) return;
+  const v = logView(logData, logWhich);
+  const atEnd = logPre.scrollTop + logPre.clientHeight >= logPre.scrollHeight - 8;
+  const text = v.lines.join('\n');
+  if (logPre.textContent !== text) logPre.textContent = text;
+  logPre.hidden = !v.lines.length;
+  logEmpty.textContent = v.empty;
+  logEmpty.hidden = !v.empty;
+  if (jump || atEnd) logPre.scrollTop = logPre.scrollHeight;
+}
+async function logPoll() {
+  clearTimeout(logTimer);
+  logTimer = null;
+  if (tab !== 'server' || document.hidden || $('tabs-view').hidden) return;
+  const r = await getJSON('/api/log').catch(() => null);
+  if (r && r.ok) { logData = r; drawLog(false); }
+  if (tab === 'server' && !document.hidden) logTimer = setTimeout(logPoll, 5000);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) logPoll(); else clearTimeout(logTimer); });
+
+// -- Saves (each is a world folder in saves/worlds; ids and the API keep the word world)
 
 function drawWorlds() {
   const out = [jobCard()];
-  out.push(h('div', { class: 'row-head' }, h('h2', {}, 'Worlds'),
-    disabledBtn('New world', can(state, 'new'), newWorld)));
+  out.push(h('div', { class: 'row-head' }, h('h2', {}, 'Saves'),
+    disabledBtn('New save', can(state, 'new'), newWorld)));
   const cards = worldCards(lists.worlds, state);
   if (!lists.worlds) out.push(h('p', { class: 'muted' }, 'Loading…'));
-  else if (!cards.length) out.push(h('p', { class: 'muted' }, 'No worlds yet. The server makes one at its first start.'));
+  else if (!cards.length) out.push(h('p', { class: 'muted' }, 'No saves yet. The server makes one at its first start.'));
   for (const c of cards) {
     out.push(h('div', { class: `card world${c.running ? ' running' : ''}` },
       h('div', { class: 'world-head' }, h('b', {}, c.name), h('code', {}, c.id),
@@ -368,9 +416,9 @@ function drawWorlds() {
 }
 
 async function newWorld() {
-  const v = await dialog({ title: 'New world', text: 'An empty world. The server makes a new game in it, from the '
-    + 'current game settings, when you load it.', fields: [
-    { name: 'id', label: 'Id (folder name)', placeholder: 'my-world', pattern: '[a-z0-9][a-z0-9_-]{0,39}', required: true },
+  const v = await dialog({ title: 'New save', text: 'A new game: the server starts it, from the current game settings, '
+    + 'when you load this save.', fields: [
+    { name: 'id', label: 'Id (folder name)', placeholder: 'my-save', pattern: '[a-z0-9][a-z0-9_-]{0,39}', required: true },
     { name: 'name', label: 'Display name (optional)', maxlength: 80 }], ok: 'Make it' });
   if (!v) return;
   if (!validId(v.id)) return note(errorText('bad-request', ID_RULE), 'bad');
@@ -398,25 +446,28 @@ async function renameWorld(c) {
 }
 
 async function deleteWorld(c) {
-  const v = await dialog({ title: `Delete ${c.name}`, text: `The world moves to saves/trash and is removed for good after `
+  const v = await dialog({ title: `Delete ${c.name}`, text: `The save moves to saves/trash and is removed for good after `
     + `${(lists.worlds && lists.worlds.trash_days) || 14} days. Its backups are kept. Type ${c.id} to confirm.`,
-  fields: [{ name: 'confirm', label: 'World id', required: true }], ok: 'Delete', danger: true });
+  fields: [{ name: 'confirm', label: 'Save id', required: true }], ok: 'Delete', danger: true });
   if (v) run(() => post('/api/worlds/delete', { id: c.id, confirm: v.confirm }), `${c.id} moved to the trash.`);
+}
+
+async function checkImport() {
+  const r = await getJSON('/api/import').catch(() => null);
+  lists.scan = r && r.ok ? r : { sets: [], error: r && r.message };
+  lastTabsKey = '';
+  drawTab();
 }
 
 function drawImport() {
   const box = h('div', { class: 'card import' }, h('h2', {}, 'Import a save from your PC'),
-    h('p', {}, 'Copy every file of one save (name.dsv, plus name.server, name.moddsv and name.dsv.<mod> when they '
-      + 'exist) into saves/import inside your Appdata folder, for example '),
-    h('p', {}, h('code', {}, '\\\\TOWER\\appdata\\dyson-sphere-program-nebula\\saves\\import')),
-    h('p', { class: 'muted' }, 'On the PC they are in Documents\\Dyson Sphere Program\\Save; recent progress is often in '
-      + '_lastexit_ or _autosave_0. The server can stay running while you copy.'),
-    h('button', { type: 'button', onclick: async () => {
-      const r = await getJSON('/api/import').catch(() => null);
-      lists.scan = r && r.ok ? r : { sets: [], error: r && r.message };
-      lastTabsKey = '';
-      drawTab();
-    } }, 'Check import folder'));
+    h('p', {}, 'Drop the save\'s .dsv here, with its .server file (the players\' mechas) and .moddsv when it has them. '
+      + 'On the PC they are in Documents\\Dyson Sphere Program\\Save; recent progress is often in _lastexit_ or '
+      + '_autosave_0. The server can stay running.'),
+    dropZone(),
+    h('p', { class: 'muted' }, 'Or copy the files into saves/import inside your Appdata folder, for example ',
+      h('code', {}, '\\\\TOWER\\appdata\\dyson-sphere-program-nebula\\saves\\import'), ', then check the import folder.'),
+    h('button', { type: 'button', onclick: checkImport }, 'Check import folder'));
   const s = lists.scan;
   if (s) {
     const rows = importRows(s);
@@ -426,8 +477,141 @@ function drawImport() {
   return box;
 }
 
+// -- uploads: files dropped or picked go to saves/import one at a time (POST /api/upload), then the import list
+// above takes them from there. The list of uploads is one element kept across redraws.
+let uploads = [];          // [{ name, size, sent, state: waiting|sending|done|failed|cancelled, error, xhr }]
+let uploadEl = null, uploadsBusy = false;
+
+function dropZone() {
+  const c = can(state, 'upload');
+  const input = h('input', { type: 'file', multiple: true, accept: '.dsv,.server,.moddsv', class: 'sr-only',
+    id: 'upload-input', disabled: !c.ok, onchange: (ev) => { pickFiles(ev.target.files); ev.target.value = ''; } });
+  const zone = h('div', { class: `drop${c.ok ? '' : ' off'}`, title: c.ok ? null : c.why },
+    h('p', {}, h('b', {}, 'Drop a save here'), ', or ',
+      h('label', { for: 'upload-input', class: 'linkish', role: 'button', tabindex: c.ok ? '0' : '-1',
+        onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); input.click(); } } },
+      'choose a file'), '.'),
+    h('p', { class: 'muted small' }, c.ok ? 'The .dsv, plus its .server and .moddsv files. Large saves take a while; '
+      + 'keep this page open until they are in.' : c.why),
+    input);
+  if (c.ok) {
+    zone.addEventListener('dragover', (ev) => { ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; zone.classList.add('over'); });
+    zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+    zone.addEventListener('drop', (ev) => { ev.preventDefault(); zone.classList.remove('over'); pickFiles(ev.dataTransfer.files); });
+  }
+  return h('div', {}, zone, uploadList());
+}
+// A file dropped next to the zone would make the browser leave the page to show it.
+for (const ev of ['dragover', 'drop']) window.addEventListener(ev, (e) => { if (!e.defaultPrevented) e.preventDefault(); });
+
+function uploadList() {
+  if (!uploadEl) uploadEl = h('div', { class: 'uploads', 'aria-live': 'polite' });
+  drawUploads();
+  return uploadEl;
+}
+
+function drawUploads() {
+  if (!uploadEl) return;
+  const rows = uploads.map((u) => {
+    const pct = u.size ? Math.min(100, Math.floor((u.sent / u.size) * 100)) : 0;
+    const bar = h('span', {});
+    bar.style.width = `${u.state === 'done' ? 100 : pct}%`;
+    const what = { waiting: 'waiting', sending: `${pct}% of ${fmtBytes(u.size)}`, done: `in the import folder (${fmtBytes(u.size)})`,
+      failed: u.error, cancelled: 'cancelled' }[u.state];
+    return h('div', { class: `upload ${u.state}` },
+      h('div', { class: 'upload-head' }, h('code', {}, u.name), h('span', { class: u.state === 'failed' ? 'bad-text' : 'muted' }, what),
+        ['waiting', 'sending'].includes(u.state) ? h('button', { type: 'button', onclick: () => cancelUpload(u) }, 'Cancel') : null),
+      u.state === 'sending' || u.state === 'done' ? h('div', { class: 't-bar', 'aria-hidden': 'true' }, bar) : null);
+  });
+  const finished = uploads.length && uploads.every((u) => !['waiting', 'sending'].includes(u.state));
+  uploadEl.replaceChildren(...rows, finished ? h('div', { class: 'actions' },
+    h('button', { type: 'button', onclick: () => { uploads = []; drawUploads(); } }, 'Clear this list')) : '');
+}
+
+async function pickFiles(fileList) {
+  const files = [...(fileList || [])];
+  if (!files.length) return;
+  const c = can(state, 'upload');
+  if (!c.ok) return note(c.why, 'bad');
+  const inImport = (((lists.scan && lists.scan.sets) || []).filter((x) => x.source === 'import')
+    .flatMap((x) => x.files || [`${x.name}.dsv`]));
+  const free = state && state.disk && state.disk.saves ? state.disk.saves.free : undefined;
+  const plan = uploadPlan(files.map((f) => ({ name: f.name, size: f.size })), inImport, free);
+  // A .dsv must start like a save: looked at here first, so a wrong file is not sent at all.
+  for (const it of plan.send.filter((x) => x.dsv)) {
+    try {
+      const head = new Uint8Array(await files[it.i].slice(0, 6).arrayBuffer());
+      if (String.fromCharCode(...head) !== 'VFSAVE') it.error = 'not a Dyson Sphere Program save';
+    } catch (err) { it.error = 'could not be read'; }
+  }
+  for (const it of plan.items.filter((x) => x.error)) {
+    uploads.push({ name: it.name, size: it.size, sent: 0, state: 'failed', error: it.error });
+  }
+  for (const it of plan.send.filter((x) => !x.error)) {
+    uploads.push({ name: it.name, size: it.size, sent: 0, state: 'waiting', error: '', file: files[it.i] });
+  }
+  drawUploads();
+  runUploads();
+}
+
+async function runUploads() {
+  if (uploadsBusy) return;
+  uploadsBusy = true;
+  let any = false;
+  try {
+    for (let u = uploads.find((x) => x.state === 'waiting'); u; u = uploads.find((x) => x.state === 'waiting')) {
+      await sendUpload(u);
+      if (u.state === 'done') any = true;
+    }
+  } finally {
+    uploadsBusy = false;
+  }
+  if (any) {
+    note('Uploaded. The save is in the import list below: check it, then Import.', 'ok');
+    checkImport();
+  }
+}
+
+function sendUpload(u) {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    u.xhr = xhr;
+    u.state = 'sending';
+    drawUploads();
+    const mtime = u.file && u.file.lastModified ? `&mtime=${Math.floor(u.file.lastModified)}` : '';
+    xhr.open('POST', `/api/upload?name=${encodeURIComponent(u.name)}${mtime}`);
+    xhr.setRequestHeader('X-DSP-Request', '1');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    let drawn = 0;
+    xhr.upload.onprogress = (ev) => {
+      u.sent = ev.loaded;
+      if (Date.now() - drawn > 250) { drawn = Date.now(); drawUploads(); }
+    };
+    const end = (st, error) => {
+      u.state = st; u.error = error || ''; u.xhr = null; u.file = st === 'done' ? null : u.file;
+      drawUploads();
+      resolve();
+    };
+    xhr.onload = () => {
+      let r = null;
+      try { r = JSON.parse(xhr.responseText); } catch (err) { r = null; }
+      if (xhr.status === 200 && r && r.ok) return end('done');
+      if (r && r.error === 'pin-required') askPin();
+      end('failed', errorText(r && r.error, r && r.message) || `failed (${xhr.status})`);
+    };
+    xhr.onerror = () => end('failed', 'the connection broke off; the container log says why');
+    xhr.onabort = () => end('cancelled');
+    xhr.send(u.file);
+  });
+}
+
+function cancelUpload(u) {
+  if (u.state === 'waiting') { u.state = 'cancelled'; drawUploads(); }
+  else if (u.xhr) u.xhr.abort();
+}
+
 function importRow(r) {
-  const idIn = h('input', { value: r.suggestedId, pattern: '[a-z0-9][a-z0-9_-]{0,39}', 'aria-label': 'World id', size: 20 });
+  const idIn = h('input', { value: r.suggestedId, pattern: '[a-z0-9][a-z0-9_-]{0,39}', 'aria-label': 'Save id', size: 20 });
   const tick = r.needsConfirm ? h('input', { type: 'checkbox', id: `mm-${r.name}` }) : null;
   const go = async (load) => {
     if (!validId(idIn.value)) return note(ID_RULE, 'bad');
@@ -457,12 +641,12 @@ function importRow(r) {
 let backupFilter = '';
 function drawBackups() {
   const g = backupGroups(lists.backups, lists.worlds, backupFilter);
-  const sel = h('select', { 'aria-label': 'World', onchange: (ev) => { backupFilter = ev.target.value; lastTabsKey = ''; drawTab(); } },
+  const sel = h('select', { 'aria-label': 'Save', onchange: (ev) => { backupFilter = ev.target.value; lastTabsKey = ''; drawTab(); } },
     g.options.map((o) => h('option', { value: o.id, selected: o.id === g.filter ? true : null }, o.label)));
   const out = [jobCard(), h('div', { class: 'row-head' }, h('h2', {}, 'Backups'), sel,
     disabledBtn('Back up now', can(state, 'backup'), () => run(() => post('/api/backups/now', {}), 'Backup started.')))];
   if (!lists.backups) out.push(h('p', { class: 'muted' }, 'Loading…'));
-  else if (!g.rows.length) out.push(h('p', { class: 'muted' }, 'No backups of this world yet.'));
+  else if (!g.rows.length) out.push(h('p', { class: 'muted' }, 'No backups of this save yet.'));
   const table = h('div', { class: 'backups' });
   for (const b of g.rows) {
     table.append(h('div', { class: 'card backup' },
@@ -470,52 +654,20 @@ function drawBackups() {
         g.filter === 'all' && b.worldName ? h('span', { class: 'muted' }, ` · ${b.worldName}`) : null),
       h('p', { class: 'muted' }, [b.playTime && `Play time ${b.playTime}`, b.size].filter(Boolean).join(' · ')),
       h('div', { class: 'actions' },
-        disabledBtn('Restore as new world', can(state, 'restore'), () => restoreNew(b)),
+        disabledBtn('Restore as new save', can(state, 'restore'), () => restoreNew(b)),
         b.world && !b.gone ? disabledBtn(`Restore over ${b.worldName || b.world}`, can(state, 'restore'), () => restoreOver(b), { class: 'danger' }) : null,
         disabledBtn('Verify', can(state, 'verify'), () => run(() => post('/api/backups/verify', { backup: b.ref }), 'Verify started.')))));
   }
   out.push(table);
-  if (g.keep !== undefined) out.push(h('p', { class: 'muted' }, `Keeping the newest ${g.keep} per world (Settings), plus the newest one made before an update.`));
+  if (g.keep !== undefined) out.push(h('p', { class: 'muted' }, `Keeping the newest ${g.keep} per save (Backup settings below), plus the newest one made before an update.`));
+  out.push(backupSettings());
   return out.filter(Boolean);
 }
 
-async function restoreNew(b) {
-  const v = await dialog({ title: 'Restore as a new world', text: `Backup ${b.name} becomes a world of its own; `
-    + 'nothing running is touched. Load it afterwards from Worlds.', fields: [
-    { name: 'id', label: 'Id (optional)', pattern: '[a-z0-9][a-z0-9_-]{0,39}' },
-    { name: 'name', label: 'Display name (optional)', maxlength: 80 }], ok: 'Restore' });
-  if (!v) return;
-  run(() => post('/api/backups/restore', { backup: b.ref, mode: 'new', ...(v.id ? { id: v.id } : {}),
-    ...(v.name ? { name: v.name } : {}) }), 'Restore started.');
-}
-
-async function restoreOver(b) {
-  const running = b.running;
-  const text = `This replaces the current progress of ${b.worldName || b.world} with backup ${b.name}. Its save before `
-    + 'is kept in its previous/ folder' + (running ? ', and the newest save is backed up first. The world is running: '
-    + 'the server restarts for it.' : '.');
-  const v = await dialog({ title: `Restore over ${b.worldName || b.world}`, text,
-    choice: running ? { name: 'when', options: loadDialog({ id: b.world }, state).options } : null,
-    ok: `Restore over ${b.world}`, danger: true });
-  if (!v) return;
-  const send = (force) => post('/api/backups/restore', { backup: b.ref, mode: 'over',
-    ...(running ? { when: v.when } : {}), ...(force ? { force: true } : {}) });
-  // "Now" with players on: asked again, as for Load (the server refuses it otherwise).
-  let force = false;
-  const n = (state && state.players) || 0;
-  if (running && v.when === 'now' && n > 0) {
-    const d = loadDialog({ id: b.world }, state);
-    if (!(await dialog({ title: 'Players are connected', text: d.confirmNow(n), ok: 'Restore now', danger: true }))) return;
-    force = true;
-  }
-  run(() => send(force), 'Restore started.');
-}
-
-// -- Settings
-
-function drawSettings() {
+// The backup settings, under the list on the Backups tab.
+function backupSettings() {
   const v = settingsView(lists.settings);
-  if (!v) return [h('p', { class: 'muted' }, 'Loading…')];
+  if (!v) return h('section', { class: 'card' }, h('h2', {}, 'Backup settings'), h('p', { class: 'muted' }, 'Loading…'));
   const c = can(state, 'settings');
   const inputs = {};
   const rows = v.backups.map((r) => {
@@ -540,6 +692,48 @@ function drawSettings() {
     if (!Object.keys(set).length) return note('Nothing changed.', '');
     run(() => post('/api/settings', { set }), 'Saved. Backup settings apply within 15 seconds.');
   };
+  return h('section', { class: 'card' }, h('h2', {}, 'Backup settings'), rows,
+    h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok, onclick: save }, 'Save settings')));
+}
+
+async function restoreNew(b) {
+  const v = await dialog({ title: 'Restore as a new save', text: `Backup ${b.name} becomes a save of its own; `
+    + 'nothing running is touched. Load it afterwards from Saves.', fields: [
+    { name: 'id', label: 'Id (optional)', pattern: '[a-z0-9][a-z0-9_-]{0,39}' },
+    { name: 'name', label: 'Display name (optional)', maxlength: 80 }], ok: 'Restore' });
+  if (!v) return;
+  run(() => post('/api/backups/restore', { backup: b.ref, mode: 'new', ...(v.id ? { id: v.id } : {}),
+    ...(v.name ? { name: v.name } : {}) }), 'Restore started.');
+}
+
+async function restoreOver(b) {
+  const running = b.running;
+  const text = `This replaces the current progress of ${b.worldName || b.world} with backup ${b.name}. Its save before `
+    + 'is kept in its previous/ folder' + (running ? ', and the newest save is backed up first. This save is running: '
+    + 'the server restarts for it.' : '.');
+  const v = await dialog({ title: `Restore over ${b.worldName || b.world}`, text,
+    choice: running ? { name: 'when', options: loadDialog({ id: b.world }, state).options } : null,
+    ok: `Restore over ${b.world}`, danger: true });
+  if (!v) return;
+  const send = (force) => post('/api/backups/restore', { backup: b.ref, mode: 'over',
+    ...(running ? { when: v.when } : {}), ...(force ? { force: true } : {}) });
+  // "Now" with players on: asked again, as for Load (the server refuses it otherwise).
+  let force = false;
+  const n = (state && state.players) || 0;
+  if (running && v.when === 'now' && n > 0) {
+    const d = loadDialog({ id: b.world }, state);
+    if (!(await dialog({ title: 'Players are connected', text: d.confirmNow(n), ok: 'Restore now', danger: true }))) return;
+    force = true;
+  }
+  run(() => send(force), 'Restore started.');
+}
+
+// -- Settings
+
+function drawSettings() {
+  const v = settingsView(lists.settings);
+  if (!v) return [h('p', { class: 'muted' }, 'Loading…')];
+  const c = can(state, 'settings');
   const mods = h('textarea', { rows: 5, disabled: !c.ok, spellcheck: 'false', 'aria-label': 'Extra mods' });
   mods.value = v.mods.text;
   const saveMods = () => run(() => post('/api/settings', { set: { mods: mods.value.split(/[\s,]+/).filter(Boolean) } }),
@@ -548,8 +742,6 @@ function drawSettings() {
   const pinNew = h('input', { type: 'password', autocomplete: 'new-password', 'aria-label': 'New PIN', minlength: 4, maxlength: 64 });
   const pinBody = (extra) => ({ ...(v.pin.set ? { current: pinCur.value } : {}), ...extra });
   return [
-    h('section', { class: 'card' }, h('h2', {}, 'Backups'), rows,
-      h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok, onclick: save }, 'Save'))),
     h('section', { class: 'card' }, h('h2', {}, 'Extra mods'),
       h('p', { class: 'muted' }, 'One Thunderstore package per line: Author-Name (kept at the newest version) or '
         + 'Author-Name-1.2.3 (that version). Changes apply after a container restart. Players need the same mods.'),
@@ -560,18 +752,19 @@ function drawSettings() {
         + (v.mods.restartNeeded ? '. Restart the container to apply the list above.' : '')),
       h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok, onclick: saveMods }, 'Save mods'))),
     h('section', { class: 'card' }, h('h2', {}, 'Access'),
-      h('p', {}, v.pin.set ? `A PIN protects every change on this page${v.pin.from === 'template' ? ' (set from the template)' : ''}.`
+      h('p', {}, v.pin.set ? 'A PIN protects every change on this page.'
         : 'No PIN: anyone on your home network can make changes here.'),
-      h('p', { class: 'muted' }, 'Use 6 characters or more. The page is plain HTTP: the PIN crosses the network unencrypted, '
-        + 'so keep it to your home network, or put a reverse proxy with TLS in front.'),
+      h('p', { class: 'muted' }, 'The PIN is set here only. Use 6 characters or more. The page is plain HTTP: the PIN '
+        + 'crosses the network unencrypted, so keep it to your home network, or put a reverse proxy with TLS in front.'),
       h('div', { class: 'pin-fields' }, v.pin.set ? h('label', {}, 'Current PIN ', pinCur) : null, h('label', {}, 'New PIN ', pinNew)),
       h('div', { class: 'actions' },
         h('button', { type: 'button', disabled: !c.ok, onclick: () => run(() => post('/api/pin', pinBody({ new: pinNew.value })), 'PIN saved.') }, v.pin.set ? 'Change PIN' : 'Set PIN'),
         v.pin.set ? h('button', { type: 'button', class: 'danger', disabled: !c.ok, onclick: () => run(() => post('/api/pin', pinBody({ remove: true })), 'PIN removed.') }, 'Remove PIN') : null),
-      h('p', { class: 'muted' }, 'Forgot it? In the container\'s console: dsp-backup settings reset pin')),
+      h('p', { class: 'muted' }, 'Forgot it? In the container\'s console: dsp-backup settings reset pin (it removes the PIN; '
+        + 'set a new one here).')),
     h('section', { class: 'card' }, h('h2', {}, 'About'),
       h('p', {}, 'A template variable only gives a setting its first value; after that this page wins. "Use template value" '
-        + 'goes back to what the template says.'),
+        + 'goes back to what the template says. The backup settings are on the Backups tab.'),
       h('p', { class: 'muted' }, serverView(state, now(), null).versions || ''),
       h('p', {}, h('a', { href: 'https://github.com/matthewariel/dsp-nebula-server#readme', target: '_blank', rel: 'noopener noreferrer' }, 'README and help'))),
   ];
@@ -629,4 +822,4 @@ $('logout-btn').addEventListener('click', () => run(() => post('/api/logout', {}
 // Keep the step's clock ticking between two replies, without asking the container.
 setInterval(() => { if (state && misses < 3 && !document.hidden && !$('setup-view').hidden) drawSteps(state.status || { state: 'checking' }); }, 1000);
 render();
-poll();
+poll().then(logPoll);

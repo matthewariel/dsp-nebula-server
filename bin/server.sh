@@ -64,7 +64,7 @@ mkdir -p /data/logs "$game" "$saves"
 needs_attention() {
   local pid
   log "ERROR: $1"
-  log "Worlds: waiting. Load another world (WebUI, or \`dsp-backup world load <id> --now\` in the console), or stop the container."
+  log "Saves: waiting. Load another save (WebUI, or \`dsp-backup world load <id> --now\` in the console), or stop the container."
   DSP_NEEDS_ATTENTION="$1"; export DSP_NEEDS_ATTENTION
   login_status needs-attention "$1"
   restart_for=""
@@ -89,7 +89,7 @@ world_apply() {
   DSP_SWITCHING=""
   if [[ -f /data/.world-request.json ]]; then
     DSP_SWITCHING="$(json_get to </data/.world-request.json)"; export DSP_SWITCHING
-    login_status switching "Switching worlds${DSP_SWITCHING:+ to $DSP_SWITCHING}"
+    login_status switching "Switching saves${DSP_SWITCHING:+ to $DSP_SWITCHING}"
   fi
   out="$(dsp-backup world apply --json "$@")" || rc=$?
   DSP_SWITCHING=""
@@ -108,12 +108,10 @@ DSP_WORLD=""
 if [[ "$mode" == server ]]; then
   dsp-backup settings seed || log "WARNING: Settings: could not read or write data/settings.json"
   MODS="$(dsp-backup settings get mods || printf '%s' "${MODS:-}")"; export MODS
-  # Stored now (dsp-web seeds it too): the game, Steam and the mods have no need of it in their environment.
-  unset WEBUI_PIN
 fi
 if [[ "$worlds" != off ]]; then
   printf '%s\n' "$$" >/tmp/dsp-server.pid
-  dsp-backup world init >/dev/null || log "WARNING: Worlds: could not set up the saves folder (see the line above)"
+  dsp-backup world init >/dev/null || log "WARNING: Saves: could not set up the saves folder (see the line above)"
   if [[ -f /data/.world-request.json ]]; then world_apply; fi
   if [[ -z "${SAVE:-}" ]]; then
     rm -f /data/.save-applied
@@ -259,7 +257,7 @@ if declare -F hook_prepare >/dev/null; then hook_prepare; fi
 
 # A switch asked for while this start was getting ready: start again at once, which carries it out.
 if [[ "$restart_for" == switch ]]; then
-  log "Worlds: a switch was requested; starting again to carry it out"
+  log "Saves: a switch was requested; starting again to carry it out"
   DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
     restart_self "$@"
 fi
@@ -427,8 +425,8 @@ case "$restart_for" in
     if [[ -f /data/.world-request.json ]]; then DSP_SWITCHING="$(json_get to </data/.world-request.json)"; fi
     export DSP_SWITCHING
     rm -f "$LOGIN_STATUS_FILE"; login_status switching "Saving before the switch"
-    save_and_stop || log "Worlds: the save before the switch did not complete; the newest complete save goes with the world"
-    log "Restarting the server to switch worlds"
+    save_and_stop || log "Saves: the save before the switch did not complete; the newest complete save goes along"
+    log "Restarting the server to switch saves"
     DSP_UNATTENDED=1 DSP_RESTART=switch DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@" ;;
   rollback)
@@ -448,10 +446,10 @@ if [[ "$worlds" != off ]] && ! grep -q '==== Game load completed ====' "$game/Be
   fail_rc=0
   DSP_GAME_LOG="$game/BepInEx/LogOutput.log" dsp-backup world failed "the game ended before it had loaded (exit $rc)" || fail_rc=$?
   case "$fail_rc" in
-    0) log "Worlds: restarting to switch back"
+    0) log "Saves: restarting to switch back"
        DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
          restart_self "$@" ;;
-    3) needs_attention "The world ${DSP_WORLD:-} did not load (exit $rc). Pick another world." ;;
+    3) needs_attention "The save ${DSP_WORLD:-} did not load (exit $rc). Pick another save." ;;
   esac
 fi
 exit "$rc"
