@@ -274,6 +274,21 @@
   .upload-head code { flex: 0 1 auto; }
   .upload-head .muted, .upload-head .bad-text { flex: 1; }
   .bad-text { color: var(--bad); }
+  /* The save finder: the folder's path, then the saves found in it. */
+  .finder-steps { margin: 12px 0; padding-left: 22px; overflow-wrap: anywhere; }
+  .finder-steps > li { margin: 0 0 14px; }
+  .path-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .path-row code { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; user-select: all; }
+  .os-pick { display: inline-flex; gap: 6px; flex-wrap: wrap; vertical-align: middle; }
+  .os-pick button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
+  .found-list { list-style: none; margin: 8px 0 12px; padding: 0; }
+  .found { display: flex; gap: 12px; align-items: center; padding: 8px 4px; border-top: 1px solid var(--line); cursor: pointer; }
+  .found.off { cursor: not-allowed; }
+  .found.off img { opacity: .5; }
+  .found input { flex: none; }
+  .found img, .no-shot { flex: none; width: 96px; height: 54px; object-fit: cover; border-radius: 6px; background: var(--panel2); }
+  .found-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+  .found-text .badge { margin-left: 8px; }
   .track { list-style: none; margin: 10px 0 0; padding: 0; font-size: 14px; }
   .card.backup b { font-family: var(--mono); font-weight: 500; color: var(--bright); }
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line2); border-radius: var(--r);
