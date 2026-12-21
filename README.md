@@ -78,8 +78,9 @@ docker compose up -d
 docker compose logs -f      # open http://localhost:8479/ when the log asks for the sign-in
 ```
 
-Everything is kept in `./dsp-nebula/`. The compose file lists every setting with its default; see
-[Settings](#settings).
+Everything is kept in `./dsp-nebula/`. The compose file sets only what Docker needs; the settings are in the
+WebUI, and the compose file lists the variables that can give them a first value as comments (see
+[Environment variables](#environment-variables-compose--docker-run)).
 
 ### docker run
 
@@ -95,7 +96,8 @@ docker run -d --name dsp-nebula --init --restart unless-stopped --stop-timeout 1
 docker logs -f dsp-nebula   # open http://localhost:8479/ when the log asks for the sign-in
 ```
 
-Other settings go in as more `-e NAME=value` lines (see [Settings](#settings)). Portainer and the container
+A setting's first value can go in as more `-e NAME=value` lines (see
+[Environment variables](#environment-variables-compose--docker-run)); after that the WebUI wins. Portainer and the container
 apps of NAS systems ask for the same things in their own forms: the image, the two ports, one folder mounted at
 `/appdata`, `PUID` and `PGID`, and a stop timeout of 150 seconds if the form has one.
 
@@ -128,8 +130,10 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
   the page, or copy them into the import folder).
 - **Backups:** the backup settings (on or off, how often, how many, compression), and the backups of each save,
   newest first, with *Restore as new save*, *Restore over <save>* and *Verify*.
-- **Settings:** multiplayer (join password, player commands; see
-  [Player commands and passwords](#player-commands-and-passwords)), extra mods, the PIN, and the versions.
+- **Settings:** every other setting, in cards: *Game* (ticks per second, worker threads, Steam offline mode, extra
+  mods), *Multiplayer* (join password, player commands; see
+  [Player commands and passwords](#player-commands-and-passwords)), *Updates*, *Advanced*, *Access* (the PIN), and
+  the versions. See [Settings](#settings).
 
 The header shows the address, the game port, how long the game has run and when the next backup is due on the
 left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game versions, and the status:
@@ -196,9 +200,10 @@ Optional, 4 to 64 characters (6 or more recommended).
 
 ### WEBUI=off
 
-Set *WebUI* (`WEBUI`, under *Show more settings*) to `off` to run without it. Port 8479 then answers only while a
+Set *WebUI* (`WEBUI`, under *Show more settings* in the template) to `off` to run without it. Port 8479 then answers only while a
 setup step or a Steam sign-in needs the page, as in 1.0, and only for that. Saves, backups and settings are then
-done with the template variables and the console (`dsp-backup world ...`, `dsp-backup settings ...`).
+done in the container's console (`dsp-backup world ...`, `dsp-backup settings ...`), and `SAVE` and `RESTORE`
+work as in 1.0 (see [Environment variables](#environment-variables-compose--docker-run)).
 
 ## Folders
 
@@ -238,36 +243,63 @@ When the container finds its folders on the share layer, the log says so in one 
 
 ## Settings
 
-The WebUI holds the backup settings (*Backups* tab) and the extra mods (*Settings* tab). **The WebUI wins:** the template
-variables `BACKUP_KEEP`, `BACKUP_EVERY`, `BACKUP_COMPRESSION` and `MODS` only give each setting its first value
-(the start after the install, or after an update to 1.1). The value is stored in `data/settings.json`, and the
-WebUI shows it as *seeded from template*. Change it in the WebUI afterwards (*set here*); a later change of the
-template variable is then ignored, and the log says so at the next start. To take the template's value again,
-press *Use template value* next to it (the WebUI shows *Template says ... (ignored)* there). A setting nobody has
-set shows *default*. Backup settings apply within 15 seconds; mods at the next container restart.
+Every setting is set in the WebUI:
 
-All other variables work as before: they apply at every start. In the Unraid template, only the ports, *Appdata*
-and *Backups* are shown; everything else is under *Show more settings*.
+- *Settings > Game*: ticks per second, worker threads, Steam offline mode, extra mods.
+- *Settings > Multiplayer*: join password, player commands, pause, invincibility (see
+  [Player commands and passwords](#player-commands-and-passwords)).
+- *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned).
+- *Settings > Advanced*: stop wait, save load time-out, how long deleted saves are kept, Steam wait, extra game
+  arguments.
+- *Settings > Access*: the PIN (see [PIN](#pin)).
+- *Backups > Backup settings*: on or off, how often, how many, compression (see [Backups](#backups)).
+
+Each setting shows where its value comes from: *default*, *seeded from template* (a variable gave the first
+value) or *set here*. Settings marked *Applies at the next restart* are read when the server starts; after a
+change the card offers *Restart when nobody is on* and *Restart now*. The others apply at once (within 15 seconds).
+The values are kept in `data/settings.json`.
+
+The Unraid template only has what Docker itself needs: the game port, the WebUI port, *Appdata* and *Backups*,
+and under *Show more settings* *WebUI* (on or off), `PUID` and `PGID`. An older template's variables (from 1.0 or a
+1.1 test build) stay in your container until you remove them (*Edit*, then *Remove* next to each); they do no harm,
+since they only seed a first value.
+
+### Environment variables (Compose / docker run)
+
+With Compose or `docker run` you can still give a setting its first value with a variable. **The WebUI wins:** a
+variable only sets the first value (the first start, or the first start after an update to 1.1), which is stored
+and shown as *seeded from template*. Change it in the WebUI afterwards (*set here*); a later change of the variable
+is then ignored, and the log says so at the next start. To take the variable's value again, press *Use template
+value* next to the setting (the WebUI shows *Template says ... (ignored)* there). A value that is not valid is
+ignored with a line in the log, and the default applies.
 
 | Variable | What it does |
 |---|---|
-| `WEBUI` | `on` (default): the WebUI runs all the time. `off`: only the setup page, when a sign-in needs it. See [WEBUI=off](#webuioff). |
-| `SAVE` | A save's id to switch to (see [Saves](#saves)), or the name of a save file in the running save's Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. A switch already under way finishes first. Empty (normal): the running save goes on from its newest progress. |
-| `TRASH_DAYS` | Days a deleted save stays in `saves/trash/` before it is removed for good. Default 14. |
-| `WORLD_LOAD_TIMEOUT_MIN` | Minutes a save may take to load after a switch before the server switches back to the save before. Default 30. |
-| `UPS` | Simulation speed in ticks per second. Empty: the game's default of 60. |
-| `NEBULA_VERSION` | Empty (normal): the newest Nebula, kept up to date. A version number pins Nebula; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
-| `MODS` | First value only (then the WebUI's *Settings > Extra mods*). More mods from Thunderstore, as `Author-Name` (kept at the newest version) or `Author-Name-1.2.3` (that version), separated by spaces. Their dependencies are added too. |
-| `AUTO_UPDATE` | `on` (default): the game, Nebula and the mods update by themselves. `off`: never look. See [Updating](#updating). |
-| `UPDATE_CHECK_HOURS` | How often a running server looks for updates, default `6`. `0`: only when the container starts. |
-| `BACKUP_KEEP` | First value only. Backups to keep per save, default `12`. `0`: no backups. See [Backups](#backups). |
+| `PUID`, `PGID` | Owner of the files. Unraid: `99` and `100`; most Linux systems: your own user, `1000`. Read at every start. |
+| `WEBUI` | `on` (default): the WebUI runs all the time. `off`: only the setup page, when a sign-in needs it. See [WEBUI=off](#webuioff). Read at every start. |
+| `LOGIN_URL` | The WebUI's address, only for the log line that asks for the sign-in. |
+| `AUTO_UPDATE` | First value only (*Settings > Updates*). `on` (default): the game, Nebula and the mods update by themselves. `off`: never look. See [Updating](#updating). |
+| `UPDATE_CHECK_HOURS` | First value only. How often a running server looks for updates, default `6`. `0`: only at a start. |
+| `NEBULA_VERSION` | First value only. Empty (default): the newest Nebula, kept up to date. A version number such as `0.9.27` pins it; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
+| `MODS` | First value only (*Settings > Game > Extra mods*). More mods from Thunderstore, as `Author-Name` (kept at the newest version) or `Author-Name-1.2.3` (that version), separated by spaces. Their dependencies are added too. |
+| `UPS` | First value only (*Settings > Game*). Simulation speed in ticks per second, 1 to 1000. Empty (default): the game's 60. |
+| `WORKERS` | First value only. Simulation worker threads: `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or a number from 0 to 999. |
+| `STEAM_OFFLINE` | First value only. `1` (default) runs Steam offline, which is meant to leave your account free for your own PC. `0`: online, only for a server with its own Steam account. |
+| `BACKUP_KEEP` | First value only (*Backups > Backup settings*). Backups to keep per save, default `12`. `0`: no backups. See [Backups](#backups). |
 | `BACKUP_EVERY` | First value only. Minutes between backups while the server runs, default `60`. `0`: only at start and before updates. |
 | `BACKUP_COMPRESSION` | First value only. `0` to `4`, default `2`. See [Backups](#backups). |
-| `RESTORE` | Normally empty. The name of a backup to restore once at the next start. See [Restore](#restore). |
-| `WORKERS` | Simulation worker threads. `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or give a number. |
-| `STEAM_OFFLINE` | `1` (default) runs Steam offline, which is meant to leave your account free for your own PC. |
-| `PUID`, `PGID` | Owner of the files. Unraid: `99` and `100`. |
-| `STOP_WAIT`, `STEAM_WAIT`, `EXTRA_ARGS` | Advanced; normally left as they are. See [docs/how-it-works.md](docs/how-it-works.md#server-settings). |
+| `STOP_WAIT` | First value only (*Settings > Advanced*). Seconds a stop waits for the exit save, default `90`; keep it at least 45 below the container's stop timeout. See [Stopping](#stopping-and-unraids-time-outs). |
+| `WORLD_LOAD_TIMEOUT_MIN` | First value only. Minutes a save may take to load after a switch before the server switches back to the save before, default `30`. `0`: no limit. |
+| `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`. |
+| `STEAM_WAIT` | First value only. Seconds a start waits for Steam before giving up, default `180`. |
+| `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
+| `SAVE` | Not a setting: a one-shot action. A save's id to switch to (see [Saves](#saves)), or the name of a save file in the running save's Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. A switch already under way finishes first. In the WebUI: *Saves* > *Load*. |
+| `RESTORE` | Not a setting: a one-shot action. The name of a backup to restore once at the next start. In the WebUI: *Backups* > *Restore*. See [Restore](#restore). |
+
+`SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Restore*
+buttons do the same without a restart, so they are not in the Unraid template or on the Settings tab. The advanced
+variables for special cases (`SETUP`, `STEAM_ARGS`, `NEW_GAME`, ...) are in
+[docs/how-it-works.md](docs/how-it-works.md#server-settings).
 
 Nebula's own settings are in `data/game/BepInEx/config/nebula.cfg`. The join password, player commands, pause
 and invincibility are set in the WebUI (*Settings > Multiplayer*, see
@@ -308,14 +340,14 @@ they apply at that start. Per-player admins are planned with a later plugin.
 ## Mods
 
 - The server installs Nebula and what Nebula needs by itself. The list is in `mods/profile.lock`.
-- More mods from Thunderstore: list them in the WebUI's *Settings > Extra mods* (or in `MODS` before the first
-  start) and restart the container.
+- More mods from Thunderstore: list them in the WebUI's *Settings > Game > Extra mods* (or in `MODS` before the
+  first start) and restart the container.
 - Your own files: put Thunderstore zip files, plugin folders or single `.dll` files in `mods/user/`
   and restart. The log lists what was added. Dependencies of these are not downloaded; the log names
   a missing one.
 - Config files that come in your zips are only added once. Changes you make to them in
   `data/game/BepInEx/config/` are kept.
-- Players need the same mods as the server, in the same versions. Mods named without a version in `MODS`
+- Players need the same mods as the server, in the same versions. Mods named without a version in the list
   follow the newest version, like Nebula; pin one (`Author-Name-1.2.3`) to keep it where it is.
 
 ## Saves
@@ -362,8 +394,8 @@ saves/
 - **Switch saves, with the WebUI:** *Saves* > *Load* on a save's card > *When nobody is connected* (the default:
   after 5 minutes without players) or *Now* (it asks again when players would be disconnected). A pending switch
   can be cancelled on the *Server* tab.
-- **The same by hand:** set `SAVE` to a save's id and apply: it is applied once, so you do not have to clear it
-  again (the WebUI shows a note while it is set). Or in the container's console: `dsp-backup world load <id>` (add
+- **The same by hand:** with Compose or `docker run`, set `SAVE` to a save's id and start: it is applied once, so
+  you do not have to clear it again (the WebUI shows a note while it is set). Or in the container's console: `dsp-backup world load <id>` (add
   `--now` to switch at once). If the new save does not load, the server switches back by itself and shows why on
   the WebUI. The save that failed keeps its files and its `previous/` folder (its autosaves from its last good
   run) as they were; what the failed load left behind goes to `previous/failed-<time>/`.
@@ -379,7 +411,7 @@ saves/
   of a new install names your save with a random galaxy name, like `cygnus-drift` or `pale-orion-reach`; that
   name is the save's folder, its file names and what the WebUI and the log show. Each new galaxy gets a random
   seed (Nebula picks one unless `galaxySeed` is set in `nebulaGameDescSettings.cfg`).
-- Mods (*Settings > Extra mods*) are the same for every save.
+- Mods (*Settings > Game > Extra mods*) are the same for every save.
 - The server backs up the running save by itself: see [Backups](#backups).
 
 Give the server time to save when it stops: see [Stopping and Unraid's time-outs](#stopping-and-unraids-time-outs).
@@ -387,7 +419,8 @@ Give the server time to save when it stops: see [Stopping and Unraid's time-outs
 ## Stopping and Unraid's time-outs
 
 The server saves the game when it stops, as `_lastexit_`. That exit save took 5-6 s with saves of 660-860 MB and
-52 s with a 12.5 GB save; closing the game and Steam afterwards takes up to 45 s more. The container asks Docker
+52 s with a 12.5 GB save; closing the game and Steam afterwards takes up to 45 s more. The server waits for the
+exit save up to *Stop wait* (WebUI, *Settings > Advanced*, 90 s by default; read at the stop). The container asks Docker
 for 150 s (`--stop-timeout=150` in the template), but on Unraid that only applies to a plain `docker stop` on the
 command line:
 
@@ -431,7 +464,7 @@ The exit save itself cannot take your game with it:
 The server backs up the save it loaded when it starts, then the game's newest autosave every hour while it
 runs, and the newest save before every update and every restore. The newest 12 of each save are kept, plus
 the newest one made before an update. *Backup settings* on the WebUI's *Backups* tab changes all of this (the
-template's `BACKUP_*` variables only give the first values, see [Settings](#settings)); *Back up now* on the
+`BACKUP_*` variables only give the first values, see [Settings](#settings)); *Back up now* on the
 *Server* or *Backups* tab makes one at once.
 
 - **Where:** the *Backups* path (`/mnt/user/appdata/dsp-nebula/backups` by default; with Compose
@@ -485,14 +518,14 @@ With the WebUI: *Backups*, pick the save, then on a backup:
 - Restores and imports run at the lowest priority while the game runs, at most 100 MB/s, and pause while the game
   saves.
 
-By hand, with `RESTORE`:
+By hand, with `RESTORE` (Compose or `docker run`; the Unraid template does not have it, use the WebUI there):
 
 1. Find the backup's name: the log names the newest at every start (`Backups: 12 kept in /backups, newest ...`).
    All of them: open the container's console and run `dsp-backup list`.
-2. Set *Restore backup* (`RESTORE`) to that name and start (or restart) the server.
+2. Set `RESTORE` to that name and start (or restart) the container.
 3. The server first backs up the current save, then puts the backup in the Save folder as a new save named
    `restored-<date>_<time>`, and loads it. Nothing is overwritten.
-4. Clear *Restore backup* again. While it stays set, later starts do not restore again, but setting it to another
+4. Clear `RESTORE` again. While it stays set, later starts do not restore again, but setting it to another
    name does. `RESTORE` takes backups of the running save (and those from 1.0).
 
 Backups are kept per save, in `backups/<id>/`; those from 1.0 stay where they are and count as `main`'s
@@ -556,7 +589,7 @@ column above. Check again as your factory grows.
 The server keeps the game, Nebula and the mods up to date by itself. You do not need to do anything when the
 game or Nebula is updated.
 
-- **When:** at every start, and every 6 hours while it runs (`UPDATE_CHECK_HOURS`). A running server applies an
+- **When:** at every start, and every 6 hours while it runs (*Settings > Updates*). A running server applies an
   update by saving and restarting once nobody has been connected for 5 minutes. It never removes a player:
   players whose game or Nebula has already updated cannot join the old server anyway, so it empties by itself.
 - **How:** each Nebula release is made for exactly one game version. The server takes the newest Nebula and
@@ -575,8 +608,9 @@ game or Nebula is updated.
   `mods/.previous`), the log says `Nebula ... did not load with game ...; went back to ...`, and that pair is not
   tried again (when the game just stopped while loading, without Nebula's own error, it is tried again after 24
   hours: that can be a one-off). The next Nebula release is tried by itself.
-- **Pinning:** set `NEBULA_VERSION` to a version to stay on it; the game then stays on the version that Nebula
-  is made for. `AUTO_UPDATE=off` turns all of this off (the server then never looks, as in older releases).
+- **Pinning:** *Settings > Updates > Nebula version*: *Pinned* and a version to stay on it; the game then stays on
+  the version that Nebula is made for. *Automatic updates* off turns all of this off (the server then never looks,
+  as in older releases).
 - **The image itself** (the server's own scripts): on Unraid use the Docker tab and *apply update*. With Compose:
   `docker compose pull && docker compose up -d`.
 
@@ -600,7 +634,7 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 | `Steam needs a new sign-in before the game can be updated` | Restart the container and open the WebUI to sign in. Until then the server runs the game it has. |
 | `Nebula ... did not load with game ...; went back to ...` | An update did not load. The previous game and mods are back; the next Nebula release is tried by itself. |
 | `Backups: 12 backups of about ... need about ...` | The kept backups would not fit on the disk. Lower *Backups to keep* (WebUI, *Backups*), or point *Backups* at a bigger disk. |
-| `Settings: BACKUP_KEEP=24 in the template is ignored` | The WebUI's value wins. Change it there, or press *Use template value* next to it. See [Settings](#settings). |
+| `Settings: BACKUP_KEEP=24 in the template is ignored` (or another variable) | The WebUI's value wins. Change it there, or press *Use template value* next to it. See [Environment variables](#environment-variables-compose--docker-run). |
 | The WebUI says *Read-only* | Opened by a name that is not a home-network name, or a PIN is set and this browser has not entered it. See [WebUI](#webui). |
 | The WebUI shows *No save could be loaded* | The save did not load and there was none to go back to. *Try again*, or load another save on *Saves*. |
 | An upload on the *Saves* tab stops with *the connection broke off* | The container log says why (often: not enough free disk space, or a file that is not a save). Large saves can also be copied into `saves/import/` over the network share. |

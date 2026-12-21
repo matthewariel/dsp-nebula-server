@@ -7,7 +7,8 @@
 # Keeping the game and the mods up to date afterwards is update.sh's part (AUTO_UPDATE).
 # Environment: SETUP=off (never run this; missing parts are errors, as before), NEBULA_VERSION (a version; empty or
 #   "latest": the newest), MODS (more Thunderstore packages, "Author-Name"
-#   or "Author-Name-1.2.3", separated by spaces or commas), GAME_STALL (seconds without any download progress
+#   or "Author-Name-1.2.3", separated by spaces or commas); in mode server these two are settings (the WebUI wins,
+#   read as DSP_CFG_NEBULA_VERSION and DSP_CFG_MODS: lib.sh, settings_load), GAME_STALL (seconds without any download progress
 #   before giving up, default 600), LOGIN_URL (address of the setup page, only for the log), NOVNC_PORT.
 
 # Left by the server when Steam asked for a sign-in again; the next first_run then opens the sign-in page.
@@ -200,9 +201,9 @@ game_install() {
 # What the mod profile should hold: Nebula (its dependencies, BepInEx among them, follow by themselves) plus MODS.
 # Nebula without a version (NEBULA_VERSION empty or "latest") is the newest; with AUTO_UPDATE it stays the newest.
 mods_spec() {
-  local nebula="${NEBULA_VERSION:-}" spec=nebula-NebulaMultiplayerMod extra
+  local nebula="${DSP_CFG_NEBULA_VERSION-${NEBULA_VERSION:-}}" spec=nebula-NebulaMultiplayerMod extra
   [[ -z "$nebula" || "${nebula,,}" == latest ]] || spec+="-$nebula"
-  extra="${MODS:-}"; read -ra extra <<<"${extra//,/ }"
+  extra="${DSP_CFG_MODS-${MODS:-}}"; read -ra extra <<<"${extra//,/ }"
   echo "$spec${extra[*]:+ ${extra[*]}}"
 }
 # spec_names SPEC...: the package names without versions ("Author-Name"), sorted, one line.

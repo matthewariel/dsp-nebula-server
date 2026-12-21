@@ -724,7 +724,48 @@ PY
 eq "no bare wait or wait -n in the server scripts" "" "$bare"
 # Settings: seeded at each start in mode server, before the worlds; MODS comes from them.
 eq "settings: seeded before world init" yes "$(before 'dsp-backup settings seed' 'dsp-backup world init')"
-eq "settings: MODS from the settings, before the setup" yes "$(before 'MODS="$(dsp-backup settings get mods' '  first_run')"
+eq "settings: read (settings_load --started) after the seed and before the setup" yesyes "$(before 'dsp-backup settings seed' '  settings_load --started')$(before '  settings_load --started' '  first_run')"
+# The template's variables stay as they came in (the next start seeds from them): server.sh never writes them.
+eq "settings: server.sh never writes a template variable" "" "$(grep -nE '^[[:space:]]*(export[[:space:]]+)?(MODS|UPS|EXTRA_ARGS|WORKERS|STEAM_OFFLINE|STEAM_WAIT|STOP_WAIT|AUTO_UPDATE|UPDATE_CHECK_HOURS|NEBULA_VERSION|TRASH_DAYS|WORLD_LOAD_TIMEOUT_MIN)=' "$srv" "$here/../bin/lib.sh" "$here/../bin/update.sh" "$here/../bin/firstrun.sh")"
+eq "settings: the keeper gets no AUTO_UPDATE of its own (it reads the settings)" 0 "$(grep -c 'AUTO_UPDATE=' "$srv")"
+eq "settings: UPS, extra arguments and workers from the settings" 3 "$(grep -cE '^ups="\$\{DSP_CFG_UPS-\$\{UPS:-\}\}"$|^read -ra extra <<<"\$\{DSP_CFG_EXTRA_ARGS-\$\{EXTRA_ARGS:-\}\}"; args\+=|^workers="\$\{DSP_CFG_WORKERS-\$\{WORKERS:-\}\}"; workers="\$\{workers:-\$WORKERS_DEFAULT\}"$' "$srv")"
+eq "settings: the stop wait is read at the stop" 1 "$(grep -cF 'for _ in $(seq "$(stop_wait_now)"); do' "$srv")"
+# settings_load against the real dsp-backup, in a data folder of its own: the variable seeds the first value, a
+# change in the WebUI wins, "Use template value" takes the variable again; the environment is never written.
+sl="$tmp/sl"; mkdir -p "$sl/bin" "$sl/data"
+printf '#!/usr/bin/env bash\nexec python3 -I %q "$@"\n' "$here/../bin/dsp-backup" >"$sl/bin/dsp-backup"; chmod +x "$sl/bin/dsp-backup"
+sl_run() {  # sl_run CODE: in a bash of its own, lib.sh, firstrun.sh and update.sh sourced, PATH with dsp-backup
+  ( export PATH="$sl/bin:$PATH" DSP_DATA="$sl/data" DSP_BACKUP_AS_ROOT=1 DSP_BACKUPS="$sl/backups" DSP_WORLDS="$sl/worlds"
+    set -euo pipefail
+    # shellcheck source=../bin/lib.sh
+    source "$here/../bin/lib.sh"; source "$here/../bin/firstrun.sh"; source "$here/../bin/update.sh"
+    eval "$1" ) 2>/dev/null
+}
+web_set() { printf '%s' "$1" | PATH="$sl/bin:$PATH" DSP_DATA="$sl/data" DSP_BACKUP_AS_ROOT=1 dsp-backup settings set --json >/dev/null 2>&1; }
+eq "settings_load: seeded from the variables" "40|4|0|-x|on|0.9.20|nebula-NebulaMultiplayerMod-0.9.20 A-B|1|40" \
+  "$(UPS=40 WORKERS=4 STEAM_OFFLINE=0 EXTRA_ARGS=-x NEBULA_VERSION=0.9.20 MODS=A-B sl_run 'dsp-backup settings seed; settings_load --started; echo "$DSP_CFG_UPS|$DSP_CFG_WORKERS|$DSP_CFG_STEAM_OFFLINE|$DSP_CFG_EXTRA_ARGS|$DSP_CFG_AUTO_UPDATE|$DSP_CFG_NEBULA_VERSION|$(mods_spec)|$(updates_on && echo 1)|$UPS"')"
+web_set '{"set": {"ups": 90, "workers": "game", "steam_offline": true, "extra_args": "", "auto_update": false, "nebula_version": "", "mods": []}}'
+eq "settings_load: the WebUI wins over the variables" "90|game|1||off||nebula-NebulaMultiplayerMod|0|40|0.9.20" \
+  "$(UPS=40 WORKERS=4 STEAM_OFFLINE=0 EXTRA_ARGS=-x NEBULA_VERSION=0.9.20 MODS=A-B sl_run 'dsp-backup settings seed; settings_load; echo "$DSP_CFG_UPS|$DSP_CFG_WORKERS|$(steam_offline_want)|$DSP_CFG_EXTRA_ARGS|$DSP_CFG_AUTO_UPDATE|$DSP_CFG_NEBULA_VERSION|$(mods_spec)|$(updates_on && echo 1 || echo 0)|$UPS|$NEBULA_VERSION"')"
+eq "settings_load: not exported (the next start reads the variables as they came in)" "" \
+  "$(UPS=40 sl_run 'settings_load; env | grep "^DSP_CFG_" || true')"
+web_set '{"reset": ["ups", "workers"]}'
+eq "settings_load: Use template value takes the variable again" "40|4" "$(UPS=40 WORKERS=4 sl_run 'settings_load; echo "$DSP_CFG_UPS|$DSP_CFG_WORKERS"')"
+eq "settings_load: workers left at the default give the hook's default" "|auto" "$(sl_run 'settings_load; workers="${DSP_CFG_WORKERS-${WORKERS:-}}"; echo "$DSP_CFG_WORKERS|${workers:-auto}"')"
+eq "settings_load: without dsp-backup the variables apply" "unset|33|0" \
+  "$(UPS=33 AUTO_UPDATE=off sl_run 'dsp-backup() { return 2; }; log() { :; }; settings_load; echo "${DSP_CFG_UPS-unset}|${DSP_CFG_UPS-${UPS:-}}|$(updates_on && echo 1 || echo 0)"')"
+# Other modes (no settings_load): the environment, as before.
+eq "no settings: the variables" "nebula-NebulaMultiplayerMod-0.9.1 X-Y|0|1" \
+  "$(NEBULA_VERSION=0.9.1 MODS=X-Y AUTO_UPDATE=OFF STEAM_OFFLINE=1 sl_run 'echo "$(mods_spec)|$(updates_on && echo 1 || echo 0)|$(steam_offline_want)"')"
+eq "steam offline: from the setting over the variable" "0|1|0" \
+  "$(STEAM_OFFLINE=1 sl_run 'DSP_CFG_STEAM_OFFLINE=0; a=$(steam_offline_want); DSP_CFG_STEAM_OFFLINE=1; b=$(steam_offline_want); unset DSP_CFG_STEAM_OFFLINE; c=$(STEAM_OFFLINE=0 steam_offline_want); echo "$a|$b|$c"')"
+# stop_wait_now (server.sh): read at the stop; when that fails, the value read at the start, the variable, 90.
+swn="$(sed -n '/^stop_wait_now() {$/,/^}$/p' "$srv")"
+eq "stop wait: read at the stop" 45 "$(sl_run "$swn"'; mode=server; printf "%s" "{\"set\": {\"stop_wait\": 45}}" | dsp-backup settings set --json >/dev/null; stop_wait_now')"
+mkdir -p "$sl/broken"; printf '#!/bin/sh\nexit 1\n' >"$sl/broken/dsp-backup"; chmod +x "$sl/broken/dsp-backup"
+eq "stop wait: settings not readable, then the start's value" 70 "$(sl_run "$swn"'; mode=server; PATH="$sl/broken:$PATH"; DSP_CFG_STOP_WAIT=70; stop_wait_now')"
+eq "stop wait: other modes, the variable" 120 "$(STOP_WAIT=120 sl_run "$swn"'; mode=other; stop_wait_now')"
+eq "stop wait: junk, then 90" 90 "$(STOP_WAIT=soon sl_run "$swn"'; mode=other; stop_wait_now')"
 eq "settings: the keeper gets no BACKUP_KEEP of its own" 0 "$(grep -c 'BACKUP_KEEP=' "$srv")"
 eq "settings: backups off for a mode becomes DSP_BACKUPS_OFF" 1 "$(grep -cF 'if [[ "$backups" == off ]]; then export DSP_BACKUPS_OFF=1' "$srv")"
 eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply --final$/ { w = NR } /^  login_status server-starting$/ { if (w && NR == w + 2) print "yes" }' "$srv")"

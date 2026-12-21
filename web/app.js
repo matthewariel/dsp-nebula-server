@@ -5,7 +5,8 @@ import { view, STEP_OF, STICKY } from './tracker.js';
 import {
   mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
-  headerView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName,
+  headerView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
+  serverSettingsChange,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -887,24 +888,16 @@ function drawSettings() {
   const v = settingsView(lists.settings);
   if (!v) return [h('p', { class: 'muted' }, 'Loading…')];
   const c = can(state, 'settings');
-  const mods = h('textarea', { rows: 5, disabled: !c.ok, spellcheck: 'false', 'aria-label': 'Extra mods' });
-  mods.value = v.mods.text;
-  const saveMods = () => run(() => post('/api/settings', { set: { mods: mods.value.split(/[\s,]+/).filter(Boolean) } }),
-    'Saved. The mods change at the next container restart.');
+  const cards = serverSettingsView(lists.settings, state);
+  const card = (id) => serverCard(cards.find((x) => x.id === id), c, id === 'game' ? modsPart(v, c) : null);
   const pinCur = h('input', { type: 'password', autocomplete: 'current-password', 'aria-label': 'Current PIN' });
   const pinNew = h('input', { type: 'password', autocomplete: 'new-password', 'aria-label': 'New PIN', minlength: 4, maxlength: 64 });
   const pinBody = (extra) => ({ ...(v.pin.set ? { current: pinCur.value } : {}), ...extra });
   return [
+    card('game'),
     multiplayerCard(c),
-    h('section', { class: 'card' }, h('h2', {}, 'Extra mods'),
-      h('p', { class: 'muted' }, 'One Thunderstore package per line: Author-Name (kept at the newest version) or '
-        + 'Author-Name-1.2.3 (that version). Changes apply after a container restart. Players need the same mods.'),
-      h('label', {}, mods), h('span', { class: 'badge' }, v.mods.badge),
-      v.mods.templateSays ? h('p', { class: 'warn-text' }, v.mods.templateSays, ' ',
-        h('button', { type: 'button', disabled: !c.ok, onclick: () => run(() => post('/api/settings', { reset: ['mods'] }), 'Template value applied.') }, 'Use template value')) : null,
-      h('p', { class: 'muted' }, `Installed now: ${v.mods.installed.join(', ') || 'none'}`
-        + (v.mods.restartNeeded ? '. Restart the container to apply the list above.' : '')),
-      h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok, onclick: saveMods }, 'Save mods'))),
+    card('updates'),
+    card('advanced'),
     h('section', { class: 'card' }, h('h2', {}, 'Access'),
       h('p', {}, v.pin.set ? 'A PIN protects every change on this page.'
         : 'No PIN: anyone on your home network can make changes here.'),
@@ -917,11 +910,115 @@ function drawSettings() {
       h('p', { class: 'muted' }, 'Forgot it? In the container\'s console: dsp-backup settings reset pin (it removes the PIN; '
         + 'set a new one here).')),
     h('section', { class: 'card' }, h('h2', {}, 'About'),
-      h('p', {}, 'A template variable only gives a setting its first value; after that this page wins. "Use template value" '
-        + 'goes back to what the template says. The backup settings are on the Backups tab.'),
+      h('p', {}, 'Every setting is kept here. A template or Compose variable only gives a setting its first value; '
+        + 'after that this page wins. "Use template value" goes back to what the variable says. The backup settings '
+        + 'are on the Backups tab.'),
       h('p', { class: 'muted' }, serverView(state, now(), null).versions || ''),
       h('p', {}, h('a', { class: 'touch', href: 'https://github.com/matthewariel/dsp-nebula-server#readme', target: '_blank', rel: 'noopener noreferrer' }, 'README and help'))),
   ];
+}
+
+// Extra mods, inside the Game card: a list of its own with its own Save (mods change when the server builds them).
+function modsPart(v, c) {
+  const mods = h('textarea', { rows: 5, disabled: !c.ok, spellcheck: 'false', 'aria-label': 'Extra mods' });
+  mods.value = v.mods.text;
+  const saveMods = () => run(() => post('/api/settings', { set: { mods: mods.value.split(/[\s,]+/).filter(Boolean) } }),
+    'Saved. The mods change at the next container restart.');
+  return h('div', { class: 'setting' }, h('h3', {}, 'Extra mods'),
+    h('p', { class: 'muted' }, 'One Thunderstore package per line: Author-Name (kept at the newest version) or '
+      + 'Author-Name-1.2.3 (that version). Changes apply after a container restart. Players need the same mods.'),
+    h('label', {}, mods), h('span', { class: 'badge' }, v.mods.badge),
+    v.mods.templateSays ? h('p', { class: 'warn-text' }, v.mods.templateSays, ' ',
+      h('button', { type: 'button', disabled: !c.ok, onclick: () => run(() => post('/api/settings', { reset: ['mods'] }), 'Template value applied.') }, 'Use template value')) : null,
+    h('p', { class: 'muted' }, `Installed now: ${v.mods.installed.join(', ') || 'none'}`
+      + (v.mods.restartNeeded ? '. Restart the container to apply the list above.' : '')),
+    h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok, onclick: saveMods }, 'Save mods')));
+}
+
+// What was typed into a server setting and not saved yet, by key: a redraw (a poll) keeps it. Cleared when its
+// card is saved.
+const drafts = {};
+
+// The input(s) of one server setting row; GET() reads them back in the form views.settingValue takes.
+function settingInput(r, c) {
+  const off = !c.ok;
+  const d = drafts[r.key];
+  const remember = (get) => () => { drafts[r.key] = get(); };
+  if (r.type === 'bool') {
+    const el = h('input', { type: 'checkbox', checked: d !== undefined ? d : r.value, disabled: off, 'aria-label': r.label });
+    const get = () => el.checked;
+    el.addEventListener('change', remember(get));
+    return { els: [el], get };
+  }
+  if (r.type === 'workers' || r.type === 'version') {
+    const cur = d !== undefined ? d : r.value;
+    const opts = r.type === 'workers' ? [['auto', 'Auto'], ['game', 'Game'], ['number', 'Number']] : [['newest', 'Newest'], ['pin', 'Pinned']];
+    const field = r.type === 'workers' ? 'number' : 'version';
+    const sel = h('select', { disabled: off, 'aria-label': r.label },
+      opts.map(([value, text]) => h('option', { value, selected: value === cur.mode ? true : null }, text)));
+    const box = r.type === 'workers'
+      ? h('input', { type: 'number', min: 0, max: 999, step: 1, value: cur.number, disabled: off, 'aria-label': `${r.label}: number`, placeholder: '0-999', class: 'short' })
+      : h('input', { type: 'text', value: cur.version, disabled: off, 'aria-label': `${r.label}: version`, placeholder: 'e.g. 0.9.27', class: 'short', spellcheck: 'false' });
+    const sync = () => { box.hidden = sel.value !== (r.type === 'workers' ? 'number' : 'pin'); };
+    sync();
+    const get = () => ({ mode: sel.value, [field]: box.value });
+    sel.addEventListener('change', () => { sync(); drafts[r.key] = get(); });
+    box.addEventListener('input', remember(get));
+    return { els: [sel, box], get };
+  }
+  const attrs = r.type === 'text'
+    ? { type: 'text', maxlength: 1000, spellcheck: 'false', class: 'wide' }
+    : { type: 'number', min: r.min, max: r.max, step: r.step, class: 'short', placeholder: r.type === 'ups' ? '60' : null };
+  const val = d !== undefined ? d : (r.value === null || r.value === undefined ? '' : r.value);
+  const el = h('input', { ...attrs, value: val, disabled: off, 'aria-label': r.label });
+  const get = () => el.value;
+  el.addEventListener('input', remember(get));
+  return { els: [el], get };
+}
+
+// The restart part of a card (VIEW: views.restartBits plus status): the note, then a pending request with Cancel,
+// or the two restart buttons.
+function restartPart(v, c) {
+  const out = [];
+  if (v.status) out.push(h('p', { class: v.restartNeeded ? 'warn-text' : 'muted' }, v.status));
+  if (v.restart && v.restartNeeded) {
+    out.push(h('p', { class: 'muted' }, v.restart.text),
+      h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok,
+        onclick: () => run(() => post('/api/restart', { when: 'cancel' }), 'Restart cancelled.') }, 'Cancel restart')));
+  } else if (v.restartNeeded) {
+    out.push(h('div', { class: 'actions' },
+      h('button', { type: 'button', disabled: !c.ok || !v.canRestartIdle,
+        onclick: () => run(() => post('/api/restart', { when: 'idle' }), 'Restart requested.') }, 'Restart when nobody is on'),
+      h('button', { type: 'button', disabled: !c.ok || !v.canRestartNow, title: v.nowWhy || null,
+        onclick: () => run(() => post('/api/restart', { when: 'now' }), 'Restarting.') }, 'Restart now')),
+    v.nowWhy ? h('p', { class: 'muted' }, `Restart now: ${v.nowWhy}`) : null);
+  }
+  return out;
+}
+
+// Settings > Game, Updates, Advanced: one card of server settings (views.serverSettingsView), with one Save.
+function serverCard(v, c, extra) {
+  const gets = {};
+  const rows = v.rows.map((r) => {
+    const inp = settingInput(r, c);
+    gets[r.key] = inp.get;
+    return h('div', { class: 'setting', id: `setting-${r.key}` },
+      h('label', {}, h('span', { class: 'label' }, r.label), ...inp.els, h('span', { class: 'badge' }, r.badge)),
+      h('p', { class: 'muted' }, r.help),
+      r.templateSays ? h('p', { class: 'warn-text' }, r.templateSays, ' ',
+        h('button', { type: 'button', disabled: !c.ok, onclick: () => { delete drafts[r.key]; run(() => post('/api/settings', { reset: [r.key] }), 'Template value applied.'); } }, 'Use template value')) : null);
+  });
+  const save = async () => {
+    const fields = Object.fromEntries(Object.entries(gets).map(([k, get]) => [k, get()]));
+    const ch = serverSettingsChange(v, fields);
+    if (ch.error !== undefined) return note(ch.error || 'Nothing changed.', ch.error ? 'bad' : '');
+    const later = v.rows.some((r) => r.restart && r.key in ch.set);
+    const r = await run(() => post('/api/settings', { set: ch.set }), later ? 'Saved. Marked settings apply at the next restart.' : 'Saved.');
+    if (r && r.ok) for (const k of Object.keys(gets)) delete drafts[k];
+  };
+  return h('section', { class: 'card', id: `card-${v.id}` }, h('h2', {}, v.title), rows,
+    h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok, onclick: save }, `Save ${v.title.toLowerCase()} settings`)),
+    restartPart(v, c), extra);
 }
 
 // Settings > Multiplayer: Nebula's join password, player server commands, pause and invincibility (nebula.cfg).
@@ -959,25 +1056,11 @@ function multiplayerCard(c) {
     if (ch.error !== undefined) return note(ch.error || 'Nothing changed.', ch.error ? 'bad' : '');
     run(() => post('/api/multiplayer', { set: ch.set }), 'Saved. Changes apply at the next restart.');
   };
-  const restartRow = [];
-  if (v.status) restartRow.push(h('p', { class: v.restartNeeded ? 'warn-text' : 'muted' }, v.status));
-  if (v.restart) {
-    restartRow.push(h('p', { class: 'muted' }, v.restart.text),
-      h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok,
-        onclick: () => run(() => post('/api/restart', { when: 'cancel' }), 'Restart cancelled.') }, 'Cancel restart')));
-  } else if (v.restartNeeded) {
-    restartRow.push(h('div', { class: 'actions' },
-      h('button', { type: 'button', disabled: !c.ok || !v.canRestartIdle,
-        onclick: () => run(() => post('/api/restart', { when: 'idle' }), 'Restart requested.') }, 'Restart when nobody is on'),
-      h('button', { type: 'button', disabled: !c.ok || !v.canRestartNow, title: v.nowWhy || null,
-        onclick: () => run(() => post('/api/restart', { when: 'now' }), 'Restarting.') }, 'Restart now')),
-    v.nowWhy ? h('p', { class: 'muted' }, `Restart now: ${v.nowWhy}`) : null);
-  }
   return h('section', { class: 'card' }, title,
     h('p', { class: 'muted' }, 'Nebula has no admins. These are its own settings; the game reads them when it starts.'),
     pwRows[0], swRows[0], pwRows[1], swRows[1], swRows[2],
     h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok, onclick: save }, 'Save multiplayer settings')),
-    restartRow);
+    restartPart(v, c));
 }
 
 // ---- dialogs: { title, text, fields: [{ name, label, ... }], choice: { name, options }, ok, danger }

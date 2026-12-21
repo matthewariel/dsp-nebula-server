@@ -647,14 +647,27 @@ const MP_PASSWORD_ROWS = [
   ['join_password', 'Join password', 'Players type it when they join.', 'Not set: anyone who can reach the game port can join.'],
   ['commands_password', 'Password for commands', 'Needed when player server commands are on.', 'Not set.'],
 ];
+// The restart that applies settings read only at a start (Multiplayer, and the Game and Updates settings marked
+// so): NEEDED (something waits for it), REQ (the restart asked for, data/.restart-request.json, or null). The same
+// two buttons on each card: Restart when nobody is on (POST /api/restart idle) and Restart now (only with nobody on).
+export function restartBits(needed, req, state) {
+  const running = st(state) === 'server-running';
+  const players = playerCount(state);
+  return {
+    restartNeeded: !!needed,
+    restart: req ? { when: req.when, text: req.when === 'now' ? 'Restarting now.'
+      : 'Restart requested: it happens once nobody has been connected for 5 minutes.' } : null,
+    canRestartIdle: running && !!needed && !req,
+    canRestartNow: running && !!needed && players === 0 && !(req && req.when === 'now'),
+    nowWhy: running && players ? `${players} player${players === 1 ? ' is' : 's are'} connected.` : '',
+  };
+}
+
 export function multiplayerView(settings, state) {
   const m = settings && settings.multiplayer;
   if (!m) return null;
   if (m.error) return { error: m.error };
   const v = m.values || {}, pw = m.passwords || {};
-  const running = st(state) === 'server-running';
-  const players = playerCount(state);
-  const req = m.restart || null;
   let status = '';
   if (!m.file) status = 'The server has not started yet. These settings are kept and apply at its first start.';
   else if (m.restart_needed) status = 'Your changes apply at the next restart.';
@@ -663,14 +676,151 @@ export function multiplayerView(settings, state) {
     passwords: MP_PASSWORD_ROWS.map(([key, label, help, unset]) => ({ key, label, help,
       set: !!pw[key], badge: pw[key] ? 'set' : 'not set', unsetText: pw[key] ? '' : unset })),
     status,
-    restartNeeded: !!(m.file && m.restart_needed),
-    restart: req ? { when: req.when, text: req.when === 'now' ? 'Restarting now.'
-      : 'Restart requested: it happens once nobody has been connected for 5 minutes.' } : null,
-    canRestartIdle: running && !!m.restart_needed && !req,
-    canRestartNow: running && !!m.restart_needed && players === 0 && !(req && req.when === 'now'),
-    nowWhy: running && players ? `${players} player${players === 1 ? ' is' : 's are'} connected.` : '',
+    ...restartBits(!!(m.file && m.restart_needed), m.restart || null, state),
   };
 }
+
+// Settings > Game, Updates and Advanced: the server settings (GET /api/settings). [key, label, type, help].
+// Types: bool, number, ups (a number or empty), workers (auto | game | a number), version (newest | a pinned
+// version), text. dsp-backup checks every value again (setting_check); the limits here are the same.
+const SERVER_CARDS = [
+  ['game', 'Game', [
+    ['ups', 'Ticks per second', 'ups', 'Simulation speed. Empty: the game\'s own 60.'],
+    ['workers', 'Worker threads', 'workers', 'Simulation worker threads. Auto fits them to the CPUs this container '
+      + 'may use (CPU pinning); Game leaves the game\'s own choice; or a number.'],
+    ['steam_offline', 'Steam offline mode', 'bool', 'Meant to leave your Steam account free for your own PC. Turn '
+      + 'it off only when the server has a Steam account of its own.'],
+  ]],
+  ['updates', 'Updates', [
+    ['auto_update', 'Automatic updates', 'bool', 'Nebula, its mods and the game stay up to date (the game only '
+      + 'moves to a version Nebula supports). Off: never looks.'],
+    ['update_check_hours', 'Check every (hours)', 'number', 'How often a running server looks. It restarts for an '
+      + 'update once nobody has been connected for 5 minutes. 0: only at a start.'],
+    ['nebula_version', 'Nebula version', 'version', 'Newest: kept up to date. A pinned version stays; the game then '
+      + 'stays on the version that Nebula is made for.'],
+  ]],
+  ['advanced', 'Advanced', [
+    ['stop_wait', 'Stop wait (seconds)', 'number', 'How long a stop waits for the exit save. 90 fits a stop timeout '
+      + 'of 150. Too short, and the play since the last autosave is lost. On Unraid, strongly recommended: Settings > '
+      + 'Docker > Docker stop timeout 150, and a Shutdown time-out longer than that (README, Stopping).'],
+    ['world_load_timeout_min', 'Save load time-out (minutes)', 'number', 'A save that has not loaded this long '
+      + 'after a switch counts as failed; the server switches back to the save before. 0: no limit.'],
+    ['trash_days', 'Deleted saves kept (days)', 'number', 'A save deleted here waits this many days in '
+      + 'saves/trash before it is removed for good.'],
+    ['steam_wait', 'Steam wait (seconds)', 'number', 'How long a start waits for Steam before giving up. Used at '
+      + 'the next start.'],
+    ['extra_args', 'Extra game arguments', 'text', 'More command line arguments for the game, separated by spaces. '
+      + 'Normally empty.'],
+  ]],
+];
+const FRACTION = ['update_check_hours'];
+const NEBULA_VERSION = /^\d+\.\d+\.\d+$/;
+const EXTRA_ARGS_MAX = 1000;
+const LABEL_OF = Object.fromEntries(SERVER_CARDS.flatMap(([, , rows]) => rows.map(([k, l]) => [k, l])));
+
+// One setting row: value, limits, the origin chip and the template's value when it differs (env.differs).
+function settingRow(settings, [key, label, type, help], restartKeys) {
+  const v = settings.values, o = settings.origin || {}, env = (settings.env || {})[key] || {};
+  const r = (settings.ranges || {})[key];
+  const from = (o[key] && o[key].from) || 'default';
+  const restart = restartKeys.includes(key);
+  let value = v[key];
+  if (type === 'workers') {
+    const w = String(value == null ? 'auto' : value);
+    value = w === 'auto' || w === 'game' ? { mode: w, number: '' } : { mode: 'number', number: w };
+  } else if (type === 'version') {
+    value = value ? { mode: 'pin', version: String(value) } : { mode: 'newest', version: '' };
+  } else if (type === 'ups') {
+    value = typeof value === 'number' ? value : null;
+  }
+  return {
+    key, label, type, value, restart,
+    help: help + (restart ? ' Applies at the next restart.' : ''),
+    min: r ? r[0] : undefined,
+    max: r ? r[1] : undefined,
+    step: FRACTION.includes(key) ? 'any' : 1,
+    badge: BADGE[from] || from,
+    stored: !!(o[key] && o[key].stored),
+    templateSays: env.differs ? `Template says ${env.var}=${env.raw} (ignored)` : '',
+    useTemplate: !!env.differs,
+  };
+}
+
+// The cards, each with its rows and its restart part: the rows read only at a start that changed since the server
+// started (settings.pending_restart) make it needed.
+export function serverSettingsView(settings, state) {
+  if (!settings || !settings.values) return null;
+  const restartKeys = Array.isArray(settings.restart_keys) ? settings.restart_keys : [];
+  const pending = Array.isArray(settings.pending_restart) ? settings.pending_restart : [];
+  return SERVER_CARDS.map(([id, title, defs]) => {
+    const rows = defs.map((d) => settingRow(settings, d, restartKeys));
+    const waiting = rows.filter((r) => r.restart && pending.includes(r.key)).map((r) => r.label);
+    return {
+      id, title, rows,
+      status: waiting.length ? `Changed since the server started: ${waiting.join(', ')}. Applies at the next restart.` : '',
+      ...restartBits(waiting.length > 0, settings.restart || null, state),
+    };
+  });
+}
+
+// A typed value as dsp-backup takes it, or { error }. RAW: what the card's field holds (see serverSettingsView's
+// types; workers { mode, number }, version { mode, version }, numbers as the input's text).
+export function settingValue(row, raw) {
+  const bad = (why) => ({ error: `${row.label}: ${why}` });
+  const number = (text, empty) => {
+    const t = String(text == null ? '' : text).trim();
+    if (t === '' && empty) return { value: null };
+    const n = Number(t);
+    const whole = Number.isInteger(n);
+    const what = row.step === 'any' ? 'a number' : 'a whole number';
+    if (t === '' || !Number.isFinite(n) || (!whole && row.step !== 'any') || n < row.min || n > row.max) {
+      return bad(`${what} from ${row.min} to ${row.max}${empty ? ', or empty for 60' : ''}`);
+    }
+    return { value: n };
+  };
+  switch (row.type) {
+    case 'bool': return { value: !!raw };
+    case 'number': return number(raw, false);
+    case 'ups': return number(raw, true);
+    case 'workers': {
+      const m = raw && raw.mode;
+      if (m === 'auto' || m === 'game') return { value: m };
+      const t = String((raw && raw.number) == null ? '' : raw.number).trim();
+      if (!/^\d{1,3}$/.test(t)) return bad('a whole number from 0 to 999, or Auto or Game');
+      return { value: String(Number(t)) };
+    }
+    case 'version': {
+      if (!raw || raw.mode !== 'pin') return { value: '' };
+      const t = String(raw.version || '').trim();
+      if (!NEBULA_VERSION.test(t)) return bad('a version such as 0.9.27, or Newest');
+      return { value: t };
+    }
+    case 'text': {
+      const t = String(raw == null ? '' : raw);
+      // eslint-disable-next-line no-control-regex
+      if (t.length > EXTRA_ARGS_MAX || /[\x00-\x1f\x7f]/.test(t)) return bad(`up to ${EXTRA_ARGS_MAX} characters on one line`);
+      return { value: t.trim().split(/\s+/).filter(Boolean).join(' ') };
+    }
+    default: return bad('not a setting');
+  }
+}
+
+// The body to save from one card's fields: { set } with the values that changed, { error } (the first bad field,
+// with its key), or { error: '' } when nothing changed.
+export function serverSettingsChange(card, fields) {
+  const set = {};
+  for (const row of card.rows) {
+    if (!(row.key in fields)) continue;
+    const got = settingValue(row, fields[row.key]);
+    if (got.error) return { error: got.error, key: row.key };
+    const now = settingValue(row, row.type === 'ups' && row.value == null ? '' : row.value).value;
+    if (got.value !== now) set[row.key] = got.value;
+  }
+  if (!Object.keys(set).length) return { error: '' };
+  return { set };
+}
+
+export const settingLabel = (key) => LABEL_OF[key] || key;
 
 // The body to save from the card's fields: switches that changed, passwords typed (or removed). Returns
 // { set } or { error } (commands on without a password).
