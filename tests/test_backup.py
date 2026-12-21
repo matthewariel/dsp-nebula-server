@@ -1648,7 +1648,7 @@ class SettingsStore(Base):
     def test_precedence_seed_once_and_reset(self):
         # Nothing stored: the environment, as before (modes that never seed keep it).
         cfg = self.cfg(BACKUP_KEEP=5, BACKUP_EVERY=30, BACKUP_COMPRESSION=1)
-        self.assertEqual((cfg.keep, cfg.every, cfg.step), (5, 30, 1))
+        self.assertEqual((cfg.keep, cfg.every, cfg.step), (5, 30, 1 if HAVE_ZSTD else 0))  # no zstd: plain copies
         lines, err = quiet(self.s().seed)
         self.assertEqual(lines, [])
         d = self.stored()
