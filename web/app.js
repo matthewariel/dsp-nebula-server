@@ -445,12 +445,15 @@ function saveCardEl(v) {
       `Free disk: ${v.disk.map((d) => `${d.label.toLowerCase()} ${d.text}`).join(' · ')}`) : null);
 }
 
-// PLAYERS: the count; one row per player (name, then any extra values) once the stats plugin sends a list.
+// PLAYERS: the count; one row per player (name, then any extra values): names from the game's log, a small
+// "joining" tag while one still syncs, extra values from a stats plugin. Names are text nodes only (h()).
 function playersCardEl(c) {
   return h('section', { class: 'card players', 'aria-label': 'Players' },
     h('div', { class: 'players-head' }, h('p', { class: 'kicker' }, 'Players'), h('span', { class: 'players-count' }, c.count)),
     c.rows.length ? h('ul', { class: 'plist' }, c.rows.map((r) =>
-      h('li', {}, h('span', {}, r.name), h('span', { class: 'vals' }, r.values.join(' · '))))) : null,
+      h('li', { class: r.joining ? 'joining' : null },
+        h('span', {}, r.name || (r.joining ? 'Someone' : '(no name)'), r.joining ? h('span', { class: 'ptag' }, 'joining') : null),
+        h('span', { class: 'vals' }, r.values.join(' · '))))) : null,
     c.note ? h('p', { class: 'card-note' }, c.note) : null);
 }
 

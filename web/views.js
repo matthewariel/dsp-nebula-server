@@ -196,7 +196,7 @@ export function serverView(state, now, list) {
     uptime: s === 'server-running' && state.speed ? fmtUptime(state.speed.running_since, now) : '',
     speedCard: speedCard(s === 'server-running' ? state.speed : null, playerCount(state), now, s === 'server-running'),
     saveCard: saveCard(id, run, s === 'server-running' ? state.speed : null, now),
-    playersCard: playersCard(s === 'server-running' ? state.players : null),
+    playersCard: playersCard(s === 'server-running' ? state.players : null, now),
   };
 }
 
@@ -282,22 +282,28 @@ const KNOWN = {
   planet: [text, String],
   status: [text, String],
 };
-function rowValues(row) {
+function rowValues(row, now) {
   const out = [];
   for (const [k, [ok, f]] of Object.entries(KNOWN)) {
+    // status "playing" is the normal case and "joining" shows as its own tag (playersCard): neither as a value.
+    if (k === 'status' && (row[k] === 'playing' || row[k] === 'joining')) continue;
     if (ok(row[k]) && row[k] !== '') out.push(f(row[k]));
   }
   for (const [k, x] of Object.entries(row).sort(([a], [b]) => a.localeCompare(b))) {
-    if (k === 'name' || k in KNOWN) continue;
+    if (k === 'name' || k === 'since' || k in KNOWN) continue;
     const label = k.replace(/_/g, ' ');
     // Other keys show with their name: "deaths 3", "afk" (a true flag; false shows nothing).
     if (x === true) out.push(label);
     else if ((typeof x === 'string' && x !== '') || finite(x)) out.push(`${label} ${x}`);
   }
+  // since (seconds): when the player connected or joined, "since 14:02" (the date too when not today).
+  if (finite(row.since) && row.since > 0) out.push(`since ${clock(row.since, now)}`);
   return out;
 }
-const rows = (list) => (Array.isArray(list) ? list : []).filter((x) => x && typeof x === 'object')
-  .map((x) => ({ name: text(x.name) ? String(x.name) : '', values: rowValues(x) }));
+const NAME_MAX = 32;
+const rows = (list, now) => (Array.isArray(list) ? list : []).filter((x) => x && typeof x === 'object')
+  .map((x) => ({ name: text(x.name) ? String(x.name).slice(0, NAME_MAX) : '', values: rowValues(x, now),
+    ...(x.status === 'joining' ? { joining: true } : {}) }));
 
 // The GAME SPEED card: state.speed is { ups, paused, at, history: [ups, ...] (this run, oldest first),
 // planets?: [{ name, ups?, ... }] }. RUNNING false: the game does not run.
@@ -310,7 +316,7 @@ export function speedCard(sp, players, now, running) {
   const n = num(sp.ups);
   const at = clock(sp.at, now);
   out.history = (Array.isArray(sp.history) ? sp.history : []).filter((x) => typeof x === 'number' && Number.isFinite(x));
-  out.planets = rows(sp.planets);
+  out.planets = rows(sp.planets, now);
   if (players === 0) {
     return { ...out, value: 'Paused', dim: true, line: `Nebula pauses the game while nobody is connected${
       n && !sp.paused ? ` · last measured ${n} UPS, ${at}` : ''}` };
@@ -343,13 +349,18 @@ export function saveCard(id, run, sp, now) {
   return { name: (run && run.name) || id, id, facts: facts.join(' · ') };
 }
 
-// The PLAYERS card: the count, then one row per player when a list is there (the 1.2 stats plugin).
-export function playersCard(p) {
+// The PLAYERS card: the count (network connections), then one row per player when a list is there: names from
+// the game's log (source "log"; a player still joining has no name yet), extra values from a stats plugin. Names
+// are chosen by the players: shown as text only, cut at 32 characters. NOW (seconds) for "since 14:02".
+export function playersCard(p, now) {
   const count = typeof p === 'number' ? p : p && typeof p.count === 'number' ? p.count : null;
-  const list = p && typeof p === 'object' ? rows(p.list) : [];
+  const list = p && typeof p === 'object' ? rows(p.list, now) : [];
   let note = '';
   if (count === null) note = 'Shown while the server runs.';
-  else if (!list.length) note = count === 0 ? 'Nobody connected.' : 'Names come with the stats plugin (1.2).';
+  else if (!list.length) note = count === 0 ? 'Nobody connected.' : 'No names in the game\'s log yet.';
+  else if (list.length !== count) {
+    note = `The game's log lists ${list.length}, the network shows ${count} connected; the count is the network's.`;
+  }
   return { count: count === null ? '–' : String(count), rows: list, note, source: (p && p.source) || '' };
 }
 

@@ -620,26 +620,42 @@ the backup at the first finished autosave after it. Null while backups are off o
 ### Players and game speed (for the stats plugin)
 
 The Server tab is drawn from two fields of `/api/state` that a stats plugin (planned for 1.2) can fill with more
-detail without any change to the page; `web/views.js` (`playersCard`, `speedCard`) shows whatever rows and values
-come, and tests/test-views.mjs checks both shapes, with and without the optional parts.
+detail without any change to the page (the player names already come from the game's log); `web/views.js`
+(`playersCard`, `speedCard`) shows whatever rows and values come, and tests/test-views.mjs checks both shapes, with and without the optional parts.
 
 ```
 players: null                                   (the game does not run, or the count cannot be read)
        | { count: 2,
-           source: "connections" | "plugin",    (1.1: "connections", established TCP connections on the game port)
-           list?: [ { name: "Matt", ping_ms?: 18, planet?: "Eta Lupi III", status?: "building", ...any } ] }
+           source: "connections" | "log" | "plugin",  (count: established TCP connections on the game port)
+           list?: [ { name: "Matt", status?: "playing" | "joining", since?: 1797830484,
+                      ping_ms?: 18, planet?: "Eta Lupi III", ...any } ],
+           log?: { playing: 1, joining: 1 } }
 speed:   null                                   (the game does not run)
        | { ups: 59.9 | null, paused: false, at: 1797830484, from: ["_autosave_0", "_autosave_1"],
            running_since: 1797826584, history: [59.8, 60, 59.9],
            planets?: [ { name: "Eta Lupi III", ups?: 57.8, ...any } ] }
 ```
 
-1.1 fills `players` with `count` and `source` only (Nebula's log has no player names: only `Client connected ID:
-<hash>`, and no line when a client leaves). With `list`, the PLAYERS card shows one row per entry: the name on the
-left, then on the right `ping_ms` (as "18 ms"), `planet`, `status`, and after them any other string, number or
-true/false field in name order; objects and lists inside an entry are not shown. `planets` in `speed` becomes a
-sub-list of the GAME SPEED card in the same way (`ups` as "58 UPS" first). A bare number in `players` (an older
-`dsp-web`) still counts. The plugin only adds data: no page change is needed for new fields.
+`count` is always the connections on the game's port. `list` comes from the game's log (`PlayerLog` in
+`dsp-web`): Nebula writes, at Info level in BepInEx's `LogOutput.log`, `Client connected ID: <hash>` when a client
+connects, `Client<N> - <name> joined` when it plays (`SimulatedWorld.cs`), `Client disconnected: <hash>, reason:
+...` and `Client<N> - <name> left` when it goes. A connected client with no `joined` yet is `joining` (it has no
+name yet; Nebula syncs one client at a time, so a `joined` belongs to the oldest one still joining); after `joined`
+it is `playing` until `left` or its `disconnected` (either alone is enough). `since` is when `dsp-web` read the line
+(the log lines carry no time); entries replayed when `dsp-web` starts have none. `source` is `log` when the log gave
+at least one name, else `connections`; `log` gives the log's own numbers, so a difference with `count` stays
+visible (the card notes it, and the count stays the connections). `dsp-web` reads only the bytes added since its
+last read, at most every 3 seconds (on a request, and every 30 s in its sampler thread), 8 MiB at most per read; the
+log is emptied at each game start (`server.sh`), so a shorter file, another inode or other bytes where the last read
+ended start the list again from the top. It keeps at most 64 entries. Names are chosen by the players (not unique,
+not checked): control characters are removed, they are cut at 32 characters, and the page shows them as text only.
+
+With `list`, the PLAYERS card shows one row per entry: the name on the left (a small *joining* tag while one
+joins), then on the right `ping_ms` (as "18 ms"), `planet`, `status` (other than playing and joining), any other
+string, number or true/false field in name order, and `since` as "since 14:02"; objects and lists inside an entry
+are not shown. `planets` in `speed` becomes a sub-list of the GAME SPEED card in the same way (`ups` as "58 UPS"
+first). A bare number in `players` (an older `dsp-web`) still counts. A plugin only adds data: no page change is
+needed for new fields.
 
 **Uploads** (`POST /api/upload?name=NAME&mtime=MS`, the body the file's bytes, `Content-Type:
 application/octet-stream`). The same rules as every change (`X-DSP-Request: 1`, `Origin`, `Sec-Fetch-Site`, the PIN or

@@ -652,6 +652,126 @@ class Limiter:
             return max(0, self.per_ip - len(self.fails.get(ip, ())))
 
 
+class PlayerLog:
+    """Who plays, from Nebula's lines in the game's log (BepInEx LogOutput.log, Info level):
+      Client connected ID: <hash>              a client connects and syncs ("joining")
+      Client<N> - <name> joined                it plays ("playing"; Nebula joins one client at a time, so it is the
+                                               oldest one still joining)
+      Client disconnected: <hash>, reason: ... it is gone (also when no "left" line follows)
+      Client<N> - <name> left                  it is gone
+    Names are chosen by the players: a label, not an identity (not unique, not checked). They are cut at NAME_MAX
+    characters with control characters removed, and the page escapes them.
+
+    poll() reads only the bytes added since the last read (at most READ_MAX per call, every MIN_GAP seconds). The
+    log is emptied in place at each game start (server.sh): a file that got shorter, another inode, or other bytes
+    where the last read ended start again from the top with nobody. The first read after dsp-web starts replays the
+    file from the top; those entries have no "since" (the log lines carry no time)."""
+    NAME_MAX = 32
+    CAP = 64
+    MIN_GAP = 3.0
+    READ_MAX = 8 << 20
+    LINE_MAX = 4096
+    TAIL = 64
+    PREFIX = re.compile(r"^\[Info\s*:\s*NebulaMultiplayerMod\] ")
+    CONNECTED = re.compile(r"Client connected ID: ([0-9A-Za-z-]{1,64})$")
+    DISCONNECTED = re.compile(r"Client disconnected: ([0-9A-Za-z-]{1,64}), reason: ")
+    JOIN_LEFT = re.compile(r"Client(\d{1,9}) - (.*) (joined|left)$")
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.ino = None
+        self.last = None
+        self.catching_up = True  # the replay after dsp-web starts: no "since"
+        self.reset()
+
+    def reset(self):
+        self.joining = collections.OrderedDict()   # hash -> since
+        self.playing = collections.OrderedDict()   # N -> {name, since, hash}
+        self.offset, self.tail, self.rest = 0, b"", b""
+
+    @classmethod
+    def clean_name(cls, raw):
+        s = "".join(c for c in raw if c.isprintable()).strip()
+        return s[:cls.NAME_MAX]
+
+    def line(self, raw, since):
+        m = self.PREFIX.match(raw)
+        if not m:
+            return
+        msg = raw[m.end():].rstrip()
+        if m := self.CONNECTED.match(msg):
+            self.joining.pop(m.group(1), None)
+            self.joining[m.group(1)] = since
+            while len(self.joining) > self.CAP:
+                self.joining.popitem(last=False)
+        elif m := self.DISCONNECTED.match(msg):
+            h = m.group(1)
+            self.joining.pop(h, None)
+            for n, p in list(self.playing.items()):
+                if p["hash"] == h:
+                    del self.playing[n]
+        elif m := self.JOIN_LEFT.match(msg):
+            n = int(m.group(1))
+            if m.group(3) == "left":
+                self.playing.pop(n, None)
+                return
+            h = None
+            if self.joining:
+                h, _ = self.joining.popitem(last=False)
+            self.playing.pop(n, None)
+            self.playing[n] = {"name": self.clean_name(m.group(2)), "since": since, "hash": h}
+            while len(self.playing) > self.CAP:
+                self.playing.popitem(last=False)
+
+    def poll(self, force=False):
+        """Read what was added to the log since the last call (at most every MIN_GAP seconds unless FORCE)."""
+        with self.lock:
+            now = time.monotonic()
+            if not force and self.last is not None and now - self.last < self.MIN_GAP:
+                return
+            self.last = now
+            try:
+                f = open_regular(self.path)
+            except OSError:
+                self.ino, self.catching_up = None, False
+                self.reset()
+                return
+            with f:
+                st = os.fstat(f.fileno())
+                # The same file as before: same inode, not shorter, and the last bytes read still there.
+                if (st.st_ino != self.ino or st.st_size < self.offset
+                        or os.pread(f.fileno(), len(self.tail), self.offset - len(self.tail)) != self.tail):
+                    if self.ino is not None:
+                        self.catching_up = False  # a new log while dsp-web runs: its lines are new
+                    self.reset()
+                    self.ino = st.st_ino
+                if st.st_size <= self.offset:
+                    self.catching_up = False
+                    return
+                f.seek(self.offset)
+                data = f.read(self.READ_MAX)
+            self.offset += len(data)
+            self.tail = (self.tail + data)[-self.TAIL:]
+            since = None if self.catching_up else int(time.time())
+            if self.offset >= st.st_size:
+                self.catching_up = False
+            lines = (self.rest + data).split(b"\n")
+            self.rest = lines.pop()
+            if len(self.rest) > self.LINE_MAX:
+                self.rest = b""  # one huge line: dropped (its end then reads as a line of its own and matches nothing)
+            for b in lines:
+                if len(b) <= self.LINE_MAX:
+                    self.line(b.decode("utf-8", "replace").rstrip("\r"), since)
+
+    def players(self):
+        """[{name, status: "playing" | "joining", since}], playing ones first, each by when it came; at most CAP."""
+        with self.lock:
+            out = [{"name": p["name"], "status": "playing", "since": p["since"]} for p in self.playing.values()]
+            out += [{"name": "", "status": "joining", "since": s} for s in self.joining.values()]
+        return out[:self.CAP]
+
+
 class App:
     def __init__(self, setup_only=False):
         self.mode = "setup-only" if setup_only else "on"
@@ -672,6 +792,8 @@ class App:
         self.refusals = Refusals()
         # The game speeds measured in this run of the game (one per autosave pair), for the Server tab's trend line.
         self.speed_lock, self.speed_run, self.speed_hist = threading.Lock(), None, []
+        # Who plays, from the game's log (names and joining/playing); none in the setup-only page.
+        self.player_log = None if setup_only else PlayerLog(GAME_LOG)
         if not setup_only:
             self.clean_uploads(0)
             threading.Thread(target=self.speed_sampler, name="speed", daemon=True).start()
@@ -794,14 +916,30 @@ class App:
         return self.port_cache[0]
 
     def players(self, status):
-        """{count, source, list?}: the players contract (docs/how-it-works.md, Players and game speed). 1.1 knows only
-        the count, from the connections on the game's port (source "connections"); a stats plugin later adds the
-        list (source "plugin"). None while the game does not run or the count cannot be read."""
+        """{count, source, list?, log?}: the players contract (docs/how-it-works.md, Players and game speed). count is
+        the connections on the game's port. list: who the game's log shows (PlayerLog: names, playing or joining);
+        source is "log" when it gave at least one name, else "connections"; log: {playing, joining} from it, kept
+        apart from count (count stays the connections when the two differ). A stats plugin may later add values to
+        the rows (source "plugin"). None while the game does not run or the count cannot be read."""
         if not status or status.get("state") != "server-running":
             return None
         port = self.port()
         n = self.cached("players", port, lambda: self.bk.players(port), max_age=5)
-        return None if n is None else {"count": n, "source": "connections"}
+        if n is None:
+            return None
+        out = {"count": n, "source": "connections"}
+        if self.player_log:
+            try:
+                self.player_log.poll()
+            except OSError as e:
+                log(f"players from the game log: {e}")
+            rows = self.player_log.players()
+            if rows:
+                playing = sum(1 for r in rows if r["status"] == "playing")
+                out.update(list=rows, log={"playing": playing, "joining": len(rows) - playing})
+                if playing:
+                    out["source"] = "log"
+        return out
 
     def _last_timed(self, cfg):
         """The last timed backup (an extra one after big changes does not move the next timed one)."""
@@ -897,11 +1035,15 @@ class App:
 
     def speed_sampler(self):
         """Every SPEED_SAMPLE_S seconds: the game speed of the newest autosaves into the trend line, so it fills while
-        no page is open (one status read, and a few stat() calls while the game runs; headers only when one changed)."""
+        no page is open (one status read, and a few stat() calls while the game runs; headers only when one changed),
+        and the new lines of the game's log for the players list."""
         while True:
             time.sleep(SPEED_SAMPLE_S)
             try:
-                self.speed(self.status())
+                status = self.status()
+                self.speed(status)
+                if self.player_log and status and status.get("state") == "server-running":
+                    self.player_log.poll()  # keeps the log read in small steps while no page is open
             except Exception as e:  # never ends the thread; the next round tries again
                 log(f"game speed: {e}")
 
