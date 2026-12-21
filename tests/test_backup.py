@@ -11,6 +11,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import re
 import os
 import shutil
 import signal
@@ -1070,6 +1071,27 @@ class SaveDetails(Base):
 
 
 class Ids(unittest.TestCase):
+    def test_galaxy_names(self):
+        import random
+        r = random.Random(7)
+        for _ in range(500):
+            n = bk.galaxy_name(r)
+            self.assertRegex(n, r"^[a-z]+(-[a-z]+){1,2}$")
+            self.assertEqual(bk.id_problem(n), "", n)
+            self.assertLessEqual(len(n), 40)
+        for words in (bk.NAME_ADJ, bk.NAME_STAR, bk.NAME_NOUN):
+            self.assertEqual(len(words), len(set(words)))
+            self.assertTrue(all(re.fullmatch(r"[a-z]+", x) for x in words))
+        self.assertFalse(set(bk.NAME_ADJ) & set(bk.NAME_NOUN))  # no deep-deep
+        # Unique: a taken name is never given; when (nearly) all are taken a number goes on the end.
+        taken = set()
+        for _ in range(300):
+            n = bk.new_save_id(taken.__contains__, random.Random(len(taken)))
+            self.assertNotIn(n, taken)
+            taken.add(n)
+        n = bk.new_save_id(lambda x: not x.endswith("-2"), random.Random(1), tries=5)
+        self.assertTrue(n.endswith("-2") and bk.id_problem(n) == "", n)
+
     def test_rules(self):
         for good in ("main", "jasons-run", "a", "w_2", "x" * 40, "9lives"):
             self.assertEqual(bk.id_problem(good), "", good)
@@ -1136,12 +1158,43 @@ class Migration(WBase):
         quiet(w.init)  # a second start changes nothing
         self.assertEqual(w.state()["active"], "main")
 
-    def test_no_saves_new_main(self):
+    def test_no_saves_new_galaxy_name(self):
+        # A fresh install: the new game's save gets a galaxy name (not main), used as its name too.
         w = self.w()
-        quiet(w.init)
-        self.assertEqual(w.active(), "main")
+        _, err = quiet(w.init)
+        wid = w.active()
+        self.assertNotEqual(wid, "main")
+        self.assertRegex(wid, r"^[a-z]+(-[a-z]+){1,2}$")
+        self.assertEqual(bk.id_problem(wid), "")
+        self.assertIn(f"the new game is the save {wid}", err)
         self.assertIsNone(w.request())
-        self.assertEqual(w.list()["worlds"][0]["has_save"], False)
+        e = w.list()["worlds"][0]
+        self.assertEqual((e["id"], e["name"], e["has_save"]), (wid, wid, False))
+        quiet(w.init)  # a second start keeps it
+        self.assertEqual(w.active(), wid)
+        # Two fresh installs do not share a name (the lab and tests tell them apart).
+        names = {bk.galaxy_name() for _ in range(40)}
+        self.assertGreater(len(names), 30)
+
+    def test_new_game_seed_from_the_log(self):
+        # Nebula's -newgame-cfg picks a random seed (galaxySeed -1); the log line says which, and world.json keeps
+        # it with the stars for the WebUI until the first autosave.
+        glog = Path(self.tmp.name) / "LogOutput.log"
+        glog.write_text("[Info   :NebulaMultiplayerMod] >> Creating new game (48213907, 64, 1.0)\n"
+                        "==== Game load completed ====\n")
+        w = bk.Worlds(bk.Config(), dict(os.environ, DSP_GAME_LOG=str(glog)))
+        quiet(w.init)
+        wid = w.active()
+        self.assertTrue(w.loaded())
+        info = w.info(wid)
+        self.assertEqual((info["galaxy_seed"], info["star_count"], info["resource_multiplier"]), (48213907, 64, 1.0))
+        e = w.list()["worlds"][0]
+        self.assertEqual((e["galaxy_seed"], e["star_count"], e["save"]), (48213907, 64, None))
+        # A loaded save: its header wins, and a log without the line changes nothing.
+        glog.write_text("==== Game load completed ====\n")
+        self.assertTrue(w.loaded())
+        self.assertEqual(w.info(wid)["galaxy_seed"], 48213907)
+        self.assertEqual(bk.new_game_desc(Path(self.tmp.name) / "missing.log"), {})
 
     def test_first_import_runs_when_nothing_else(self):
         self.set_of(self.root / "import" if (self.root / "import").mkdir(parents=True) is None else None, "pcsave",
@@ -1195,7 +1248,7 @@ class Import(WBase):
                                "junk.dsv", "junk.why.txt"])
         self.assertIn("newer than the 0.10.35.29659", (self.imp / "rejected" / "future.why.txt").read_text())
         self.assertIn("incomplete", (self.imp / "rejected" / "cut.why.txt").read_text())
-        self.assertEqual(self.w_.ids(), ["main"])
+        self.assertEqual(self.w_.ids(), [self.w_.active()])
 
     def test_copying_mismatch_and_links_stay(self):
         self.set_of(self.imp, "young", age=5)
@@ -1414,6 +1467,19 @@ class Switch(WBase):
 
     def test_new_world_and_restore_request(self):
         w = self.w()
+        # No id: a galaxy name that no save, trashed save or backup folder has.
+        (self.backups / "orion-drift").mkdir(parents=True, exist_ok=True)
+        r, err = quiet(w.new)
+        self.assertNotEqual(r["id"], "orion-drift")
+        self.assertEqual((bk.id_problem(r["id"]), w.info(r["id"])["name"]), ("", r["id"]))
+        self.assertIn(f"made the new save {r['id']}", err)
+        cli = lambda *a: subprocess.run([sys.executable, "-I", PATH, "world", "new", *a, "--json"], capture_output=True,
+                                        text=True, env=dict(os.environ), timeout=60)
+        p = cli()
+        out = json.loads(p.stdout)
+        self.assertEqual((p.returncode, out["ok"]), (0, True))
+        self.assertTrue((self.root / "worlds" / out["id"]).is_dir())
+        self.assertEqual(cli("a", "b").returncode, 2)
         quiet(w.new, "fresh", "Fresh start")
         quiet(w.load, "fresh")
         r, _ = quiet(w.apply)

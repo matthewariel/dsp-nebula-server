@@ -33,7 +33,7 @@ Nebula team.**
 1. **Install.** In *Apps*, search for `Dyson Sphere Program` and install *dsp-nebula*.
    It starts by itself.
 
-   For a much faster first start, change *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`
+   For a much faster first start, change *Appdata* to `/mnt/cache/appdata/dsp-nebula`
    (your pool's name in place of `cache`) before you click *Apply*.
    The default `/mnt/user/...` path works too, only slower. See [Storage on Unraid](#storage-on-unraid).
 
@@ -119,15 +119,24 @@ apps of NAS systems ask for the same things in their own forms: the image, the t
 
 The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has four tabs:
 
-- **Server:** what the server is doing, the running save, players online, the game speed, how long it has run, the
-  game port, a pending switch or restore (with *Cancel*), free disk space, *Back up now*, the versions, and the
-  server log (the newest lines, read-only).
+- **Server:** three cards: *Game speed* (with a small trend line of this run), *Save* (the running save, its seed,
+  stars, size and last autosave, free disk space) and *Players* (how many are connected). Under them the server
+  log (the newest lines, read-only, with *Pause* and *Back up now*). A pending switch or restore shows above the
+  cards, with *Cancel*.
 - **Saves:** one card per save (in-game name, seed, stars, Dark Fog, play time, size, mods with data in the save)
   with *Load*, *Rename* and *Delete*, *New save*, and the import panel for saves from your PC (drop the files on
   the page, or copy them into the import folder).
 - **Backups:** the backup settings (on or off, how often, how many, compression), and the backups of each save,
   newest first, with *Restore as new save*, *Restore over <save>* and *Verify*.
 - **Settings:** extra mods, the PIN, and the versions.
+
+The header shows the address, the game port, how long the game has run and when the next backup is due on the
+left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game versions, and the status:
+*Running*, *Starting*, *Switching*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
+nothing from the internet.
+
+**Players** shows the number of connected players. Nebula's log has no player names, so 1.1 shows the count
+only; names come with a stats plugin planned for 1.2.
 
 **Game speed** on the Server tab is worked out from the game's last two autosaves: about 60 ticks per second is
 full speed. It says *not known yet* until there are two autosaves since the start (the game autosaves every few
@@ -190,7 +199,7 @@ done with the template variables and the console (`dsp-backup world ...`, `dsp-b
 
 ## Folders
 
-One folder holds everything (`/mnt/user/appdata/dyson-sphere-program-nebula` on Unraid, `./dsp-nebula` with
+One folder holds everything (`/mnt/user/appdata/dsp-nebula` on Unraid, `./dsp-nebula` with
 Compose; mounted at `/appdata`):
 
 | Folder | What is in it |
@@ -204,7 +213,7 @@ Compose; mounted at `/appdata`):
 
 ### Storage on Unraid
 
-The template's default, `/mnt/user/appdata/dyson-sphere-program-nebula`, is the usual Unraid path and works.
+The template's default, `/mnt/user/appdata/dsp-nebula`, is the usual Unraid path and works.
 But everything under `/mnt/user` goes through Unraid's share layer (a
 FUSE file system called shfs), and the first start writes tens of thousands of small files (Wine and the Steam
 client; the `steam` folder ends up at about 2.6 GB). That is much slower there. Measured:
@@ -216,7 +225,7 @@ client; the `steam` folder ends up at about 2.6 GB). That is much slower there. 
 - The first server after switching to `/mnt/cache/...`: a restart took 47 s from container start to
   `Game load completed`. The game and Steam were already in place then, so that is not like-for-like either.
 
-To avoid it, set *Appdata* to `/mnt/cache/appdata/dyson-sphere-program-nebula`, with your pool's name in place
+To avoid it, set *Appdata* to `/mnt/cache/appdata/dsp-nebula`, with your pool's name in place
 of `cache`. Do this when the appdata share is kept on that pool only (*Shares > appdata*: *Secondary
 storage* is *None*; on older Unraid, *Use cache pool* is *Only*), or the mover can move files away from that path.
 When appdata is on that pool only, it is the same folder, so nothing needs to be moved.
@@ -263,7 +272,8 @@ Nebula's own settings, such as the server password, are in
 
 Both files only exist after the first start, which has already created a game. To set a password or
 your own galaxy settings before you play: start once, stop, edit the files, start again, then WebUI > *Saves* >
-*New save* and *Load* it (or in the console: `dsp-backup world new <id>`, then `dsp-backup world load <id> --now`).
+*New save* and *Load* it (or in the console: `dsp-backup world new` (it prints the new name; or give one:
+`dsp-backup world new <id>`), then `dsp-backup world load <id> --now`).
 The new save is made with the edited settings; the first one stays as it was.
 
 ## Mods
@@ -312,7 +322,7 @@ saves/
      its progress and can be cancelled; keep the page open until they are in. This works from any PC that opens the
      WebUI, also a gaming PC in another room. The server can keep running.
   3. Or copy every file with that name (`.dsv`, plus `.server`, `.moddsv`, `.dsv.<mod>` when there) into
-     `saves/import/` in the appdata share, for example `\\TOWER\appdata\dyson-sphere-program-nebula\saves\import`,
+     `saves/import/` in the appdata share, for example `\\TOWER\appdata\dsp-nebula\saves\import`,
      and press *Check import folder*. Any size works this way.
   4. Each save in the import folder shows its in-game name, seed, stars, play time, size and any check it failed.
      A `.server` file that does not belong to the save needs the tick box first.
@@ -335,7 +345,11 @@ saves/
   to `saves/trash/`. Its backups are kept. By hand: stop the server, then delete `saves/worlds/<id>/`. Never change
   `data/` by hand.
 - **New save:** WebUI > *Saves* > *New save*: a new game, made with the current `nebulaGameDescSettings.cfg` when
-  you load it.
+  you load it. Leave the name empty and the server picks a galaxy name for it.
+- **Save names** are written like container names: lower case, words joined by hyphens, no spaces. The first start
+  of a new install names your save with a random galaxy name, like `cygnus-drift` or `pale-orion-reach`; that
+  name is the save's folder, its file names and what the WebUI and the log show. Each new galaxy gets a random
+  seed (Nebula picks one unless `galaxySeed` is set in `nebulaGameDescSettings.cfg`).
 - Mods (*Settings > Extra mods*) are the same for every save.
 - The server backs up the running save by itself: see [Backups](#backups).
 
@@ -391,7 +405,7 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
 template's `BACKUP_*` variables only give the first values, see [Settings](#settings)); *Back up now* on the
 *Server* or *Backups* tab makes one at once.
 
-- **Where:** the *Backups* path (`/mnt/user/appdata/dyson-sphere-program-nebula/backups` by default; with Compose
+- **Where:** the *Backups* path (`/mnt/user/appdata/dsp-nebula/backups` by default; with Compose
   `./dsp-nebula/backups`). Backups on the same disk protect against mistakes, a broken save or a bad update,
   not against a failed disk. For that, point *Backups* at a share on another disk (for example on the array).
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was

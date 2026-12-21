@@ -270,6 +270,48 @@ eq('speed: an old measurement has its date', true, V.speedText({ ups: 59.8, paus
 eq('speed: players connected', true, V.speedText({ ups: 59.8, paused: false, at: now }, 2, now).startsWith('about 60 ticks'));
 const idle = V.serverView(S('server-running', { players: 0, speed: { ups: 57, paused: false, at: now - 3600, running_since: now - 7200 } }), now, list);
 eq('server: speed with nobody connected', true, idle.speed.startsWith('paused while nobody is connected (last measured: about 57'));
+// --- the players and game speed contract (docs/how-it-works.md): 1.1 sends the count, the 1.2 stats plugin adds rows.
+eq('players: an object counts', 3, V.playerCount({ players: { count: 3, source: 'connections' } }));
+eq('players: a bare number counts', 2, V.playerCount({ players: 2 }));
+eq('players: none while not running', null, V.playerCount({ players: null }));
+eq('players card: count only (1.1)', { count: '2', rows: [], note: 'Names come with the stats plugin (1.2).', source: 'connections' },
+  V.playersCard({ count: 2, source: 'connections' }));
+eq('players card: nobody', 'Nobody connected.', V.playersCard({ count: 0, source: 'connections' }).note);
+eq('players card: not running', { count: '–', rows: [], note: 'Shown while the server runs.', source: '' }, V.playersCard(null));
+eq('players card: a list from the plugin, known values first, then any others',
+  { count: '2', rows: [{ name: 'Matt', values: ['18 ms', 'Eta Lupi III', 'building', 'mecha 3'] }, { name: 'Sam', values: ['42 ms', 'in space'] }], note: '', source: 'plugin' },
+  V.playersCard({ count: 2, source: 'plugin', list: [{ name: 'Matt', ping_ms: 18.2, planet: 'Eta Lupi III', status: 'building', zz: 'mecha 3', nested: { x: 1 } }, { name: 'Sam', ping_ms: 42, planet: 'in space' }] }));
+eq('players card: junk in the list is skipped', [], V.playersCard({ count: 1, list: [null, 5, 'x'] }).rows);
+const sc = V.speedCard({ ups: 59.94, paused: false, at: now, history: [60, 59.8, 'x', 59.9] }, 2, now, true);
+eq('speed card: one decimal, the line, the history', ['59.9', 'UPS', `Full speed is 60 · from the last two autosaves, ${hhmm}`, [60, 59.8, 59.9], []],
+  [sc.value, sc.unit, sc.line, sc.history, sc.planets]);
+eq('speed card: planets from the plugin', [{ name: 'Eta Lupi III', values: ['58 UPS', 'factory'] }, { name: 'Lupus II', values: ['60 UPS'] }],
+  V.speedCard({ ups: 60, at: now, history: [], planets: [{ name: 'Eta Lupi III', ups: 57.8, load: 'factory' }, { name: 'Lupus II', ups: 60 }] }, 1, now, true).planets);
+eq('speed card: nobody connected', ['Paused', true, `Nebula pauses the game while nobody is connected · last measured 57 UPS, ${hhmm}`],
+  ((c) => [c.value, c.dim, c.line])(V.speedCard({ ups: 57, at: now }, 0, now, true)));
+eq('speed card: not known yet', ['–', 'Not known yet: it needs two autosaves of this run.'], ((c) => [c.value, c.line])(V.speedCard({ ups: null, at: null }, 1, now, true)));
+eq('speed card: not running', ['–', 'Shown while the server runs.'], ((c) => [c.value, c.line])(V.speedCard(null, null, now, false)));
+eq('speed card: paused', 'Paused', V.speedCard({ ups: 0, paused: true, at: now }, 1, now, true).value);
+eq('spark: needs two values', '', V.sparkPoints([60]));
+eq('spark: steady is a flat middle line', '0,20.0 200,20.0 400,20.0', V.sparkPoints([60, 60, 60]));
+eq('spark: a drop goes down', true, ((p) => Number(p.split(' ')[1].split(',')[1]) > 20)(V.sparkPoints([60, 40, 60])));
+eq('save card: seed, stars, size, autosave', { name: 'Main world', id: 'main', facts: `seed 123 · 64 stars · 250 MB · autosaved ${hhmm}` },
+  V.saveCard('main', list.worlds[0], { at: now }, now));
+eq('save card: a new game, seed from world.json', 'seed 777 · 64 stars', V.saveCard('fresh', { id: 'fresh', name: 'fresh', has_save: false, galaxy_seed: 777, star_count: 64, save: null }, null, now).facts);
+eq('save card: a new game, nothing known', 'a new game: no save yet', V.saveCard('fresh', { id: 'fresh', name: 'fresh', has_save: false, save: null }, null, now).facts);
+eq('save card: none', 'No save is running.', V.saveCard('', null, null, now).facts);
+const hv = V.headerView(S('server-running', { versions: { image: '1.1.0', game: '0.10.35.29659', nebula: '0.9.27' },
+  speed: { running_since: now - 3 * 3600 - 12 * 60 }, backup: { every: 60, due: now + 22 * 60 } }), now, 'tower');
+eq('header: facts, versions, badge', { facts: 'tower · port 8469 · up 3h 12m · next backup in 22 min', image: 'dsp-nebula 1.1.0', nebula: 'Nebula 0.9.27 · for DSP 0.10.35.29659', badge: { label: 'Running', tone: 'ok' } }, hv);
+eq('header: backup due', 'next backup at the next autosave', V.headerView(S('server-running', { backup: { every: 60, due: null } }), now, 'h').facts.split(' · ').pop());
+eq('header: badges', ['Starting', 'Switching', 'Needs attention', 'Stopped', 'Stopped', 'Needs attention'],
+  [S('server-loading'), S('switching'), S('needs-attention'), S('waiting-for-nebula'), null, S('failed')].map((x) => V.headerView(x, now, 'h').badge.label));
+eq('header: a lost container is Stopped', 'Stopped', V.headerView(S('server-running'), now, 'h', true).badge.label);
+eq('header: no versions yet', ['dsp-nebula', ''], ((x) => [x.image, x.nebula])(V.headerView(S('server-starting'), now, 'h')));
+eq('fmtShort', ['1m', '45m', '3h 12m', '2d 4h', ''], [10, 2700, 11520, 187200, -1].map(V.fmtShort));
+eq('server view: the three cards', ['59.9', 'Main world', '2'], ((v) => [v.speedCard.value, v.saveCard.name, v.playersCard.count])(
+  V.serverView(S('server-running', { players: { count: 2, source: 'connections' }, speed: { ups: 59.9, at: now, history: [] } }), now, list)));
+eq('server view: no cards data while loading', ['–', '–'], ((v) => [v.speedCard.value, v.playersCard.count])(V.serverView(S('server-loading'), now, list)));
 // The tab's redraw key: the clock alone (every poll) does not redraw it; the minute and real changes do.
 const k0 = V.tabKey('saves', { now: 600, rev: 1 }, null);
 eq('tabKey: same minute, no redraw', k0, V.tabKey('saves', { now: 659, rev: 1 }, null));

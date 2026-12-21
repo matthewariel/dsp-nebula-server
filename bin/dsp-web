@@ -150,6 +150,9 @@ TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=u
          ".wasm": "application/wasm", ".txt": "text/plain; charset=utf-8"}
 STATIC = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/views.js": "views.js",
           "/tracker.js": "tracker.js"}
+SPEED_HISTORY = 24
+# The WebUI's own fonts (web/fonts/: woff2 files and their licences); the page loads nothing from the internet.
+FONT_PATH = re.compile(r"/fonts/[A-Za-z0-9-]+\.(woff2|txt)")
 NOVNC_PATH = re.compile(r"/(core|vendor)/[A-Za-z0-9_./-]+")
 
 
@@ -461,6 +464,8 @@ class App:
         self.secret = self.load_secret()
         self.upload_lock = threading.Lock()
         self.refusals = Refusals()
+        # The game speeds measured in this run of the game (one per autosave pair), for the Server tab's trend line.
+        self.speed_lock, self.speed_run, self.speed_hist = threading.Lock(), None, []
         if not setup_only:
             self.clean_uploads(0)
 
@@ -569,10 +574,26 @@ class App:
         return self.port_cache[0]
 
     def players(self, status):
+        """{count, source, list?}: the players contract (docs/how-it-works.md, Players and game speed). 1.1 knows only
+        the count, from the connections on the game's port (source "connections"); a stats plugin later adds the
+        list (source "plugin"). None while the game does not run or the count cannot be read."""
         if not status or status.get("state") != "server-running":
             return None
         port = self.port()
-        return self.cached("players", port, lambda: self.bk.players(port), max_age=5)
+        n = self.cached("players", port, lambda: self.bk.players(port), max_age=5)
+        return None if n is None else {"count": n, "source": "connections"}
+
+    def backup_next(self, status):
+        """When the next scheduled backup is due: {every (minutes), due (time) or None}. The keeper takes it at the
+        first finished autosave after DUE. None while backups are off, only at start, or the game does not run."""
+        if not status or status.get("state") != "server-running":
+            return None
+        cfg = self.cfg()
+        if not cfg.on or not cfg.every:
+            return None
+        last = self.cached("backup-state", stat_key(cfg.state), lambda: self.bk.state_read(cfg).get("last_at"))
+        due = last + cfg.every * 60 if isinstance(last, (int, float)) and last > 0 else None
+        return {"every": cfg.every, "due": int(due) if due else None}
 
     def disk(self):
         cfg = self.cfg()
@@ -615,7 +636,8 @@ class App:
             st["rev"] = self.counter
             return st
         st.update(world=self.world_status(), players=self.players(status), port=self.port(), disk=self.disk(),
-                  versions=self.versions(), job=self.job, rev=self.rev(), speed=self.speed(status))
+                  versions=self.versions(), job=self.job, rev=self.rev(), speed=self.speed(status),
+                  backup=self.backup_next(status))
         return st
 
     def speed(self, status):
@@ -628,7 +650,14 @@ class App:
         saves = self.cfg().saves
         key = (since,) + tuple(stat_key(saves / f"{n}.dsv") for n in self.bk.SPEED_STEMS + (self.bk.LAST_EXIT,))
         r = self.cached("speed", key, lambda: self.bk.game_speed(saves, since))
-        return dict(r, running_since=since)
+        # history: the last SPEED_HISTORY speeds of this run, oldest first, one per newer autosave.
+        with self.speed_lock:
+            if self.speed_run != since:
+                self.speed_run, self.speed_hist = since, []
+            if r.get("ups") is not None and r.get("at") and (not self.speed_hist or self.speed_hist[-1][0] != r["at"]):
+                self.speed_hist = (self.speed_hist + [(r["at"], r["ups"])])[-SPEED_HISTORY:]
+            hist = [u for _, u in self.speed_hist]
+        return dict(r, running_since=since, history=hist)
 
     def server_log(self):
         """The server log (DSP_LOG_FILE) and the key lines of the game's own log, each read from its end."""
@@ -910,6 +939,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.static(WEB_ROOT / STATIC[path], WEB_ROOT, "no-cache")
         if path == "/status.json":
             return self.static(STATUS_FILE, None, "no-store")
+        if FONT_PATH.fullmatch(path):
+            return self.static(WEB_ROOT / path.lstrip("/"), WEB_ROOT / "fonts", "max-age=86400")
         if NOVNC_PATH.fullmatch(path) and ".." not in path:
             return self.static(NOVNC_ROOT / path.lstrip("/"), NOVNC_ROOT, "max-age=86400")
         if path == "/websockify":
@@ -1356,9 +1387,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.run_quick("cancel", "", ["world", "cancel", "--json"])
 
     def act_new(self, body):
-        wid = self.want_id(body)
+        """No id: dsp-backup names the save (a galaxy name such as cygnus-drift)."""
+        wid = self.want_id(body, required=False)
         name = self.want_text(body, "name")
-        self.run_quick("new", wid, ["world", "new", wid, "--json"] + ([f"--name={name}"] if name else []))
+        self.run_quick("new", wid or "(galaxy name)", ["world", "new"] + ([wid] if wid else []) + ["--json"]
+                       + ([f"--name={name}"] if name else []))
 
     def act_rename(self, body):
         wid = self.want_id(body)

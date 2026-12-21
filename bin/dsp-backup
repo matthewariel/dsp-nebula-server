@@ -57,6 +57,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -2016,6 +2017,72 @@ def slug(text):
     return s[:40].strip("-_")
 
 
+# Names for new saves, written like a container name (lower case, words joined by hyphens): cygnus-drift,
+# pale-orion-reach. Our own lists of plain sky words: star and constellation names (IAU names, nobody's brand), a few
+# adjectives and nouns, nothing that reads badly next to another word.
+NAME_ADJ = ("amber", "ancient", "ashen", "azure", "bright", "cobalt", "cold", "crimson", "distant", "drifting", "dusky",
+            "early", "endless", "faint", "far", "first", "frozen", "gilded", "glowing", "golden", "hidden", "high",
+            "iron", "jade", "last", "lone", "lucid", "misty", "northern", "outer", "pale", "quiet", "radiant",
+            "silent", "silver", "slow", "southern", "still", "swift", "twin", "velvet", "violet", "wandering",
+            "western", "white", "wide")
+NAME_STAR = ("achernar", "aldebaran", "altair", "andromeda", "antares", "aquila", "arcturus", "auriga", "bellatrix",
+             "canopus", "capella", "carina", "cassiopeia", "castor", "centauri", "cepheus", "corvus", "crux", "cygnus",
+             "deneb", "draco", "eridanus", "fomalhaut", "hydra", "lacerta", "lupus", "lyra", "mira", "orion", "pavo",
+             "perseus", "phoenix", "polaris", "pollux", "procyon", "puppis", "regulus", "rigel", "sirius", "spica",
+             "tucana", "vega", "vela")
+NAME_NOUN = ("arc", "arm", "belt", "cascade", "cloud", "cluster", "corona", "cradle", "crossing", "current", "drift",
+             "expanse", "field", "frontier", "gate", "halo", "harbor", "haven", "horizon", "lantern", "light", "march",
+             "meridian", "mist", "orbit", "passage", "reach", "rift", "shoal", "spiral", "spur", "tide", "veil",
+             "verge", "wake", "wells")
+
+
+def galaxy_name(rng=None):
+    """A random galaxy-style name: star-noun, adjective-noun or adjective-star-noun."""
+    r = rng or random.SystemRandom()
+    form = r.randrange(3)
+    if form == 0:
+        words = (r.choice(NAME_STAR), r.choice(NAME_NOUN))
+    elif form == 1:
+        words = (r.choice(NAME_ADJ), r.choice(NAME_NOUN))
+    else:
+        words = (r.choice(NAME_ADJ), r.choice(NAME_STAR), r.choice(NAME_NOUN))
+    return "-".join(words)
+
+
+def new_save_id(taken, rng=None, tries=200):
+    """A galaxy name that is not in TAKEN (a function: name -> bool) and is a valid save id. After TRIES names in use
+    (thousands of saves), a number goes on the end."""
+    r = rng or random.SystemRandom()
+    name = ""
+    for _ in range(tries):
+        name = galaxy_name(r)
+        if not id_problem(name) and not taken(name):
+            return name
+    n = 2
+    while True:
+        cand = f"{name[:36]}-{n}"
+        if not id_problem(cand) and not taken(cand):
+            return cand
+        n += 1
+
+
+# The line Nebula writes when it makes a new game (NebulaModel/CommandLineOptions.cs): seed, stars, resources.
+NEW_GAME_LINE = re.compile(r">> Creating new game \((-?\d+), (\d+), ([0-9.]+)\)")
+
+
+def new_game_desc(game_log):
+    """{galaxy_seed, star_count, resource_multiplier} of the new game this run made, from the game's log, or {}."""
+    try:
+        with open(game_log, errors="replace") as f:
+            m = NEW_GAME_LINE.search(f.read(8 << 20))
+    except OSError:
+        return {}
+    if not m:
+        return {}
+    return {"galaxy_seed": int(m.group(1)), "star_count": int(m.group(2)),
+            "resource_multiplier": float(m.group(3))}
+
+
 def clean_text(text, limit=80):
     """A display name: one line, no control characters, at most LIMIT characters."""
     s = "".join(c for c in str(text) if c.isprintable()).strip()
@@ -2207,6 +2274,20 @@ class Worlds:
             wid = base[:40 - len(tail)] + tail
         return wid
 
+    def galaxy_id(self):
+        """A new save's id when none is given: a galaxy name no save, trash entry or backup folder uses."""
+        taken = set(self.ids()) | {self.active()}
+
+        try:
+            trashed = {re.sub(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_", "", p.name) for p in self.trash.iterdir()}
+        except OSError:
+            trashed = set()
+
+        def used(name):
+            return (name in taken or name in trashed or (self.dir / name).exists()
+                    or (self.cfg.backup_root / name).exists())
+        return new_save_id(used)
+
     def mark_running(self, wid):
         (self.dir / wid).mkdir(parents=True, exist_ok=True)
         (self.dir / wid / "RUNNING.txt").write_text(
@@ -2355,7 +2436,7 @@ Backups are in the backups folder, one subfolder per save. Never change anything
 
     def pick_first(self, imported):
         """No world runs yet (a new install, or the state file is gone): the first imported world, else an existing
-        one, else a new empty world main (the server makes a new game in it)."""
+        one, else a new empty world with a galaxy name (the server makes a new game in it)."""
         candidates = list(imported) or sorted(self.ids(), key=lambda w: (self.dir / w).stat().st_mtime, reverse=True)
         for wid in candidates:
             if (self.dir / wid / f"{wid}.dsv").is_file():
@@ -2363,9 +2444,10 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                                   "created": int(time.time())})
                 log(f"Saves: no save was running; starting with {wid}")
                 return wid
-        wid = candidates[0] if candidates else "main"
+        wid = candidates[0] if candidates else self.galaxy_id()
         if not (self.dir / wid).is_dir():
-            self.make_world(wid, "Main save", "new")
+            self.make_world(wid, wid, "new")
+            log(f"Saves: no save yet; the new game is the save {wid}")
         self.mark_running(wid)
         self.set_state(active=wid, since=int(time.time()))
         return wid
@@ -2795,7 +2877,8 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                 fields["pending_load"] = None
             self.set_state(**fields)
             if (self.dir / a).is_dir():
-                self.set_info(a, last_played=int(time.time()))
+                # A new game made in this run: its seed and stars, for the WebUI until the first autosave.
+                self.set_info(a, last_played=int(time.time()), **new_game_desc(self.game_log))
             return True
         finally:
             self.unlock()
@@ -2901,6 +2984,8 @@ Backups are in the backups folder, one subfolder per save. Never change anything
              "save": None if d is None else {k: d.get(k) for k in (
                  "file", "game_name", "saved_with", "game_tick", "play_time_h", "save_time_utc", "galaxy_seed",
                  "star_count", "dark_fog", "resource_multiplier", "length_ok")},
+             "galaxy_seed": d.get("galaxy_seed") if d else info.get("galaxy_seed"),
+             "star_count": d.get("star_count") if d else info.get("star_count"),
              "backups": len(entries(self.cfg.backup_root / wid))
              + sum(1 for x in entries(self.cfg.backup_root) if root_world(self.cfg, x) == wid)}
         return e
@@ -3008,11 +3093,13 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         log(f"Saves: cancelled the pending {req.get('action', 'request')}" + (f" to {req['to']}" if req.get("to") else ""))
         return {"cancelled": True, "request": req}
 
-    def new(self, wid, name=""):
-        why = id_problem(wid)
+    def new(self, wid="", name=""):
+        """An empty save: the server makes a new game in it when it loads. No WID: a free galaxy name."""
+        why = id_problem(wid) if wid else ""
         if why:
             raise Fail("bad-request", why)
         with self.lock():
+            wid = wid or self.galaxy_id()
             if (self.dir / wid).exists():
                 raise Fail("exists", f"there is a save {wid} already")
             self.make_world(wid, name or wid, "new: the server makes a new game when it loads")
@@ -3258,7 +3345,8 @@ WORLD_USAGE = """dsp-backup world COMMAND [--json]   (worlds: see the top of thi
   import NAME [--id ID] [--name TEXT] [--source import|save-folder] [--allow-server-mismatch] [--load [--now]]
   load ID [--now [--force]]             switch: once nobody is connected for 5 minutes, or now
   cancel                                cancel a pending switch or restore
-  new ID [--name TEXT]                  an empty world (a new game, made with nebulaGameDescSettings.cfg)
+  new [ID] [--name TEXT]                an empty world (a new game, made with nebulaGameDescSettings.cfg);
+                                        no ID: a new galaxy name such as cygnus-drift
   rename ID TEXT                        the display name (the id never changes)
   delete ID --confirm ID                to saves/trash/ (removed after TRASH_DAYS); not the running world
   restore BACKUP (--new [--id ID] [--name TEXT] | --over [--now [--force]])
@@ -3349,9 +3437,10 @@ def world_main(cfg, argv):
             r = w.cancel()
             return out(r, "Cancelled" if r["cancelled"] else "Nothing was pending")
         if c == "new":
-            need(1)
-            r = w.new(rest[0], a.name or "")
-            return out(r, f"Made save {rest[0]}")
+            if len(rest) > 1:
+                raise Fail("bad-request", WORLD_USAGE)
+            r = w.new(rest[0] if rest else "", a.name or "")
+            return out(r, f"Made save {r['id']}")
         if c == "rename":
             need(2)
             r = w.rename(rest[0], rest[1])

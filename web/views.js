@@ -51,6 +51,14 @@ export function fmtWhen(t) {
 }
 
 const st = (state) => (state && state.status && state.status.state) || '';
+
+// The number of connected players, or null (the game does not run). state.players is the players contract
+// { count, list?, source } (docs/how-it-works.md); a bare number from an older dsp-web counts too.
+export function playerCount(state) {
+  const p = state && state.players;
+  if (typeof p === 'number') return p;
+  return p && typeof p.count === 'number' ? p.count : null;
+}
 const busySwitch = (state) => {
   const w = state && state.world;
   return st(state) === 'switching' || !!(w && w.request && w.request.journal);
@@ -178,15 +186,132 @@ export function serverView(state, now, list) {
       ? save.game_name || '' : '' } : null,
     playTime: save ? fmtPlayTime(save.play_time_h) : '',
     lastSave: save && save.save_time_utc ? save.save_time_utc : '',
-    players: state && typeof state.players === 'number' ? state.players : null,
+    players: playerCount(state),
     port: (state && state.port) || 8469,
     pending,
     disk,
     versions: [['Image', v.image], ['Game', v.game], ['Nebula', v.nebula]].filter((x) => x[1])
       .map(([k, x]) => `${k} ${x}`).join(' · '),
-    speed: speedText(state && state.speed, state && typeof state.players === 'number' ? state.players : null, now),
+    speed: speedText(state && state.speed, playerCount(state), now),
     uptime: s === 'server-running' && state.speed ? fmtUptime(state.speed.running_since, now) : '',
+    speedCard: speedCard(s === 'server-running' ? state.speed : null, playerCount(state), now, s === 'server-running'),
+    saveCard: saveCard(id, run, s === 'server-running' ? state.speed : null, now),
+    playersCard: playersCard(s === 'server-running' ? state.players : null),
   };
+}
+
+// The header: the line under the brand, the versions on the right, and the status badge.
+const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Needs attention', 'bad'],
+  failed: ['Needs attention', 'bad'], 'steam-stopped': ['Needs attention', 'bad'], 'rolled-back': ['Starting', 'warn'],
+  'waiting-for-nebula': ['Stopped', 'warn'], switching: ['Switching', 'warn'] };
+export function headerView(state, now, host, lost) {
+  const s = st(state);
+  const v = (state && state.versions) || {};
+  const running = s === 'server-running';
+  const facts = [host || ''];
+  facts.push(`port ${(state && state.port) || 8469}`);
+  if (running && state.speed && state.speed.running_since) facts.push(`up ${fmtShort(now - state.speed.running_since)}`);
+  const b = running && state.backup;
+  if (b) {
+    const left = b.due ? Math.ceil((b.due - now) / 60) : 0;
+    facts.push(left > 0 ? `next backup in ${left} min` : 'next backup at the next autosave');
+  }
+  let badge = BADGE_OF[s] || (s ? ['Starting', 'warn'] : ['Stopped', 'muted']);
+  if (busySwitch(state)) badge = ['Switching', 'warn'];
+  if (lost || !state) badge = ['Stopped', 'muted'];
+  return {
+    facts: facts.filter(Boolean).join(' · '),
+    image: v.image ? `dsp-nebula ${v.image}` : 'dsp-nebula',
+    nebula: [v.nebula ? `Nebula ${v.nebula}` : '', v.game ? `for DSP ${v.game}` : ''].filter(Boolean).join(' · '),
+    badge: { label: badge[0], tone: badge[1] },
+  };
+}
+
+// "3h 12m", "45m", "2d 4h": the uptime in the header.
+export function fmtShort(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
+  const m = Math.floor(seconds / 60), hh = Math.floor(m / 60), d = Math.floor(hh / 24);
+  if (d >= 1) return `${d}d ${hh % 24}h`;
+  if (hh >= 1) return `${hh}h ${m % 60}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+// HH:MM for a time today (NOW), else the date and time.
+const clock = (t, now) => {
+  const when = t ? fmtWhen(t) : '';
+  return when && now && when.slice(0, 10) === fmtWhen(now).slice(0, 10) ? when.slice(11) : when;
+};
+const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? (x >= 10 ? Math.round(x) : Math.round(x * 10) / 10) : null);
+
+// Extra values of one player or planet row, in a fixed order for the known ones, then any others: the 1.2 stats
+// plugin only adds data, the page shows it as it comes.
+const KNOWN = { ping_ms: (x) => `${Math.round(x)} ms`, ups: (x) => `${num(x)} UPS`, planet: String, status: String };
+function rowValues(row) {
+  const out = [];
+  for (const [k, f] of Object.entries(KNOWN)) {
+    if (row[k] !== undefined && row[k] !== null && row[k] !== '') out.push(f(row[k]));
+  }
+  for (const [k, x] of Object.entries(row).sort(([a], [b]) => a.localeCompare(b))) {
+    if (k === 'name' || k in KNOWN || x === null || x === undefined || x === '') continue;
+    if (typeof x === 'string' || typeof x === 'number' || typeof x === 'boolean') out.push(String(x));
+  }
+  return out;
+}
+const rows = (list) => (Array.isArray(list) ? list : []).filter((x) => x && typeof x === 'object')
+  .map((x) => ({ name: String(x.name ?? ''), values: rowValues(x) }));
+
+// The GAME SPEED card: state.speed is { ups, paused, at, history: [ups, ...] (this run, oldest first),
+// planets?: [{ name, ups?, ... }] }. RUNNING false: the game does not run.
+export function speedCard(sp, players, now, running) {
+  const out = { value: '', unit: '', line: '', history: [], planets: [], dim: false };
+  if (!running || !sp) {
+    return { ...out, value: '–', line: running ? 'Not known yet: it needs two autosaves of this run.'
+      : 'Shown while the server runs.', dim: true };
+  }
+  const n = num(sp.ups);
+  const at = clock(sp.at, now);
+  out.history = (Array.isArray(sp.history) ? sp.history : []).filter((x) => typeof x === 'number' && Number.isFinite(x));
+  out.planets = rows(sp.planets);
+  if (players === 0) {
+    return { ...out, value: 'Paused', dim: true, line: `Nebula pauses the game while nobody is connected${
+      n && !sp.paused ? ` · last measured ${n} UPS, ${at}` : ''}` };
+  }
+  if (sp.paused) return { ...out, value: 'Paused', dim: true, line: 'The game did not move between the last two autosaves.' };
+  if (n === null) return { ...out, value: '–', dim: true, line: 'Not known yet: it needs two autosaves of this run.' };
+  const big = sp.ups < 100 ? sp.ups.toFixed(1) : String(Math.round(sp.ups));
+  return { ...out, value: big, unit: 'UPS', line: `Full speed is 60 · from the last two autosaves${at ? `, ${at}` : ''}` };
+}
+
+// The points of the trend line, in a 0..W x 0..H box, scaled to the values (at least 4 UPS high, so the small
+// wobble of a server at full speed stays small). '' below two values.
+export function sparkPoints(values, w = 400, h = 40) {
+  const v = (values || []).filter((x) => typeof x === 'number' && Number.isFinite(x));
+  if (v.length < 2) return '';
+  const lo = Math.min(...v), hi = Math.max(...v), mid = (lo + hi) / 2, span = Math.max(4, hi - lo);
+  const y = (x) => h / 2 - ((x - mid) / span) * (h - 6);
+  return v.map((x, i) => `${Math.round((i / (v.length - 1)) * w)},${y(x).toFixed(1)}`).join(' ');
+}
+
+// The SAVE card: the running save's name, then seed · stars · size · autosaved HH:MM where known.
+export function saveCard(id, run, sp, now) {
+  if (!id) return { name: '', facts: 'No save is running.' };
+  const save = (run && run.save) || {};
+  const seed = run && run.galaxy_seed !== undefined && run.galaxy_seed !== null ? run.galaxy_seed : save.galaxy_seed;
+  const stars = (run && run.star_count) || save.star_count;
+  const facts = [seed !== undefined && seed !== null ? `seed ${seed}` : '', stars ? `${stars} stars` : '',
+    run && run.size ? fmtBytes(run.size) : '', sp && sp.at ? `autosaved ${clock(sp.at, now)}` : ''].filter(Boolean);
+  if (run && !run.has_save && !facts.length) facts.push('a new game: no save yet');
+  return { name: (run && run.name) || id, id, facts: facts.join(' · ') };
+}
+
+// The PLAYERS card: the count, then one row per player when a list is there (the 1.2 stats plugin).
+export function playersCard(p) {
+  const count = typeof p === 'number' ? p : p && typeof p.count === 'number' ? p.count : null;
+  const list = p && typeof p === 'object' ? rows(p.list) : [];
+  let note = '';
+  if (count === null) note = 'Shown while the server runs.';
+  else if (!list.length) note = count === 0 ? 'Nobody connected.' : 'Names come with the stats plugin (1.2).';
+  return { count: count === null ? '–' : String(count), rows: list, note, source: (p && p.source) || '' };
 }
 
 // "3 h 20 min", "45 min", "2 days 4 h". THEN and NOW in seconds.
@@ -372,7 +497,7 @@ export function worldCards(list, state) {
 // The choice the Load button opens. A save loads at a restart of the game: when nobody is connected (the default),
 // or now, which disconnects whoever is on.
 export function loadDialog(world, state) {
-  const n = state && typeof state.players === 'number' ? state.players : 0;
+  const n = playerCount(state) || 0;
   return {
     title: `Load ${world.name || world.id}`,
     text: `The server saves the game it runs now and restarts with ${world.id}.`

@@ -208,7 +208,7 @@ mi="$tmp/mountinfo"
 # What a container sees: its own root, /proc, and the volumes. Unraid's /mnt/user is fuse.shfs; /mnt/cache is the
 # pool's own file system (btrfs, xfs or zfs).
 mi_line() {  # mi_line MOUNTPOINT FSTYPE SOURCE [OPTIONAL FIELDS]
-  echo "$((RANDOM % 900 + 100)) 600 0:52 /appdata/dyson-sphere-program-nebula $1 rw,noatime ${4:+$4 }- $2 $3 rw"
+  echo "$((RANDOM % 900 + 100)) 600 0:52 /appdata/dsp-nebula $1 rw,noatime ${4:+$4 }- $2 $3 rw"
 }
 mi_base() {
   echo "600 500 0:61 / / rw,relatime - overlay overlay rw,lowerdir=/x,upperdir=/y,workdir=/z"
@@ -250,7 +250,7 @@ eq "check on: the page gets it" path=/mnt/cache/appdata/dsp-nebula-test "$(tail 
 out="$(DSP_MOUNTINFO="$mi"; storage_check; echo "storage=$DSP_STORAGE")"
 eq "check on: one line" 2 "$(wc -l <<<"$out")"
 eq "check on: storage" storage=shfs "$(tail -n 1 <<<"$out")"
-eq "check on: the line" "Storage: /appdata is on an Unraid user share (/mnt/user, through shfs). That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dyson-sphere-program-nebula (your pool's name in place of cache), when the appdata share is kept on that pool only. It is the same folder, so nothing is lost or downloaded again." "$(head -n 1 <<<"$out" | cut -d' ' -f2-)"
+eq "check on: the line" "Storage: /appdata is on an Unraid user share (/mnt/user, through shfs). That works, but the first start is much slower there (about 23 min instead of about 1 min). To speed it up, set the Appdata path to /mnt/cache/appdata/dsp-nebula (your pool's name in place of cache), when the appdata share is kept on that pool only. It is the same folder, so nothing is lost or downloaded again." "$(head -n 1 <<<"$out" | cut -d' ' -f2-)"
 eq "check on: not an error" no "$(grep -qiE 'error|warning' <<<"$out" && echo yes || echo no)"
 { mi_base; mi_line /steam fuse.shfs shfs; mi_line /data fuse.shfs shfs; } >"$mi"
 eq "check on: both folders named" yes "$(DSP_MOUNTINFO="$mi"; storage_check | grep -q '^\[[0-9:]*\] Storage: /steam, /data is on' && echo yes || echo no)"

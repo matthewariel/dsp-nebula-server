@@ -121,7 +121,7 @@ eq('page: checking', 'wwwwwwwwww', marks(view({ state: 'checking' }, now)));
 // --- storage on an Unraid user share (status.storage "shfs"): a calm note, and a word in the "taking longer" note
 v = view(st('starting', { storage: 'shfs' }), now);
 eq('shfs: notice title', 'Slower on /mnt/user', v.notice && v.notice.title);
-eq('shfs: without a path, no folder named', true, v.notice.text.includes('the same folder under /mnt/cache instead of /mnt/user') && !v.notice.text.includes('dyson-sphere-program-nebula'));
+eq('shfs: without a path, no folder named', true, v.notice.text.includes('the same folder under /mnt/cache instead of /mnt/user') && !v.notice.text.includes('appdata/dsp-nebula'));
 eq('shfs: names the own folder', true, view(st('starting', { storage: 'shfs', storage_path: '/mnt/cache/appdata/dsp-nebula-test' }), now).notice.text.includes('set the Appdata path to /mnt/cache/appdata/dsp-nebula-test (your'));
 eq('shfs: says nothing is lost', true, v.notice.text.includes('It is the same folder, so nothing is lost'));
 for (const bad of ['/etc/passwd', '/mnt/cache/<b>x', 1, null, '/mnt/a"b']) {

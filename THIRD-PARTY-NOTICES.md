@@ -46,6 +46,16 @@ Installed from their own releases, checked by sha256 (versions in the `Dockerfil
 
 websockify is installed into its own Python environment at `/opt/websockify`, without pip.
 
+The WebUI's fonts, bundled so the page loads nothing from the internet (in the image at `/opt/dsp-login/fonts/`,
+in this repository at `web/fonts/`, each with its licence text next to it). They are the Latin variable-weight
+WOFF2 files of the Fontsource packages, unmodified:
+
+| Font | Licence | Licence file | Source |
+|---|---|---|---|
+| Inter | OFL-1.1 | `inter-OFL.txt` | https://github.com/rsms/inter (via `@fontsource-variable/inter` 5.3.2) |
+| Exo 2 | OFL-1.1 | `exo-2-OFL.txt` | https://github.com/googlefonts/Exo-2.0 (via `@fontsource-variable/exo-2` 5.3.1) |
+| JetBrains Mono | OFL-1.1 | `jetbrains-mono-OFL.txt` | https://github.com/JetBrains/JetBrainsMono (via `@fontsource-variable/jetbrains-mono` 5.3.1) |
+
 ### Source code
 
 All of the above are distributed unmodified. Arch's build files for each package, which name the upstream

@@ -157,7 +157,7 @@ check "the keeper reads the settings, not a BACKUP_KEEP of its own" '! grep -qF 
 check "code default BACKUP_COMPRESSION 2" 'grep -qF "DEFAULT_STEP = 2" bin/dsp-backup'
 check "template: compression is a 0-4 dropdown, 2 first" '[[ "$(tpl_attr BACKUP_COMPRESSION Default)" == "2|0|1|3|4" ]]'
 check "template: automatic updates is on|off" '[[ "$(tpl_attr AUTO_UPDATE Default)" == "on|off" ]]'
-check "template: a Backups path at /backups" '[[ "$(tpl_attr /backups Type)" == Path && "$(tpl_attr /backups Default)" == /mnt/user/appdata/dyson-sphere-program-nebula/backups ]]'
+check "template: a Backups path at /backups" '[[ "$(tpl_attr /backups Type)" == Path && "$(tpl_attr /backups Default)" == /mnt/user/appdata/dsp-nebula/backups ]]'
 check "template: Backups says the same disk is not a real backup" '[[ "$(tpl_attr /backups Description)" == *"not against a failed disk"* ]]'
 for what in "0 = off" "35-75%" "40-80%" "45-82%" "about 5 s per GB" "3-8 minutes per GB" "lowest priority" "2-3x longer"; do
   check "template: compression help names '$what'" '[[ "$(tpl_attr BACKUP_COMPRESSION Description)" == *"$what"* ]]'
@@ -177,7 +177,7 @@ check "workflow runs the WebUI tests" 'grep -qF "python3 tests/test_web.py" .git
 check "CONTRIBUTING lists the WebUI tests" 'grep -qF "python3 tests/test_web.py" CONTRIBUTING.md && grep -qF "node tests/test-views.mjs" CONTRIBUTING.md'
 
 # --- storage on an Unraid user share: the default stays /mnt/user, the advice is everywhere it should be
-pool_path=/mnt/cache/appdata/dyson-sphere-program-nebula
+pool_path=/mnt/cache/appdata/dsp-nebula
 appdata_field() {  # appdata_field TEMPLATE ATTRIBUTE: an attribute of the template's Appdata config
   python3 -c 'import sys, xml.etree.ElementTree as E
 c = [c for c in E.parse(sys.argv[1]).getroot().findall("Config") if c.get("Name") == "Appdata"]
@@ -285,7 +285,7 @@ check "README: forgot the PIN, reset in the console" 'grep -qF "\`dsp-backup set
 check "README: the install step names dsp-nebula" 'grep -qF "install *dsp-nebula*" README.md'
 check "README: docker run names the container dsp-nebula" 'grep -q -- "--name dsp-nebula " README.md && grep -q "docker logs -f dsp-nebula" README.md'
 check "compose: the container is dsp-nebula" 'grep -qE "^    container_name: dsp-nebula$" docker-compose.yml'
-check "template: Appdata stays /mnt/user/appdata/dyson-sphere-program-nebula" '[[ "$(tpl_attr /appdata Default)" == /mnt/user/appdata/dyson-sphere-program-nebula ]]'
+check "template: Appdata stays /mnt/user/appdata/dsp-nebula" '[[ "$(tpl_attr /appdata Default)" == /mnt/user/appdata/dsp-nebula ]]'
 # Shown text says save: the template's names and help, the compose comments, the README outside code blocks and
 # inline code (folder and command names), and the page's own text. Ids, API paths and folders keep "world".
 wording="$(python3 - "$tpl" <<'PY'
@@ -326,7 +326,20 @@ check "page: links in the theme color" 'grep -qF "a, a:visited { color: var(--ac
 check "README: the import folder is not called a drop zone" '! grep -q "drop zone" README.md && grep -qF "uploads from the WebUI land here too" README.md'
 check "README: the upload names .dsv.<mod> files and the room it needs" 'grep -qF "\`.moddsv\` and \`.dsv.<mod>\` files on the page" README.md && grep -qF "the upload, then its copy when it is imported" README.md'
 check "README: game speed with nobody connected" 'grep -qF "With nobody connected, Nebula pauses the game and the line says so" README.md'
-check "page: the Server log panel and the game speed" 'grep -qF "h('"'"'h2'"'"', {}, '"'"'Server log'"'"')" web/app.js && grep -qF "fact('"'"'Game speed'"'"', v.speed)" web/app.js'
+check "page: the Server log panel and the game speed" 'grep -qF "h('"'"'h2'"'"', {}, '"'"'Server log'"'"')" web/app.js && grep -qF "h('"'"'p'"'"', { class: '"'"'kicker'"'"' }, '"'"'Game speed'"'"')" web/app.js'
+# --- theme Orbital: bundled fonts (OFL, licences next to them, in the notices), nothing loaded from the internet
+for f in inter exo-2 jetbrains-mono; do
+  check "web/fonts/$f.woff2 is a WOFF2 font" '[[ "$(head -c 4 "web/fonts/$f.woff2")" == wOF2 ]]'
+  check "web/fonts/$f-OFL.txt is the OFL" 'grep -qF "SIL Open Font License, Version 1.1" "web/fonts/$f-OFL.txt"'
+  check "THIRD-PARTY-NOTICES names $f-OFL.txt" 'grep -qF "\`$f-OFL.txt\`" THIRD-PARTY-NOTICES.md'
+  check "index.html loads fonts/$f.woff2" 'grep -qF "url(fonts/$f.woff2)" web/index.html'
+done
+check "the page loads nothing from the internet" '! grep -qE "https?://(fonts\.|cdn|unpkg|ajax)" web/index.html web/app.js web/views.js web/tracker.js'
+check "page: the motion stops for prefers-reduced-motion" 'grep -qF "@media (prefers-reduced-motion: reduce)" web/index.html'
+check "page: touch targets of 44 px" 'grep -qF "min-height: 44px" web/index.html'
+check "page: the header names dsp-nebula, Nebula and the game" 'grep -qF "dsp-nebula \${v.image}" web/views.js && grep -qF "for DSP \${v.game}" web/views.js'
+check "README: first start names the save like a galaxy" 'grep -qF "cygnus-drift" README.md'
+check "docs: the players and game speed contract for the stats plugin" 'grep -qF "### Players and game speed (for the stats plugin)" docs/how-it-works.md'
 check "README: the Saves section explains the upload and the folders" 'grep -qF "## Saves" README.md && grep -qF "its own folder in \`saves/worlds/\`" README.md && grep -qF "drop the \`.dsv\` and, if they are there, its \`.server\` file" README.md'
 check "entrypoint: the server log for the WebUI" 'grep -qF "export DSP_LOG_FILE=" bin/entrypoint.sh && grep -qF "DSP_LOG_FILE" bin/lib.sh'
 for what in "**Server log**" "**Game speed**" "**Uploads**" "Users call a world a **save**"; do

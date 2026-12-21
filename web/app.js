@@ -5,6 +5,7 @@ import { view, STEP_OF, STICKY } from './tracker.js';
 import {
   mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
+  headerView, sparkPoints, playerCount,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -24,6 +25,14 @@ function h(tag, attrs, ...kids) {
     if (kid === null || kid === undefined || kid === false || kid === '') continue;
     el.append(typeof kid === 'string' || typeof kid === 'number' ? document.createTextNode(String(kid)) : kid);
   }
+  return el;
+}
+
+// An SVG element: svg('polyline', { points: '0,1 2,3' }).
+function svg(tag, attrs, ...kids) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs || {})) if (v !== undefined && v !== null) el.setAttribute(k, String(v));
+  el.append(...kids);
   return el;
 }
 
@@ -88,6 +97,7 @@ function render() {
   document.body.className = setup ? 'is-setup' : 'is-tabs';
   if (setup) renderSetup(m);
   else { stopVnc(); renderTabs(m); }
+  if (!setup) drawHeader(m === 'lost');
 }
 
 // ---- setup view (the steps and the Steam window), as the page of version 1.0
@@ -195,7 +205,7 @@ function connectVnc() {
     return;
   }
   rfb.scaleViewport = true;
-  rfb.background = '#000';
+  rfb.background = '#070b16';
   rfb.addEventListener('connect', () => { $('vnc-state').textContent = 'connected. Click inside it before you type.'; });
   rfb.addEventListener('disconnect', () => {
     rfb = null;
@@ -242,14 +252,24 @@ function showTab(t) {
 async function refreshLists() {
   const rev = state ? state.rev : 0;
   const want = { server: ['worlds'], saves: ['worlds'], backups: ['backups', 'worlds', 'settings'], settings: ['settings'] }[tab];
-  let got = false;
-  for (const name of want) {
-    if (listRev[name] === rev) continue;
-    listRev[name] = rev;
-    const r = await getJSON(`/api/${name}`).catch(() => null);
-    if (r && r.ok) { lists[name] = r; got = true; }
-  }
-  if (got) drawTab();
+  const names = want.filter((name) => listRev[name] !== rev);
+  for (const name of names) listRev[name] = rev;
+  // Asked at the same time: the tab draws once, when all of them are in.
+  const got = await Promise.all(names.map((name) => getJSON(`/api/${name}`).catch(() => null)));
+  let any = false;
+  got.forEach((r, i) => { if (r && r.ok) { lists[names[i]] = r; any = true; } });
+  if (any) drawTab();
+}
+
+// The header: hostname · port · up · next backup on the left; the versions and the status badge on the right.
+function drawHeader(lost) {
+  const v = headerView(state, now(), location.hostname, lost);
+  $('hdr-facts').textContent = v.facts;
+  $('hdr-image').textContent = v.image;
+  $('hdr-nebula').textContent = v.nebula;
+  $('hdr-nebula').hidden = !v.nebula;
+  $('hdr-badge').className = `status-badge ${v.badge.tone}`;
+  $('hdr-badge-text').textContent = v.badge.label;
 }
 
 let lastTabsKey = '';
@@ -265,6 +285,7 @@ function renderTabs() {
   // The Server log sits under the Server tab, outside it: the tab is redrawn, the log keeps its place.
   const sl = $('server-log');
   if (!sl.firstChild) sl.append(logCard());
+  else logCard();
   sl.hidden = tab !== 'server';
   drawTab();
   refreshLists();
@@ -340,57 +361,97 @@ function drawServer() {
   const v = serverView(state, now(), lists.worlds);
   const t = view((state && state.status) || { state: 'server-starting' }, now());
   const out = [];
-  out.push(h('div', { class: `card state ${v.tone}` },
-    h('h2', {}, v.title), h('p', {}, v.text), v.elapsed && !v.running ? h('p', { class: 'muted' }, v.elapsed) : null,
-    v.rows.length ? h('ol', { id: 'track-tabs', class: 'track' }, trackRows(t, v.elapsed)) : null));
-  const facts = h('dl', { class: 'facts' });
-  const fact = (k, val) => { if (val !== '' && val !== null && val !== undefined) facts.append(h('dt', {}, k), h('dd', {}, String(val))); };
-  if (v.world) fact('Save', v.world.name === v.world.id ? v.world.id : `${v.world.name} (${v.world.id})`);
-  if (v.world && v.world.gameName) fact('In-game name', v.world.gameName);
-  fact('Play time', v.playTime);
-  fact('Last save', v.lastSave);
-  fact('Players online', v.players === null ? (v.running ? '' : 'not running') : v.players);
-  fact('Game speed', v.speed);
-  fact('Running for', v.uptime);
-  fact('Game port', v.port);
-  for (const d of v.disk) fact(`Free disk (${d.label.toLowerCase()})`, d.text);
-  fact('Versions', v.versions);
-  out.push(h('div', { class: 'card' }, facts));
+  // Not running yet (or stopped): what the server does, with its steps, above the cards.
+  if (!v.running) {
+    out.push(h('div', { class: `card state ${v.tone}` },
+      h('h2', {}, v.title), h('p', {}, v.text), v.elapsed ? h('p', { class: 'muted' }, v.elapsed) : null,
+      v.rows.length ? h('ol', { id: 'track-tabs', class: 'track' }, trackRows(t, v.elapsed)) : null));
+  }
   if (v.pending) {
     out.push(h('div', { class: 'card pending' }, h('p', {}, v.pending.text),
       disabledBtn('Cancel', can(state, 'cancel'), () => run(() => post('/api/worlds/cancel', {}), 'Cancelled.'))));
   }
   out.push(jobCard());
-  out.push(h('div', { class: 'card' }, h('p', { class: 'muted' }, 'A backup of the newest save, at once, at the lowest priority.'),
-    disabledBtn('Back up now', can(state, 'backup'), () => run(() => post('/api/backups/now', {}), 'Backup started.'))));
+  out.push(h('div', { class: 'cards3' }, speedCardEl(v.speedCard), saveCardEl(v), playersCardEl(v.playersCard)));
   return out.filter(Boolean);
+}
+
+// GAME SPEED: the UPS, a trend line of this run's speeds, and per-planet rows when the stats plugin sends them.
+function speedCardEl(c) {
+  const pts = sparkPoints(c.history);
+  return h('section', { class: 'card speed', 'aria-label': 'Game speed' },
+    h('p', { class: 'kicker' }, 'Game speed'),
+    h('div', { class: 'speed-row' },
+      h('div', { class: `big${c.dim ? ' dim' : ''}` }, c.value, c.unit ? h('span', { class: 'unit' }, ` ${c.unit}`) : null),
+      pts ? svg('svg', { class: 'spark', viewBox: '0 0 400 40', preserveAspectRatio: 'none', 'aria-hidden': 'true' },
+        svg('polyline', { points: pts })) : null),
+    h('p', { class: 'card-line' }, c.line),
+    c.planets.length ? h('ul', { class: 'plist', 'aria-label': 'Planets' }, c.planets.map((r) =>
+      h('li', {}, h('span', {}, r.name), h('span', { class: 'vals' }, r.values.join(' · '))))) : null);
+}
+
+// SAVE: the running save's name, then seed · stars · size · autosaved; play time and free disk under it.
+function saveCardEl(v) {
+  const c = v.saveCard;
+  const more = [v.playTime ? `Play time ${v.playTime}` : '', v.world && v.world.gameName ? `in game: ${v.world.gameName}` : '']
+    .filter(Boolean).join(' · ');
+  return h('section', { class: 'card save', 'aria-label': 'Save' },
+    h('p', { class: 'kicker' }, 'Save'),
+    c.name ? h('div', { class: 'save-name' }, c.name) : null,
+    c.facts ? h('div', { class: 'save-facts' }, c.facts) : null,
+    more ? h('p', { class: 'card-note' }, more) : null,
+    v.disk.length ? h('p', { class: `card-note${v.disk.some((d) => d.low) ? ' low' : ''}` },
+      `Free disk: ${v.disk.map((d) => `${d.label.toLowerCase()} ${d.text}`).join(' · ')}`) : null);
+}
+
+// PLAYERS: the count; one row per player (name, then any extra values) once the stats plugin sends a list.
+function playersCardEl(c) {
+  return h('section', { class: 'card players', 'aria-label': 'Players' },
+    h('div', { class: 'players-head' }, h('p', { class: 'kicker' }, 'Players'), h('span', { class: 'players-count' }, c.count)),
+    c.rows.length ? h('ul', { class: 'plist' }, c.rows.map((r) =>
+      h('li', {}, h('span', {}, r.name), h('span', { class: 'vals' }, r.values.join(' · '))))) : null,
+    c.note ? h('p', { class: 'card-note' }, c.note) : null);
 }
 
 // The Server log panel: one element, in #server-log under the Server tab (never redrawn with it, so it keeps its
 // scroll place and focus), filled by logPoll every 5 s while the Server tab is open and the page visible. Read-only.
 // It opens at the newest lines, and follows them while it is scrolled to the end.
 let logWhich = 'server', logData = null, logTimer = null, logEl = null, logPre = null, logEmpty = null, logJump = true;
+let logPaused = false, pauseBtn = null, backupBtn = null;
 try { if (localStorage.getItem('dsp-log') === 'game') logWhich = 'game'; } catch (err) { /* no storage */ }
 function logCard() {
   if (!logEl) {
     const sel = h('select', { 'aria-label': 'Which log', onchange: (ev) => {
       logWhich = ev.target.value;
       try { localStorage.setItem('dsp-log', logWhich); } catch (err) { /* no storage */ }
-      drawLog(true);
+      drawLog(true, true);
     } }, h('option', { value: 'server', selected: logWhich === 'server' ? true : null }, 'Server'),
     h('option', { value: 'game', selected: logWhich === 'game' ? true : null }, 'Game (key lines)'));
+    // Pause: the lines stay as they are (to read or copy them) until Resume.
+    pauseBtn = h('button', { type: 'button', 'aria-pressed': 'false', onclick: () => {
+      logPaused = !logPaused;
+      pauseBtn.textContent = logPaused ? 'Resume' : 'Pause';
+      pauseBtn.setAttribute('aria-pressed', String(logPaused));
+      if (!logPaused) drawLog(true);
+    } }, 'Pause');
+    backupBtn = h('button', { type: 'button', class: 'primary',
+      onclick: () => run(() => post('/api/backups/now', {}), 'Backup started.') }, 'Back up now');
     logPre = h('pre', { class: 'log', tabindex: '0', 'aria-label': 'Server log', 'aria-live': 'off' });
     logEmpty = h('p', { class: 'muted' }, 'Loading…');
-    logEl = h('section', { class: 'card' }, h('div', { class: 'row-head' }, h('h2', {}, 'Server log'), sel),
-      logEmpty, logPre,
-      h('p', { class: 'muted small' }, 'The newest lines, read-only. The full log: the container log (Unraid: the '
-        + 'container\'s Logs), and data/logs/ in the Appdata folder.'));
+    logEl = h('section', { class: 'log-panel' },
+      h('div', { class: 'log-head' }, h('h2', {}, 'Server log'), h('div', { class: 'actions' }, sel, pauseBtn, backupBtn)),
+      h('div', { class: 'log-body' }, logEmpty, logPre,
+        h('p', { class: 'muted small' }, 'The newest lines, read-only. The full log: the container log (Unraid: the '
+          + 'container\'s Logs), and data/logs/ in the Appdata folder.')));
   }
+  const c = can(state, 'backup');
+  backupBtn.disabled = !c.ok;
+  backupBtn.title = c.ok ? '' : c.why;
   drawLog(false);
   return logEl;
 }
-function drawLog(jump) {
-  if (!logPre) return;
+function drawLog(jump, force) {
+  if (!logPre || (logPaused && !force && logPre.textContent)) return;
   const v = logView(logData, logWhich);
   const atEnd = logPre.scrollTop + logPre.clientHeight >= logPre.scrollHeight - 8;
   const text = v.lines.join('\n');
@@ -425,7 +486,7 @@ function drawWorlds() {
   else if (!cards.length) out.push(h('p', { class: 'muted' }, 'No saves yet. The server makes one at its first start.'));
   for (const c of cards) {
     out.push(h('div', { class: `card world${c.running ? ' running' : ''}` },
-      h('div', { class: 'world-head' }, h('b', {}, c.name), h('code', {}, c.id),
+      h('div', { class: 'world-head' }, h('b', {}, c.name), c.name !== c.id ? h('code', {}, c.id) : null,
         c.badges.map((b) => h('span', { class: `badge ${b === 'RUNNING' ? 'ok' : ''}` }, b))),
       c.gameName ? h('p', { class: 'muted' }, `In-game name: ${c.gameName}`) : null,
       h('ul', { class: 'lines' }, c.lines.map((l) => h('li', {}, l))),
@@ -440,12 +501,12 @@ function drawWorlds() {
 
 async function newWorld() {
   const v = await dialog({ title: 'New save', text: 'A new game: the server starts it, from the current game settings, '
-    + 'when you load this save.', fields: [
-    { name: 'id', label: 'Id (folder name)', placeholder: 'my-save', pattern: '[a-z0-9][a-z0-9_-]{0,39}', required: true },
-    { name: 'name', label: 'Display name (optional)', maxlength: 80 }], ok: 'Make it' });
+    + 'when you load this save. Leave the name empty and the server picks a galaxy name, like cygnus-drift.', fields: [
+    { name: 'id', label: 'Name (optional)', placeholder: 'cygnus-drift', pattern: '[a-z0-9][a-z0-9_-]{0,39}' }], ok: 'Make it' });
   if (!v) return;
-  if (!validId(v.id)) return note(errorText('bad-request', ID_RULE), 'bad');
-  run(() => post('/api/worlds/new', { id: v.id, ...(v.name ? { name: v.name } : {}) }), `Made ${v.id}.`);
+  if (v.id && !validId(v.id)) return note(errorText('bad-request', ID_RULE), 'bad');
+  const r = await run(() => post('/api/worlds/new', v.id ? { id: v.id } : {}));
+  if (r && r.ok) note(`Made ${r.id || v.id}.`, 'ok');
 }
 
 async function loadWorld(c, imported) {
@@ -489,7 +550,7 @@ function drawImport() {
       + '_autosave_0. The server can stay running.'),
     dropZone(),
     h('p', { class: 'muted' }, 'Or copy the files into saves/import inside your Appdata folder, for example ',
-      h('code', {}, '\\\\TOWER\\appdata\\dyson-sphere-program-nebula\\saves\\import'), ', then check the import folder.'),
+      h('code', {}, '\\\\TOWER\\appdata\\dsp-nebula\\saves\\import'), ', then check the import folder.'),
     h('button', { type: 'button', onclick: checkImport }, 'Check import folder'));
   const s = lists.scan;
   if (s) {
@@ -690,7 +751,7 @@ function drawBackups() {
         disabledBtn('Verify', can(state, 'verify'), () => run(() => post('/api/backups/verify', { backup: b.ref }), 'Verify started.')))));
   }
   out.push(table);
-  if (g.keep !== undefined) out.push(h('p', { class: 'muted' }, `Keeping the newest ${g.keep} per save (Backup settings below), plus the newest one made before an update.`));
+  if (g.keep !== undefined && g.keep !== null) out.push(h('p', { class: 'muted' }, `Keeping the newest ${g.keep} per save (Backup settings below), plus the newest one made before an update.`));
   out.push(backupSettings());
   return out.filter(Boolean);
 }
@@ -750,7 +811,7 @@ async function restoreOver(b) {
     ...(running ? { when: v.when } : {}), ...(force ? { force: true } : {}) });
   // "Now" with players on: asked again, as for Load (the server refuses it otherwise).
   let force = false;
-  const n = (state && state.players) || 0;
+  const n = playerCount(state) || 0;
   if (running && v.when === 'now' && n > 0) {
     const d = loadDialog({ id: b.world }, state);
     if (!(await dialog({ title: 'Players are connected', text: d.confirmNow(n), ok: 'Restore now', danger: true }))) return;

@@ -118,7 +118,7 @@ called `cache`), and its descriptions, the README and the container give the adv
   `/game`, `/mods` or `/data` (or a folder below them) is mounted with type `fuse.shfs`, it logs one line starting
   with `Storage:` and sets `DSP_STORAGE=shfs`, which `login_status` writes as `storage` into `status.json`.
 - The setup page then shows a note (`NOTICE` in `web/tracker.js`): the first start is much slower; set the
-  Appdata path to `/mnt/cache/appdata/dyson-sphere-program-nebula` (the pool's name in place of `cache`), when the
+  Appdata path to `/mnt/cache/appdata/dsp-nebula` (the pool's name in place of `cache`), when the
   appdata share is kept on that pool only.
 
 A pool path shows up in `mountinfo` as the pool's own file system (`btrfs`, `xfs`,
@@ -288,10 +288,29 @@ World id: `[a-z0-9][a-z0-9_-]{0,39}`, not `import`, `previous`, `trash`, `worlds
 `world`, `kept` or `restored-*`. It is the folder name and the name passed to `-load`, and never changes; the display
 name is in `world.json` (`world.json` and `RUNNING.txt` are never part of a save set).
 
+**Galaxy names.** A new world made without an id (the first start of a new install, *New save* with the name left
+empty, `world new` without ID) gets a random name written like a container name: `galaxy_name` joins a star or
+constellation name, an adjective and a noun from our own short lists (`NAME_STAR`, `NAME_ADJ`, `NAME_NOUN`) as
+`star-noun`, `adjective-noun` or `adjective-star-noun` (`cygnus-drift`, `silent-expanse`, `pale-orion-reach`), with
+`random.SystemRandom`. `Worlds.galaxy_id` draws until the name is a valid id that no world folder, trash entry
+(`<time>_<id>`) or backup folder (`backups/<id>/`) uses; after 200 tries a number goes on the end. The display name
+of such a world is the id itself. A 1.0 upgrade still becomes `main`.
+
+**Seed of a new game.** The server starts a world without a `.dsv` with `-newgame-cfg`. Nebula
+(`NebulaModel/CommandLineOptions.cs`, `ParseNewGameConfigArguments`) first makes a game description with a random
+seed (`new DotNet35Random((int)(DateTime.UtcNow.Ticks / 10000L))`, then `random.Next(100000000)`, 64 stars,
+resources 1.0), then `GameDescSettings.ApplyModConfigFileSettings` reads `BepInEx/config/nebulaGameDescSettings.cfg`,
+whose `galaxySeed` defaults to `-1` ("Negative value: Random") and replaces the seed only when it is 0 or more. So
+two fresh servers get different galaxies unless the user set a seed in that file; the image writes no seed of its
+own and never changes the file. When the game has loaded (`world loaded`, called by the keeper), the line
+`>> Creating new game (SEED, STARS, RESOURCES)` from the game's log goes into the world's `world.json`
+(`galaxy_seed`, `star_count`, `resource_multiplier`), so the WebUI shows them before the first autosave; after that
+the save's own header is read.
+
 **Start** (`server.sh`, before the setup and Steam, the game stopped): `world init` (folders, README, stale staging
 folders, trash purge; with no state yet, migration: the saves in `Save/` become world `main` in place, nothing
 moves; then every good set in `import/` is imported; with still no world running, the first imported world, else
-an existing one, else a new empty `main`; a restore over a world that was cut short is finished, or its save put
+an existing one, else a new empty world with a galaxy name; a restore over a world that was cut short is finished, or its save put
 back), then `world apply` when a request is pending (a SAVE never replaces it), then SAVE (`world save-var`), then
 `world apply --final`. With no request, `world apply` puts the active world's save back into an empty `Save/` (a
 switch cut short whose record was lost), and `--final` keeps a world that needed attention waiting (exit 3) across
@@ -474,7 +493,37 @@ loaded (status.json's `step_since`), headers only (64 bytes each): ticks between
 them. `{ups, paused, at, from, running_since}`: `ups` null while there are fewer than two of this run (or they are
 under 20 s apart, or the ticks went back), `paused` when the ticks did not move (Nebula pauses the game while nobody
 is connected). Cached until one of those files changes. The game renames its autosaves (0 to 1 to 2 ...), which
-keeps their times. `running_since` is when the game had loaded: the *Running for* line.
+keeps their times. `running_since` is when the game had loaded: the header's *up* time. `history` is kept by
+`dsp-web` in memory: the last 24 `ups` values of this run (one per newer autosave pair; emptied when
+`running_since` changes or `dsp-web` restarts), for the trend line.
+
+**Next backup** (`backup` in `/api/state`, while `server-running`): `{every, due}`, `due` being the last backup's
+time (`last_at` in `data/.backup-state.json`) plus `every` minutes, or null before the first one; the keeper takes
+the backup at the first finished autosave after it. Null while backups are off or only at start and updates.
+
+### Players and game speed (for the stats plugin)
+
+The Server tab is drawn from two fields of `/api/state` that a stats plugin (planned for 1.2) can fill with more
+detail without any change to the page; `web/views.js` (`playersCard`, `speedCard`) shows whatever rows and values
+come, and tests/test-views.mjs checks both shapes, with and without the optional parts.
+
+```
+players: null                                   (the game does not run, or the count cannot be read)
+       | { count: 2,
+           source: "connections" | "plugin",    (1.1: "connections", established TCP connections on the game port)
+           list?: [ { name: "Matt", ping_ms?: 18, planet?: "Eta Lupi III", status?: "building", ...any } ] }
+speed:   null                                   (the game does not run)
+       | { ups: 59.9 | null, paused: false, at: 1797830484, from: ["_autosave_0", "_autosave_1"],
+           running_since: 1797826584, history: [59.8, 60, 59.9],
+           planets?: [ { name: "Eta Lupi III", ups?: 57.8, ...any } ] }
+```
+
+1.1 fills `players` with `count` and `source` only (Nebula's log has no player names: only `Client connected ID:
+<hash>`, and no line when a client leaves). With `list`, the PLAYERS card shows one row per entry: the name on the
+left, then on the right `ping_ms` (as "18 ms"), `planet`, `status`, and after them any other string, number or
+true/false field in name order; objects and lists inside an entry are not shown. `planets` in `speed` becomes a
+sub-list of the GAME SPEED card in the same way (`ups` as "58 UPS" first). A bare number in `players` (an older
+`dsp-web`) still counts. The plugin only adds data: no page change is needed for new fields.
 
 **Uploads** (`POST /api/upload?name=NAME&mtime=MS`, the body the file's bytes, `Content-Type:
 application/octet-stream`). The same rules as every change (`X-DSP-Request: 1`, `Origin`, `Sec-Fetch-Site`, the PIN or

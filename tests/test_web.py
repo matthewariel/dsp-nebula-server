@@ -218,6 +218,20 @@ class Static(Web):
             self.assertEqual(st, 404, p)
             self.assertNotIn(b"not for you", body if isinstance(body, bytes) else json.dumps(body).encode())
 
+    def test_fonts(self):
+        self.start()
+        for name in ("inter", "exo-2", "jetbrains-mono"):
+            st, h, body = self.req("GET", f"/fonts/{name}.woff2")
+            self.assertEqual((st, h["content-type"], h["cache-control"], body[:4]), (200, "font/woff2", "max-age=86400", b"wOF2"))
+            st, h, body = self.req("GET", f"/fonts/{name}-OFL.txt")
+            self.assertEqual(st, 200)
+            self.assertIn(b"SIL Open Font License", body)
+        for p in ("/fonts/../index.html", "/fonts/x.js", "/fonts/", "/fonts/%2e%2e/app.js", "/fonts/Inter.woff2"):
+            self.assertEqual(self.req("GET", p)[0], 404, p)
+        html = self.req("GET", "/")[2].decode()
+        self.assertNotIn("fonts.googleapis", html)
+        self.assertIn("url(fonts/inter.woff2)", html)
+
     def test_methods(self):
         self.start()
         for m in ("PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"):
@@ -234,7 +248,7 @@ class State(Web):
         st, h, s = self.req("GET", "/api/state")
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
         self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "disk", "versions", "job",
-                                  "auth", "vnc", "rev", "speed"})
+                                  "auth", "vnc", "rev", "speed", "backup"})
         self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["job"]),
                          ("on", None, False, None, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
@@ -248,7 +262,11 @@ class State(Web):
         self.set_status("server-running")
         self.glog.write_text("[Info] Listening server on port 8471\n")
         s = self.req("GET", "/api/state")[2]
-        self.assertEqual((s["vnc"], s["port"], s["players"]), (False, 8471, 0))
+        self.assertEqual((s["vnc"], s["port"], s["players"]), (False, 8471, {"count": 0, "source": "connections"}))
+        # The next scheduled backup: the default (every 60 min) after the last one; none yet: at the next autosave.
+        self.assertEqual(s["backup"], {"every": 60, "due": None})
+        (self.data / ".backup-state.json").write_text(json.dumps({"last_at": 1_800_000_000}))
+        self.assertEqual(self.req("GET", "/api/state")[2]["backup"], {"every": 60, "due": 1_800_003_600})
         rev = s["rev"]
         self.post("/api/worlds/cancel")
         self.assertNotEqual(self.req("GET", "/api/state")[2]["rev"], rev)
@@ -425,6 +443,7 @@ class Actions(Web):
             ("/api/worlds/cancel", {}, ["world", "cancel", "--json"]),
             ("/api/worlds/new", {"id": "two"}, ["world", "new", "two", "--json"]),
             ("/api/worlds/new", {"id": "two", "name": "My world"}, ["world", "new", "two", "--json", "--name=My world"]),
+            ("/api/worlds/new", {}, ["world", "new", "--json"]),  # no id: dsp-backup picks a galaxy name
             ("/api/worlds/rename", {"id": "two", "name": "Zweite Welt"}, ["world", "rename", "two", "Zweite Welt", "--json"]),
             ("/api/worlds/delete", {"id": "two", "confirm": "two"}, ["world", "delete", "two", "--confirm=two", "--json"]),
             ("/api/worlds/dismiss", {}, ["world", "dismiss", "--json"]),
@@ -497,7 +516,7 @@ class Actions(Web):
             ("/api/worlds/load", {"id": "-x"}), ("/api/worlds/load", {"id": "Two"}), ("/api/worlds/load", {"id": "a" * 41}),
             ("/api/worlds/load", {"id": "a/b"}), ("/api/worlds/load", {"id": 5}), ("/api/worlds/load", {}),
             ("/api/worlds/load", {"id": "two", "when": "later"}), ("/api/worlds/load", {"id": "two", "force": "yes"}),
-            ("/api/worlds/load", {"id": "two", "path": "/etc"}), ("/api/worlds/new", {"id": "two", "name": "-rf"}),
+            ("/api/worlds/load", {"id": "two", "path": "/etc"}), ("/api/worlds/new", {"id": "two", "name": "-rf"}), ("/api/worlds/new", {"id": "Two Words"}),
             ("/api/worlds/new", {"id": "two", "name": "x" * 81}), ("/api/worlds/rename", {"id": "two", "name": ""}),
             ("/api/worlds/rename", {"id": "two", "name": "--json"}), ("/api/worlds/delete", {"id": "two", "confirm": "one"}),
             ("/api/worlds/delete", {"id": "two"}),
@@ -972,14 +991,28 @@ class LogAndSpeed(Web):
         t = int(time.time()) - 3600
         self.set_status("server-running", step_since=t)
         self.assertEqual(self.req("GET", "/api/state")[2]["speed"],
-                         {"ups": None, "paused": False, "at": None, "from": [], "running_since": t})
+                         {"ups": None, "paused": False, "at": None, "from": [], "running_since": t, "history": []})
         for name, tick, when in (("_autosave_1", 60_000, t + 600), ("_autosave_0", 60_000 + 480 * 60, t + 1080),
                                  ("_autosave_2", 10, t - 600)):
             os.utime(dsv(self.saves / f"{name}.dsv", tick=tick), (when, when))
         sp = self.req("GET", "/api/state")[2]["speed"]
         self.assertEqual((sp["ups"], sp["paused"], sp["at"], sp["from"]), (60.0, False, t + 1080, ["_autosave_0", "_autosave_1"]))
+        self.assertEqual(sp["history"], [60.0])
+        self.assertEqual(self.req("GET", "/api/state")[2]["speed"]["history"], [60.0])  # one value per autosave
+        # The next autosave: a second value; the trend keeps the last 24.
+        tick, when = 60_000 + 480 * 60, t + 1080
+        for i in range(30):
+            os.rename(self.saves / "_autosave_0.dsv", self.saves / "_autosave_1.dsv")
+            tick, when = tick + 480 * 30, when + 480
+            os.utime(dsv(self.saves / "_autosave_0.dsv", tick=tick), (when, when))
+            sp = self.req("GET", "/api/state")[2]["speed"]
+        self.assertEqual((len(sp["history"]), sp["history"][0], sp["history"][-1]), (24, 30.0, 30.0))
+        # A new run of the game starts a new trend.
+        self.set_status("server-running", step_since=t + 50000)
+        self.assertEqual(self.req("GET", "/api/state")[2]["speed"]["history"], [])
         self.set_status("server-loading")
         self.assertIsNone(self.req("GET", "/api/state")[2]["speed"])
+        self.assertIsNone(self.req("GET", "/api/state")[2]["backup"])
 
 
 class Upload(Web):
@@ -1183,7 +1216,12 @@ class Upload(Web):
                   "\r\n\r\n".encode() + data[:1000])
         c.settimeout(10)
         t0 = time.monotonic()
-        answer = c.recv(4096)
+        answer = b""
+        while True:  # the headers and the body may come in two reads (the answer ends with the connection)
+            part = c.recv(4096)
+            if not part:
+                break
+            answer += part
         c.close()
         self.assertTrue(2.5 < time.monotonic() - t0 < 8, time.monotonic() - t0)
         self.assertIn(b"cut-short", answer)
