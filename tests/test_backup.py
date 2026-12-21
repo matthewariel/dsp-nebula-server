@@ -2058,6 +2058,38 @@ class ServerSettings(Base):
         self.assertIn("STOP_WAIT='later' in the template is not valid; using 90", err)
         self.assertNotIn("ups", self.stored()["values"])
 
+    def test_variable_numbers_moved_into_range_say_so(self):
+        f = bk.setting_from_env
+        # UPS outside 1 to 1000 is no speed to run at: not valid, so the game's 60 applies (never 1 tick per second).
+        self.assertEqual([f("ups", v) for v in ("0", "-5", "1001", "1", "1000", "59.6")],
+                         [(False, None)] * 3 + [(True, 1), (True, 1000), (True, 60)])
+        # A value above 0 never becomes 0 (0 turns the time-out off); 0 stays 0.
+        self.assertEqual([f("world_load_timeout_min", v) for v in ("0.4", "0.5", "0", "1.5")],
+                         [(True, 1), (True, 1), (True, 0), (True, 2)])
+        self.assertEqual(f("trash_days", "0.2"), (True, 1))
+        # EXTRA_ARGS: tabs and line breaks split arguments, as the scripts split them before.
+        self.assertEqual(f("extra_args", "-a\t-b\n -c"), (True, "-a -b -c"))
+        self.assertEqual(f("extra_args", "-a\x01"), (False, None))
+        n = bk.setting_env_note
+        self.assertEqual(n("stop_wait", "2"), "Settings: STOP_WAIT=2 is outside 5 to 3600; using 5")
+        self.assertEqual(n("steam_wait", "99999"), "Settings: STEAM_WAIT=99999 is outside 10 to 3600; using 3600")
+        self.assertEqual(n("world_load_timeout_min", "0.4"),
+                         "Settings: WORLD_LOAD_TIMEOUT_MIN=0.4 is not a whole number; using 1")
+        self.assertEqual([n("stop_wait", "90"), n("ups", "0"), n("update_check_hours", "0.5"), n("auto_update", "on"),
+                          n("extra_args", "-a"), n("stop_wait", "")], [""] * 6)
+        os.environ.update(UPS="0", STOP_WAIT="2", WORLD_LOAD_TIMEOUT_MIN="0.5", BACKUP_KEEP="5000")
+        _, err = quiet(self.s().seed)
+        self.assertIn("UPS='0' in the template is not valid; using 60 (the game's own)", err)
+        self.assertIn("STOP_WAIT=2 is outside 5 to 3600; using 5", err)
+        self.assertIn("WORLD_LOAD_TIMEOUT_MIN=0.5 is not a whole number; using 1", err)
+        self.assertIn("BACKUP_KEEP=5000 is outside 1 to 1000; using 1000", err)
+        v = self.stored()["values"]
+        self.assertEqual((v.get("ups", "none"), v["stop_wait"], v["world_load_timeout_min"]), ("none", 5, 1))
+        # Said once, at the seed: a later start (the value is stored) does not repeat it.
+        _, err = quiet(self.s().seed)
+        self.assertNotIn("is outside", err)
+        self.assertEqual(self.shell()["DSP_CFG_UPS"], "")
+
     def test_shell_for_server_sh_and_the_restart_marks(self):
         os.environ.update(UPS="40", WORKERS="", MODS="A-B", STEAM_OFFLINE="1")
         quiet(self.s().seed)

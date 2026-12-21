@@ -105,13 +105,20 @@ staged game at every start. Their dependencies are not downloaded; a missing one
 
 On Unraid, `/mnt/user/...` goes through the user share layer, a FUSE file system (`shfs`). The first start writes tens of thousands of small files (the Wine prefix and the Steam client; the
 `steam` folder ends at about 2.6 GB, the game at 4.6 GB), which is much slower through it. On one server with
-the template's default path (appdata on the cache pool) the first start took about 23 min before
+a `/mnt/user/...` path (appdata on the cache pool) the first start took about 23 min before
 the Steam window appeared; our test server, writing to `/mnt/cache` directly, does a whole first start in about
 1 min (other hardware). After that server switched to `/mnt/cache/...`, a restart took 47 s from container start
 to `Game load completed`, with the game and Steam already in place, so not like-for-like either.
 
-The template keeps `/mnt/user/appdata/...` as its default (the Unraid convention; not every server has a pool
-called `cache`), and its descriptions, the README and the container give the advice instead:
+The template's default is the pool path `/mnt/cache/appdata/dsp-nebula` (1.1.0; 1.0 had `/mnt/user/...`). Not
+every server has a pool called `cache`, so the Appdata description and the README say to put the pool's name in
+its place, or to use `/mnt/user/...` without a pool. Two checks in the container cover the rest:
+
+- `storage_ram` (`bin/lib.sh`), run by `entrypoint.sh` before any mode but `shell`: when `/appdata`, `/backups`,
+  `/steam`, `/game`, `/mods` or `/data` is mounted from the host's memory (`rootfs`, `tmpfs` or `ramfs` in
+  `mountinfo`), the container stops with one `Storage:` line. On Unraid that is a `/mnt/<pool>` path whose pool
+  does not exist: Docker makes the folder in the RAM-based root file system, and about 17 GB of Steam and the game
+  would fill the server's memory.
 
 - `storage_check` (`bin/lib.sh`), run once per start by `server.sh` (before the setup) and `steam-login.sh`,
   reads `/proc/self/mountinfo` (`DSP_MOUNTINFO` overrides it, for the tests). When `/appdata`, `/steam`,
@@ -404,12 +411,14 @@ is under way), `switch_failed` and `needs_attention` (texts, empty when none), a
 `data/settings.json` (mode 0600, written whole under the `flock` `data/.settings.lock`) holds what the WebUI sets
 (the backup settings on its Backups tab, the rest on Settings), each with its `origin` (`from`: `template` or
 `webui`, `at`), and the PIN. The keys, their variables and the values the WebUI may send (`setting_check`; a
-variable's number out of range is moved into it, `setting_from_env`, as the scripts did before 1.1):
+variable's number out of range is moved into it and a fraction rounded, a value above 0 never to 0, with a log line
+at the seed, `setting_from_env` and `setting_env_note`; a `UPS` outside 1-1000 is not valid, so the game's 60 applies;
+`EXTRA_ARGS` from a variable is split on any white space):
 
 | Key | Variable | Values | Read by |
 |---|---|---|---|
 | `backups_on`, `backup_keep`, `backup_every`, `backup_compression` | `BACKUP_KEEP` (0 = off), `BACKUP_EVERY`, `BACKUP_COMPRESSION` | on/off, 1-1000, 0-100000 min, 0-4 | `Config`, the keeper (live) |
-| `mods` | `MODS` | up to 30 `Author-Name[-version]` | `server.sh` at a start |
+| `mods` | `MODS` | up to 30 `Author-Name[-version]` | `server.sh` at a start (a change makes the Game card offer the restart: `restart_needed`) |
 | `auto_update` | `AUTO_UPDATE` | on/off (a variable: anything but off, 0, false, no is on) | `update.sh` at a start, the keeper (live) |
 | `update_check_hours` | `UPDATE_CHECK_HOURS` | 0-720, fractions allowed | the keeper (live) |
 | `nebula_version` | `NEBULA_VERSION` | `""` (newest; `latest` too) or `X.Y.Z` | `firstrun.sh`, `update.sh` at a start |
@@ -457,6 +466,10 @@ environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turn
   `server.sh` again and so reads them. `stop_wait` is read again at the stop (`stop_wait_now`, 5 s at most, else the
   start's value), `steam_wait` only matters at a start, and the keeper re-reads `auto_update`,
   `update_check_hours` and `world_load_timeout_min` with the backup settings, so none of those needs a restart.
+  Extra mods that differ from the installed ones (`restart_needed`) make the Game card offer the same restart:
+  `server.sh` builds them again at its start (`mods_needed`). A restart request is shown, with *Cancel*, on each
+  card that needs it, and on the Game card when none does any more (`views.restartBits`, `showRequest`), so a
+  request whose setting was put back can still be cancelled.
 - `SAVE` and `RESTORE` stay variables only (one-shot actions, applied once per value); they are not settings, not in
   the template, and the WebUI's *Load* and *Restore* do the same.
 - The PIN: pbkdf2-sha256, 200 000 rounds, 16-byte salt. It is set in the WebUI only (*Settings > Access*, `settings

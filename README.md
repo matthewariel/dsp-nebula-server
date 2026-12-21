@@ -33,9 +33,11 @@ Nebula team.**
 1. **Install.** In *Apps*, search for `Dyson Sphere Program` and install *dsp-nebula*.
    It starts by itself.
 
-   For a much faster first start, change *Appdata* to `/mnt/cache/appdata/dsp-nebula`
-   (your pool's name in place of `cache`) before you click *Apply*.
-   The default `/mnt/user/...` path works too, only slower. See [Storage on Unraid](#storage-on-unraid).
+   *Appdata* defaults to `/mnt/cache/appdata/dsp-nebula` (and *Backups* to its `backups` folder), on the pool
+   called `cache`.
+   If your pool has another name, put it in place of `cache` before you click *Apply*. With no pool, use
+   `/mnt/user/appdata/dsp-nebula` (it works, only the first start is much slower).
+   See [Storage on Unraid](#storage-on-unraid).
 
 2. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
    your phone, or type your account name and password. Leave *Remember me* ticked, so the sign-in is
@@ -192,6 +194,8 @@ Optional, 4 to 64 characters (6 or more recommended).
 - **Use it:** the page asks for it the first time you change something (*Enter PIN* at the top), then remembers
   this browser for 30 days. Five wrong PINs from one address make it wait a minute; ten in all within 10 minutes
   lock new sign-ins for 10 minutes for the addresses that got it wrong (any other address still has 3 tries).
+- **Why:** without a PIN anyone who can open the WebUI can change any setting, including *Extra mods* and *Extra
+  game arguments*, which decide what code the server runs. Set one when the WebUI is open to your home network.
 - **Change or remove it:** *Settings > Access*, with the current PIN. Every browser has to enter the new one.
 - **Forgot it:** open the container's console (Unraid: container icon > *Console*) and run
   `dsp-backup settings reset pin`. That removes the PIN: the WebUI is open on your home network again, and you set
@@ -205,9 +209,16 @@ setup step or a Steam sign-in needs the page, as in 1.0, and only for that. Save
 done in the container's console (`dsp-backup world ...`, `dsp-backup settings ...`), and `SAVE` and `RESTORE`
 work as in 1.0 (see [Environment variables](#environment-variables-compose--docker-run)).
 
+A variable only gives a setting its first value, so to change one later use the console (Unraid: container icon >
+*Console*), then restart the container:
+
+- `dsp-backup settings show` lists every setting, its value and where it comes from.
+- `echo '{"set":{"ups":90}}' | dsp-backup settings set` sets one (the names are the ones `show` lists).
+- `dsp-backup settings reset ups` goes back to the variable's value (or the default).
+
 ## Folders
 
-One folder holds everything (`/mnt/user/appdata/dsp-nebula` on Unraid, `./dsp-nebula` with
+One folder holds everything (`/mnt/cache/appdata/dsp-nebula` on Unraid, `./dsp-nebula` with
 Compose; mounted at `/appdata`):
 
 | Folder | What is in it |
@@ -221,22 +232,30 @@ Compose; mounted at `/appdata`):
 
 ### Storage on Unraid
 
-The template's default, `/mnt/user/appdata/dsp-nebula`, is the usual Unraid path and works.
-But everything under `/mnt/user` goes through Unraid's share layer (a
-FUSE file system called shfs), and the first start writes tens of thousands of small files (Wine and the Steam
-client; the `steam` folder ends up at about 2.6 GB). That is much slower there. Measured:
+The template's default is `/mnt/cache/appdata/dsp-nebula`: the pool called `cache`, written to directly. If your
+pool has another name, put it in place of `cache`. Keep the appdata share on that pool only (*Shares > appdata*:
+*Secondary storage* is *None*; on older Unraid, *Use cache pool* is *Only*), or the mover can move files away from
+that path. That is how Unraid sets up appdata by itself, so on most servers there is nothing to do.
 
-- One Unraid server, default path, appdata on the cache pool: about 23 minutes before the
+A path whose pool does not exist would be made in the server's memory (RAM) by Docker, and Steam and the game
+(about 17 GB) would fill it. The container stops at once then, with a log line starting with `Storage:` that says
+so. Set *Appdata* and *Backups* to your pool's path, or to `/mnt/user/appdata/dsp-nebula`, and start it again.
+
+`/mnt/user/appdata/dsp-nebula` (the usual Unraid path, and the one to use without a pool) works too, only slower.
+Everything under `/mnt/user` goes through Unraid's share layer (a FUSE file system called shfs), and the first
+start writes tens of thousands of small files (Wine and the Steam client; the `steam` folder ends up at about
+2.6 GB). That is much slower there. Measured:
+
+- One Unraid server, `/mnt/user/...` path, appdata on the cache pool: about 23 minutes before the
   Steam window appeared.
 - Our test server, writing to the pool directly (`/mnt/cache/...`): the whole first start takes about 1 minute.
   Different hardware, so not a strict comparison.
 - The first server after switching to `/mnt/cache/...`: a restart took 47 s from container start to
   `Game load completed`. The game and Steam were already in place then, so that is not like-for-like either.
 
-To avoid it, set *Appdata* to `/mnt/cache/appdata/dsp-nebula`, with your pool's name in place
-of `cache`. Do this when the appdata share is kept on that pool only (*Shares > appdata*: *Secondary
-storage* is *None*; on older Unraid, *Use cache pool* is *Only*), or the mover can move files away from that path.
-When appdata is on that pool only, it is the same folder, so nothing needs to be moved.
+To move an existing server from `/mnt/user/...` to the pool path, set *Appdata* to
+`/mnt/cache/appdata/dsp-nebula` (your pool's name in place of `cache`), when the appdata share is kept on that pool
+only. It is the same folder then, so nothing needs to be moved.
 
 When the container finds its folders on the share layer, the log says so in one line starting with
 `Storage:`, and the setup page shows a short note. It is not an error; the server works either way.
@@ -256,7 +275,8 @@ Every setting is set in the WebUI:
 
 Each setting shows where its value comes from: *default*, *seeded from template* (a variable gave the first
 value) or *set here*. Settings marked *Applies at the next restart* are read when the server starts; after a
-change the card offers *Restart when nobody is on* and *Restart now*. The others apply at once (within 15 seconds).
+change the card offers *Restart when nobody is on* and *Restart now*. *Steam wait* is used at the next start of
+the server (it only matters then) and needs no restart of its own. The others apply at once (within 15 seconds).
 The values are kept in `data/settings.json`.
 
 The Unraid template only has what Docker itself needs: the game port, the WebUI port, *Appdata* and *Backups*,
@@ -270,8 +290,10 @@ With Compose or `docker run` you can still give a setting its first value with a
 variable only sets the first value (the first start, or the first start after an update to 1.1), which is stored
 and shown as *seeded from template*. Change it in the WebUI afterwards (*set here*); a later change of the variable
 is then ignored, and the log says so at the next start. To take the variable's value again, press *Use template
-value* next to the setting (the WebUI shows *Template says ... (ignored)* there). A value that is not valid is
-ignored with a line in the log, and the default applies.
+value* next to the setting (the WebUI shows *Template says ... (ignored)* there). A number out of range is moved
+into it (a value above 0 never becomes 0) and a fraction is rounded, with a line in the log. Any other value that
+is not valid is ignored with a line in the log, and the default applies (for `UPS`, a value outside 1 to 1000 too:
+the game's 60).
 
 | Variable | What it does |
 |---|---|
@@ -341,7 +363,8 @@ they apply at that start. Per-player admins are planned with a later plugin.
 
 - The server installs Nebula and what Nebula needs by itself. The list is in `mods/profile.lock`.
 - More mods from Thunderstore: list them in the WebUI's *Settings > Game > Extra mods* (or in `MODS` before the
-  first start) and restart the container.
+  first start). They apply at the next restart of the server: the Game card then offers *Restart when nobody is
+  on* and *Restart now*.
 - Your own files: put Thunderstore zip files, plugin folders or single `.dll` files in `mods/user/`
   and restart. The log lists what was added. Dependencies of these are not downloaded; the log names
   a missing one.
@@ -467,7 +490,7 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
 `BACKUP_*` variables only give the first values, see [Settings](#settings)); *Back up now* on the
 *Server* or *Backups* tab makes one at once.
 
-- **Where:** the *Backups* path (`/mnt/user/appdata/dsp-nebula/backups` by default; with Compose
+- **Where:** the *Backups* path (`/mnt/cache/appdata/dsp-nebula/backups` by default; with Compose
   `./dsp-nebula/backups`). Backups on the same disk protect against mistakes, a broken save or a bad update,
   not against a failed disk. For that, point *Backups* at a share on another disk (for example on the array).
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
@@ -626,6 +649,7 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 |---|---|
 | `Setup: open ... and sign in to Steam` | Open the WebUI and sign in. This is the first start, or the saved sign-in has run out (after some months, or after a password change). |
 | The first start takes a long time before the Steam window appears, and the log has a line starting with `Storage:` | The appdata folder is on `/mnt/user` and goes through Unraid's share layer: about 23 min instead of about 1 min on our servers. It works; to make it faster, see [Storage on Unraid](#storage-on-unraid). |
+| The container stops at once with `Storage: ... is in the server's memory (RAM)` | The *Appdata* or *Backups* path names a pool this server does not have. Put your pool's name in place of `cache`, or use `/mnt/user/appdata/dsp-nebula`; see [Storage on Unraid](#storage-on-unraid). |
 | `Steam is not downloading the game` | Check the internet connection, and that the account you signed in with owns the game. Then start the container again. |
 | Signed in with the wrong Steam account | Stop the container, delete the `steam` folder, start it again and sign in. |
 | `Could not download the mods from Thunderstore` | Check the internet connection and start again. |

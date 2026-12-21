@@ -257,6 +257,17 @@ storage_pool_path() {
   [[ "$root" =~ ^/[^\"[:cntrl:]]+$ && "$root" != */ && "$root" != *..* ]] || return 0
   printf '/mnt/cache%s' "$root"
 }
+# storage_ram: the folders of this image (/appdata, /backups, /steam, /game, /mods, /data) whose mount is the host's
+# memory (rootfs, tmpfs, ramfs), one per line. On Unraid that is a path under /mnt whose pool does not exist (the
+# template's /mnt/cache/... on a server without a pool called cache): Docker then makes the folder in the RAM-based
+# root file system, and the 17 GB of Steam and the game would fill the server's memory. entrypoint.sh stops on it.
+storage_ram() {
+  local f="${DSP_MOUNTINFO:-/proc/self/mountinfo}"
+  [[ -r "$f" ]] || return 0
+  awk '{ for (i = 7; i < NF; i++) if ($i == "-") {
+           if ($(i + 1) ~ /^(rootfs|tmpfs|ramfs)$/ && $5 ~ /^\/(appdata|backups|steam|game|mods|data)(\/|$)/) print $5
+           break } }' "$f" 2>/dev/null || true
+}
 # storage_note [POOL_PATH]: the advice of the log line; the setup page has the same words (web/tracker.js).
 storage_note() {
   local to="the same folder under /mnt/cache instead of /mnt/user"

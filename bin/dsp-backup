@@ -369,6 +369,8 @@ def setting_from_env(key, raw):
         if key == "auto_update":  # as before: anything but off, 0, false or no is on
             return True, low not in ENV_FALSE
         return (True, low in ENV_TRUE) if low in ENV_TRUE + ENV_FALSE else (False, None)
+    if key == "extra_args":  # tabs and line breaks split arguments too, as the scripts split them before
+        raw = " ".join(raw.split())
     if key in ("nebula_version", "workers", "extra_args"):
         ok, v = setting_check(key, raw)
         return (True, v) if ok else (False, None)
@@ -387,13 +389,33 @@ def setting_from_env(key, raw):
         return True, min(max(n, 0), 100000)
     if key == "backup_compression":
         return (True, n) if n in LEVELS else (False, None)
+    if key == "ups" and not 1 <= n <= 1000:  # 0 or 5000 ticks per second is no speed to run at: the game's 60
+        return False, None
     if key in SETTINGS_RANGE:
         lo, hi = SETTINGS_RANGE[key]
         n = min(max(n, lo), hi)
         if key not in SETTINGS_FRACTION or float(n).is_integer():
-            n = int(round(n))
+            # A value above 0 never rounds to 0, which turns some of these off (0.4 minutes is 1, not "no limit").
+            n = max(int(round(n)), 1) if n > 0 else 0
         return True, n
     return False, None
+
+
+def setting_env_note(key, raw):
+    """A log line when a template number was moved into its range or rounded (setting_from_env), else ""."""
+    raw = (raw or "").strip()
+    ok, v = setting_from_env(key, raw)
+    if not ok or key not in SETTINGS_RANGE or isinstance(v, bool):
+        return ""
+    try:
+        n = float(raw)
+    except ValueError:
+        return ""
+    if n == v:
+        return ""
+    lo, hi = SETTINGS_RANGE[key]
+    why = f"outside {lo} to {hi}" if not lo <= n <= hi else "not a whole number"
+    return f"Settings: {SETTINGS_ENV[key]}={raw} is {why}; using {v}"
 
 
 def setting_text(key, value):
@@ -491,6 +513,8 @@ class Settings:
         raw = (self.env.get(SETTINGS_ENV[key]) or "").strip()
         ok, v = setting_from_env(key, raw)
         if ok:
+            if warn and setting_env_note(key, raw):
+                log(setting_env_note(key, raw))
             return v, "template"
         if warn and raw and key in ("backups_on", "backup_every", "backup_compression"):
             var = SETTINGS_ENV[key]
@@ -573,6 +597,8 @@ class Settings:
                     if ok:
                         d["values"][key] = v
                         d["origin"][key] = {"from": "template", "raw": raw, "at": now}
+                        if setting_env_note(key, raw):
+                            lines.append(setting_env_note(key, raw))
                     elif raw and key != "backup_keep":
                         lines.append(f"Settings: {var}={raw!r} in the template is not valid; using "
                                      f"{setting_text(key, self.effective(key, d)[0])}")

@@ -923,15 +923,15 @@ function modsPart(v, c) {
   const mods = h('textarea', { rows: 5, disabled: !c.ok, spellcheck: 'false', 'aria-label': 'Extra mods' });
   mods.value = v.mods.text;
   const saveMods = () => run(() => post('/api/settings', { set: { mods: mods.value.split(/[\s,]+/).filter(Boolean) } }),
-    'Saved. The mods change at the next container restart.');
+    'Saved. The mods change at the next restart.');
   return h('div', { class: 'setting' }, h('h3', {}, 'Extra mods'),
     h('p', { class: 'muted' }, 'One Thunderstore package per line: Author-Name (kept at the newest version) or '
-      + 'Author-Name-1.2.3 (that version). Changes apply after a container restart. Players need the same mods.'),
+      + 'Author-Name-1.2.3 (that version). Applies at the next restart. Players need the same mods.'),
     h('label', {}, mods), h('span', { class: 'badge' }, v.mods.badge),
     v.mods.templateSays ? h('p', { class: 'warn-text' }, v.mods.templateSays, ' ',
       h('button', { type: 'button', disabled: !c.ok, onclick: () => run(() => post('/api/settings', { reset: ['mods'] }), 'Template value applied.') }, 'Use template value')) : null,
     h('p', { class: 'muted' }, `Installed now: ${v.mods.installed.join(', ') || 'none'}`
-      + (v.mods.restartNeeded ? '. Restart the container to apply the list above.' : '')),
+      + (v.mods.restartNeeded ? '. The list above applies at the next restart.' : '')),
     h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok, onclick: saveMods }, 'Save mods')));
 }
 
@@ -981,7 +981,7 @@ function settingInput(r, c) {
 function restartPart(v, c) {
   const out = [];
   if (v.status) out.push(h('p', { class: v.restartNeeded ? 'warn-text' : 'muted' }, v.status));
-  if (v.restart && v.restartNeeded) {
+  if (v.restart && v.showRequest) {
     out.push(h('p', { class: 'muted' }, v.restart.text),
       h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok,
         onclick: () => run(() => post('/api/restart', { when: 'cancel' }), 'Restart cancelled.') }, 'Cancel restart')));
@@ -1018,7 +1018,7 @@ function serverCard(v, c, extra) {
   };
   return h('section', { class: 'card', id: `card-${v.id}` }, h('h2', {}, v.title), rows,
     h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok, onclick: save }, `Save ${v.title.toLowerCase()} settings`)),
-    restartPart(v, c), extra);
+    extra, restartPart(v, c));
 }
 
 // Settings > Multiplayer: Nebula's join password, player server commands, pause and invincibility (nebula.cfg).

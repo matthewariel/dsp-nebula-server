@@ -132,9 +132,9 @@ export function banners(state) {
   if (so && so.value) {
     out.push({ id: 'save-var', tone: 'info', title: 'Save variable',
       text: so.applied
-        ? `The template's Save variable (SAVE=${so.value}) was applied${so.at ? ` on ${fmtWhen(so.at)}` : ''} and is `
-          + 'not applied again. Switching here works as usual; clear it in the template when you like.'
-        : `The template's Save variable (SAVE=${so.value}) is applied once, at the next start.`,
+        ? `The SAVE variable (SAVE=${so.value}) was applied${so.at ? ` on ${fmtWhen(so.at)}` : ''} and is `
+          + 'not applied again. Switching here works as usual; remove the variable when you like.'
+        : `The SAVE variable (SAVE=${so.value}) is applied once, at the next start.`,
       actions: [] });
   }
   if (state.status) {
@@ -650,11 +650,14 @@ const MP_PASSWORD_ROWS = [
 // The restart that applies settings read only at a start (Multiplayer, and the Game and Updates settings marked
 // so): NEEDED (something waits for it), REQ (the restart asked for, data/.restart-request.json, or null). The same
 // two buttons on each card: Restart when nobody is on (POST /api/restart idle) and Restart now (only with nobody on).
-export function restartBits(needed, req, state) {
+// A request is shown, with Cancel, on the cards that need it; SHOW also shows it on a card that does not (when no
+// card needs a restart any more, the Game card still shows it, so it can be cancelled).
+export function restartBits(needed, req, state, show = false) {
   const running = st(state) === 'server-running';
   const players = playerCount(state);
   return {
     restartNeeded: !!needed,
+    showRequest: !!req && (!!needed || !!show),
     restart: req ? { when: req.when, text: req.when === 'now' ? 'Restarting now.'
       : 'Restart requested: it happens once nobody has been connected for 5 minutes.' } : null,
     canRestartIdle: running && !!needed && !req,
@@ -747,20 +750,27 @@ function settingRow(settings, [key, label, type, help], restartKeys) {
 }
 
 // The cards, each with its rows and its restart part: the rows read only at a start that changed since the server
-// started (settings.pending_restart) make it needed.
+// started (settings.pending_restart) make it needed; on the Game card also Extra mods that differ from the installed
+// ones (settings.restart_needed: a server restart builds them). A restart request that no card needs any more (the
+// setting was put back) still shows on the Game card, with Cancel.
 export function serverSettingsView(settings, state) {
   if (!settings || !settings.values) return null;
   const restartKeys = Array.isArray(settings.restart_keys) ? settings.restart_keys : [];
   const pending = Array.isArray(settings.pending_restart) ? settings.pending_restart : [];
-  return SERVER_CARDS.map(([id, title, defs]) => {
+  const req = settings.restart || null;
+  const cards = SERVER_CARDS.map(([id, title, defs]) => {
     const rows = defs.map((d) => settingRow(settings, d, restartKeys));
     const waiting = rows.filter((r) => r.restart && pending.includes(r.key)).map((r) => r.label);
-    return {
-      id, title, rows,
-      status: waiting.length ? `Changed since the server started: ${waiting.join(', ')}. Applies at the next restart.` : '',
-      ...restartBits(waiting.length > 0, settings.restart || null, state),
-    };
+    if (id === 'game' && settings.restart_needed) waiting.push('Extra mods');
+    return { id, title, rows, waiting };
   });
+  const m = settings.multiplayer;
+  const none = !cards.some((c) => c.waiting.length) && !(m && m.file && m.restart_needed);
+  return cards.map(({ id, title, rows, waiting }) => ({
+    id, title, rows,
+    status: waiting.length ? `Changed since the server started: ${waiting.join(', ')}. Applies at the next restart.` : '',
+    ...restartBits(waiting.length > 0, req, state, id === 'game' && none),
+  }));
 }
 
 // A typed value as dsp-backup takes it, or { error }. RAW: what the card's field holds (see serverSettingsView's

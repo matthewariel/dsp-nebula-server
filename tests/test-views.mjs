@@ -73,6 +73,7 @@ eq('banners: read-only by PIN offers the PIN', ['login'], V.banners(S('server-ru
 const sv = V.banners(S('server-running', { world: { active: 'a', save_override: { value: 'a', applied: true, at: now - 86400 } } }));
 eq('banners: SAVE applied', ['save-var'], ids(sv));
 eq('banners: SAVE applied says not again', true, sv[0].text.includes('not applied again'));
+eq('banners: SAVE note does not send you to the template (no such field now)', false, sv[0].text.includes('template'));
 eq('banners: SAVE not applied yet', true, V.banners(S('server-running', { world: { active: 'a', save_override: { value: 'b', applied: false } } }))[0].text.includes('at the next start'));
 const notes = V.banners(S('server-running', { status: { state: 'server-running', storage: 'shfs', notices: ['backup-space', 'steam-sign-in', 'bogus'] } }));
 eq('banners: tracker notices (storage first, unknown dropped)', ['Slower on /mnt/user', 'Backups need more room', 'Steam needs a new sign-in'], notes.map((b) => b.title));
@@ -427,7 +428,7 @@ const SRV = (x = {}) => {
     ranges: { update_check_hours: [0, 720], ups: [1, 1000], stop_wait: [5, 3600], world_load_timeout_min: [0, 1440],
       trash_days: [0, 100000], steam_wait: [10, 3600] },
     restart_keys: ['nebula_version', 'ups', 'workers', 'steam_offline', 'extra_args'],
-    pending_restart: x.pending || [], restart: x.restart || null };
+    pending_restart: x.pending || [], restart: x.restart || null, ...(x.extra || {}) };
 };
 eq('server settings: not loaded', null, V.serverSettingsView(null, S('server-running')));
 let scards = V.serverSettingsView(SRV(), S('server-running', { players: { count: 0 } }));
@@ -459,6 +460,20 @@ eq('server settings: status names what waits', 'Changed since the server started
 scards = V.serverSettingsView(SRV({ pending: ['ups'], restart: { when: 'idle' } }), S('server-running', { players: { count: 2 } }));
 eq('server settings: restart requested, players on', [false, false, 'idle', '2 players are connected.'],
   [scards[0].canRestartIdle, scards[0].canRestartNow, scards[0].restart.when, scards[0].nowWhy]);
+eq('server settings: the request shows where it is needed', [true, false, false], scards.map((c) => c.showRequest));
+// A request that nothing needs any more (the setting was put back) still shows, on the Game card, so it can be cancelled.
+scards = V.serverSettingsView(SRV({ restart: { when: 'idle' } }), S('server-running', { players: { count: 0 } }));
+eq('server settings: an unneeded request shows on the Game card only', [[true, false, false], [false, false, false]],
+  [scards.map((c) => c.showRequest), scards.map((c) => c.restartNeeded)]);
+scards = V.serverSettingsView(SRV({ restart: { when: 'idle' }, extra: { multiplayer: { file: true, restart_needed: true } } }), S('server-running'));
+eq('server settings: a request Multiplayer needs is left to that card', [false, false, false], scards.map((c) => c.showRequest));
+eq('mp: shows the request it needs', true, V.multiplayerView(MP({ restart_needed: true, restart: { when: 'idle' } }), S('server-running')).showRequest);
+eq('mp: no request, nothing shown', false, V.multiplayerView(MP({ restart_needed: true }), S('server-running')).showRequest);
+// Extra mods that differ from the installed ones: the Game card offers the restart (a server restart builds them).
+scards = V.serverSettingsView(SRV({ extra: { restart_needed: true } }), S('server-running', { players: { count: 0 } }));
+eq('server settings: changed mods wait for a restart on the Game card', [true, true, true, false],
+  [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow, scards[1].restartNeeded]);
+eq('server settings: status names Extra mods', 'Changed since the server started: Extra mods. Applies at the next restart.', scards[0].status);
 scards = V.serverSettingsView(SRV({ pending: ['ups'] }), S('server-starting'));
 eq('server settings: no restart buttons while it is not running', [true, false, false], [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow]);
 // What a card saves: only what changed, checked as dsp-backup checks it.

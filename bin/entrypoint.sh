@@ -102,6 +102,12 @@ fi
 # shellcheck source=lib.sh
 source /usr/local/bin/lib.sh
 if [[ "$mode" == server ]]; then log "Container started (image ${DSP_IMAGE_VERSION:-unknown})"; fi
+# A folder in the host's memory (Unraid: a /mnt/<pool> path whose pool does not exist): stop before Steam and the
+# game fill it. The shell mode still starts, to look around.
+ram="$(storage_ram | tr '\n' ' ')"; ram="${ram% }"
+if [[ -n "$ram" && "$mode" != shell ]]; then
+  die "Storage: ${ram// /, } is in the server's memory (RAM), not on a disk. On Unraid this happens when the path names a pool that does not exist: the template's /mnt/cache/appdata/dsp-nebula needs a pool called cache. Set Appdata (and Backups) to your pool's name in place of cache, or to /mnt/user/appdata/dsp-nebula, then start again. Nothing was downloaded."
+fi
 # The WebUI (bin/dsp-web, port 6080 in the container): on all the time in mode server unless WEBUI=off. It runs in a
 # subshell that restarts it when it ends (5 s, after five quick ends 60 s); the subshell stays the same process
 # across every restart of server.sh (exec), so the page stays up through updates, switches and "needs attention",
