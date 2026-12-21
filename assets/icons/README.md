@@ -9,13 +9,15 @@ corners, made from Matthew's Nano Banana artwork (see ../ICON.md).
 | `dsp-nebula-blue-release.png` | blue | The public release (`:latest`, version tags). Same as `../icon.png`, the one the template and Community Apps use. |
 | `dsp-nebula-gold-dev.png` | gold | Development builds (`:dev`, `:dev-<commit>`): the newest code and release candidates, for testing. |
 | `dsp-nebula-red-lab.png` | red | The private test lab's containers (dsp-lab benchmarks and test runs). |
-| `dsp-nebula-green-pr-research.png` | green | Lab containers testing a fix, a pull request, a forked build, or researching an issue. |
+| `dsp-nebula-magenta-pr-research.png` | magenta | Lab containers testing a fix, a pull request, a forked build, or researching an issue. |
+| `dsp-nebula-green-reserved.png` | green | Reserved: made and ready, not used yet. |
 
-Kept free for later: white or silver for release candidates (`rc` tags), purple for pull request or fork builds
-(if green ever needs to mean something else), grey for retired test containers.
+Kept free for later: green (made, in this folder), white or silver for release candidates (`rc` tags), grey for
+retired test containers.
 
-Red and green look alike to people with red-green colour blindness; that's fine while only Matthew sees the lab
-ones, but use purple for anything users will see next to red.
+Magenta replaced green for pull request and research containers because red and green look alike to people with
+red-green colour blindness, and Unraid already uses green and red for started and stopped. If green gets a job,
+give it one that never sits next to red.
 
 To give an Unraid container one of these: Docker tab > the container > *Edit* > *Advanced view* > *Icon URL*, and
 paste the raw link, e.g.
