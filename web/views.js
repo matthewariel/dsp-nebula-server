@@ -629,6 +629,60 @@ export function settingsView(settings) {
   };
 }
 
+// Settings > Multiplayer: Nebula's own settings (nebula.cfg). SETTINGS: /api/settings (its multiplayer part); the
+// passwords come only as set or not set. Returns null while it is not loaded, { error } when the file cannot be read.
+const MP_SWITCHES = [
+  ['commands_on', 'Player server commands', 'The /server commands in the game chat: login, list, save, load, info. '
+    + 'Anyone with the password below gets them. load can rewind the running save to one of its own saves.'],
+  ['auto_pause', 'Pause when nobody is on', 'The game stops while no player is connected.'],
+  ['invincible', "Players can't be hurt", 'Mechas take no damage.'],
+];
+const MP_PASSWORD_ROWS = [
+  ['join_password', 'Join password', 'Players type it when they join.', 'Not set: anyone who can reach the game port can join.'],
+  ['commands_password', 'Password for commands', 'Needed when player server commands are on.', 'Not set.'],
+];
+export function multiplayerView(settings, state) {
+  const m = settings && settings.multiplayer;
+  if (!m) return null;
+  if (m.error) return { error: m.error };
+  const v = m.values || {}, pw = m.passwords || {};
+  const running = st(state) === 'server-running';
+  const players = playerCount(state);
+  const req = m.restart || null;
+  let status = '';
+  if (!m.file) status = 'The server has not started yet. These settings are kept and apply at its first start.';
+  else if (m.restart_needed) status = 'Your changes apply at the next restart.';
+  return {
+    switches: MP_SWITCHES.map(([key, label, help]) => ({ key, label, help, value: !!v[key] })),
+    passwords: MP_PASSWORD_ROWS.map(([key, label, help, unset]) => ({ key, label, help,
+      set: !!pw[key], badge: pw[key] ? 'set' : 'not set', unsetText: pw[key] ? '' : unset })),
+    status,
+    restartNeeded: !!(m.file && m.restart_needed),
+    restart: req ? { when: req.when, text: req.when === 'now' ? 'Restarting now.'
+      : 'Restart requested: it happens once nobody has been connected for 5 minutes.' } : null,
+    canRestartIdle: running && !!m.restart_needed && !req,
+    canRestartNow: running && !!m.restart_needed && players === 0 && !(req && req.when === 'now'),
+    nowWhy: running && players ? `${players} player${players === 1 ? ' is' : 's are'} connected.` : '',
+  };
+}
+
+// The body to save from the card's fields: switches that changed, passwords typed (or removed). Returns
+// { set } or { error } (commands on without a password).
+export function multiplayerChange(view, fields) {
+  const set = {};
+  for (const r of view.switches) if (fields[r.key] !== undefined && fields[r.key] !== r.value) set[r.key] = fields[r.key];
+  for (const r of view.passwords) {
+    if (fields[`${r.key}_remove`]) set[r.key] = '';
+    else if (fields[r.key]) set[r.key] = fields[r.key];
+  }
+  const on = 'commands_on' in set ? set.commands_on : view.switches.find((r) => r.key === 'commands_on').value;
+  const pwRow = view.passwords.find((r) => r.key === 'commands_password');
+  const pwAfter = 'commands_password' in set ? !!set.commands_password : pwRow.set;
+  if (on && !pwAfter) return { error: 'Set a password for player commands, or leave them off.' };
+  if (!Object.keys(set).length) return { error: '' };
+  return { set };
+}
+
 const KIND = { import: 'Import', backup: 'Back up now', restore: 'Restore', verify: 'Verify' };
 
 // The long action under way or just finished, or null.

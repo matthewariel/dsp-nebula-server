@@ -382,5 +382,33 @@ eq('fmtBytes', ['12 kB', '860 MB', '1.2 GB', '12.5 TB', ''], [12345, 860e6, 1.2e
 eq('fmtAgo', ['just now', '5 min ago', '3 h ago', '2 days ago', ''], [now - 10, now - 300, now - 3 * 3600, now - 2 * 86400, 0].map((t) => V.fmtAgo(t, now)));
 eq('fmtPlayTime', ['30 min', '1.5 h', '120 h', ''], [0.5, 1.5, 120, null].map(V.fmtPlayTime));
 
+// --- Settings > Multiplayer
+const MP = (m) => ({ values: {}, multiplayer: { values: { commands_on: false, auto_pause: true, invincible: false },
+  passwords: { join_password: false, commands_password: false }, file: true, pending: false, restart_needed: false,
+  restart: null, ...m } });
+eq('mp: not loaded', null, V.multiplayerView(null, S('server-running')));
+eq('mp: unreadable', { error: 'x' }, V.multiplayerView({ multiplayer: { error: 'x' } }, S('server-running')));
+let mv = V.multiplayerView(MP(), S('server-running', { players: { count: 0 } }));
+eq('mp: switches', [['commands_on', false], ['auto_pause', true], ['invincible', false]], mv.switches.map((r) => [r.key, r.value]));
+eq('mp: passwords not set', [['join_password', 'not set'], ['commands_password', 'not set']], mv.passwords.map((r) => [r.key, r.badge]));
+eq('mp: open server warned', true, mv.passwords[0].unsetText.includes('anyone'));
+eq('mp: nothing to restart', [false, false, ''], [mv.canRestartIdle, mv.canRestartNow, mv.status]);
+mv = V.multiplayerView(MP({ restart_needed: true, passwords: { join_password: true, commands_password: false } }), S('server-running', { players: { count: 0 } }));
+eq('mp: restart offered, nobody on', [true, true, 'Your changes apply at the next restart.', 'set'], [mv.canRestartIdle, mv.canRestartNow, mv.status, mv.passwords[0].badge]);
+mv = V.multiplayerView(MP({ restart_needed: true }), S('server-running', { players: { count: 2 } }));
+eq('mp: restart now needs nobody on', [true, false, '2 players are connected.'], [mv.canRestartIdle, mv.canRestartNow, mv.nowWhy]);
+mv = V.multiplayerView(MP({ restart_needed: true, restart: { when: 'idle' } }), S('server-running', { players: { count: 1 } }));
+eq('mp: restart requested', [false, 'idle'], [mv.canRestartIdle, mv.restart.when]);
+mv = V.multiplayerView(MP({ file: false, pending: true }), S('server-starting'));
+eq('mp: before the first start', [true, false], [mv.status.includes('first start'), mv.canRestartNow]);
+mv = V.multiplayerView(MP(), S('server-running'));
+eq('mp: change nothing', { error: '' }, V.multiplayerChange(mv, { commands_on: false, auto_pause: true, invincible: false, join_password: '', commands_password: '' }));
+eq('mp: commands without a password', 'Set a password for player commands, or leave them off.', V.multiplayerChange(mv, { commands_on: true }).error);
+eq('mp: commands with a password', { set: { commands_on: true, commands_password: 'pw' } }, V.multiplayerChange(mv, { commands_on: true, commands_password: 'pw' }));
+mv = V.multiplayerView(MP({ values: { commands_on: true, auto_pause: true, invincible: false }, passwords: { join_password: true, commands_password: true } }), S('server-running'));
+eq('mp: remove the join password', { set: { join_password: '' } }, V.multiplayerChange(mv, { commands_on: true, join_password_remove: true }));
+eq('mp: cannot remove the commands password while on', true, !!V.multiplayerChange(mv, { commands_on: true, commands_password_remove: true }).error);
+eq('mp: off and removed together', { set: { commands_on: false, commands_password: '' } }, V.multiplayerChange(mv, { commands_on: false, commands_password_remove: true }));
+
 if (fails) { console.log(`${fails} of ${checks} checks failed`); process.exit(1); }
 console.log(`All ${checks} checks passed`);

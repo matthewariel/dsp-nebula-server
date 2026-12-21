@@ -437,6 +437,43 @@ environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turn
 - Run as root (the Unraid console, `docker exec`), `dsp-backup` first starts itself again as `PUID:PGID` through
   `setpriv`, as `entrypoint.sh` does, so the files it writes stay the server's.
 
+### Multiplayer (nebula.cfg)
+
+*Settings > Multiplayer* sets five keys of `[Nebula - Settings]` in `data/game/BepInEx/config/nebula.cfg`
+(`dsp-backup multiplayer show|set|apply`, class `Multiplayer`): `ServerPassword`, `RemoteAccessEnabled`,
+`RemoteAccessPassword`, `AutoPauseEnabled`, `EnableInvincibleMode`. Nebula reads the file once, at game start
+(BepInEx `ConfigFile`, which also writes it back whole then), so a change applies at the next start.
+
+- Writing: only those keys' values change; every other line, comment, spacing and line ending stays byte for byte
+  (a key that is there keeps its line; a missing one is added at the end of its section with BepInEx's two comment
+  lines; a missing section at the end of the file). Strings are escaped as BepInEx does (`\\`, `\"`). The old file
+  is copied to `nebula.cfg.bak`, the new one written to a temporary file and renamed over it, under the `flock`
+  `data/.multiplayer.lock`. The same values again write nothing.
+- Passwords: up to 64 printable characters, no spaces at either end; `""` removes one. They come on stdin (never
+  argv), are never logged (the log says `join_password set`) and never sent back: `show` gives `passwords:
+  {join_password: true|false, commands_password: true|false}`. Player commands on with no commands password is
+  refused (`bad-request`, `field: commands_password`): Nebula would then give the commands to everybody.
+- Before the first start (no file yet) the values wait in `data/.multiplayer-pending.json` (0600). `server.sh` runs
+  `dsp-backup multiplayer apply` after staging, before the game starts: pending values go into the file (a new one
+  when there is none: BepInEx adds the other keys with their defaults), and `data/.multiplayer-restart` (a change
+  since the game started: "applies at the next restart") and `data/.restart-request.json` are removed.
+- Restart: `dsp-backup restart [--now|--cancel]` (`POST /api/restart {when: idle|now|cancel}`) writes
+  `data/.restart-request.json`. The keeper restarts (SIGHUP to `server.sh`) once the game has loaded and nobody has
+  been connected for 5 minutes, as for an idle switch. `--now` is refused while players are connected
+  (`players-connected`) and signals `server.sh` at once. With no switch request, `server.sh` takes the HUP as a plain
+  restart (exit save, then itself again with `DSP_RESTART=restart`).
+
+### /server load (Nebula's chat command)
+
+With player commands on, `/server load NAME` loads a save of the Save folder inside the running game: Nebula writes
+`_lastexit_`, goes to the menu and starts the save again (`StartDedicatedServer`), which logs a second
+`==== Game load completed ====`. The keeper counts these lines (reading only what is new in the log) and on a
+second one writes `loaded_at` into status.json; `dsp-web` then measures the game speed and its trend line from
+`loaded_at` (the autosaves before it belong to the timeline that was left), while the uptime stays. Nothing else
+changes: the world was confirmed loaded once already, the start backup is not taken again, and the scheduled
+backups go on from the autosaves (the same world). The progress before the rewind stays in `_lastexit_` (and in the
+backups), until the next stop's exit save moves it to `_lastexit_prev`.
+
 ## WebUI
 
 `bin/dsp-web`, Python standard library only, one process.

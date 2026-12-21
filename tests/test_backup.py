@@ -2381,5 +2381,255 @@ class SafetyMisc(WBase):
         self.assertEqual(calls[0][-3:], ["settings", "reset", "pin"])
 
 
+NEBULA_CFG = (
+    "## Settings file was created by plugin NebulaMultiplayerMod v0.9.12\n"
+    "## Plugin GUID: dsp.nebula-multiplayer\n"
+    "\n"
+    "[Nebula - Settings]\n"
+    "\n"
+    "# Setting type: String\n"
+    "# Default value: \n"
+    "Nickname = Host\n"
+    "\n"
+    "# Setting type: String\n"
+    "# Default value: \n"
+    "ServerPassword=old-join\n"
+    "\n"
+    "# Setting type: Boolean\n"
+    "# Default value: false\n"
+    "#RemoteAccessEnabled = true\n"
+    "RemoteAccessEnabled = false\n"
+    "\n"
+    "RemoteAccessPassword = \n"
+    "\n"
+    "  AutoPauseEnabled   =   true   \n"
+    "\n"
+    "EnableInvincibleMode = false\n"
+    "\n"
+    "[Other]\n"
+    "\n"
+    "ServerPassword = not-nebula\n"
+)
+
+
+class MultiplayerCfg(Base):
+    def setUp(self):
+        super().setUp()
+        self.data = Path(self.tmp.name) / "data"
+        self.path = self.data / "game" / "BepInEx" / "config" / "nebula.cfg"
+        self.path.parent.mkdir(parents=True)
+
+    def mp(self):
+        return bk.Multiplayer(bk.Config())
+
+    def test_round_trip_changes_only_the_values(self):
+        self.path.write_bytes(NEBULA_CFG.encode())
+        r, err = quiet(self.mp().change, {"set": {"join_password": "n3w", "commands_on": True,
+                                                  "commands_password": 'a\\b"c', "auto_pause": False,
+                                                  "invincible": True}})
+        want = (NEBULA_CFG.replace("ServerPassword=old-join\n", "ServerPassword=n3w\n")
+                .replace("RemoteAccessEnabled = false\n", "RemoteAccessEnabled = true\n")
+                .replace("RemoteAccessPassword = \n", 'RemoteAccessPassword = a\\\\b\\"c\n')
+                .replace("  AutoPauseEnabled   =   true   \n", "  AutoPauseEnabled   =   false   \n")
+                .replace("EnableInvincibleMode = false\n", "EnableInvincibleMode = true\n"))
+        self.assertEqual(self.path.read_bytes().decode(), want)
+        self.assertEqual((self.path.parent / "nebula.cfg.bak").read_bytes().decode(), NEBULA_CFG)
+        self.assertIn("ServerPassword = not-nebula", self.path.read_text())  # another section: untouched
+        self.assertEqual(r["values"], {"commands_on": True, "auto_pause": False, "invincible": True})
+        self.assertEqual(r["passwords"], {"join_password": True, "commands_password": True})
+        self.assertTrue(r["restart_needed"])
+        # What BepInEx reads back (trimmed, unescaped): the password as typed.
+        found = bk.cfg_read(self.path.read_text())
+        self.assertEqual(bk.cfg_unescape(found[(bk.NEBULA_SECTION, "RemoteAccessPassword")]), 'a\\b"c')
+        # Never a password in the answer or the log.
+        for secret in ("n3w", 'a\\b"c', "old-join"):
+            self.assertNotIn(secret, json.dumps(r))
+            self.assertNotIn(secret, err)
+        self.assertIn("join_password set", err)
+        # The same values again: nothing written (byte for byte the same file, no new .bak).
+        before = self.path.stat().st_mtime_ns
+        (self.path.parent / "nebula.cfg.bak").unlink()
+        quiet(self.mp().change, {"set": {"invincible": True, "auto_pause": False}})
+        self.assertEqual((self.path.stat().st_mtime_ns, self.path.read_text()), (before, want))
+        self.assertFalse((self.path.parent / "nebula.cfg.bak").exists())
+
+    def test_crlf_and_no_final_newline_kept(self):
+        text = "[Nebula - Settings]\r\nServerPassword = x\r\nEnableInvincibleMode = false"
+        self.path.write_bytes(text.encode())
+        quiet(self.mp().change, {"set": {"invincible": True}})
+        self.assertEqual(self.path.read_bytes(), b"[Nebula - Settings]\r\nServerPassword = x\r\nEnableInvincibleMode = true")
+
+    def test_missing_keys_go_into_their_section(self):
+        self.path.write_text("[Nebula - Settings]\n\nNickname = Host\n\n[Later]\nX = 1\n")
+        quiet(self.mp().change, {"set": {"invincible": True, "join_password": "pw"}})
+        text = self.path.read_text()
+        self.assertTrue(text.startswith("[Nebula - Settings]\n\nNickname = Host\n\n# Setting type: Boolean\n"
+                                        "# Default value: false\nEnableInvincibleMode = true\n\n# Setting type: String\n"
+                                        "# Default value: \nServerPassword = pw\n\n[Later]\nX = 1\n"), text)
+        # No section at all: added at the end.
+        self.path.write_text("[Other]\nA = 1\n")
+        quiet(self.mp().change, {"set": {"auto_pause": False}})
+        self.assertEqual(self.path.read_text(), "[Other]\nA = 1\n\n[Nebula - Settings]\n\n# Setting type: Boolean\n"
+                                                "# Default value: true\nAutoPauseEnabled = false\n")
+        self.assertEqual(bk.cfg_read(self.path.read_text())[(bk.NEBULA_SECTION, "AutoPauseEnabled")], "false")
+
+    def test_commands_on_needs_a_password(self):
+        self.path.write_text(NEBULA_CFG)
+        for change in ({"commands_on": True}, {"commands_on": True, "commands_password": ""}):
+            with self.assertRaises(bk.Fail) as cm:
+                quiet(self.mp().change, {"set": change})
+            self.assertEqual((cm.exception.code, cm.exception.extra.get("field")), ("bad-request", "commands_password"))
+        self.assertEqual(self.path.read_text(), NEBULA_CFG)  # nothing written
+        quiet(self.mp().change, {"set": {"commands_on": True, "commands_password": "pw"}})
+        with self.assertRaises(bk.Fail):  # removing the password while they are on
+            quiet(self.mp().change, {"set": {"commands_password": ""}})
+        r, _ = quiet(self.mp().change, {"set": {"commands_on": False, "commands_password": ""}})
+        self.assertEqual(r["passwords"]["commands_password"], False)
+        for bad in (" pw", "pw ", "a\nb", "x" * 65, 5, None):
+            with self.assertRaises(bk.Fail):
+                quiet(self.mp().change, {"set": {"join_password": bad}})
+        for bad in ({"set": {"nope": 1}}, {"set": {"commands_on": "yes"}}, {"x": {}}, []):
+            with self.assertRaises(bk.Fail):
+                quiet(self.mp().change, bad)
+
+    def test_before_the_first_start_then_apply(self):
+        r, _ = quiet(self.mp().change, {"set": {"join_password": "secret1", "invincible": True}})
+        self.assertFalse(self.path.exists())
+        self.assertEqual((r["file"], r["pending"], r["passwords"]["join_password"], r["values"]["invincible"]),
+                         (False, True, True, True))
+        pend = self.data / ".multiplayer-pending.json"
+        self.assertEqual(pend.stat().st_mode & 0o777, 0o600)
+        (self.data / ".restart-request.json").write_text('{"when": "idle"}')
+        _, err = quiet(self.mp().apply)
+        self.assertNotIn("secret1", err)
+        found = bk.cfg_read(self.path.read_text())
+        self.assertEqual((found[(bk.NEBULA_SECTION, "ServerPassword")],
+                          found[(bk.NEBULA_SECTION, "EnableInvincibleMode")]), ("secret1", "true"))
+        self.assertFalse(pend.exists())
+        self.assertFalse((self.data / ".multiplayer-restart").exists())
+        self.assertFalse((self.data / ".restart-request.json").exists())
+        r = self.mp().show()
+        self.assertEqual((r["file"], r["pending"], r["restart_needed"]), (True, False, False))
+        # Applied over a file the game wrote: only those keys change.
+        self.path.write_text(NEBULA_CFG)
+        quiet(self.mp().change, {"set": {"invincible": True}})
+        self.assertEqual(self.path.read_text(), NEBULA_CFG.replace("EnableInvincibleMode = false", "EnableInvincibleMode = true"))
+
+    def test_cli_and_restart(self):
+        self.path.write_text(NEBULA_CFG)
+
+        def cli(*args, stdin=None):
+            p = subprocess.run([sys.executable, "-I", PATH, *args], input=stdin, capture_output=True, text=True)
+            return p.returncode, json.loads(p.stdout) if p.stdout.strip().startswith("{") else p.stdout, p.stderr
+        rc, out, err = cli("multiplayer", "set", "--json", stdin=json.dumps({"set": {"join_password": "topsecret"}}))
+        self.assertEqual((rc, out["ok"], out["passwords"]["join_password"]), (0, True, True))
+        self.assertNotIn("topsecret", json.dumps(out) + err)
+        rc, out, _ = cli("multiplayer", "show", "--json")
+        self.assertNotIn("topsecret", json.dumps(out))
+        rc, out, _ = cli("multiplayer", "set", "--json", stdin=json.dumps({"set": {"commands_on": True}}))
+        self.assertEqual((rc, out["error"], out["field"]), (2, "bad-request", "commands_password"))
+        rc, out, _ = cli("restart", "--by", "web", "--json")
+        self.assertEqual((rc, out["error"]), (2, "refused"))  # no server.sh running
+        # A stand-in server.sh: "now" signals it at once; with a player on, "now" is refused.
+        base = Path(self.tmp.name)
+        fake, mark, ready = base / "server.sh", base / "hup", base / "ready"
+        fake.write_text(f"#!/bin/bash\ntrap 'echo hup >{mark}; exit 0' HUP\n: >{ready}\nwhile :; do sleep 0.1; done\n")
+        fake.chmod(0o755)
+        server = subprocess.Popen([str(fake)])
+        try:
+            for _ in range(200):
+                if ready.exists():
+                    break
+                time.sleep(0.05)
+            (base / "server.pid").write_text(f"{server.pid}\n")
+            rc, out, _ = cli("restart", "--by", "web", "--json")
+            self.assertEqual((rc, out["requested"]["when"], out["signalled"]), (0, "idle", False))
+            self.assertEqual(self.mp().show()["restart"]["when"], "idle")
+            rc, out, _ = cli("restart", "--cancel", "--json")
+            self.assertEqual((rc, out["cancelled"]), (0, True))
+            real = bk.players
+            with mock.patch.object(bk, "players", lambda port: 2):
+                with self.assertRaises(bk.Fail) as cm:
+                    quiet(self.mp().restart, "now")
+            self.assertEqual(cm.exception.code, "players-connected")
+            self.assertIs(bk.players, real)
+            self.assertFalse((self.data / ".restart-request.json").exists())
+            rc, out, _ = cli("restart", "--now", "--json")
+            self.assertEqual((rc, out["signalled"]), (0, True))
+            server.wait(10)
+            self.assertEqual(mark.read_text(), "hup\n")
+        finally:
+            server.kill()
+            server.wait()
+
+
+class KeeperReloadRestart(Base):
+    def keeper(self):
+        self.now = [1_000_000.0]
+        base = Path(self.tmp.name)
+        self.glog = base / "LogOutput.log"
+        self.glog.write_text("Listening server on port 8470\n")
+        self.status = base / "status.json"
+        os.environ["DSP_STATUS_FILE"] = str(self.status)
+        e = dict(os.environ, DSP_GAME_LOG=str(self.glog), DSP_SERVER_PID="424242", BACKUP_KEEP="0",
+                 UPDATE_IDLE_SECONDS="300")
+        k = bk.Keeper(bk.Config(), env=e, clock=lambda: self.now[0])
+        self.hups = []
+        k.hup = lambda why: self.hups.append(why) or True
+        return k
+
+    def loaded(self, k):
+        with open(self.glog, "a") as f:
+            f.write("[Info   :NebulaMultiplayerMod] ==== Game load completed ====\n")
+        return k.game_loaded()
+
+    def test_server_load_resets_the_game_speed(self):
+        k = self.keeper()
+        self.status.write_text(json.dumps({"state": "server-running", "since": 100, "step_since": 100}))
+        self.assertFalse(k.step_reload())  # not loaded yet
+        self.assertTrue(self.loaded(k))
+        self.assertFalse(k.step_reload())  # the start's own load
+        with open(self.glog, "a") as f:
+            f.write("Get RemoteServerCommand: ServerLoad\nReceived command to load _autosave_2\n")
+        self.assertFalse(k.step_reload())
+        self.now[0] += 60
+        with open(self.glog, "a") as f:  # the mark arrives in two writes
+            f.write("[Info   :NebulaMultiplayerMod] ==== Game load ")
+        self.assertFalse(k.step_reload())
+        with open(self.glog, "a") as f:
+            f.write("completed ====\n")
+        self.assertTrue(quiet(k.step_reload)[0])
+        st = json.loads(self.status.read_text())
+        self.assertEqual((st["since"], st["step_since"]), (100, 100))  # the uptime stays
+        self.assertGreater(st["loaded_at"], 100)
+        self.assertFalse(k.step_reload())  # once per load
+
+    def test_restart_when_nobody_is_on(self):
+        k = self.keeper()
+        mp = bk.Multiplayer(bk.Config())
+        self.assertFalse(k.step_restart())
+        mp.restart_path.parent.mkdir(parents=True, exist_ok=True)
+        bk.write_json(mp.restart_path, {"when": "idle", "created": 1})
+        count = [1]
+        with mock.patch.object(bk, "players", lambda port: count[0]):
+            self.assertFalse(quiet(k.step_restart)[0])  # not loaded yet
+            self.loaded(k)
+            self.assertFalse(quiet(k.step_restart)[0])  # a player is on
+            count[0] = 0
+            self.assertFalse(quiet(k.step_restart)[0])
+            self.now[0] += 299
+            self.assertFalse(quiet(k.step_restart)[0])
+            count[0] = 1
+            self.assertFalse(quiet(k.step_restart)[0])  # somebody came back: the 5 minutes start over
+            count[0] = 0
+            self.now[0] += 10
+            self.assertFalse(quiet(k.step_restart)[0])
+            self.now[0] += 301
+            self.assertTrue(quiet(k.step_restart)[0])
+        self.assertIn("new settings", self.hups[-1])
+        bk.write_json(mp.restart_path, {"when": "now", "created": 2})
+        self.assertTrue(quiet(k.step_restart)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

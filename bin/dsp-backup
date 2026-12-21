@@ -7,6 +7,9 @@
                                 WebUI's "Back up now" is `now manual --json`, see cmd_now)
   dsp-backup settings ...       the WebUI's settings (data/settings.json): show, get, set, pin, reset, seed; see
                                 SETTINGS_USAGE and the Settings section below
+  dsp-backup multiplayer ...    Nebula's own settings in nebula.cfg (join password, player commands, ...): show, set,
+                                apply; see MULTIPLAYER_USAGE and the Multiplayer section below
+  dsp-backup restart [--now|--cancel]  restart the server for new settings once nobody is connected
   dsp-backup status             one line about the backups folder, plus a warning line when they would not fit
                                 (exit code 3 with the warning)
   dsp-backup list               the backups, newest first
@@ -1541,11 +1544,14 @@ def game_version(game_dir):
     return max(found, key=lambda v: tuple(int(x) for x in v.split(".")), default="")
 
 
+LOAD_MARK = "==== Game load completed ===="
+
+
 def log_says_loaded(game_log):
     """The game's log (of the run going on, or of the last one until the next start) says its world loaded."""
     try:
         with open(game_log, errors="replace") as f:
-            return "==== Game load completed ====" in f.read()
+            return LOAD_MARK in f.read()
     except OSError:
         return False
 
@@ -1644,6 +1650,13 @@ class Keeper:
         self.switch_idle_since = None
         self.switch_logged = None
         self.settings_key = self.settings_stat()
+        # A restart asked for in the WebUI (Settings > Multiplayer): data/.restart-request.json.
+        self.mp = Multiplayer(cfg)
+        self.restart_idle_since = None
+        self.restart_logged = None
+        # Loads in this run of the game: Nebula's /server load loads another save in the running game, with a new
+        # "Game load completed" line. Read from the log a piece at a time (only what is new).
+        self.log_pos, self.log_tail, self.loads, self.loads_known = 0, b"", 0, 1
 
     def settings_stat(self):
         try:
@@ -1808,6 +1821,67 @@ class Keeper:
             return False  # a backup under way finishes first
         return self.hup(f"Saves: nobody has been connected for 5 minutes: saving and restarting for the {what}")
 
+    def count_loads(self):
+        """How often the game's log says "Game load completed", reading only the bytes added since the last call."""
+        mark = LOAD_MARK.encode()
+        try:
+            with open(self.game_log, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                if size < self.log_pos:  # emptied (a new start): from the top
+                    self.log_pos, self.log_tail, self.loads = 0, b"", 0
+                f.seek(self.log_pos)
+                data = f.read(min(size - self.log_pos, 64 << 20))
+        except OSError:
+            return self.loads
+        buf = self.log_tail + data
+        self.loads += buf.count(mark)
+        self.log_tail = buf[-(len(mark) - 1):]
+        self.log_pos += len(data)
+        return self.loads
+
+    def step_reload(self):
+        """A save loaded again inside the running game (Nebula's /server load: the game goes to its menu, writes
+        _lastexit_ and loads the save). status.json gets loaded_at, so the game speed and its trend line start over
+        from there (the saves before it belong to the other timeline). The backups go on as before: the save is the
+        same world's, and its autosaves are backed up as usual."""
+        if not self.load_seen:
+            return False
+        n = self.count_loads()
+        if n <= self.loads_known:
+            return False
+        self.loads_known = n
+        log("Game: a save was loaded again in the running game (/server load); the game speed starts over")
+        status_reloaded()
+        return True
+
+    def step_restart(self):
+        """A restart asked for in the WebUI: once the game has loaded and nobody has been connected for 5 minutes
+        ("now": at once; the WebUI has signalled server.sh already, this is the fallback). Returns True when
+        server.sh was asked to restart (SIGHUP; with no switch request it is a plain restart)."""
+        req = self.mp.restart_request()
+        if not req:
+            self.restart_idle_since = None
+            return False
+        if req.get("when") == "now":
+            return self.hup("Settings: restarting for the new settings")
+        if not self.load_seen:
+            return False
+        if self.restart_logged != req.get("created"):
+            self.restart_logged = req.get("created")
+            log("Settings: the restart happens once nobody has been connected for 5 minutes")
+        count = players(listen_port(self.game_log))
+        if count is None or count > 0:
+            self.restart_idle_since = None
+            return False
+        now = self.clock()
+        if self.restart_idle_since is None:
+            self.restart_idle_since = now
+        if now - self.restart_idle_since < self.idle_s:
+            return False
+        if self.busy() and now - self.last_at < 1800:
+            return False  # a backup under way finishes first
+        return self.hup("Settings: nobody has been connected for 5 minutes: saving and restarting for the new settings")
+
     def run(self):
         def end(*_):
             self.stop_worker()
@@ -1824,7 +1898,8 @@ class Keeper:
                     end()
             self.reload_settings()
             self.step_backup()
-            if self.step_world() or self.step_update():
+            self.step_reload()
+            if self.step_world() or self.step_restart() or self.step_update():
                 return
             time.sleep(min(POLL_S, max(1.0, self.idle_s / 5)))
 
@@ -3307,6 +3382,21 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         return {"folder": str(self.cfg.backup_root), "keep": self.cfg.keep, "backups": out}
 
 
+def status_reloaded(path=None, now=None):
+    """A save was loaded again in the running game: status.json gets loaded_at (the game speed counts from there)."""
+    path = Path(path or os.environ.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json")
+    d = read_json(path)
+    if not d or d.get("state") != "server-running":
+        return
+    d["loaded_at"] = int(time.time() if now is None else now)
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(d, separators=(",", ":")) + "\n")
+        os.replace(tmp, path)
+    except OSError as err:
+        log(f"WARNING: could not write {path}: {err.strerror or err}")
+
+
 def status_running(path=None):
     """The game has loaded: status.json says server-running (also when no setup page is open, for the WebUI and
     the health check). The other fields stay."""
@@ -3625,6 +3715,347 @@ def cmd_now(cfg, reason, as_json=False):
     return out(backup=name or None, skipped="" if name else (getattr(cfg, "last_skip", "") or "see the log"))
 
 
+# --- Multiplayer: Nebula's own settings in nebula.cfg (the WebUI's Settings > Multiplayer card)
+#
+# nebula.cfg (data/game/BepInEx/config/nebula.cfg, DSP_NEBULA_CFG) is a BepInEx config file: "[Section]" lines and
+# "Key = Value" lines, "#" comments. Nebula reads it once, when the game starts, and writes it whole at that start
+# (BepInEx's save on load), so a change here applies at the next start. Only the keys below are ever changed, in
+# place: every other line, comment, blank line and line ending stays byte for byte. The file is written whole
+# (a temporary file renamed over it) after a copy of the old one to nebula.cfg.bak.
+# Before the first start there is no file: the wanted values wait in data/.multiplayer-pending.json (mode 0600) and
+# `multiplayer apply` (server.sh, before the game starts) writes them, into a new file when there is still none
+# (BepInEx takes the keys it finds and adds the rest with their defaults). The passwords are never logged and never
+# leave this module: show() says only whether one is set.
+# data/.multiplayer-restart: a change made since the game last started (apply removes it); data/.restart-request.json:
+# a restart asked for in the WebUI (`restart`), carried out by the keeper once nobody has been connected for 5
+# minutes, or at once (SIGHUP to server.sh) for "now" with nobody connected. Every start removes it.
+
+NEBULA_SECTION = "Nebula - Settings"
+# The WebUI's names -> (Nebula's key, type, Nebula's default).
+MP_KEYS = {"join_password": ("ServerPassword", "str", ""),
+           "commands_on": ("RemoteAccessEnabled", "bool", False),
+           "commands_password": ("RemoteAccessPassword", "str", ""),
+           "auto_pause": ("AutoPauseEnabled", "bool", True),
+           "invincible": ("EnableInvincibleMode", "bool", False)}
+MP_PASSWORDS = ("join_password", "commands_password")
+MP_PASSWORD_MAX = 64
+CFG_SECTION = re.compile(r"^\s*\[(.*)\]\s*$")
+CFG_ENTRY = re.compile(r"^(\s*([^#=\s][^=]*?)\s*=[ \t]*)(.*?)([ \t]*)$")
+
+
+def cfg_escape(text):
+    """A string as BepInEx writes it (TomlTypeConverter's Escape)."""
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def cfg_unescape(text):
+    out, i = [], 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and i + 1 < len(text):
+            out.append({"n": "\n", "t": "\t", "r": "\r"}.get(text[i + 1], text[i + 1]))
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def cfg_lines(text):
+    """[(line without its ending, the ending)]."""
+    out = []
+    for raw in text.splitlines(keepends=True):
+        body = raw.rstrip("\r\n")
+        out.append((body, raw[len(body):]))
+    return out
+
+
+def cfg_read(text):
+    """{(section, key): raw value} as BepInEx reads it: lines trimmed, "#" lines skipped, the last of a key wins."""
+    found, section = {}, ""
+    for body, _ in cfg_lines(text):
+        s = body.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = CFG_SECTION.match(body)
+        if m:
+            section = m.group(1).strip()
+            continue
+        m = CFG_ENTRY.match(body)
+        if m:
+            found[(section, m.group(2).strip())] = m.group(3).strip()
+    return found
+
+
+def cfg_value(kind, value):
+    return ("true" if value else "false") if kind == "bool" else cfg_escape(value)
+
+
+def cfg_set(text, section, changes, kinds=None):
+    """TEXT with the keys of CHANGES ({key: value text}) set in SECTION. A key that is there keeps its line, spacing
+    and line ending (every copy of it in the section is set); a missing one is added at the end of its section, with
+    the comments BepInEx writes (KINDS: {key: (type name, default text)}); a missing section is added at the end."""
+    lines = cfg_lines(text)
+    eol = next((e for _, e in lines if e), "\n")
+    if eol not in ("\n", "\r\n"):
+        eol = "\n"
+    left = dict(changes)
+    section_now, last_in = "", {}  # section -> index of its last non-blank line
+    for i, (body, end) in enumerate(lines):
+        m = CFG_SECTION.match(body)
+        if m and not body.strip().startswith("#"):
+            section_now = m.group(1).strip()
+            last_in[section_now] = i
+            continue
+        if body.strip():
+            last_in[section_now] = i
+        if section_now != section or body.strip().startswith("#"):
+            continue
+        m = CFG_ENTRY.match(body)
+        if m and m.group(2).strip() in changes:
+            key = m.group(2).strip()
+            lines[i] = (m.group(1) + changes[key] + m.group(4), end)
+            left.pop(key, None)
+    if left:
+        add = []
+        for key, value in left.items():
+            kind, default = (kinds or {}).get(key, ("String", ""))
+            add += [("", eol), (f"# Setting type: {kind}", eol), (f"# Default value: {default}", eol),
+                    (f"{key} = {value}", eol)]
+        if section in last_in:
+            at = last_in[section] + 1
+            if lines[at - 1][1] == "":  # the file ends without a line ending
+                lines[at - 1] = (lines[at - 1][0], eol)
+            lines[at:at] = add
+        else:
+            if lines and lines[-1][1] == "":
+                lines[-1] = (lines[-1][0], eol)
+            head = [("", eol)] if lines else []
+            lines += head + [(f"[{section}]", eol)] + add
+    return "".join(b + e for b, e in lines)
+
+
+class Multiplayer:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        e = cfg.env
+        self.path = Path(e.get("DSP_NEBULA_CFG") or cfg.data / "game" / "BepInEx" / "config" / "nebula.cfg")
+        self.pending_path = cfg.data / ".multiplayer-pending.json"
+        self.changed_path = cfg.data / ".multiplayer-restart"
+        self.restart_path = cfg.data / ".restart-request.json"
+        self.lock_path = cfg.data / ".multiplayer.lock"
+
+    def lock(self):
+        self.cfg.data.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    def read_text(self):
+        """The file's text (bytes kept as they are, through surrogateescape), or None when there is none yet."""
+        try:
+            return self.path.read_bytes().decode("utf-8", "surrogateescape")
+        except FileNotFoundError:
+            return None
+
+    def pending(self):
+        d, problem = read_json_checked(self.pending_path)
+        if problem:
+            log(f"Multiplayer: WARNING: {self.pending_path.name} {problem}; treated as empty")
+        v = d.get("values") if isinstance(d.get("values"), dict) else {}
+        return {k: v[k] for k in MP_KEYS if k in v and mp_check(k, v[k])[0]}
+
+    def values(self, text=None):
+        """The values in effect at the next start: the file's (or Nebula's defaults), then the pending ones."""
+        text = self.read_text() if text is None else text
+        found = cfg_read(text or "")
+        out = {}
+        for k, (key, kind, default) in MP_KEYS.items():
+            raw = found.get((NEBULA_SECTION, key))
+            if raw is None:
+                out[k] = default
+            elif kind == "bool":
+                out[k] = raw.strip().lower() == "true" if raw.strip().lower() in ("true", "false") else default
+            else:
+                out[k] = cfg_unescape(raw)
+        out.update(self.pending())
+        return out
+
+    def restart_request(self):
+        return read_json(self.restart_path) or None
+
+    def show(self):
+        text = self.read_text()
+        v = self.values(text)
+        return {"values": {k: v[k] for k in MP_KEYS if k not in MP_PASSWORDS},
+                "passwords": {k: bool(v[k]) for k in MP_PASSWORDS},
+                "file": text is not None, "pending": bool(self.pending()),
+                "restart_needed": self.changed_path.exists(), "restart": self.restart_request()}
+
+    def write_cfg(self, text, changes):
+        new = cfg_set(text or "", NEBULA_SECTION, {MP_KEYS[k][0]: cfg_value(MP_KEYS[k][1], v) for k, v in changes.items()},
+                      {MP_KEYS[k][0]: ("Boolean" if MP_KEYS[k][1] == "bool" else "String",
+                                       cfg_value(MP_KEYS[k][1], MP_KEYS[k][2])) for k in changes})
+        if text is not None and new == text:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        mode = 0o644
+        if text is not None:
+            mode = self.path.stat().st_mode & 0o777
+            shutil.copy2(self.path, self.path.with_name(self.path.name + ".bak"))
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(new.encode("utf-8", "surrogateescape"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, self.path)
+        fsync_dir(self.path.parent)
+
+    def change(self, payload):
+        """{"set": {name: value}}: all or nothing. A password "" removes it. Player commands on need a password."""
+        if not isinstance(payload, dict) or set(payload) - {"set"} or not isinstance(payload.get("set"), dict):
+            raise Fail("bad-request", 'send {"set": {...}}')
+        clean = {}
+        for k, v in payload["set"].items():
+            if k not in MP_KEYS:
+                raise Fail("bad-request", f"{k} is not a multiplayer setting")
+            ok, why = mp_check(k, v)
+            if not ok:
+                raise Fail("bad-request", why, field=k)
+            clean[k] = v
+        fd = self.lock()
+        try:
+            text = self.read_text()
+            after = dict(self.values(text), **clean)
+            if after["commands_on"] and not after["commands_password"]:
+                raise Fail("bad-request", "Set a password for player commands, or leave them off.",
+                           field="commands_password")
+            if text is None:
+                pend = dict(self.pending(), **clean)
+                write_json(self.pending_path, {"values": pend, "at": int(time.time())})
+                os.chmod(self.pending_path, 0o600)
+            else:
+                self.write_cfg(text, clean)
+            if clean:
+                self.changed_path.write_text(f"{int(time.time())}\n")
+        finally:
+            os.close(fd)
+        if clean:
+            log("Multiplayer: " + ", ".join(mp_text(k, v) for k, v in clean.items())
+                + (" (applies at the next start)" if text is not None else " (applies at the first start)"))
+        return self.show()
+
+    def apply(self):
+        """server.sh, before the game starts: pending values into the file (made when there is none), and the
+        restart marks cleared (the game now reads what the WebUI shows)."""
+        fd = self.lock()
+        try:
+            pend = self.pending()
+            if pend:
+                self.write_cfg(self.read_text(), pend)
+                log("Multiplayer: applied " + ", ".join(mp_text(k, v) for k, v in pend.items()))
+            self.pending_path.unlink(missing_ok=True)
+            self.changed_path.unlink(missing_ok=True)
+            self.restart_path.unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+
+    def restart(self, when, by="console"):
+        """A restart for the settings: "idle" (once nobody has been connected for 5 minutes), "now" (only with nobody
+        connected) or "cancel"."""
+        w = Worlds(self.cfg, self.cfg.env)
+        if when == "cancel":
+            had = self.restart_request()
+            self.restart_path.unlink(missing_ok=True)
+            if had:
+                log("Settings: cancelled the restart")
+            return {"cancelled": bool(had)}
+        if not w.server_pid():
+            raise Fail("refused", "The server is not running; the settings apply when it starts.")
+        if when == "now":
+            n = w.players_now()
+            if n:
+                raise Fail("players-connected", f"{n} player(s) are connected; restart once nobody is on.", players=n)
+        req = {"when": when, "by": by, "created": int(time.time())}
+        write_json(self.restart_path, req)
+        signalled = w.signal_server() if when == "now" else False
+        log(f"Settings: restart requested by {by}, " + ("now" if when == "now"
+                                                         else "once nobody has been connected for 5 minutes"))
+        return {"requested": req, "signalled": signalled}
+
+
+def mp_check(key, value):
+    kind = MP_KEYS[key][1]
+    if kind == "bool":
+        return (True, "") if isinstance(value, bool) else (False, f"{key}: true or false")
+    if not isinstance(value, str) or len(value) > MP_PASSWORD_MAX or not value.isprintable() or value != value.strip():
+        return False, f"A password is up to {MP_PASSWORD_MAX} characters on one line, with no spaces at either end."
+    return True, ""
+
+
+def mp_text(key, value):
+    """One setting for the log: never a password's value."""
+    if key in MP_PASSWORDS:
+        return f"{key} {'set' if value else 'removed'}"
+    return f"{key} {'on' if value else 'off'}"
+
+
+MULTIPLAYER_USAGE = """dsp-backup multiplayer COMMAND [--json]   (Nebula's nebula.cfg; the WebUI's Settings > Multiplayer)
+  show                 the values (passwords: set or not), whether a restart is needed
+  set                  stdin: {"set": {NAME: VALUE}}; NAME: """ + ", ".join(MP_KEYS) + """
+  apply                (server.sh, before the game starts) values saved before the first start into nebula.cfg
+dsp-backup restart [--by web] [--now|--cancel] [--json]   restart the server once nobody has been connected for 5 minutes
+                       (--now: at once, only with nobody connected)"""
+
+
+def multiplayer_main(cfg, argv, cmd):
+    as_json = "--json" in argv
+    args = [a for a in argv if a != "--json"]
+    mp = Multiplayer(cfg)
+
+    def out(result, text):
+        print(json.dumps({"ok": True, **result}) if as_json else text)
+        return 0
+    try:
+        if cmd == "restart":
+            by = "console"
+            if args[:2] == ["--by", "web"]:
+                by, args = "web", args[2:]
+            if args not in ([], ["--now"], ["--cancel"]):
+                raise Fail("bad-request", MULTIPLAYER_USAGE)
+            r = mp.restart({"--now": "now", "--cancel": "cancel"}.get(args[0] if args else "", "idle"), by)
+            return out(r, "Restart cancelled" if "cancelled" in r else "Restart requested")
+        if args == ["show"]:
+            r = mp.show()
+            return out(r, "\n".join([f"{k:<20} {'on' if v else 'off'}" for k, v in r["values"].items()]
+                                    + [f"{k:<20} {'set' if v else 'not set'}" for k, v in r["passwords"].items()]))
+        if args == ["set"]:
+            try:
+                d = json.loads(sys.stdin.read(65536) or "null")
+            except ValueError:
+                d = None
+            return out(mp.change(d), "Saved")
+        if args == ["apply"]:
+            mp.apply()
+            return 0
+        raise Fail("bad-request", MULTIPLAYER_USAGE)
+    except Fail as f:
+        if as_json:
+            print(json.dumps({"ok": False, "error": f.code, "message": f.message, **f.extra}))
+        else:
+            log(f"Multiplayer: {f.message}")
+        return EXIT.get(f.code, 2)
+    except OSError as err:
+        msg = f"{err.strerror or err}" + (f" ({err.filename})" if getattr(err, "filename", None) else "")
+        if as_json:
+            print(json.dumps({"ok": False, "error": "io", "message": msg}))
+        else:
+            log(f"Multiplayer: ERROR: {msg}")
+        return 2
+
+
 SETTINGS_USAGE = """dsp-backup settings COMMAND [--json]   (the WebUI's Settings; data/settings.json)
   show                 every setting: its value, where it comes from, what the template says
   get KEY              one value as text (mods: separated by spaces)
@@ -3735,6 +4166,8 @@ def main(argv):
         return cmd_now(cfg, argv[1], argv[2:] == ["--json"])
     elif cmd == "settings":
         return settings_main(cfg, argv[1:])
+    elif cmd in ("multiplayer", "restart"):
+        return multiplayer_main(cfg, argv[1:], cmd)
     elif cmd == "status" and len(argv) == 1:
         log(status_line(cfg))
         stem = newest_save(cfg.saves)

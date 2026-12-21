@@ -217,6 +217,9 @@ done
 if [[ -d /mods/BepInEx/config ]]; then rsync -a --ignore-existing /mods/BepInEx/config/ "$game/BepInEx/config/"; fi
 # The user's own mods, added on top at every start (the mirror above has just removed the ones taken away).
 if [[ -d /mods/user ]]; then dsp-mods user /mods/user "$game" /mods/profile.lock || log "WARNING: could not add the mods from /mods/user"; fi
+# Nebula's settings saved in the WebUI before the first start (Settings > Multiplayer) go into nebula.cfg now, and
+# the marks "applies at the next restart" and a pending restart are cleared: this start reads what the WebUI shows.
+dsp-backup multiplayer apply || log "WARNING: Multiplayer: could not apply the settings to nebula.cfg (see the line above)"
 rm -f "$game/steam_appid.txt"
 # The game looks for Steam's app id next to the exe when Steam did not launch it.
 echo "$DSP_APP_ID_DEFAULT" >"$game/steam_appid.txt"
@@ -263,7 +266,7 @@ if declare -F hook_prepare >/dev/null; then hook_prepare; fi
 
 # A switch asked for while this start was getting ready: start again at once, which carries it out.
 if [[ "$restart_for" == switch ]]; then
-  log "Saves: a switch was requested; starting again to carry it out"
+  log "A switch or restart was requested; starting again to carry it out"
   DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
     restart_self "$@"
 fi
@@ -425,11 +428,19 @@ case "$restart_for" in
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@" ;;
   switch)
     # A switch of worlds (or a restore over the running one): the usual stop with its exit save, then this script
-    # again, which files this world away and moves the next one in before Steam starts (world_apply).
+    # again, which files this world away and moves the next one in before Steam starts (world_apply). With no
+    # switch request it is a plain restart (the WebUI's restart for new settings, data/.restart-request.json).
     keeper_end
     DSP_SWITCHING=""
     if [[ -f /data/.world-request.json ]]; then DSP_SWITCHING="$(json_get to </data/.world-request.json)"; fi
     export DSP_SWITCHING
+    if [[ ! -f /data/.world-request.json ]]; then
+      rm -f "$LOGIN_STATUS_FILE"; login_status server-starting "Saving before the restart"
+      save_and_stop || log "WARNING: the save before the restart did not complete"
+      log "Restarting the server for the new settings"
+      DSP_UNATTENDED=1 DSP_RESTART=restart DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
+        SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@"
+    fi
     rm -f "$LOGIN_STATUS_FILE"; login_status switching "Saving before the switch"
     save_and_stop || log "Saves: the save before the switch did not complete; the newest complete save goes along"
     log "Restarting the server to switch saves"

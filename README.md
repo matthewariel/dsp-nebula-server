@@ -128,7 +128,8 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
   the page, or copy them into the import folder).
 - **Backups:** the backup settings (on or off, how often, how many, compression), and the backups of each save,
   newest first, with *Restore as new save*, *Restore over <save>* and *Verify*.
-- **Settings:** extra mods, the PIN, and the versions.
+- **Settings:** multiplayer (join password, player commands; see
+  [Player commands and passwords](#player-commands-and-passwords)), extra mods, the PIN, and the versions.
 
 The header shows the address, the game port, how long the game has run and when the next backup is due on the
 left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game versions, and the status:
@@ -266,15 +267,36 @@ and *Backups* are shown; everything else is under *Show more settings*.
 | `PUID`, `PGID` | Owner of the files. Unraid: `99` and `100`. |
 | `STOP_WAIT`, `STEAM_WAIT`, `EXTRA_ARGS` | Advanced; normally left as they are. See [docs/how-it-works.md](docs/how-it-works.md#server-settings). |
 
-Nebula's own settings, such as the server password, are in
-`data/game/BepInEx/config/nebula.cfg`. The settings for a new game are in
-`nebulaGameDescSettings.cfg` in the same folder. Edit them while the server is stopped.
+Nebula's own settings are in `data/game/BepInEx/config/nebula.cfg`. The join password, player commands, pause
+and invincibility are set in the WebUI (*Settings > Multiplayer*, see
+[Player commands and passwords](#player-commands-and-passwords)); edit anything else there while the server is
+stopped. The settings for a new game are in `nebulaGameDescSettings.cfg` in the same folder.
 
-Both files only exist after the first start, which has already created a game. To set a password or
-your own galaxy settings before you play: start once, stop, edit the files, start again, then WebUI > *Saves* >
+Both files only exist after the first start, which has already created a game. To use your own galaxy settings
+before you play: start once, stop, edit `nebulaGameDescSettings.cfg`, start again, then WebUI > *Saves* >
 *New save* and *Load* it (or in the console: `dsp-backup world new` (it prints the new name; or give one:
 `dsp-backup world new <id>`), then `dsp-backup world load <id> --now`).
 The new save is made with the edited settings; the first one stays as it was.
+
+## Player commands and passwords
+
+Nebula has no admins: every player has the same rights in the game. What you can set (WebUI, *Settings >
+Multiplayer*):
+
+- **Join password.** Players type it when they join. Without one, anyone who can reach the game port can join.
+- **Player server commands** (`/server login`, `list`, `save`, `load`, `info` in the game chat). Off by default.
+  Turn them on only with a **password for commands** (the WebUI refuses one without the other). Anyone who knows
+  that password gets the commands; a player types `/server login <password>` first.
+  - `load` can only rewind the running save to one of its own saves (its autosaves, the last exit save, or a save
+    made with `/server save NAME`). It never reaches the other saves on the Saves tab. Before it loads, the game
+    writes its exit save, and the server's backups go on as before.
+  - There is no stop or restart from the chat.
+- **Pause when nobody is on** (on by default) and **Players can't be hurt** (off by default).
+
+The game reads these when it starts, so a change applies at the next restart: the card offers *Restart when
+nobody is on* (after 5 minutes with nobody connected) and *Restart now* (only while nobody is connected).
+Passwords are never shown again or written to the log; the card says *set* or *not set*. Before the first start
+the card keeps your values and they apply at that start. Per-player admins are planned with a later plugin.
 
 ## Mods
 

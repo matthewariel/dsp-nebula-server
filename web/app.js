@@ -5,7 +5,7 @@ import { view, STEP_OF, STICKY } from './tracker.js';
 import {
   mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
-  headerView, sparkPoints, playerCount,
+  headerView, sparkPoints, playerCount, multiplayerView, multiplayerChange,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -847,6 +847,7 @@ function drawSettings() {
   const pinNew = h('input', { type: 'password', autocomplete: 'new-password', 'aria-label': 'New PIN', minlength: 4, maxlength: 64 });
   const pinBody = (extra) => ({ ...(v.pin.set ? { current: pinCur.value } : {}), ...extra });
   return [
+    multiplayerCard(c),
     h('section', { class: 'card' }, h('h2', {}, 'Extra mods'),
       h('p', { class: 'muted' }, 'One Thunderstore package per line: Author-Name (kept at the newest version) or '
         + 'Author-Name-1.2.3 (that version). Changes apply after a container restart. Players need the same mods.'),
@@ -873,6 +874,62 @@ function drawSettings() {
       h('p', { class: 'muted' }, serverView(state, now(), null).versions || ''),
       h('p', {}, h('a', { class: 'touch', href: 'https://github.com/matthewariel/dsp-nebula-server#readme', target: '_blank', rel: 'noopener noreferrer' }, 'README and help'))),
   ];
+}
+
+// Settings > Multiplayer: Nebula's join password, player server commands, pause and invincibility (nebula.cfg).
+// Passwords are write-only: the page shows set or not set, and sends one only when it is typed here.
+function multiplayerCard(c) {
+  const v = multiplayerView(lists.settings, state);
+  const title = h('h2', {}, 'Multiplayer');
+  if (!v) return h('section', { class: 'card' }, title, h('p', { class: 'muted' }, 'Loading…'));
+  if (v.error) return h('section', { class: 'card' }, title, h('p', { class: 'warn-text' }, v.error));
+  const els = {};
+  const pwRows = v.passwords.map((r) => {
+    const input = h('input', { type: 'password', autocomplete: 'new-password', maxlength: 64, disabled: !c.ok,
+      placeholder: r.set ? 'Type to change' : 'Type to set', 'aria-label': r.label });
+    const remove = r.set ? h('input', { type: 'checkbox', disabled: !c.ok, 'aria-label': `Remove the ${r.label.toLowerCase()}` }) : null;
+    els[r.key] = input;
+    els[`${r.key}_remove`] = remove;
+    return h('div', { class: 'setting' },
+      h('label', {}, h('span', { class: 'label' }, r.label), input, h('span', { class: `badge${r.set ? ' ok' : ''}` }, r.badge)),
+      remove ? h('label', { class: 'check' }, remove, ' Remove it') : null,
+      h('p', { class: 'muted' }, r.help, r.unsetText ? ` ${r.unsetText}` : ''));
+  });
+  const swRows = v.switches.map((r) => {
+    const input = h('input', { type: 'checkbox', checked: r.value, disabled: !c.ok });
+    els[r.key] = input;
+    return h('div', { class: 'setting' }, h('label', {}, h('span', { class: 'label' }, r.label), input),
+      h('p', { class: 'muted' }, r.help));
+  });
+  const save = () => {
+    const fields = {};
+    for (const [k, el] of Object.entries(els)) {
+      if (!el) continue;
+      fields[k] = el.type === 'checkbox' ? el.checked : el.value;
+    }
+    const ch = multiplayerChange(v, fields);
+    if (ch.error !== undefined) return note(ch.error || 'Nothing changed.', ch.error ? 'bad' : '');
+    run(() => post('/api/multiplayer', { set: ch.set }), 'Saved. Changes apply at the next restart.');
+  };
+  const restartRow = [];
+  if (v.status) restartRow.push(h('p', { class: v.restartNeeded ? 'warn-text' : 'muted' }, v.status));
+  if (v.restart) {
+    restartRow.push(h('p', { class: 'muted' }, v.restart.text),
+      h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok,
+        onclick: () => run(() => post('/api/restart', { when: 'cancel' }), 'Restart cancelled.') }, 'Cancel restart')));
+  } else if (v.restartNeeded) {
+    restartRow.push(h('div', { class: 'actions' },
+      h('button', { type: 'button', disabled: !c.ok || !v.canRestartIdle,
+        onclick: () => run(() => post('/api/restart', { when: 'idle' }), 'Restart requested.') }, 'Restart when nobody is on'),
+      h('button', { type: 'button', disabled: !c.ok || !v.canRestartNow, title: v.nowWhy || null,
+        onclick: () => run(() => post('/api/restart', { when: 'now' }), 'Restarting.') }, 'Restart now')),
+    v.nowWhy ? h('p', { class: 'muted' }, `Restart now: ${v.nowWhy}`) : null);
+  }
+  return h('section', { class: 'card' }, title,
+    h('p', { class: 'muted' }, 'Nebula has no admins. These are its own settings; the game reads them when it starts.'),
+    pwRows[0], swRows[0], pwRows[1], swRows[1], swRows[2],
+    h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok, onclick: save }, 'Save multiplayer settings')),
+    restartRow);
 }
 
 // ---- dialogs: { title, text, fields: [{ name, label, ... }], choice: { name, options }, ok, danger }

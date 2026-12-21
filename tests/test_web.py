@@ -448,6 +448,10 @@ class Actions(Web):
             ("/api/worlds/delete", {"id": "two", "confirm": "two"}, ["world", "delete", "two", "--confirm=two", "--json"]),
             ("/api/worlds/dismiss", {}, ["world", "dismiss", "--json"]),
             ("/api/worlds/retry", {}, ["world", "retry", "--json"]),
+            ("/api/restart", {}, ["restart", "--by", "web", "--json"]),
+            ("/api/restart", {"when": "now"}, ["restart", "--by", "web", "--now", "--json"]),
+            ("/api/restart", {"when": "cancel"}, ["restart", "--by", "web", "--cancel", "--json"]),
+            ("/api/multiplayer", {"set": {"join_password": "pw-x"}}, ["multiplayer", "set", "--json"]),
             ("/api/settings", {"set": {"backup_keep": 5}}, ["settings", "set", "--json"]),
         ]
         for path, body, argv in cases:
@@ -455,6 +459,8 @@ class Actions(Web):
             self.assertEqual(st, 200, (path, body, out))
             self.assertEqual(self.calls()[-1]["argv"], argv, path)
         self.assertEqual(json.loads(self.calls()[-1]["stdin"]), {"set": {"backup_keep": 5}, "reset": []})
+        self.assertEqual(json.loads(self.calls()[-2]["stdin"]), {"set": {"join_password": "pw-x"}})  # stdin, not argv
+        self.assertNotIn("pw-x", self.log())
         jobs = [
             ("/api/import", {"name": "mysave"}, ["world", "import", "mysave", "--source=import", "--by", "web", "--json"]),
             ("/api/import", {"name": "mysave", "source": "import", "id": "iron", "display": "Iron", "allow_server_mismatch": True,
@@ -695,6 +701,66 @@ class RealBackend(Web):
             lsock.close()
             server.kill()
             server.wait()
+
+
+class MultiplayerSettings(Web):
+    """Settings > Multiplayer: nebula.cfg through the real dsp-backup; the passwords never come back."""
+    stub = False
+
+    def cfg_path(self):
+        return self.data / "game" / "BepInEx" / "config" / "nebula.cfg"
+
+    def test_set_show_and_never_echo(self):
+        p = self.cfg_path()
+        p.parent.mkdir(parents=True)
+        p.write_text("[Nebula - Settings]\nServerPassword = \nRemoteAccessEnabled = false\nRemoteAccessPassword = \n"
+                     "AutoPauseEnabled = true\nEnableInvincibleMode = false\n")
+        self.start()
+        st, _, out = self.req("GET", "/api/settings")
+        m = out["multiplayer"]
+        self.assertEqual((m["file"], m["values"], m["passwords"], m["restart_needed"]),
+                         (True, {"commands_on": False, "auto_pause": True, "invincible": False},
+                          {"join_password": False, "commands_password": False}, False))
+        rev = self.req("GET", "/api/state")[2]["rev"]
+        st, _, out = self.post("/api/multiplayer", {"set": {"commands_on": True}})
+        self.assertEqual((st, out["error"], out["field"]), (400, "bad-request", "commands_password"))
+        st, _, out = self.post("/api/multiplayer", {"set": {"join_password": "Joinme-77", "commands_on": True,
+                                                            "commands_password": "Cmd-secret-88", "invincible": True}})
+        self.assertEqual((st, out["passwords"], out["values"]["commands_on"], out["restart_needed"]),
+                         (200, {"join_password": True, "commands_password": True}, True, True))
+        self.assertIn("ServerPassword = Joinme-77", p.read_text())
+        self.assertNotEqual(self.req("GET", "/api/state")[2]["rev"], rev)  # the page reads the list again
+        bodies = [out, self.req("GET", "/api/settings")[2], self.req("GET", "/api/state")[2]]
+        logs = self.log() + "".join(x.read_text() for x in self.b.rglob("*.log") if x.is_file())
+        for secret in ("Joinme-77", "Cmd-secret-88"):
+            self.assertNotIn(secret, json.dumps(bodies))
+            self.assertNotIn(secret, logs)
+        self.assertIn("multiplayer commands_on,commands_password,invincible,join_password -> ok", self.log())
+        # A restart: the server is not running here.
+        st, _, out = self.post("/api/restart", {"when": "idle"})
+        self.assertEqual((st, out["error"]), (409, "refused"))
+        st, _, out = self.post("/api/restart", {"when": "cancel"})
+        self.assertEqual((st, out["cancelled"]), (200, False))
+        self.assertEqual(self.post("/api/restart", {"when": "later"})[0], 400)
+        self.assertEqual(self.post("/api/multiplayer", {"set": {"Nickname": "x"}})[0], 400)
+        self.assertEqual(self.post("/api/multiplayer", {"set": {}})[0], 400)
+
+    def test_before_the_first_start(self):
+        self.start()
+        st, _, out = self.post("/api/multiplayer", {"set": {"join_password": "first-pw"}})
+        self.assertEqual((st, out["file"], out["pending"], out["passwords"]["join_password"]), (200, False, True, True))
+        self.assertFalse(self.cfg_path().exists())
+        self.assertNotIn("first-pw", json.dumps(self.req("GET", "/api/settings")[2]))
+
+    def test_same_auth_as_other_changes(self):
+        self.set_pin("4321abcd")
+        self.start()
+        st, _, out = self.post("/api/multiplayer", {"set": {"invincible": True}})
+        self.assertEqual((st, out["error"]), (401, "pin-required"))
+        self.assertEqual(self.post("/api/restart", {"when": "now"})[0], 401)
+        self.assertEqual(self.post("/api/multiplayer", {"set": {"invincible": True}}, origin=False)[0], 403)
+        self.assertFalse(self.cfg_path().exists())
+        self.assertFalse((self.data / ".multiplayer-pending.json").exists())
 
 
 class Relay(Web):
@@ -1038,6 +1104,16 @@ class LogAndSpeed(Web):
             os.utime(dsv(self.saves / "_autosave_0.dsv", tick=tick), (when, when))
             sp = self.req("GET", "/api/state")[2]["speed"]
         self.assertEqual((len(sp["history"]), sp["history"][0], sp["history"][-1]), (24, 30.0, 30.0))
+        # A save loaded again in the running game (/server load: the keeper writes loaded_at): the speed and its
+        # trend start over from there; the uptime stays.
+        self.set_status("server-running", step_since=t, loaded_at=when + 10)
+        sp = self.req("GET", "/api/state")[2]["speed"]
+        self.assertEqual((sp["ups"], sp["history"], sp["running_since"]), (None, [], t))
+        os.rename(self.saves / "_autosave_0.dsv", self.saves / "_autosave_1.dsv")
+        os.utime(self.saves / "_autosave_1.dsv", (when + 500, when + 500))
+        os.utime(dsv(self.saves / "_autosave_0.dsv", tick=tick + 480 * 45), (when + 980, when + 980))
+        sp = self.req("GET", "/api/state")[2]["speed"]
+        self.assertEqual((sp["ups"], sp["history"]), (45.0, [45.0]))
         # A new run of the game starts a new trend.
         self.set_status("server-running", step_since=t + 50000)
         self.assertEqual(self.req("GET", "/api/state")[2]["speed"]["history"], [])

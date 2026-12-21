@@ -627,7 +627,10 @@ class App:
 
     def rev(self):
         cfg = self.cfg()
-        keys = [stat_key(self.data / n) for n in (".world-state.json", ".world-request.json", "settings.json")]
+        keys = [stat_key(self.data / n) for n in (".world-state.json", ".world-request.json", "settings.json",
+                                                   ".multiplayer-pending.json", ".multiplayer-restart",
+                                                   ".restart-request.json")]
+        keys.append(stat_key(self.bk.Multiplayer(cfg).path))
         keys += [stat_key(cfg.backup_root), stat_key(cfg.backups), stat_key(cfg.worlds / "worlds")]
         return zlib.crc32(repr((self.counter, keys)).encode()) & 0x7FFFFFFF
 
@@ -650,6 +653,12 @@ class App:
             return None
         since = status.get("step_since") or status.get("since")
         since = since if isinstance(since, (int, float)) and since > 0 else None
+        up = since
+        # loaded_at (the keeper): a save loaded again in the running game (/server load). The speed and its trend
+        # line count from there; the saves before it belong to the timeline that was left.
+        loaded = status.get("loaded_at")
+        if isinstance(loaded, (int, float)) and loaded > 0 and (since is None or loaded > since):
+            since = loaded
         saves = self.cfg().saves
         key = (since,) + tuple(stat_key(saves / f"{n}.dsv") for n in self.bk.SPEED_STEMS + (self.bk.LAST_EXIT,))
         r = self.cached("speed", key, lambda: self.bk.game_speed(saves, since))
@@ -660,7 +669,7 @@ class App:
             if r.get("ups") is not None and r.get("at") and (not self.speed_hist or self.speed_hist[-1][0] != r["at"]):
                 self.speed_hist = (self.speed_hist + [(r["at"], r["ups"])])[-SPEED_HISTORY:]
             hist = [u for _, u in self.speed_hist]
-        return dict(r, running_since=since, history=hist)
+        return dict(r, running_since=up, history=hist)
 
     def speed_sampler(self):
         """Every SPEED_SAMPLE_S seconds: the game speed of the newest autosaves into the trend line, so it fills while
@@ -990,7 +999,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, **app.server_log()}, (("ETag", tag),))
             if path == "/api/settings":
                 try:
-                    return self.send_json(200, {"ok": True, **app.bk.Settings(app.data).show(MODS_DIR)})
+                    out = {"ok": True, **app.bk.Settings(app.data).show(MODS_DIR)}
+                    try:
+                        out["multiplayer"] = app.bk.Multiplayer(app.cfg()).show()
+                    except OSError as err:
+                        out["multiplayer"] = {"error": f"nebula.cfg cannot be read ({err.strerror or err})"}
+                    return self.send_json(200, out)
                 except app.bk.SettingsUnreadable:
                     raise Refuse(503, "settings-unreadable", READONLY_TEXT["settings"])
         raise Refuse(404, "not-found", "no such page")
@@ -1120,6 +1134,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         "/api/backups/verify": ("verify", {"backup"}),
         "/api/settings": ("settings", {"set", "reset"}),
         "/api/pin": ("pin", {"current", "new", "remove"}),
+        "/api/multiplayer": ("multiplayer", {"set"}),
+        "/api/restart": ("restart", {"when"}),
         "/api/job/dismiss": ("job-dismiss", {"id"}),
         "/api/job/cancel": ("job-cancel", {"id"}),
     }
@@ -1485,6 +1501,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         what = ",".join(sorted([k for k in payload["set"] if k in keys]
                                + [f"reset:{k}" for k in payload["reset"] if isinstance(k, str) and k in keys]))
         self.run_quick("settings", what[:200], ["settings", "set", "--json"], json.dumps(payload))
+
+    def act_multiplayer(self, body):
+        """Nebula's settings in nebula.cfg (dsp-backup multiplayer set). The values go on stdin, never in argv or the
+        log: the log line names the settings only."""
+        sets = body.get("set")
+        keys = self.app.bk.MP_KEYS
+        if not isinstance(sets, dict) or not sets or any(k not in keys for k in sets):
+            raise Refuse(400, "bad-request", "set: an object of " + ", ".join(keys))
+        self.run_quick("multiplayer", ",".join(sorted(sets)), ["multiplayer", "set", "--json"],
+                       json.dumps({"set": sets}))
+
+    def act_restart(self, body):
+        when = self.want_choice(body, "when", ("idle", "now", "cancel"), "idle")
+        self.run_quick("restart", when, ["restart", "--by", "web"] + ({"now": ["--now"], "cancel": ["--cancel"]}
+                                                                      .get(when, [])) + ["--json"])
 
     def act_pin(self, body):
         try:
