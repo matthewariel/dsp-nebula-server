@@ -417,6 +417,7 @@ at the seed, `setting_from_env` and `setting_env_note`; `EXTRA_ARGS` from a vari
 | Key | Variable | Values | Read by |
 |---|---|---|---|
 | `backups_on`, `backup_keep`, `backup_every`, `backup_compression` | `BACKUP_KEEP` (0 = off), `BACKUP_EVERY`, `BACKUP_COMPRESSION` | on/off, 1-1000, 0-100000 min, 0-4 | `Config`, the keeper (live) |
+| `backup_activity` | `BACKUP_ACTIVITY` | on/off (default on) | the keeper (live): the extra backup after big changes |
 | `mods` | `MODS` | up to 30 `Author-Name[-version]` | `server.sh` at a start (a change makes the Game card offer the restart: `restart_needed`) |
 | `auto_update` | `AUTO_UPDATE` | on/off (a variable: anything but off, 0, false, no is on) | `update.sh` at a start, the keeper (live) |
 | `update_check_hours` | `UPDATE_CHECK_HOURS` | 0-720, fractions allowed | the keeper (live) |
@@ -730,6 +731,13 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
   `_autosave_errored`: no `_autosave_tmp.*` exists, `_autosave_errored` is not being written over, the header's
   length (offset 6, written last by the game) equals the file size, the set's sizes and times are unchanged over two
   polls 15 s apart and at least 10 s old. One backup at a time; while one is written, none is started.
+  Between timed backups (`backup_activity` on, `BACKUP_EVERY` not 0, 15 minutes or more since the keeper's last
+  backup) each new settled autosave is weighed once against `last_identity` in the backup state, the [save time,
+  tick, size] of the last backup (`big_change`): at least 54000 ticks (15 minutes at 60 per second) played and the
+  size changed by at least 5 % (and 1 MiB) gives a backup with reason `activity`. Inputs are only what the settle
+  check already has: the 64-byte header and `stat`; nothing polls the game. Measured in the tests: three rounds
+  with a 2 GB autosave read 294 bytes and took under 1 ms. The tick only moves while the game runs, so a paused
+  server never triggers it; an older save loaded (a smaller tick) never does either.
   `server.sh` also runs `dsp-backup now update` before an update and `restore` before a restore. Nothing at a stop:
   its time is the game's.
 - **Not slowing the game.** The worker opens all files of the set at once and reads through them, so a rename or
@@ -748,7 +756,7 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
 - **Format.** `<YYYY-MM-DD_HH-MM-SS>_<reason>_<name>.tar.zst` (zstd content checksum on) with `backup.json` last
   (sha256 and size per file, the game version, tick and save time from the header, the compression); at
   `BACKUP_COMPRESSION=0` a plain folder of the same name. `BACKUP_COMPRESSION` 1-4 are zstd levels 1, 3, 9, 19.
-- **Keeping.** After each backup: the newest `BACKUP_KEEP` of `start`/`hourly`/`restore`, plus the newest `update`.
+- **Keeping.** After each backup: the newest `BACKUP_KEEP` of `start`/`hourly`/`activity`/`restore`/`manual`, plus the newest `update`.
   Only names of that form are deleted. At start the log has one line about the folder and, when `BACKUP_KEEP` times
   the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the
   page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
@@ -766,6 +774,7 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
 | `BACKUP_KEEP` | Default 12; `0` = no backups. |
 | `BACKUP_EVERY` | Minutes, default 60; `0` = only at start and before updates. |
 | `BACKUP_COMPRESSION` | 0-4, default 2. |
+| `BACKUP_ACTIVITY` | on/off, default on: the extra backup after big changes. |
 | `RESTORE` | A backup's name, restored once. |
 
 ## When the saved sign-in has expired

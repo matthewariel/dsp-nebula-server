@@ -187,31 +187,36 @@ eq('backups: all', 4, V.backupGroups(backups, list, 'all').rows.length);
 eq('backups: another world', ['2026-12-19_10-00-00_start_two'], V.backupGroups(backups, list, 'two').rows.map((r) => r.name));
 eq('backups: a deleted world is marked', true, V.backupGroups(backups, list, 'gone').rows[0].gone);
 eq('backups: unknown filter falls back', 'main', V.backupGroups(backups, list, 'nope').filter);
+eq('backups: an extra backup after big changes', 'after big changes', V.backupGroups({ keep: 12, backups: [
+  { name: '2026-12-20_10-20-00_activity__autosave_0', world: 'main', legacy: false, reason: 'activity', time: '2026-12-20_10-20-00', size: 1e8 }] },
+list, '').rows[0].reason);
 eq('backups: keep', 12, g.keep);
 eq('backups: nothing yet', [], V.backupGroups(null, null, '').rows);
 
 // --- settings
 const settings = {
-  values: { backups_on: true, backup_keep: 12, backup_every: 60, backup_compression: 2, mods: ['A-B', 'C-D-1.2.3'] },
+  values: { backups_on: true, backup_keep: 12, backup_every: 60, backup_compression: 2, backup_activity: true, mods: ['A-B', 'C-D-1.2.3'] },
   origin: { backups_on: { from: 'template', stored: true }, backup_keep: { from: 'webui', stored: true }, backup_every: { from: 'default', stored: false },
-    backup_compression: { from: 'template', stored: true }, mods: { from: 'webui', stored: true } },
+    backup_compression: { from: 'template', stored: true }, backup_activity: { from: 'default', stored: false }, mods: { from: 'webui', stored: true } },
   env: { backups_on: { var: 'BACKUP_KEEP', raw: '24', valid: true, value: true, differs: false },
     backup_keep: { var: 'BACKUP_KEEP', raw: '24', valid: true, value: 24, differs: true },
     backup_every: { var: 'BACKUP_EVERY', raw: '', valid: false, differs: false },
     backup_compression: { var: 'BACKUP_COMPRESSION', raw: '2', valid: true, value: 2, differs: false },
+    backup_activity: { var: 'BACKUP_ACTIVITY', raw: '', valid: false, differs: false },
     mods: { var: 'MODS', raw: 'X-Y', valid: true, value: ['X-Y'], differs: true } },
   ranges: { backup_keep: [1, 1000], backup_every: [0, 100000], backup_compression: [0, 4] },
   pin: { state: 'set', from: 'webui' }, mods_installed: ['A-B'], restart_needed: true,
 };
 const sv2 = V.settingsView(settings);
-eq('settings: rows', ['backups_on', 'backup_every', 'backup_keep', 'backup_compression'], sv2.backups.map((r) => r.key));
-eq('settings: badges', ['seeded from template', 'default', 'set here', 'seeded from template'], sv2.backups.map((r) => r.badge));
-eq('settings: template says (ignored)', ['', '', 'Template says BACKUP_KEEP=24 (ignored)', ''], sv2.backups.map((r) => r.templateSays));
-eq('settings: use template value only where it differs', [false, false, true, false], sv2.backups.map((r) => r.useTemplate));
-eq('settings: ranges', [1, 1000], [sv2.backups[2].min, sv2.backups[2].max]);
-eq('settings: compression has five choices with help', [5, true], [sv2.backups[3].choices.length, sv2.backups[3].choices[0].text.startsWith('0: plain copies')]);
+eq('settings: rows', ['backups_on', 'backup_every', 'backup_activity', 'backup_keep', 'backup_compression'], sv2.backups.map((r) => r.key));
+eq('settings: badges', ['seeded from template', 'default', 'default', 'set here', 'seeded from template'], sv2.backups.map((r) => r.badge));
+eq('settings: template says (ignored)', ['', '', '', 'Template says BACKUP_KEEP=24 (ignored)', ''], sv2.backups.map((r) => r.templateSays));
+eq('settings: use template value only where it differs', [false, false, false, true, false], sv2.backups.map((r) => r.useTemplate));
+eq('settings: ranges', [1, 1000], [sv2.backups[3].min, sv2.backups[3].max]);
+eq('settings: compression has five choices with help', [5, true], [sv2.backups[4].choices.length, sv2.backups[4].choices[0].text.startsWith('0: plain copies')]);
 eq('settings: mods', { text: 'A-B\nC-D-1.2.3', badge: 'set here', installed: ['A-B'], restartNeeded: true, templateSays: 'Template says MODS=X-Y (ignored)', useTemplate: true, stored: true }, sv2.mods);
 eq('settings: pin', { set: true, from: 'webui' }, sv2.pin);
+eq('settings: extra backup after big changes is a switch', ['bool', true], [sv2.backups[2].type, sv2.backups[2].value]);
 eq('settings: none yet', null, V.settingsView(null));
 
 // --- jobs
@@ -231,7 +236,7 @@ eq('job: players connected passes the count', 3, V.jobView({ id: 5, kind: 'resto
 eq('wording: needs attention', ['No save could be loaded', 'Saves'], (([b]) => [b.title, b.actions[1].label])(na));
 eq('wording: id rule', true, V.ID_RULE.startsWith("A save's id"));
 eq('wording: backups filter', 'All saves', g.options[g.options.length - 1].label);
-eq('wording: keep per save', true, sv2.backups[2].help.startsWith('Per save'));
+eq('wording: keep per save', true, sv2.backups[3].help.startsWith('Per save'));
 eq('wording: switching', 'Switching saves', V.banners(S('switching', { status: { state: 'switching' } }))[0].title);
 {
   // Every string the views give the page, but ids, names from the test data and the API's own keys.

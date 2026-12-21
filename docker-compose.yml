@@ -32,6 +32,7 @@ services:
       # BACKUP_KEEP: "12"          # backups to keep per save; 0 = no backups
       # BACKUP_EVERY: "60"         # minutes between backups while it runs (after the game's autosave)
       # BACKUP_COMPRESSION: "2"    # 0 = plain copies ... 4 = smallest; see README, Backups
+      # BACKUP_ACTIVITY: "on"      # an extra backup after big changes between the timed ones
       # STOP_WAIT: "90"            # seconds a stop waits for the exit save; at least 45 below stop_grace_period
       # STEAM_WAIT: "180"          # seconds a start waits for Steam
       # WORLD_LOAD_TIMEOUT_MIN: "30"  # minutes a save may take to load after a switch before switching back

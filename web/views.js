@@ -9,8 +9,8 @@ export const SETUP_STATES = ['wine-prefix', 'steam-install', 'starting', 'waitin
 // Steps of a first start: a failure at one of them is a setup failure, shown in the setup view.
 const SETUP_STEPS = ['wine', 'steam-install', 'steam-start', 'sign-in', 'save-sign-in', 'game', 'mods'];
 const ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
-const REASON = { start: 'at start', hourly: 'scheduled', update: 'before an update', restore: 'before a restore',
-  manual: 'by hand' };
+const REASON = { start: 'at start', hourly: 'scheduled', activity: 'after big changes', update: 'before an update',
+  restore: 'before a restore', manual: 'by hand' };
 
 export const validId = (s) => typeof s === 'string' && ID.test(s);
 // The same words as dsp-web's and dsp-backup's message.
@@ -593,6 +593,9 @@ const SETTING_ROWS = [
   ['backups_on', 'Backups', 'bool', 'Save backups while the server runs, at start and before updates.'],
   ['backup_every', 'Back up every (minutes)', 'number', 'Taken right after the game\'s own autosave. 0: only at start '
     + 'and before updates.'],
+  ['backup_activity', 'Extra backup after big changes', 'bool', 'Between the timed backups, one more when the save '
+    + 'grew or shrank by 5% or more over 15 minutes or more of play, as after a lot of building. At most one every '
+    + '15 minutes; it counts toward the backups kept.'],
   ['backup_keep', 'Backups to keep', 'number', 'Per save; the newest one before an update is kept as well.'],
   ['backup_compression', 'Compression', 'choice', 'Runs on one core at the lowest priority.'],
 ];

@@ -28,9 +28,10 @@ A save is a set of files with one name: <name>.dsv (the game), <name>.server (Ne
 any other <name>.<something> a mod adds. Links are skipped (the lab links its seed saves in).
 A backup is <time>_<reason>_<name>.tar.zst (zstd in a tar, with backup.json inside), or a plain folder of the same
 name at compression 0. Reasons: start (the save the server loaded), hourly (the game's newest autosave, every
-BACKUP_EVERY minutes), update (before an update), restore (before a restore), manual (`now manual`, "Back up now").
-Only names of that form are ever deleted from the backups folder; the newest BACKUP_KEEP of start/hourly/restore/
-manual are kept, plus the newest update one, per world: with worlds, each world's backups are in backups/<world>/
+BACKUP_EVERY minutes), activity (an extra one between those after big changes, see big_change), update (before an
+update), restore (before a restore), manual (`now manual`, "Back up now").
+Only names of that form are ever deleted from the backups folder; the newest BACKUP_KEEP of start/hourly/activity/
+restore/manual are kept, plus the newest update one, per world: with worlds, each world's backups are in backups/<world>/
 (the 1.0 ones, in the folder itself, count as the world made from the 1.0 saves, main).
 
 The game writes an autosave to _autosave_tmp and then renames it; a renamed _autosave_N file is never written again.
@@ -81,7 +82,8 @@ except ImportError:  # Python before 3.14: only compression 0 works (the image h
 LEVELS = {0: None, 1: 1, 2: 3, 3: 9, 4: 19}
 DEFAULT_STEP = 2
 REASONS = ("start", "hourly", "update", "restore", "manual")
-NAME = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_(start|hourly|update|restore|manual)_(.+?)(\.tar\.zst)?$")
+# The reasons `now` takes; the keeper also writes activity (big_change). A backup of any of them is listed and pruned.
+NAME = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_(start|hourly|activity|update|restore|manual)_(.+?)(\.tar\.zst)?$")
 CHUNK = 4 << 20
 SYNC_EVERY = 64 << 20
 READ_MB_S = 100
@@ -98,6 +100,13 @@ POLL_S = 15
 # over in place (see the top), so it is copied before it is compressed.
 AUTOSAVES = ("_autosave_0", "_autosave_errored")
 IN_PLACE = ("_autosave_errored",)
+# The extra backup after big changes (backup_activity, see big_change): at most one per ACTIVITY_GAP_S after the
+# keeper's last backup, and only when the settled autosave is at least ACTIVITY_TICKS of play (60 ticks a second)
+# past the last backup and its size changed by at least ACTIVITY_CHANGE of it (and ACTIVITY_MIN_BYTES).
+ACTIVITY_GAP_S = 15 * 60
+ACTIVITY_TICKS = 15 * 60 * 60
+ACTIVITY_CHANGE = 0.05
+ACTIVITY_MIN_BYTES = 1 << 20
 
 
 LOG_MAX = 4 << 20  # the server log (DSP_LOG_FILE) moves to .1 past this
@@ -192,6 +201,7 @@ class Config:
         on, on_from = self.settings.effective("backups_on", d, warn)
         self.keep_setting = self.settings.effective("backup_keep", d, warn)[0]
         self.every = self.settings.effective("backup_every", d, warn)[0]
+        self.activity = self.settings.effective("backup_activity", d, warn)[0]
         step = self.settings.effective("backup_compression", d, warn)[0]
         # Days a deleted world waits in saves/trash (Settings > Advanced).
         self.trash_days = self.settings.effective("trash_days", d, warn)[0]
@@ -266,22 +276,22 @@ def write_json(path, data, sync=True, mode=None):
 # The file is mode 0600 (it holds the PIN's hash) and written whole under the flock data/.settings.lock.
 
 SETTINGS_DEFAULTS = {"backups_on": True, "backup_keep": 12, "backup_every": 60, "backup_compression": DEFAULT_STEP,
-                     "mods": [],
+                     "backup_activity": True, "mods": [],
                      # The server settings (Settings tab: Updates, Game, Advanced). nebula_version "": the
                      # newest; workers "auto", "game" or a number as text.
                      "auto_update": True, "update_check_hours": 6, "nebula_version": "", "workers": "auto",
                      "steam_offline": True, "stop_wait": 90, "world_load_timeout_min": 30, "trash_days": 14,
                      "steam_wait": 180, "extra_args": ""}
 SETTINGS_ENV = {"backups_on": "BACKUP_KEEP", "backup_keep": "BACKUP_KEEP", "backup_every": "BACKUP_EVERY",
-                "backup_compression": "BACKUP_COMPRESSION", "mods": "MODS", "auto_update": "AUTO_UPDATE",
-                "update_check_hours": "UPDATE_CHECK_HOURS", "nebula_version": "NEBULA_VERSION",
+                "backup_compression": "BACKUP_COMPRESSION", "backup_activity": "BACKUP_ACTIVITY", "mods": "MODS",
+                "auto_update": "AUTO_UPDATE", "update_check_hours": "UPDATE_CHECK_HOURS", "nebula_version": "NEBULA_VERSION",
                 "workers": "WORKERS", "steam_offline": "STEAM_OFFLINE", "stop_wait": "STOP_WAIT",
                 "world_load_timeout_min": "WORLD_LOAD_TIMEOUT_MIN", "trash_days": "TRASH_DAYS",
                 "steam_wait": "STEAM_WAIT", "extra_args": "EXTRA_ARGS"}
 SETTINGS_RANGE = {"backup_keep": (1, 1000), "backup_every": (0, 100000), "backup_compression": (0, 4),
                   "update_check_hours": (0, 720), "stop_wait": (5, 3600),
                   "world_load_timeout_min": (0, 1440), "trash_days": (0, 100000), "steam_wait": (10, 3600)}
-SETTINGS_BOOL = ("backups_on", "auto_update", "steam_offline")
+SETTINGS_BOOL = ("backups_on", "auto_update", "steam_offline", "backup_activity")
 # Numbers that may have a fraction (hours: 0.5 is half an hour); the others are whole numbers.
 SETTINGS_FRACTION = ("update_check_hours",)
 # Read once when the game starts (server.sh): a change waits for the next restart of the server. The others apply
@@ -366,7 +376,7 @@ def setting_from_env(key, raw):
     if key == "mods":
         got = mods_list(raw)
         return got is not None, got
-    if key in ("auto_update", "steam_offline"):
+    if key in ("auto_update", "steam_offline", "backup_activity"):
         low = raw.lower()
         if key == "auto_update":  # as before: anything but off, 0, false or no is on
             return True, low not in ENV_FALSE
@@ -760,7 +770,8 @@ def read_header(path):
     """The header of a .dsv: {"complete", "version", "tick", "utc"}; None when it is not a save.
     complete: the length the game writes last (offset 6) equals the file's size. While the game writes, it is 0."""
     try:
-        with open(path, "rb") as f:
+        # Unbuffered: a buffered read of 64 bytes reads a whole buffer (128 KB on Python 3.14).
+        with open(path, "rb", buffering=0) as f:
             head = f.read(64)
             size = os.fstat(f.fileno()).st_size
     except OSError:
@@ -818,6 +829,25 @@ def game_speed(saves, since=None):
 
 def identity(header):
     return [header["utc"], header["tick"], header["size"]] if header else None
+
+
+def big_change(base, header):
+    """Whether a settled autosave (HEADER) is worth an extra backup (reason activity): compared with BASE, the
+    identity of the last backup (state last_identity: [save time, tick, size]), at least ACTIVITY_TICKS of play
+    went by (the tick only moves while the game runs, so a paused or empty server never counts) and the save grew or
+    shrank by at least ACTIVITY_CHANGE (building, or tearing down, a lot). Headers only: no file is read past its
+    first 64 bytes. Returns a short reason for the log, or "" (no extra backup; also when BASE is missing or newer,
+    as after an older save was loaded)."""
+    try:
+        _, tick0, size0 = (int(x) for x in base)
+    except (TypeError, ValueError):
+        return ""
+    played = header["tick"] - tick0
+    change = header["size"] - size0
+    if size0 <= 0 or played < ACTIVITY_TICKS or abs(change) < max(ACTIVITY_MIN_BYTES, size0 * ACTIVITY_CHANGE):
+        return ""
+    return (f"{played / 3600:.0f} min played, the save {'grew' if change > 0 else 'shrank'} "
+            f"{100 * abs(change) / size0:.0f}% since the last backup")
 
 
 def save_set(saves, stem):
@@ -1066,7 +1096,8 @@ def size_of(path):
 
 
 def prune(cfg):
-    """Keeps the newest BACKUP_KEEP of start/hourly/restore and the newest update backup; deletes the rest of ours."""
+    """Keeps the newest BACKUP_KEEP of start/hourly/activity/restore/manual and the newest update backup; deletes the
+    rest of ours."""
     kept, update_kept, gone = 0, False, []
     # Per world: one world's hourly backups never push out another's.
     for name, path, reason, _ in own_entries(cfg):
@@ -1784,6 +1815,7 @@ class Keeper:
         self.me = e.get("DSP_BACKUP_CMD") or os.path.abspath(__file__)
         self.mods_cmd = e.get("DSP_MODS_CMD", "dsp-mods")
         self.settle = Settle(cfg.saves)
+        self.activity_seen = None
         self.worker = None
         self.loaded = False
         now = clock()
@@ -1839,10 +1871,11 @@ class Keeper:
             return False
         self.settings_key = key
         c = self.cfg
-        before = (c.on, c.keep, c.every, c.step)
+        before = (c.on, c.keep, c.every, c.step, c.activity)
         c.apply_settings()
-        if (c.on, c.keep, c.every, c.step) != before:
-            log(f"Backups: settings changed: " + (f"keeping {c.keep}, every {c.every} min, compression {c.step}"
+        if (c.on, c.keep, c.every, c.step, c.activity) != before:
+            log(f"Backups: settings changed: " + (f"keeping {c.keep}, every {c.every} min, compression {c.step}, "
+                                                   f"extra after big changes {'on' if c.activity else 'off'}"
                                                    if c.on else f"off ({c.off_why})"))
         updates, check_s, self.load_timeout = self.live_settings()
         if (updates, check_s) != (self.updates, self.check_s):
@@ -1899,12 +1932,29 @@ class Keeper:
             if header and header["complete"] and identity(header) != state_read(self.cfg).get("last_identity"):
                 self.spawn("start", stem, identity(header))
             return
-        if not self.cfg.every or self.clock() - self.last_at < self.cfg.every * 60:
+        # Timed backups (every BACKUP_EVERY minutes) and, between them, the extra one after big changes
+        # (big_change): both look only at the newest settled autosave, its header and its files' sizes and times.
+        since = self.clock() - self.last_at
+        hourly = bool(self.cfg.every) and since >= self.cfg.every * 60
+        activity = bool(self.cfg.every) and self.cfg.activity and since >= ACTIVITY_GAP_S
+        if not (hourly or activity):
             self.settle.prev = None
             return
         got = self.settle.poll()
-        if got and identity(got[1]) != state_read(self.cfg).get("last_identity"):
-            self.spawn("hourly", self.settle.stem, identity(got[1]))
+        if not got:
+            return
+        ident = identity(got[1])
+        if hourly:
+            if ident != state_read(self.cfg).get("last_identity"):
+                self.spawn("hourly", self.settle.stem, ident)
+            return
+        if ident == self.activity_seen:  # this autosave was weighed already
+            return
+        self.activity_seen = ident
+        why = big_change(state_read(self.cfg).get("last_identity"), got[1])
+        if why:
+            log(f"Backups: an extra backup after big changes ({why})")
+            self.spawn("activity", self.settle.stem, ident)
 
     def step_update(self):
         if not self.updates or self.next_check is None or not self.spec:
