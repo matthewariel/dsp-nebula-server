@@ -14,15 +14,26 @@
 SIGN_IN_MARK=/steam/.sign-in-needed
 MODS_KEEP_NOTE=/mods/user/README.txt
 
-# The page itself (static files and the status) and, only while somebody has to sign in, the view of the
-# Steam window. x11vnc listens on localhost only; the page is the way in.
+# The view of the Steam window while somebody has to sign in: websockify on 127.0.0.1:6081 (DSP_VNC_WS) carries it
+# to x11vnc, which listens on localhost only. The page itself is dsp-web on port NOVNC_PORT (6080), which relays
+# /websockify to it only while a sign-in needs it. With the WebUI on (DSP_WEBUI=on, entrypoint.sh) dsp-web runs all
+# the time already; otherwise (WEBUI=off, the steam-login mode, an added mode) it runs here as the setup page only
+# (dsp-web --setup-only), and port NOVNC_PORT is closed again once the page is not needed, as in 1.0.
 setup_page_start() {
   [[ -z "${SETUP_PAGE_PID:-}" ]] || return 0
-  websockify --web /opt/dsp-login "${NOVNC_PORT:-6080}" localhost:5900 >/tmp/novnc.log 2>&1 &
+  local ws="${DSP_VNC_WS:-127.0.0.1:6081}"
+  websockify "${ws%:*}:${ws##*:}" localhost:5900 >/tmp/novnc.log 2>&1 &
   SETUP_PAGE_PID=$!
+  SETUP_WEB_PID=""
+  if [[ "${DSP_WEBUI:-}" != on ]]; then
+    "${DSP_WEB_CMD:-/usr/local/bin/dsp-web}" --setup-only &
+    SETUP_WEB_PID=$!
+  fi
 }
 setup_page_stop() {
   vnc_stop
+  if [[ -n "${SETUP_WEB_PID:-}" ]]; then kill "$SETUP_WEB_PID" 2>/dev/null || true; fi
+  SETUP_WEB_PID=""
   [[ -n "${SETUP_PAGE_PID:-}" ]] || return 0
   kill "$SETUP_PAGE_PID" 2>/dev/null || true
   SETUP_PAGE_PID=""

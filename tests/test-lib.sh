@@ -622,6 +622,69 @@ for s in switching needs-attention; do
   eq "health check: $s" 1 "$(grep -cE "^ *[a-z|-]*\b$s\b[a-z|-]*\)" "$here/../bin/entrypoint.sh")"
 done
 
+# --- the WebUI (bin/dsp-web): started by entrypoint.sh in mode server unless WEBUI=off, supervised by a loop that
+# keeps the same process across server.sh's restarts; the setup page's start and stop in both cases
+ep="$here/../bin/entrypoint.sh"
+blk="$(sed -n '/^if \[\[ "\$mode" == server && "\${WEBUI:-on}"/,/^fi$/p' "$ep")"
+eq "webui: the loop is started before the modes" yes "$(awk '/^if \[\[ "\$mode" == server && "\$\{WEBUI:-on\}"/ { l = NR } /^case "\$mode" in$/ { c = NR } END { print (l && c && l < c) ? "yes" : "no" }' "$ep")"
+eq "webui: after the drop to PUID (setpriv)" yes "$(awk '/exec setpriv/ { s = NR } /^if \[\[ "\$mode" == server && "\$\{WEBUI:-on\}"/ { l = NR } END { print (s && l && s < l) ? "yes" : "no" }' "$ep")"
+eq "webui: the loop ignores HUP (the switch signal)" 1 "$(grep -c "( trap '' HUP; n=0" <<<"$blk")"
+webui_case() {  # webui_case MODE WEBUI: what the stand-in dsp-web saw, or "none"
+  local out="$tmp/webui-out" lpid spid
+  rm -f "$out" "$tmp/webui-stub.pid"
+  printf '#!/bin/bash\necho "$$" >"%s"\necho "started DSP_WEBUI=$DSP_WEBUI args=$*" >>"%s"\nexec sleep 30\n' "$tmp/webui-stub.pid" "$out" >"$tmp/webstub"
+  chmod +x "$tmp/webstub"
+  ( mode="$1"; if [[ "$2" == unset ]]; then unset WEBUI; else WEBUI="$2"; fi; unset DSP_WEBUI
+    DSP_WEB_CMD="$tmp/webstub"; eval "$blk"; echo "${!:-}" >"$tmp/webui-loop.pid" )
+  for _ in $(seq 30); do [[ -s "$tmp/webui-stub.pid" ]] && break; command sleep 0.05; done
+  lpid="$(cat "$tmp/webui-loop.pid" 2>/dev/null)"; spid="$(cat "$tmp/webui-stub.pid" 2>/dev/null)"
+  if [[ -n "$lpid" ]]; then kill "$lpid" 2>/dev/null || true; fi
+  if [[ -n "$spid" ]]; then kill "$spid" 2>/dev/null || true; fi
+  cat "$out" 2>/dev/null || echo none
+}
+eq "webui: on by default in mode server" "started DSP_WEBUI=on args=" "$(webui_case server unset)"
+eq "webui: on" "started DSP_WEBUI=on args=" "$(webui_case server on)"
+eq "webui: off" none "$(webui_case server off)"
+eq "webui: OFF" none "$(webui_case server OFF)"
+eq "webui: not in other modes" none "$(webui_case steam-login on)"
+# setup_page_start/stop: websockify on 127.0.0.1:6081 always; dsp-web --setup-only only when the WebUI is not running.
+sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone after setup_page_stop
+  ( mkdir -p "$tmp/sp-bin"; : >"$tmp/sp-calls"
+    printf '#!/bin/bash\necho "websockify $*" >>"%s"\nexec sleep 30\n' "$tmp/sp-calls" >"$tmp/sp-bin/websockify"
+    printf '#!/bin/bash\necho "dsp-web $*" >>"%s"\nexec sleep 30\n' "$tmp/sp-calls" >"$tmp/sp-bin/dsp-web"
+    chmod +x "$tmp/sp-bin/websockify" "$tmp/sp-bin/dsp-web"
+    PATH="$tmp/sp-bin:$PATH"; DSP_WEB_CMD="$tmp/sp-bin/dsp-web"; DSP_WEBUI="$1"; SETUP_PAGE_PID=""; SETUP_WEB_PID=""
+    source "$here/../bin/firstrun.sh"; vnc_stop() { :; }
+    setup_page_start; setup_page_start  # twice: the second does nothing
+    a="$SETUP_PAGE_PID" b="$SETUP_WEB_PID"
+    command sleep 0.3
+    sort "$tmp/sp-calls" | paste -sd'|'
+    setup_page_stop
+    command sleep 0.2
+    alive=""; for p in $a $b; do kill -0 "$p" 2>/dev/null && alive+=" $p"; done
+    echo "pids=${SETUP_PAGE_PID:-}${SETUP_WEB_PID:-} alive=${alive:-none}" )
+}
+eq "setup page: WebUI on" "websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case on | paste -sd'|')"
+eq "setup page: WebUI off" "dsp-web --setup-only|websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case "" | paste -sd'|')"
+eq "setup page: every exec passes both pids on" 2 "$(grep -c 'SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec' "$here/../bin/server.sh")"
+# The WebUI's loop is a child of server.sh (the same process as entrypoint.sh): a bare wait would wait for it forever.
+bare="$(python3 - "$here/../bin/server.sh" "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" <<'PY'
+import re, sys
+for f in sys.argv[1:]:
+    for n, line in enumerate(open(f), 1):
+        code = re.sub(r"(^|\s)#.*$", "", line)
+        if re.search(r"(^|[\s;&|(])wait(\s*($|;|&|\|\||\))|\s+-n\b)", code):
+            print(f"{f.rsplit('/', 1)[1]}:{n}")
+PY
+)"
+eq "no bare wait or wait -n in the server scripts" "" "$bare"
+# Settings: seeded at each start in mode server, before the worlds; MODS comes from them.
+eq "settings: seeded before world init" yes "$(before 'dsp-backup settings seed' 'dsp-backup world init')"
+eq "settings: MODS from the settings, before the setup" yes "$(before 'MODS="$(dsp-backup settings get mods' '  first_run')"
+eq "settings: the keeper gets no BACKUP_KEEP of its own" 0 "$(grep -c 'BACKUP_KEEP=' "$srv")"
+eq "settings: backups off for a mode becomes DSP_BACKUPS_OFF" 1 "$(grep -cF 'if [[ "$backups" == off ]]; then export DSP_BACKUPS_OFF=1' "$srv")"
+eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply$/ { w = NR } /^  login_status server-starting$/ { if (w && NR == w + 2) print "yes" }' "$srv")"
+
 # --- the record of tried pairs
 UPDATE_RECORD="$tmp/updates.json"
 update_record bad 1.0.0.2 0.9.28; update_record good 1.0.0.1 0.9.27; update_record steam 1.0.0.3 1.0.0.4

@@ -57,15 +57,14 @@ ENV WINEPREFIX=/steam/prefix \
     DISPLAY=:99 \
     LANG=C.UTF-8
 
-# Setup page (Steam sign-in, download progress): our page, noVNC's client code, and the status file that
-# the setup keeps up to date (in /tmp, which the dsp user can write).
+# The WebUI's files (bin/dsp-web serves them, with noVNC's client code from /opt/novnc and the status file that the
+# server keeps up to date in /tmp).
 COPY web/ /opt/dsp-login/
-RUN ln -s /opt/novnc/core /opt/novnc/vendor /opt/dsp-login/ \
- && ln -s /tmp/dsp-login/status.json /opt/dsp-login/status.json
 
-COPY bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh bin/dsp-mods bin/dsp-backup /usr/local/bin/
+COPY bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh bin/dsp-mods bin/dsp-backup bin/dsp-web /usr/local/bin/
 RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/server.sh /usr/local/bin/steam-login.sh /usr/local/bin/dsp-mods \
       /usr/local/bin/dsp-backup \
+      /usr/local/bin/dsp-web \
  && chmod 644 /usr/local/bin/lib.sh /usr/local/bin/firstrun.sh /usr/local/bin/update.sh
 COPY LICENSE THIRD-PARTY-NOTICES.md /usr/share/doc/dsp-nebula-server/
 # Starts as root only to take ownership of the mounted folders, then drops to the dsp user (see entrypoint.sh).
@@ -84,6 +83,8 @@ ARG IMAGE_VERSION=dev
 ARG IMAGE_COMMIT=unknown
 ARG IMAGE_CREATED=unknown
 ARG IMAGE_SOURCE=https://github.com/matthewariel/dsp-nebula-server
+# The WebUI's About and Server tabs show it (and backup.json records it).
+ENV DSP_IMAGE_VERSION=${IMAGE_VERSION}
 LABEL org.opencontainers.image.title="Dyson Sphere Program Nebula server" \
       org.opencontainers.image.description="Dyson Sphere Program (DSP) dedicated server with the Nebula multiplayer mod, under Wine with a real Steam client. The game is not in the image." \
       org.opencontainers.image.source="${IMAGE_SOURCE}" \

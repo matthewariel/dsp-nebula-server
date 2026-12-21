@@ -1,0 +1,1074 @@
+#!/usr/bin/env python3
+"""The WebUI: one small web server on port NOVNC_PORT (6080 in the container; the template maps it to 8479).
+
+  dsp-web                the WebUI: Server, Worlds, Backups and Settings tabs, and the Steam sign-in whenever one is
+                         needed. entrypoint.sh runs it all the time in mode server (WEBUI=on, the default).
+  dsp-web --setup-only   only the setup page: the Steam sign-in and the setup's progress. firstrun.sh runs it while a
+                         setup or sign-in needs the page and nothing else serves it (WEBUI=off, other modes).
+
+Python standard library only. It holds no save logic: reads import bin/dsp-backup as a module (the same functions as
+its JSON commands), and everything that changes something runs a `dsp-backup` command (argv as a list, never a
+shell), so locking, logging and the console commands stay in one place. See docs/how-it-works.md, WebUI.
+
+Cost: nothing runs while nobody asks. The server blocks in select() until a connection comes (no timers, no
+threads at rest), runs at nice 19 and the idle disk class, answers one request per connection with a 10 s socket
+timeout, at most 16 at once (then 503), and reads only small files the server writes anyway, each cached until the
+file changes. Long jobs (import, restore, back up now, verify) run one at a time as a dsp-backup process that lowers
+its own priority further.
+
+Security: open on the home network by default, with an optional PIN (WEBUI_PIN seeds it; Settings changes it). Every
+state change is a POST with a JSON body, the header X-DSP-Request: 1, and an Origin equal to Host (CSRF). Without a
+PIN, changes and the Steam window are allowed only for a Host that is an IP address or a home-network name (DNS
+rebinding); with one, they need the session cookie that the PIN gives. PIN attempts are rate-limited per address and
+overall. Ids are checked against fixed patterns, no path ever comes from the browser, every change is logged with
+the client's address (never the PIN).
+
+Environment (tests change all of these): NOVNC_PORT (6080), DSP_WEB_BIND (0.0.0.0), DSP_WEB_ROOT (/opt/dsp-login),
+DSP_NOVNC_ROOT (/opt/novnc), DSP_STATUS_FILE (/tmp/dsp-login/status.json), DSP_VNC_WS (127.0.0.1:6081, websockify),
+DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web),
+DSP_WEB_PIDFILE (/tmp/dsp-web.pid), DSP_GAME_LOG, DSP_GAME_DIR, DSP_MODS_DIR, DSP_IMAGE_VERSION, WEBUI_PIN, and
+dsp-backup's own (DSP_WORLDS, DSP_BACKUPS, DSP_SAVES, DSP_SERVER_PIDFILE, ...).
+"""
+import base64
+import collections
+import hashlib
+import hmac
+import http.server
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import math
+import os
+import re
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from pathlib import Path
+from urllib.parse import urlsplit
+
+sys.dont_write_bytecode = True
+threading.stack_size(256 << 10)
+
+E = os.environ
+HERE = Path(__file__).resolve().parent
+PORT = int(E.get("NOVNC_PORT") or 6080)
+BIND = E.get("DSP_WEB_BIND") or "0.0.0.0"
+WEB_ROOT = Path(E.get("DSP_WEB_ROOT") or "/opt/dsp-login")
+NOVNC_ROOT = Path(E.get("DSP_NOVNC_ROOT") or "/opt/novnc")
+STATUS_FILE = Path(E.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json")
+VNC_WS = E.get("DSP_VNC_WS") or "127.0.0.1:6081"
+BACKUP_CMD = E.get("DSP_BACKUP_CMD") or str(HERE / "dsp-backup")
+BACKUP_LIB = E.get("DSP_BACKUP_LIB") or str(HERE / "dsp-backup")
+DATA = Path(E.get("DSP_DATA") or "/data")
+JOBS_DIR = Path(E.get("DSP_WEB_JOBS") or "/tmp/dsp-web")
+PIDFILE = Path(E.get("DSP_WEB_PIDFILE") or "/tmp/dsp-web.pid")
+GAME_LOG = E.get("DSP_GAME_LOG") or "/data/game/BepInEx/LogOutput.log"
+GAME_DIR = E.get("DSP_GAME_DIR") or "/game"
+MODS_DIR = E.get("DSP_MODS_DIR") or "/mods"
+
+MAX_THREADS = 16
+MAX_RELAYS = 4
+MAX_BODY = 4096
+QUICK_TIMEOUT = 30
+SESSION_S = 30 * 86400
+# States with a Steam window to look at (the relay to it is open only then).
+SIGN_IN_STATES = {"wine-prefix", "steam-install", "starting", "waiting-for-sign-in", "steam-stopped"}
+LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain")
+ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+BACKUP = re.compile(r"(?:[a-z0-9][a-z0-9_-]{0,39}/)?\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-z]+_[^/\\\x00]{1,200}")
+# dsp-backup's error codes -> HTTP status. The page keys on the code, not on the status.
+ERR_STATUS = {"bad-request": 400, "not-found": 404, "exists": 409, "running": 409, "refused": 409,
+              "needs-confirm": 409, "copying": 409, "busy": 409, "players-connected": 409, "job-running": 409,
+              "no-room": 507, "io": 500, "timeout": 504}
+SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                                "img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; "
+                                "base-uri 'none'; form-action 'none'"),
+)
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript",
+         ".json": "application/json", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png",
+         ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf",
+         ".wasm": "application/wasm", ".txt": "text/plain; charset=utf-8"}
+STATIC = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/views.js": "views.js",
+          "/tracker.js": "tracker.js"}
+NOVNC_PATH = re.compile(r"/(core|vendor)/[A-Za-z0-9_./-]+")
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] WebUI: {msg}", file=sys.stderr, flush=True)
+
+
+def stat_key(path):
+    try:
+        st = os.stat(path)
+        return st.st_ino, st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def load_backup_module():
+    loader = importlib.machinery.SourceFileLoader("dsp_backup", BACKUP_LIB)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_backup", loader))
+    loader.exec_module(mod)
+    seen = set()
+
+    def once(msg):  # reads log the same warning at every request otherwise
+        if msg not in seen and len(seen) < 500:
+            seen.add(msg)
+            print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+    mod.log = once
+    return mod
+
+
+def lower_own_priority():
+    """nice 19 and the idle disk class: the WebUI never takes time from the game. Not SCHED_IDLE: the page must
+    still answer while the game keeps every cpu busy."""
+    try:
+        os.nice(19 - os.nice(0))
+    except OSError:
+        pass
+    try:
+        subprocess.run(["ionice", "-c3", "-p", str(os.getpid())], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def split_host(value):
+    """Host header -> (name, port), lower case; ("", "") when it is not a plain host[:port]."""
+    h = (value or "").strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return "", ""
+        name, rest = h[1:end], h[end + 1:]
+        port = rest[1:] if rest.startswith(":") else ""
+    elif h.count(":") == 1:
+        name, port = h.split(":")
+    else:
+        name, port = h, ""
+    if port and not port.isdigit():
+        return "", ""
+    return name, port
+
+
+def host_is_local(name):
+    """An IP address, localhost, a name without dots, or a home-network suffix: a page opened by such a name cannot be
+    a public web site that resolved itself to this server (DNS rebinding)."""
+    if not name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    if not re.fullmatch(r"[a-z0-9.-]+", name):
+        return False
+    return name == "localhost" or "." not in name or name.endswith(LOCAL_SUFFIXES)
+
+
+class Limiter:
+    """Failed PIN attempts: 5 per address per minute, then 429; 10 in all within 10 minutes, then no new sign-ins for
+    10 minutes (sessions keep working). In memory, on the monotonic clock, looked at only when asked."""
+
+    def __init__(self, per_ip=5, ip_window=60, total=10, total_window=600, lock_s=600):
+        self.per_ip, self.ip_window, self.total, self.total_window, self.lock_s = (
+            per_ip, ip_window, total, total_window, lock_s)
+        self.fails, self.all, self.locked_until = {}, collections.deque(), 0.0
+        self.lock = threading.Lock()
+
+    def _prune(self, now):
+        while self.all and now - self.all[0] >= self.total_window:
+            self.all.popleft()
+        for ip in list(self.fails):
+            d = self.fails[ip]
+            while d and now - d[0] >= self.ip_window:
+                d.popleft()
+            if not d:
+                del self.fails[ip]
+
+    def wait(self, ip):
+        """Seconds until IP may try again (0: now)."""
+        with self.lock:
+            now = time.monotonic()
+            self._prune(now)
+            if now < self.locked_until:
+                return math.ceil(self.locked_until - now)
+            d = self.fails.get(ip)
+            if d and len(d) >= self.per_ip:
+                return max(1, math.ceil(d[0] + self.ip_window - now))
+            return 0
+
+    def fail(self, ip):
+        """Counts a failure; returns the tries IP has left before it has to wait."""
+        with self.lock:
+            now = time.monotonic()
+            self._prune(now)
+            if len(self.fails) > 1000:
+                self.fails.clear()
+            d = self.fails.setdefault(ip, collections.deque())
+            d.append(now)
+            self.all.append(now)
+            if len(self.all) >= self.total:
+                self.locked_until = now + self.lock_s
+                self.all.clear()
+                log(f"{self.total} wrong PINs within {self.total_window // 60} minutes: no new sign-ins for "
+                    f"{self.lock_s // 60} minutes")
+            return max(0, self.per_ip - len(d))
+
+
+class App:
+    def __init__(self, setup_only=False):
+        self.mode = "setup-only" if setup_only else "on"
+        self.bk = load_backup_module()
+        self.cache, self.cache_lock = {}, threading.Lock()
+        self.quick = threading.Lock()
+        self.job, self.job_seq, self.job_lock = None, 0, threading.Lock()
+        self.relays = threading.BoundedSemaphore(MAX_RELAYS)
+        self.limiter = Limiter()
+        self.counter = 0
+        self.port_cache = None
+        self.data = DATA
+        self.settings_path = self.data / "settings.json"
+        self.seed_pin()
+        self.secret = self.load_secret()
+
+    # -- small things
+
+    def seed_pin(self):
+        """WEBUI_PIN, stored once (the same rule as server.sh's seed); here too, so the PIN holds from the first
+        request, before server.sh has got that far."""
+        if not E.get("WEBUI_PIN"):
+            return
+        try:
+            s = self.bk.Settings(self.data)
+            if "pin" not in s.read():
+                s.seed(pin_only=True)
+        except OSError as err:
+            log(f"could not store the PIN from WEBUI_PIN: {err.strerror or err}")
+
+    def load_secret(self):
+        """The key that signs session cookies (data/.web-secret, 0600): sessions survive a restart of dsp-web."""
+        p = self.data / ".web-secret"
+        try:
+            b = p.read_bytes()
+            if len(b) >= 32:
+                return b[:32]
+        except OSError:
+            pass
+        b = os.urandom(32)
+        try:
+            tmp = p.with_name(f".web-secret.{os.getpid()}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(b)
+            os.replace(tmp, p)
+        except OSError:
+            pass  # sessions then last until dsp-web restarts
+        return b
+
+    def cached(self, name, key, fn, max_age=None):
+        """FN(), kept while KEY stays the same (and for at most MAX_AGE seconds when given)."""
+        now = time.monotonic()
+        with self.cache_lock:
+            hit = self.cache.get(name)
+        if hit and hit[0] == key and (max_age is None or now - hit[1] < max_age):
+            return hit[2]
+        value = fn()
+        with self.cache_lock:
+            self.cache[name] = (key, now, value)
+        return value
+
+    def changed(self):
+        """After an action or a job: lists are read again and the page sees a new rev."""
+        with self.cache_lock:
+            self.counter += 1
+            for name in ("worlds", "backups", "world", "players"):
+                self.cache.pop(name, None)
+
+    def cfg(self):
+        return self.cached("cfg", (stat_key(self.settings_path), stat_key(self.data / ".world-state.json")),
+                           lambda: self.bk.Config())
+
+    def worlds(self):
+        return self.bk.Worlds(self.cfg())
+
+    def pin_rec(self):
+        return self.cached("pin", stat_key(self.settings_path), lambda: self.bk.Settings(self.data).pin())
+
+    def status(self):
+        def read():
+            try:
+                d = json.loads(STATUS_FILE.read_text())
+                return d if isinstance(d, dict) else None
+            except (OSError, ValueError):
+                return None
+        return self.cached("status", stat_key(STATUS_FILE), read)
+
+    def world_status(self):
+        d = self.data
+        key = tuple(stat_key(d / n) for n in (".world-state.json", ".world-request.json", ".save-applied"))
+        key += (stat_key(E.get("DSP_SERVER_PIDFILE") or "/tmp/dsp-server.pid"),)
+        return self.cached("world", key, lambda: self.worlds().status())
+
+    def port(self):
+        """The game's port, from the mod loader's log; kept once found, until the log is a new one (or shorter)."""
+        try:
+            st = os.stat(GAME_LOG)
+        except OSError:
+            return 8469
+        c = self.port_cache
+        if c and c[0] == st.st_ino and st.st_size >= c[2]:
+            return c[1]
+        try:
+            with open(GAME_LOG, "rb") as f:
+                m = re.search(rb"Listening server on port (\d+)", f.read(4 << 20))
+        except OSError:
+            m = None
+        if not m:
+            return 8469
+        self.port_cache = (st.st_ino, int(m.group(1)), st.st_size)
+        return self.port_cache[1]
+
+    def players(self, status):
+        if not status or status.get("state") != "server-running":
+            return None
+        port = self.port()
+        return self.cached("players", port, lambda: self.bk.players(port), max_age=5)
+
+    def disk(self):
+        cfg = self.cfg()
+        out = {}
+        for name, path in (("saves", cfg.worlds), ("backups", cfg.backup_root)):
+            try:
+                st = os.statvfs(path)
+                out[name] = {"free": st.f_bavail * st.f_frsize, "total": st.f_blocks * st.f_frsize}
+            except OSError:
+                out[name] = None
+        if out.get("backups") is not None:
+            out["backups"]["same_disk"] = self.bk.same_disk(cfg.worlds, cfg.backup_root)
+        return out
+
+    def versions(self):
+        vfile = Path(GAME_DIR) / "Updates" / "Versions.txt"
+        game = self.cached("game-version", stat_key(vfile), lambda: self.bk.game_version(GAME_DIR))
+        lock = Path(MODS_DIR) / "profile.lock"
+
+        def nebula():
+            try:
+                m = re.search(r"^nebula-NebulaMultiplayerMod-([0-9][0-9.]*)$", lock.read_text(), re.M)
+            except OSError:
+                m = None
+            return m.group(1) if m else ""
+        return {"image": E.get("DSP_IMAGE_VERSION", ""), "game": game,
+                "nebula": self.cached("nebula-version", stat_key(lock), nebula)}
+
+    def rev(self):
+        cfg = self.cfg()
+        keys = [stat_key(self.data / n) for n in (".world-state.json", ".world-request.json", "settings.json")]
+        keys += [stat_key(cfg.backup_root), stat_key(cfg.backups), stat_key(cfg.worlds / "worlds")]
+        return zlib.crc32(repr((self.counter, keys)).encode()) & 0x7FFFFFFF
+
+    def state(self, auth):
+        status = self.status()
+        st = {"v": 1, "now": int(time.time()), "webui": self.mode, "status": status, "auth": auth,
+              "vnc": bool(status and status.get("state") in SIGN_IN_STATES)}
+        if self.mode == "setup-only":
+            st["rev"] = self.counter
+            return st
+        st.update(world=self.world_status(), players=self.players(status), port=self.port(), disk=self.disk(),
+                  versions=self.versions(), job=self.job, rev=self.rev())
+        return st
+
+    # -- sessions
+
+    def pin_tag(self, rec):
+        return f"{rec.get('ver')}:{rec.get('salt')}".encode()
+
+    def make_session(self, rec):
+        exp = int(time.time()) + SESSION_S
+        raw = exp.to_bytes(8, "big")
+        mac = hmac.new(self.secret, raw + self.pin_tag(rec), hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(raw + mac).decode().rstrip("=")
+
+    def session_ok(self, value, rec):
+        try:
+            raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+        except (ValueError, TypeError):
+            return False
+        if len(raw) != 40 or int.from_bytes(raw[:8], "big") <= time.time():
+            return False
+        mac = hmac.new(self.secret, raw[:8] + self.pin_tag(rec), hashlib.sha256).digest()
+        return hmac.compare_digest(mac, raw[8:])
+
+    # -- jobs
+
+    def start_job(self, kind, label, argv, stdin=None):
+        """A long action as a dsp-backup process; its JSON answer lands in JOBS_DIR. Returns the job, or None when
+        one is running."""
+        with self.job_lock:
+            if self.job and self.job.get("running"):
+                return None
+            self.job_seq += 1
+            jid = self.job_seq
+            JOBS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            out = JOBS_DIR / f"job-{jid}.json"
+            with open(out, "w") as f:
+                proc = subprocess.Popen([BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                                        stdout=f, stderr=None)
+            if stdin:
+                try:
+                    proc.stdin.write(stdin.encode())
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            job = {"id": jid, "kind": kind, "label": label, "started": int(time.time()), "running": True}
+            self.job = job
+        threading.Thread(target=self.wait_job, args=(job, proc, out), daemon=True).start()
+        self.changed()
+        return job
+
+    def wait_job(self, job, proc, out):
+        rc = proc.wait()
+        try:
+            result = json.loads(out.read_text() or "null")
+            if not isinstance(result, dict):
+                raise ValueError
+        except (OSError, ValueError):
+            result = {"ok": False, "error": "io", "message": f"dsp-backup gave no answer (exit {rc}); the container "
+                                                             "log says why"}
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        done = dict(job, running=False, finished=int(time.time()), exit=rc, result=result)
+        with self.job_lock:
+            if self.job is job:
+                self.job = done
+        log(f"job {job['kind']} {job['label']} -> " + ("ok" if rc == 0 else str(result.get("error") or rc)))
+        self.changed()
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+    allow_reuse_address = True
+    request_queue_size = 32
+
+    def __init__(self, addr, handler, app):
+        self.app = app
+        self.slots = threading.BoundedSemaphore(MAX_THREADS)
+        super().__init__(addr, handler)
+
+    def process_request(self, request, client_address):
+        # All handler threads busy: a short answer from the accepting thread, and the connection is closed.
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\n"
+                                b"Connection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request, client_address):
+        log(f"error answering {client_address[0]}: {sys.exc_info()[1]!r}")
+
+
+class Refuse(Exception):
+    def __init__(self, status, code, message="", **extra):
+        super().__init__(message)
+        self.status, self.code, self.message, self.extra = status, code, message, extra
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "dsp-web"
+    sys_version = ""
+    timeout = 10
+
+    def log_message(self, *args):
+        pass
+
+    def version_string(self):
+        return "dsp-web"
+
+    @property
+    def app(self):
+        return self.server.app
+
+    @property
+    def ip(self):
+        return self.client_address[0]
+
+    # -- answers
+
+    def handle(self):
+        self.close_connection = True
+        self.handle_one_request()
+
+    def end_headers(self):
+        for k, v in SECURITY_HEADERS:
+            self.send_header(k, v)
+        if urlsplit(getattr(self, "path", "") or "/").path.startswith("/api/"):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def send_body(self, status, body, ctype, headers=()):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_json(self, status, obj, headers=()):
+        self.send_body(status, json.dumps(obj, separators=(",", ":")).encode(), "application/json", headers)
+
+    def send_error(self, code, message=None, explain=None):
+        # Bad request lines, unknown methods, too long headers: JSON like every other error.
+        if code == 501:
+            code = 405
+        self.close_connection = True
+        try:
+            self.send_json(code, {"ok": False, "error": {405: "method", 400: "bad-request"}.get(code, "http"),
+                                  "message": message or ""})
+        except OSError:
+            pass
+
+    def refuse(self, err):
+        headers = (("Retry-After", str(err.extra["retry_after"])),) if "retry_after" in err.extra else ()
+        self.send_json(err.status, {"ok": False, "error": err.code, "message": err.message, **err.extra}, headers)
+
+    # -- methods
+
+    def do_GET(self):
+        try:
+            self.get()
+        except Refuse as err:
+            self.refuse(err)
+
+    def do_POST(self):
+        try:
+            self.post()
+        except Refuse as err:
+            self.refuse(err)
+
+    def not_allowed(self):
+        self.send_json(405, {"ok": False, "error": "method", "message": "GET and POST only"}, (("Allow", "GET, POST"),))
+
+    do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_TRACE = do_CONNECT = not_allowed
+
+    # -- reading
+
+    def get(self):
+        path = urlsplit(self.path).path
+        setup_only = self.app.mode == "setup-only"
+        if path in STATIC:
+            return self.static(WEB_ROOT / STATIC[path], WEB_ROOT, "no-cache")
+        if path == "/status.json":
+            return self.static(STATUS_FILE, None, "no-store")
+        if NOVNC_PATH.fullmatch(path) and ".." not in path:
+            return self.static(NOVNC_ROOT / path.lstrip("/"), NOVNC_ROOT, "max-age=86400")
+        if path == "/websockify":
+            return self.relay()
+        if path == "/api/state":
+            return self.send_json(200, self.app.state(self.auth()))
+        if not setup_only:
+            app = self.app
+            if path == "/api/worlds":
+                def worlds():
+                    r = app.worlds().list()
+                    r["trash_days"] = app.cfg().trash_days
+                    return r
+                return self.send_json(200, {"ok": True, **app.cached("worlds", app.counter, worlds, max_age=5)})
+            if path == "/api/backups":
+                return self.send_json(200, {"ok": True, **app.cached("backups", app.counter,
+                                                                     lambda: app.worlds().backups(), max_age=15)})
+            if path == "/api/import":
+                return self.send_json(200, {"ok": True, **app.worlds().scan()})
+            if path == "/api/settings":
+                return self.send_json(200, {"ok": True, **app.bk.Settings(app.data).show(MODS_DIR)})
+        raise Refuse(404, "not-found", "no such page")
+
+    def static(self, path, root, cache):
+        try:
+            real = Path(os.path.realpath(path))
+            if root is not None and not (real == Path(os.path.realpath(root)) or
+                                         str(real).startswith(os.path.realpath(root) + os.sep)):
+                raise Refuse(404, "not-found", "no such file")
+            if not real.is_file():
+                raise Refuse(404, "not-found", "no such file")
+            st = real.stat()
+            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+            ctype = TYPES.get(real.suffix.lower(), "application/octet-stream")
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            body = real.read_bytes()
+        except OSError:
+            raise Refuse(404, "not-found", "no such file")
+        self.send_body(200, body, ctype, (("ETag", etag), ("Cache-Control", cache)))
+
+    # -- who may change things
+
+    def cookie(self, name):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return ""
+
+    def cookie_name(self):
+        port = split_host(self.headers.get("Host"))[1]
+        return "dsp_session" + (f"_{port}" if port else "")  # one per port: two servers on one host keep apart
+
+    def auth(self):
+        rec = self.app.pin_rec()
+        if rec:
+            ok = self.app.session_ok(self.cookie(self.cookie_name()), rec)
+            return {"pin_set": True, "authed": ok, "writable": ok, "why_readonly": "" if ok else "pin"}
+        local = host_is_local(split_host(self.headers.get("Host"))[0])
+        return {"pin_set": False, "authed": False, "writable": local, "why_readonly": "" if local else "host"}
+
+    def need_writable(self):
+        a = self.auth()
+        if not a["writable"]:
+            if a["pin_set"]:
+                raise Refuse(401, "pin-required", "Enter the PIN first.")
+            raise Refuse(403, "host", "This address is read-only without a PIN: set a PIN to make changes from it "
+                                      "(Settings), or open the page by the server's IP address.")
+
+    def origin_ok(self):
+        origin, host = self.headers.get("Origin"), self.headers.get("Host")
+        if not origin or not host:
+            return False
+        u = urlsplit(origin)
+        return u.scheme in ("http", "https") and bool(u.netloc) and u.netloc.lower() == host.strip().lower()
+
+    def csrf(self):
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        sfs = self.headers.get("Sec-Fetch-Site")
+        if (ctype != "application/json" or self.headers.get("X-DSP-Request") != "1" or not self.origin_ok()
+                or (sfs is not None and sfs != "same-origin")):
+            raise Refuse(403, "csrf", "Refused: not sent by this page.")
+
+    def body(self, allowed):
+        if self.headers.get("Transfer-Encoding"):
+            raise Refuse(411, "length-required", "Send a Content-Length.")
+        n = self.headers.get("Content-Length")
+        if n is None:
+            raise Refuse(411, "length-required", "Send a Content-Length.")
+        if not n.isdigit():
+            raise Refuse(400, "bad-request", "Bad Content-Length.")
+        if int(n) > MAX_BODY:
+            raise Refuse(413, "too-large", "The request is too large.")
+        try:
+            d = json.loads(self.rfile.read(int(n)) or b"null")
+        except (ValueError, UnicodeDecodeError):
+            d = None
+        if not isinstance(d, dict):
+            raise Refuse(400, "bad-request", "Send a JSON object.")
+        extra = set(d) - set(allowed)
+        if extra:
+            raise Refuse(400, "bad-request", f"Unknown field: {sorted(extra)[0]}")
+        return d
+
+    # -- changes
+
+    POSTS = {
+        "/api/login": ("login", {"pin"}),
+        "/api/logout": ("logout", set()),
+        "/api/worlds/load": ("load", {"id", "when", "force"}),
+        "/api/worlds/cancel": ("cancel", set()),
+        "/api/worlds/new": ("new", {"id", "name"}),
+        "/api/worlds/rename": ("rename", {"id", "name"}),
+        "/api/worlds/delete": ("delete", {"id", "confirm"}),
+        "/api/worlds/dismiss": ("dismiss", set()),
+        "/api/worlds/retry": ("retry", set()),
+        "/api/import": ("import", {"name", "source", "id", "display", "allow_server_mismatch", "load", "force"}),
+        "/api/backups/now": ("backup", set()),
+        "/api/backups/restore": ("restore", {"backup", "mode", "id", "name", "when", "force"}),
+        "/api/backups/verify": ("verify", {"backup"}),
+        "/api/settings": ("settings", {"set", "reset"}),
+        "/api/pin": ("pin", {"current", "new", "remove"}),
+        "/api/job/dismiss": ("job-dismiss", {"id"}),
+    }
+    SETUP_ONLY_POSTS = {"/api/login", "/api/logout"}
+
+    def post(self):
+        path = urlsplit(self.path).path
+        route = self.POSTS.get(path)
+        if not route or (self.app.mode == "setup-only" and path not in self.SETUP_ONLY_POSTS):
+            raise Refuse(404, "not-found", "no such action")
+        action, allowed = route
+        try:
+            self.csrf()
+            body = self.body(allowed)
+            if action == "login":
+                return self.login(body)
+            if action == "logout":
+                return self.send_json(200, {"ok": True}, (("Set-Cookie", self.set_cookie("", 0)),))
+            self.need_writable()
+            getattr(self, "act_" + action.replace("-", "_"))(body)
+        except Refuse as err:
+            log(f"{self.ip} {action} -> {err.code}")
+            raise
+
+    def set_cookie(self, value, max_age):
+        return f"{self.cookie_name()}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+
+    def login(self, body):
+        pin = body.get("pin")
+        rec = self.app.pin_rec()
+        if not rec:
+            return self.send_json(200, {"ok": True, "pin_set": False})
+        if not isinstance(pin, str):
+            raise Refuse(400, "bad-request", "Send the PIN.")
+        self.check_pin(pin, rec)
+        log(f"{self.ip} login -> ok")
+        self.send_json(200, {"ok": True}, (("Set-Cookie", self.set_cookie(self.app.make_session(rec), SESSION_S)),))
+
+    def check_pin(self, pin, rec):
+        lim = self.app.limiter
+        wait = lim.wait(self.ip)
+        if wait:
+            raise Refuse(429, "too-many", f"Too many wrong PINs. Try again in {wait} s.", retry_after=wait)
+        if not self.app.bk.pin_matches(pin, rec):
+            left = lim.fail(self.ip)
+            raise Refuse(401, "wrong-pin", "Wrong PIN.", left=left)
+
+    # Values the page sends, checked before anything runs. No value starting with "-" reaches dsp-backup's argv.
+    def want_id(self, body, key="id", required=True):
+        v = body.get(key)
+        if v is None and not required:
+            return None
+        if not isinstance(v, str) or not ID.fullmatch(v):
+            raise Refuse(400, "bad-request", "A world id is 1 to 40 characters: a-z, 0-9, - and _, starting with a "
+                                             "letter or digit.", field=key)
+        return v
+
+    def want_text(self, body, key, required=False, limit=80):
+        v = body.get(key)
+        if v is None and not required:
+            return None
+        if not isinstance(v, str) or not v.strip() or len(v) > limit or v.lstrip().startswith("-"):
+            raise Refuse(400, "bad-request", f"{key}: 1 to {limit} characters, not starting with -", field=key)
+        return v
+
+    def want_flag(self, body, key):
+        v = body.get(key, False)
+        if not isinstance(v, bool):
+            raise Refuse(400, "bad-request", f"{key}: true or false", field=key)
+        return v
+
+    def want_choice(self, body, key, choices, default=None):
+        v = body.get(key, default)
+        if v not in choices:
+            raise Refuse(400, "bad-request", f"{key}: one of {', '.join(choices)}", field=key)
+        return v
+
+    def want_backup(self, body):
+        v = body.get("backup")
+        if not isinstance(v, str) or not BACKUP.fullmatch(v):
+            raise Refuse(400, "bad-request", "Not a backup name.", field="backup")
+        return v
+
+    def run_quick(self, action, target, argv, stdin=None):
+        if not self.app.quick.acquire(blocking=False):
+            raise Refuse(409, "busy", "Another change is under way; try again in a moment.")
+        try:
+            try:
+                p = subprocess.run([BACKUP_CMD, *argv], input=stdin, stdout=subprocess.PIPE, stderr=None, text=True,
+                                   timeout=QUICK_TIMEOUT, check=False)
+            except subprocess.TimeoutExpired:
+                raise Refuse(504, "timeout", "That took too long; the container log says what happened.")
+            except OSError as err:
+                raise Refuse(500, "io", f"could not run dsp-backup: {err.strerror or err}")
+        finally:
+            self.app.quick.release()
+            self.app.changed()
+        try:
+            result = json.loads(p.stdout)
+            if not isinstance(result, dict):
+                raise ValueError
+        except ValueError:
+            result = {"ok": False, "error": "io", "message": f"dsp-backup gave no answer (exit {p.returncode}); the "
+                                                             "container log says why"}
+        ok = p.returncode == 0 and result.get("ok") is True
+        if not ok and result.get("ok") is not False:
+            result = {"ok": False, "error": "io", "message": f"dsp-backup failed (exit {p.returncode})"}
+        status = 200 if ok else ERR_STATUS.get(result.get("error"), 500)
+        log(f"{self.ip} {action} {target or '-'} -> " + ("ok" if ok else str(result.get("error"))))
+        self.send_json(status, result)
+        return ok, result
+
+    def run_job(self, kind, label, argv, stdin=None):
+        job = self.app.start_job(kind, label, argv, stdin)
+        if job is None:
+            log(f"{self.ip} {kind} {label} -> job-running")
+            raise Refuse(409, "job-running", "Another long action is running; wait until it is done.")
+        log(f"{self.ip} {kind} {label} -> started")
+        self.send_json(202, {"ok": True, "job": job})
+
+    def act_load(self, body):
+        wid = self.want_id(body)
+        when = self.want_choice(body, "when", ("idle", "now"), "idle")
+        force = self.want_flag(body, "force")
+        argv = ["world", "load", wid, "--by", "web", "--json"]
+        if when == "now":
+            argv += ["--now"] + (["--force"] if force else [])
+        self.run_quick("load", f"{wid} ({when})", argv)
+
+    def act_cancel(self, body):
+        self.run_quick("cancel", "", ["world", "cancel", "--json"])
+
+    def act_new(self, body):
+        wid = self.want_id(body)
+        name = self.want_text(body, "name")
+        self.run_quick("new", wid, ["world", "new", wid, "--json"] + ([f"--name={name}"] if name else []))
+
+    def act_rename(self, body):
+        wid = self.want_id(body)
+        name = self.want_text(body, "name", required=True)
+        self.run_quick("rename", wid, ["world", "rename", wid, name, "--json"])
+
+    def act_delete(self, body):
+        wid = self.want_id(body)
+        confirm = body.get("confirm")
+        if confirm != wid:
+            raise Refuse(400, "bad-request", "Type the world's id to confirm.", field="confirm")
+        self.run_quick("delete", wid, ["world", "delete", wid, f"--confirm={wid}", "--json"])
+
+    def act_dismiss(self, body):
+        self.run_quick("dismiss", "", ["world", "dismiss", "--json"])
+
+    def act_retry(self, body):
+        self.run_quick("retry", "", ["world", "retry", "--json"])
+
+    def act_import(self, body):
+        source = self.want_choice(body, "source", ("import", "save-folder"), "import")
+        name = body.get("name")
+        if not isinstance(name, str) or not name or name.startswith("-") or len(name) > 200:
+            raise Refuse(400, "bad-request", "Not a save in the import folder.", field="name")
+        # Only a name the folder holds right now: the name itself is never joined to a path here.
+        sets = self.app.worlds().scan()["sets"]
+        if not any(s.get("name") == name and s.get("source") == source for s in sets):
+            raise Refuse(404, "not-found", f"{name} is not in the import folder (any more).", field="name")
+        wid = self.want_id(body, required=False)
+        display = self.want_text(body, "display")
+        mismatch = self.want_flag(body, "allow_server_mismatch")
+        load = self.want_choice(body, "load", ("no", "idle", "now"), "no")
+        force = self.want_flag(body, "force")
+        argv = ["world", "import", name, f"--source={source}"]
+        argv += [f"--id={wid}"] if wid else []
+        argv += [f"--name={display}"] if display else []
+        argv += ["--allow-server-mismatch"] if mismatch else []
+        if load != "no":
+            argv += ["--load"] + (["--now"] + (["--force"] if force else []) if load == "now" else [])
+        self.run_job("import", name, argv + ["--by", "web", "--json"])
+
+    def act_backup(self, body):
+        self.run_job("backup", "now", ["now", "manual", "--json"])
+
+    def act_restore(self, body):
+        backup = self.want_backup(body)
+        mode = self.want_choice(body, "mode", ("new", "over"))
+        if mode == "new":
+            wid = self.want_id(body, required=False)
+            name = self.want_text(body, "name")
+            argv = ["world", "restore", backup, "--new"] + ([f"--id={wid}"] if wid else []) + (
+                [f"--name={name}"] if name else [])
+        else:
+            when = self.want_choice(body, "when", ("idle", "now"), "idle")
+            force = self.want_flag(body, "force")
+            argv = ["world", "restore", backup, "--over", "--by", "web"]
+            if when == "now":
+                argv += ["--now"] + (["--force"] if force else [])
+        self.run_job("restore", backup, argv + ["--json"])
+
+    def act_verify(self, body):
+        backup = self.want_backup(body)
+        self.run_job("verify", backup, ["world", "verify", backup, "--json"])
+
+    def act_settings(self, body):
+        payload = {"set": body.get("set", {}), "reset": body.get("reset", [])}
+        if not isinstance(payload["set"], dict) or not isinstance(payload["reset"], list):
+            raise Refuse(400, "bad-request", "set is an object, reset a list")
+        what = ",".join(sorted(list(payload["set"]) + [f"reset:{k}" for k in payload["reset"] if isinstance(k, str)]))
+        self.run_quick("settings", what[:200], ["settings", "set", "--json"], json.dumps(payload))
+
+    def act_pin(self, body):
+        rec = self.app.pin_rec()
+        if rec:
+            current = body.get("current")
+            if not isinstance(current, str):
+                raise Refuse(400, "bad-request", "Enter the current PIN.", field="current")
+            self.check_pin(current, rec)
+        if body.get("remove") is True and "new" not in body:
+            payload = {"remove": True}
+        elif isinstance(body.get("new"), str) and "remove" not in body:
+            payload = {"new": body["new"]}
+        else:
+            raise Refuse(400, "bad-request", 'Send a new PIN, or "remove".')
+        if not self.app.quick.acquire(blocking=False):
+            raise Refuse(409, "busy", "Another change is under way; try again in a moment.")
+        try:
+            try:
+                p = subprocess.run([BACKUP_CMD, "settings", "pin", "--json"], input=json.dumps(payload),
+                                   stdout=subprocess.PIPE, stderr=None, text=True, timeout=QUICK_TIMEOUT, check=False)
+                result = json.loads(p.stdout)
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                p, result = None, {"ok": False, "error": "io", "message": "could not change the PIN"}
+        finally:
+            self.app.quick.release()
+            self.app.changed()
+        if p is None or p.returncode != 0 or not isinstance(result, dict) or result.get("ok") is not True:
+            result = result if isinstance(result, dict) and result.get("ok") is False else {
+                "ok": False, "error": "io", "message": "could not change the PIN"}
+            log(f"{self.ip} pin -> {result.get('error')}")
+            return self.send_json(ERR_STATUS.get(result.get("error"), 500), result)
+        new = self.app.bk.Settings(self.app.data).pin()  # read again: the cookie is made for the new PIN
+        log(f"{self.ip} pin -> ok ({'set' if new else 'removed'})")
+        cookie = self.set_cookie(self.app.make_session(new), SESSION_S) if new else self.set_cookie("", 0)
+        self.send_json(200, result, (("Set-Cookie", cookie),))
+
+    def act_job_dismiss(self, body):
+        jid = body.get("id")
+        app = self.app
+        with app.job_lock:
+            job = app.job
+            if not job or job.get("id") != jid:
+                raise Refuse(404, "not-found", "No such job.")
+            if job.get("running"):
+                raise Refuse(409, "running", "The job is still running.")
+            app.job = None
+        app.changed()
+        log(f"{self.ip} job-dismiss {jid} -> ok")
+        self.send_json(200, {"ok": True})
+
+    # -- the Steam window: a byte pipe to websockify, only while a sign-in needs it
+
+    def relay(self):
+        if (self.headers.get("Upgrade") or "").lower() != "websocket":
+            raise Refuse(400, "bad-request", "WebSocket only")
+        status = self.app.status()
+        if not (status and status.get("state") in SIGN_IN_STATES):
+            raise Refuse(403, "no-sign-in", "The Steam window is shown only while a sign-in needs it.")
+        if not self.origin_ok():
+            log(f"{self.ip} steam-window -> csrf")
+            raise Refuse(403, "csrf", "Refused: not opened by this page.")
+        try:
+            self.need_writable()
+        except Refuse as err:
+            log(f"{self.ip} steam-window -> {err.code}")
+            raise
+        if not self.app.relays.acquire(blocking=False):
+            raise Refuse(503, "busy", "Too many open views of the Steam window.")
+        try:
+            host, _, port = VNC_WS.rpartition(":")
+            try:
+                up = socket.create_connection((host or "127.0.0.1", int(port)), timeout=5)
+            except (OSError, ValueError):
+                raise Refuse(502, "vnc-down", "The Steam window is not ready yet.")
+            log(f"{self.ip} steam-window -> ok")
+            with up:
+                head = self.raw_requestline + b"".join(f"{k}: {v}\r\n".encode("latin-1", "replace")
+                                                       for k, v in self.headers.raw_items()) + b"\r\n"
+                extra = b""
+                try:  # what the browser sent after its headers, already read into the buffer
+                    self.connection.setblocking(False)
+                    extra = self.rfile.read1(65536) or b""
+                except (OSError, ValueError, TypeError):
+                    extra = b""
+                finally:
+                    self.connection.setblocking(True)
+                up.settimeout(None)
+                up.sendall(head + extra)
+                pump(self.connection, up)
+        finally:
+            self.app.relays.release()
+            self.close_connection = True
+
+
+def pump(a, b):
+    """Bytes both ways until either side closes; blocks in select, no timeout (vnc_stop ends it)."""
+    sel = selectors.DefaultSelector()
+    sel.register(a, selectors.EVENT_READ, b)
+    sel.register(b, selectors.EVENT_READ, a)
+    try:
+        while True:
+            for key, _ in sel.select():
+                data = key.fileobj.recv(65536)
+                if not data:
+                    return
+                key.data.sendall(data)
+    except OSError:
+        return
+    finally:
+        sel.close()
+
+
+def main(argv):
+    if argv not in ([], ["--setup-only"]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    setup_only = argv == ["--setup-only"]
+    lower_own_priority()
+    try:
+        app = App(setup_only)
+    except Exception as err:  # dsp-backup missing or broken: nothing to serve
+        log(f"cannot start: {err!r}")
+        return 1
+    try:
+        server = Server((BIND, PORT), Handler, app)
+    except OSError as err:
+        log(f"cannot listen on port {PORT}: {err.strerror or err}")
+        return 1
+    if not setup_only:
+        try:
+            PIDFILE.write_text(f"{os.getpid()}\n")
+        except OSError:
+            pass
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    log(f"listening on port {PORT}" + (" (setup page only)" if setup_only else "")
+        + ("; PIN set" if app.pin_rec() else ""))
+    try:
+        server.serve_forever(poll_interval=None)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

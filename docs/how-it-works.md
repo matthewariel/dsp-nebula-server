@@ -30,8 +30,9 @@ The container starts as root only to give the folders to `PUID:PGID`, then runs 
 In `server` mode, before the server starts, whatever is missing is set up. When nothing is missing, this
 does nothing: no Steam start, no network.
 
-1. **Sign-in.** No saved sign-in in `/steam`: the setup page (port 6080 in the container) shows the Steam
-   window until somebody signs in. Steam is installed first if needed.
+1. **Sign-in.** No saved sign-in in `/steam`: the setup view of the WebUI (port 6080 in the container) shows the
+   Steam window until somebody signs in. Steam is installed first if needed. See [WebUI](#webui) for who serves the
+   page in which case.
 2. **Game.** No `DSPGAME.exe` in `/game`: an app record with `StateFlags 2` ("update required") is written to
    Steam's `steamapps` folder and Steam is started online with `-silent`. It downloads the game by itself, no
    window and no click. When Steam reports it installed, the files are moved to `/game` and the app record is
@@ -51,7 +52,7 @@ does nothing: no Steam start, no network.
 Progress goes to the log and to `status.json` on the setup page, as short texts. The page shows it as a list
 of steps (`web/tracker.js`). When a setup ran, the page stays open while the server starts and closes once the
 game has loaded (`==== Game load completed ====` in BepInEx's log); a game that ends before that is shown as a
-failed start.
+failed start. With the WebUI on, "closes" means the Steam window's relay ends and the page turns into the tabs.
 
 `status.json` (written by `login_status` in `bin/lib.sh`):
 
@@ -340,15 +341,141 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world restore BACKUP --new [--id ID] [--name TEXT]` | `id`, `backup`, `from_world` |
 | `world restore BACKUP --over [--now [--force]]` | `id`, `backup`, `done` (true: an idle world, done now; false: a request for the running one), `signalled` |
 | `world backups` | `folder`, `keep`, `backups` [{`name`, `world`, `legacy`, `reason`, `time`, `size`, `compressed`, `game_version`, `stem`, `play_time_h`}] |
-| `now manual` | (no JSON) "Back up now": the running world's newest save, read as the keeper's worker does |
+| `world restore BACKUP --over ... [--by web]` | also `world`: the world it restores over (the backup's own, not always the running one) |
+| `world verify BACKUP` | `backup`, `world`, `legacy`, `files`, `stem`, `game_version`; at the lowest priority and 100 MB/s |
+| `world dismiss` | `dismissed`: closes the `switch_failed` note |
+| `world retry` | `signalled`: with `needs_attention` or a journal, SIGHUP to `server.sh` (the switch resumes, or the world loads again); otherwise `refused` |
+| `now manual --json` | `backup` (its name as `world backups` lists it, or null) and `skipped` (why not); `busy` (exit 5) while another backup is written: it and the keeper's worker share the non-blocking `flock` `data/.backup.lock` |
+| `settings show` | `values`, `origin` {key: {`from`: webui, template or default, `stored`}}, `env` {key: {`var`, `raw`, `valid`, `value`, `differs`}}, `defaults`, `ranges`, `pin` {`state`, `from`}, `mods_installed`, `restart_needed` |
+| `settings set` | stdin `{"set": {...}, "reset": [...]}`, all or nothing; the answer is `settings show`'s |
+| `settings pin` | stdin `{"new": PIN}` or `{"remove": true}`: `pin` {`state`} |
+
+`save_override` (in `list` and `status`) is null, or `{value, applied, at}`: `applied` once `.save-applied` has
+that value (SAVE is then not applied again, so switching stays possible).
 
 A backup is named as `dsp-backup list` shows it, or `<world>/<name>` when two worlds have one of that name.
 Internal (server.sh and the keeper): `world init`, `world apply`, `world save-var VALUE`, `world failed WHY`,
-`world loaded`, `world active`.
+`world loaded`, `world active`, `settings seed`, `settings get KEY`. Console only: `settings reset pin`,
+`settings reset KEY`.
 
 status.json (`login_status`, `bin/lib.sh`) also carries `world`, `switching` (the world a switch goes to while it
 is under way), `switch_failed` and `needs_attention` (texts, empty when none), and the states `switching` and
 `needs-attention`.
+
+## Settings
+
+`data/settings.json` (mode 0600, written whole under the `flock` `data/.settings.lock`) holds what the WebUI's
+Settings tab sets: `backups_on`, `backup_keep` (1-1000), `backup_every` (0-100000 minutes), `backup_compression`
+(0-4), `mods` (up to 30 `Author-Name[-version]`), each with its `origin` (`from`: `template` or `webui`, `at`), and
+the PIN.
+
+```
+{"version": 1,
+ "values": {"backups_on": true, "backup_keep": 12, "backup_every": 60, "backup_compression": 2, "mods": ["A-B"]},
+ "origin": {"backup_keep": {"from": "template", "raw": "12", "at": 1766300000}, "mods": {"from": "webui", "at": ...}},
+ "pin": {"state": "set", "salt": ..., "hash": ..., "iter": 200000, "from": "template", "at": ..., "ver": 1}}
+```
+
+One rule, in `Config` (so the keeper, the console and the WebUI agree) and in `settings get`: the stored value when
+the key is there, else a valid environment value (`BACKUP_KEEP`, `BACKUP_EVERY`, `BACKUP_COMPRESSION`, `MODS`;
+`BACKUP_KEEP=0` means `backups_on` false), else the default. `server.sh` runs `dsp-backup settings seed` at every
+start in mode server, before `world init`: each key the file does not have and the environment gives validly is
+stored with origin `template`; a stored key the environment now contradicts stays, with one log line
+(`Settings: BACKUP_KEEP=24 in the template is ignored; the WebUI's value 12 is used ...`). Resetting a key deletes it,
+so the environment (or the default) applies at once. Modes that never seed (an image built on this one) keep plain
+environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turns backups off whatever is stored.
+
+- The keeper re-reads the backup settings when the file changes (one `stat` per 15 s round), so they apply live;
+  the worker it starts reads them itself. Compression applies from the next backup.
+- `MODS="$(dsp-backup settings get mods)"` in `server.sh`, before the setup, so the first run and the updates build
+  what the Settings tab says. A `MODS` this version cannot read (not stored) is passed on as it is, as in 1.0, and
+  `dsp-mods` reports it.
+- The PIN: pbkdf2-sha256, 200 000 rounds, 16-byte salt; `WEBUI_PIN` seeds it once when the file has no `pin` at all
+  (a removed PIN is `{"state": "off"}` and is not seeded again). `ver` goes up at every change. `settings reset pin`
+  deletes it and seeds from `WEBUI_PIN` again (the console recovery). Neither the PIN nor its hash is ever logged
+  or put in argv: `settings set` and `settings pin` read JSON on stdin.
+
+## WebUI
+
+`bin/dsp-web`, Python standard library only, one process.
+
+**Who runs it.** With `WEBUI` not `off`, in mode server, `entrypoint.sh` starts it after the drop to `PUID:PGID`,
+just before `exec server.sh`, in a subshell that restarts it when it ends (5 s; after five quick ends, 60 s) and
+ignores SIGHUP. That subshell keeps the same parent process across every `exec server.sh` (update, switch, rollback,
+needs-attention), so the page stays up through them, and ends with the container. It exports `DSP_WEBUI=on`. It
+binds `0.0.0.0:6080` (`NOVNC_PORT`). websockify listens on `127.0.0.1:6081` (`DSP_VNC_WS`) without `--web`, started by
+`setup_page_start` (firstrun.sh) only while a setup step or sign-in needs the Steam window; `SETUP_PAGE_PID` is its
+pid. With the WebUI off (`WEBUI=off`, the `steam-login` mode, added modes), `setup_page_start` also starts
+`dsp-web --setup-only` (`SETUP_WEB_PID`), which serves only the setup view, `/status.json`, a reduced
+`/api/state`, the PIN sign-in and the relay; `setup_page_stop` ends both, so port 6080 is closed again as in 1.0.
+`server.sh`, `lib.sh`, `firstrun.sh` and `update.sh` never call a bare `wait` (the subshell is `server.sh`'s child;
+tests/test-lib.sh checks).
+
+**Cost.** `serve_forever(poll_interval=None)`: the accepting thread blocks in `select` until a connection comes; no
+timers, no background threads at rest. It sets nice 19 and `ionice -c3` on itself at start (not `SCHED_IDLE`: the
+page must answer when the game keeps every cpu busy), and long jobs lower themselves further. Thread stacks are
+256 KB; at rest it holds about 30 MB (the test bound is 64 MB). One request per connection (`Connection: close`), a
+10 s socket timeout, at most 16 handler threads (then a raw 503 with `Retry-After: 2`), at most 4 relays, a listen
+queue of 32, POST bodies up to 4096 bytes with a `Content-Length`. No access log. Every read is cached until the
+file it comes from changes (`st_ino`, `st_mtime_ns`, `st_size`): status.json, the world state and request,
+settings; the world list for 5 s and backups for 15 s, both dropped after any action; players for 5 s (read from
+`/proc/net/tcp` and `tcp6`, no process); the game's port once found in the log. Reads import `dsp-backup` as a
+module and call the same functions as its JSON commands; every change runs `dsp-backup` as a process (argv a list,
+never a shell). Quick actions (load, cancel, new, rename, delete, dismiss, retry, settings, PIN) run one at a time
+with a 30 s limit; long ones (import, restore, back up now, verify) run in a single job slot, answer 202 at once,
+and a thread that only waits for the process records the result in `/api/state`'s `job`. The page polls
+`/api/state` every 2 s while something changes and every 10 s otherwise, not while its tab is hidden, and reads the
+lists again only when `rev` changes.
+
+**Security.** Every answer carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: no-referrer` and a Content-Security-Policy without inline script (`script-src 'self'`); `/api/*`
+is `no-store`. Static files come from a fixed list (`/`, `app.js`, `views.js`, `tracker.js`, `/status.json`) and
+from `/opt/novnc` for `core/` and `vendor/` (a plain-name pattern, no `..`, the real path must stay inside). Every
+POST, the sign-in too, needs `Content-Type: application/json`, `X-DSP-Request: 1`, an `Origin` equal to `Host`, and
+`Sec-Fetch-Site: same-origin` when the browser sends it (else 403 `csrf`). Because `Origin == Host` does not stop
+DNS rebinding and browsers apply no same-origin rule to WebSockets, without a PIN changes and the relay are
+accepted only for a `Host` that is an IP address, `localhost`, a single-label name or one ending in `.local`,
+`.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain` (else read-only, `why_readonly: host`). With a PIN,
+every POST but the sign-in and the relay need the session cookie `dsp_session_<port>`
+(`expiry ‖ HMAC-SHA256(key, expiry ‖ ver ‖ salt)`, key in `data/.web-secret`, `HttpOnly; SameSite=Strict`, 30 days;
+any PIN change ends every session). The cookie name carries the port so two servers on one host keep apart. Wrong
+PINs: 5 per address per minute, then 429; 10 in all within 10 minutes, then no new sign-ins for 10 minutes;
+`X-Forwarded-For` is never trusted. Ids are checked against `[a-z0-9][a-z0-9_-]{0,39}`, backup names against their
+pattern, an import name must be in a fresh `scan` of that source, nothing starting with `-` reaches argv, options go
+as `--id=VALUE`. Every POST logs one line `WebUI: <address> <action> <target> -> ok|<error>` (never a PIN). The page
+puts text in with `textContent` only. A reverse proxy must pass `Host` on unchanged.
+
+**The relay.** `GET /websockify` with `Upgrade: websocket`, only in the states with a Steam window (wine-prefix,
+steam-install, starting, waiting-for-sign-in, steam-stopped), with the Origin, Host and PIN rules: dsp-web opens
+`127.0.0.1:6081`, sends the request line and headers on, plus anything already read, and copies bytes both ways
+in a blocking `select` until either side closes. websockify does the WebSocket handshake and framing; `vnc_stop`
+ends x11vnc, which ends the relays.
+
+**API.** Errors are `{"ok": false, "error": CODE, "message": TEXT}`; the page keys on the code. `dsp-backup`'s codes
+map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refused`, `needs-confirm`, `copying`,
+`busy`, `players-connected` with `players`), 507 (`no-room`), 500 (`io`); dsp-web's own: 401 `pin-required` /
+`wrong-pin` (with `left`), 403 `csrf` / `host` / `no-sign-in`, 411, 413, 429 `too-many` (with `retry_after`), 502
+`vnc-down`, 503, 504 `timeout`.
+
+| Endpoint | Body | Runs |
+|---|---|---|
+| `GET /api/state` | | the only polled call: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev}` |
+| `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups`, `world scan`, `settings show`, in-process |
+| `POST /api/login`, `/api/logout` | `{pin}`, `{}` | the session cookie |
+| `POST /api/worlds/load` | `{id, when: idle\|now, force?}` | `world load ID --by web [--now [--force]]` |
+| `POST /api/worlds/cancel`, `dismiss`, `retry` | `{}` | `world cancel` / `dismiss` / `retry` |
+| `POST /api/worlds/new`, `rename`, `delete` | `{id, name?}`, `{id, name}`, `{id, confirm}` | `world new` / `rename` / `delete --confirm=ID` |
+| `POST /api/import` (job) | `{name, source, id?, display?, allow_server_mismatch?, load: no\|idle\|now, force?}` | `world import` |
+| `POST /api/backups/now` (job) | `{}` | `now manual --json` |
+| `POST /api/backups/restore` (job) | `{backup, mode: new\|over, id?, name?, when?, force?}` | `world restore` |
+| `POST /api/backups/verify` (job) | `{backup}` | `world verify` |
+| `POST /api/settings` | `{set?, reset?}` | `settings set` (stdin) |
+| `POST /api/pin` | `{current?, new}` or `{current, remove: true}` | `settings pin` (stdin); `current` is checked in dsp-web |
+| `POST /api/job/dismiss` | `{id}` | clears a finished job |
+
+`web/index.html` is the shell and CSS; `web/app.js` the page code (fetch, elements, the noVNC viewer loaded only
+when `vnc` is true); `web/views.js` pure functions of the state (tested by `tests/test-views.mjs`); `web/tracker.js`
+the setup's list of steps. The setup view takes the page in the first-run states and in `--setup-only`.
 
 ## Backups
 
@@ -444,8 +571,16 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
   per-world prune, trash, the JSON commands and the SIGHUP to a stand-in `server.sh`; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
 - `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.
+- `node tests/test-views.mjs`: the WebUI's view module (which view, polling, banners, the tabs' contents, what may be
+  done when), offline.
+- `python3 tests/test_web.py`: `bin/dsp-web` on a free port: static files and path tricks, headers, CSRF, the Host
+  rule, the PIN (seeding, sessions, rate limits), each action's exact `dsp-backup` command line and answer mapping,
+  input checks, jobs, the real `dsp-backup` end to end (a switch request and SIGHUP to a stand-in `server.sh`),
+  the relay, `--setup-only`, and the cost at rest (cpu ticks, wake-ups, memory, nice 19, overload, a connection
+  that never sends).
 - `scripts/inspect-image.sh IMAGE`: a built image, without starting it.
 
 Not covered by tests: a real start (it needs a Steam account that owns the game), a real game update through
-Steam, `server.sh`'s restart and rollback paths end to end, and whether a backup costs the running game anything
-(to be measured on a lab server).
+Steam, `server.sh`'s restart and rollback paths end to end, whether a backup costs the running game anything
+(to be measured on a lab server), and the WebUI in a real browser against a real container (the relay to a real
+websockify and noVNC, a switch with a client connected).

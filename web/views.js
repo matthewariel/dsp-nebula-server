@@ -1,0 +1,424 @@
+// What the WebUI shows, as plain data: no page code in here, so tests/test-views.mjs can run it under node.
+// app.js turns these into elements (textContent only: names in saves come from other people's files).
+// The container's side: bin/dsp-web, GET /api/state (the only call that is polled) and the lists it serves.
+import { view as trackView, STEP_OF } from './tracker.js';
+
+// States in which the setup view (the steps and the Steam window) takes the whole page.
+export const SETUP_STATES = ['wine-prefix', 'steam-install', 'starting', 'waiting-for-sign-in', 'saving',
+  'game-download', 'game-move', 'mods', 'steam-stopped'];
+// Steps of a first start: a failure at one of them is a setup failure, shown in the setup view.
+const SETUP_STEPS = ['wine', 'steam-install', 'steam-start', 'sign-in', 'save-sign-in', 'game', 'mods'];
+const ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const REASON = { start: 'at start', hourly: 'scheduled', update: 'before an update', restore: 'before a restore',
+  manual: 'by hand' };
+
+export const validId = (s) => typeof s === 'string' && ID.test(s);
+
+// 1.2 GB, 860 MB, 12 kB.
+export function fmtBytes(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '';
+  if (n >= 1e12) return `${(n / 1e12).toFixed(1)} TB`;
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
+  if (n >= 1e6) return `${Math.round(n / 1e6)} MB`;
+  return `${Math.max(0, Math.round(n / 1e3))} kB`;
+}
+
+// "just now", "5 min ago", "3 h ago", "2 days ago". THEN and NOW in seconds.
+export function fmtAgo(then, now) {
+  if (typeof then !== 'number' || !Number.isFinite(then) || !then) return '';
+  const s = Math.max(0, Math.floor(now - then));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400 * 2) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} days ago`;
+}
+
+// Play time from hours: "45 min", "12.5 h".
+export function fmtPlayTime(h) {
+  if (typeof h !== 'number' || !Number.isFinite(h) || h < 0) return '';
+  if (h < 1) return `${Math.round(h * 60)} min`;
+  return `${h >= 100 ? Math.round(h) : h.toFixed(1)} h`;
+}
+
+// A date and time from seconds, in the browser's own format ("" when there is none).
+export function fmtWhen(t) {
+  if (typeof t !== 'number' || !t) return '';
+  const d = new Date(t * 1000);
+  const p = (x) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+const st = (state) => (state && state.status && state.status.state) || '';
+const busySwitch = (state) => {
+  const w = state && state.world;
+  return st(state) === 'switching' || !!(w && w.request && w.request.journal);
+};
+
+// Which view: setup (steps and the Steam window), pin (the setup view, but the Steam window needs the PIN first),
+// tabs (Server | Worlds | Backups | Settings), lost (no answer from the container).
+export function mode(state) {
+  if (!state) return 'lost';
+  const s = st(state);
+  const step = (state.status && (state.status.step || STEP_OF[s])) || '';
+  const setup = state.webui === 'setup-only' || SETUP_STATES.includes(s)
+    || (s === 'failed' && SETUP_STEPS.includes(step));
+  if (!setup) return 'tabs';
+  const a = state.auth || {};
+  return state.vnc && a.pin_set && !a.authed ? 'pin' : 'setup';
+}
+
+// Milliseconds until the next /api/state, or null: no polling while the page is hidden. Fast while something
+// changes (setup, a switch, a job), slow while the server just runs.
+export function pollDelay(state, hidden) {
+  if (hidden) return null;
+  if (!state) return 3000;
+  const calm = ['server-running', 'needs-attention', 'waiting-for-nebula'];
+  const job = state.job && state.job.running;
+  const req = state.world && state.world.request;
+  if (job || busySwitch(state) || (req && req.when === 'now') || !calm.includes(st(state))) return 2000;
+  return 10000;
+}
+
+const READONLY = {
+  host: 'This address is read-only: set a PIN in Settings to make changes from it, or open the page by the '
+    + 'server\'s IP address.',
+  pin: 'Read-only until you enter the PIN.',
+};
+
+// The notes above the tabs: [{ id, tone: bad|warn|info|busy, title, text, actions: [{ id, label }] }].
+export function banners(state) {
+  const out = [];
+  if (!state) return out;
+  const w = state.world || {};
+  const s = st(state);
+  const na = w.needs_attention || (s === 'needs-attention' ? { error: state.status.needs_attention
+    || state.status.detail } : null);
+  if (na) {
+    out.push({ id: 'needs-attention', tone: 'bad', title: 'No world could be loaded',
+      text: `${na.error || 'The server waits for another world to be picked.'} Load another world, or try again.`,
+      actions: [{ id: 'retry', label: 'Try again' }, { id: 'worlds', label: 'Worlds' }] });
+  }
+  if (w.switch_failed) {
+    const f = w.switch_failed;
+    out.push({ id: 'switch-failed', tone: 'warn', title: 'The switch did not work',
+      text: `${f.error || ''}${f.back_to ? ` The server went back to ${f.back_to}.` : ''}`.trim(),
+      actions: [{ id: 'dismiss', label: 'Dismiss' }] });
+  }
+  if (busySwitch(state)) {
+    const to = (state.status && state.status.switching) || (w.request && w.request.to) || '';
+    out.push({ id: 'switching', tone: 'busy', title: to ? `Switching to ${to}` : 'Switching worlds',
+      text: (state.status && state.status.detail) || 'Saving this world, then loading the next one.', actions: [] });
+  }
+  const a = state.auth || {};
+  if (a.why_readonly) {
+    out.push({ id: 'readonly', tone: 'info', title: 'Read-only', text: READONLY[a.why_readonly] || '',
+      actions: a.why_readonly === 'pin' ? [{ id: 'login', label: 'Enter PIN' }] : [] });
+  }
+  const so = w.save_override;
+  if (so && so.value) {
+    out.push({ id: 'save-var', tone: 'info', title: 'Save variable',
+      text: so.applied
+        ? `The template's Save variable (SAVE=${so.value}) was applied${so.at ? ` on ${fmtWhen(so.at)}` : ''} and is `
+          + 'not applied again. Switching here works as usual; clear it in the template when you like.'
+        : `The template's Save variable (SAVE=${so.value}) is applied once, at the next start.`,
+      actions: [] });
+  }
+  if (state.status) {
+    for (const n of trackView(state.status, state.now).notices) {
+      out.push({ id: 'notice', tone: 'info', title: n.title, text: n.text, actions: [] });
+    }
+  }
+  return out;
+}
+
+const TONE = { 'server-running': 'ok', 'needs-attention': 'bad', failed: 'bad', 'steam-stopped': 'bad',
+  'waiting-for-nebula': 'warn', 'rolled-back': 'warn' };
+
+// The Server tab. LIST (GET /api/worlds) only adds the running world's name and save details when it is there.
+export function serverView(state, now, list) {
+  const status = (state && state.status) || null;
+  const s = st(state);
+  const t = trackView(status || { state: 'server-starting' }, now);
+  const w = (state && state.world) || {};
+  const worlds = (list && list.worlds) || [];
+  const run = worlds.find((x) => x.running) || null;
+  const id = w.active || (status && status.world) || '';
+  const save = run && run.save;
+  const req = w.request;
+  let pending = null;
+  if (req && !req.journal) {
+    const what = req.action === 'restore' ? `Restore of ${String(req.backup || '').split('/').pop()}`
+      : `Switch to ${req.to}`;
+    pending = { text: `${what}: ${req.when === 'now' ? 'now' : 'once nobody has been connected for 5 minutes'}.`,
+      cancel: true };
+  }
+  const disk = [];
+  const d = (state && state.disk) || {};
+  for (const [k, label] of [['saves', 'Saves'], ['backups', 'Backups']]) {
+    const x = d[k];
+    if (!x) continue;
+    if (k === 'backups' && x.same_disk) { disk.push({ label: 'Backups', text: 'on the same disk as the saves' }); continue; }
+    disk.push({ label, text: `${fmtBytes(x.free)} free of ${fmtBytes(x.total)}`, low: x.free < 10e9 });
+  }
+  const v = (state && state.versions) || {};
+  return {
+    title: s ? t.title : 'Waiting for the server',
+    text: s ? t.text : 'The server has not reported anything yet.',
+    tone: TONE[s] || 'busy',
+    running: s === 'server-running',
+    rows: s && s !== 'server-running' && s !== 'needs-attention' ? t.rows : [],
+    elapsed: t.elapsed,
+    world: id ? { id, name: (run && run.name) || id, gameName: save && save.game_name !== (run && run.name)
+      ? save.game_name || '' : '' } : null,
+    playTime: save ? fmtPlayTime(save.play_time_h) : '',
+    lastSave: save && save.save_time_utc ? save.save_time_utc : '',
+    players: state && typeof state.players === 'number' ? state.players : null,
+    port: (state && state.port) || 8469,
+    pending,
+    disk,
+    versions: [['Image', v.image], ['Game', v.game], ['Nebula', v.nebula]].filter((x) => x[1])
+      .map(([k, x]) => `${k} ${x}`).join(' · '),
+  };
+}
+
+// Whether an action can be done now: { ok, why }.
+export function can(state, action, world) {
+  const no = (why) => ({ ok: false, why });
+  if (!state || !state.auth || !state.auth.writable) {
+    return no(READONLY[(state && state.auth && state.auth.why_readonly) || 'pin'] || 'Read-only.');
+  }
+  const w = state.world || {};
+  const req = w.request;
+  const job = state.job && state.job.running;
+  if (['import', 'restore', 'backup', 'verify'].includes(action) && job) {
+    return no('Another long action is running; wait until it is done.');
+  }
+  if (busySwitch(state) && ['load', 'delete', 'restore', 'import', 'cancel'].includes(action)) {
+    return no('A switch is under way.');
+  }
+  if (action === 'load') {
+    if (!world) return no('');
+    if (world.running) return no('This world is running.');
+    if (req && req.to === world.id) return no('A switch to this world is already requested.');
+    if (world.save && world.save.length_ok === false) return no('Its save is incomplete.');
+    return { ok: true, why: '' };
+  }
+  if (action === 'delete') {
+    if (!world) return no('');
+    if (world.running) return no('The running world cannot be deleted; load another one first.');
+    if (req && req.to === world.id) return no('A switch to this world is pending; cancel it first.');
+    return { ok: true, why: '' };
+  }
+  if (action === 'cancel') return req && !req.journal ? { ok: true, why: '' } : no('Nothing is pending.');
+  return { ok: true, why: '' };
+}
+
+const facts = (save) => {
+  if (!save) return [];
+  const out = [];
+  const seed = [save.galaxy_seed !== undefined && save.galaxy_seed !== null ? `seed ${save.galaxy_seed}` : '',
+    save.star_count ? `${save.star_count} stars` : '',
+    save.dark_fog === true ? 'Dark Fog' : save.dark_fog === false ? 'peaceful' : ''].filter(Boolean).join(' · ');
+  if (seed) out.push(seed);
+  if (typeof save.play_time_h === 'number') out.push(`Play time ${fmtPlayTime(save.play_time_h)}`);
+  if (save.saved_with) out.push(`Saved with game ${save.saved_with}`);
+  return out;
+};
+
+// One card per world, running first.
+export function worldCards(list, state) {
+  const worlds = ((list && list.worlds) || []).slice();
+  worlds.sort((a, b) => (b.running - a.running) || String(a.name).localeCompare(String(b.name)));
+  const now = (state && state.now) || Date.now() / 1000;
+  return worlds.map((x) => {
+    const badges = [];
+    if (x.running) badges.push('RUNNING');
+    if (x.large) badges.push('large world');
+    if (!x.has_save) badges.push('new game');
+    const lines = facts(x.save);
+    if (x.last_played) lines.push(`Last played ${fmtAgo(x.last_played, now)}`);
+    if (x.size) lines.push(`Size ${fmtBytes(x.size)}${x.large ? ' (large: loading takes a few minutes)' : ''}`);
+    if (x.mod_files && x.mod_files.length) lines.push(`Mod data in the save: ${x.mod_files.join(', ')}`);
+    if (x.has_save && !x.has_server) lines.push('No .server file: players join with fresh mechas.');
+    if (typeof x.backups === 'number') lines.push(`${x.backups} backup${x.backups === 1 ? '' : 's'}`);
+    return {
+      id: x.id,
+      name: x.name || x.id,
+      gameName: x.save && x.save.game_name && x.save.game_name !== x.name ? x.save.game_name : '',
+      running: !!x.running,
+      badges,
+      lines,
+      load: can(state, 'load', x),
+      rename: can(state, 'rename', x),
+      delete: can(state, 'delete', x),
+    };
+  });
+}
+
+// The choice the Load button opens. A world loads at a restart of the game: when nobody is connected (the default),
+// or now, which disconnects whoever is on.
+export function loadDialog(world, state) {
+  const n = state && typeof state.players === 'number' ? state.players : 0;
+  return {
+    title: `Load ${world.name || world.id}`,
+    text: `The server saves the running world and restarts with ${world.id}.`
+      + (world.large ? ' It is a large world: loading takes a few minutes.' : ''),
+    options: [
+      { when: 'idle', label: 'When nobody is connected (5 minutes without players)', checked: true },
+      { when: 'now', label: n ? `Now (${n} player${n === 1 ? '' : 's'} will be disconnected)` : 'Now', checked: false },
+    ],
+    // Asked again when the server answers players-connected.
+    confirmNow: (players) => `${players} player${players === 1 ? ' is' : 's are'} connected and will be disconnected. `
+      + 'Load now anyway?',
+  };
+}
+
+const STATUS_TEXT = { ok: 'Ready', warn: 'Ready, with warnings', 'needs-confirm': 'Needs a tick',
+  copying: 'Still being copied', refused: 'Refused' };
+
+// The rows of the import panel (GET /api/import).
+export function importRows(scan) {
+  return ((scan && scan.sets) || []).map((s) => {
+    const warn = (s.warnings || []).map((x) => x.text || String(x.code || ''));
+    return {
+      name: s.name,
+      source: s.source,
+      from: s.source === 'save-folder' ? 'an old named save in the Save folder' : 'the import folder',
+      status: s.status,
+      statusText: STATUS_TEXT[s.status] || s.status,
+      tone: s.status === 'refused' ? 'bad' : s.status === 'ok' ? 'ok' : 'warn',
+      title: (s.save && s.save.game_name) || s.name,
+      facts: [...facts(s.save), s.size ? `Size ${fmtBytes(s.size)}` : ''].filter(Boolean),
+      refused: (s.refused || []).map(String),
+      warnings: warn,
+      needsConfirm: s.status === 'needs-confirm',
+      suggestedId: s.suggested_id || '',
+      canImport: ['ok', 'warn', 'needs-confirm'].includes(s.status),
+    };
+  });
+}
+
+// The Backups tab: a world filter (default: the running world) and the rows, newest first.
+export function backupGroups(backups, worlds, filter) {
+  const all = (backups && backups.backups) || [];
+  const names = {};
+  for (const x of (worlds && worlds.worlds) || []) names[x.id] = x.name || x.id;
+  const ids = [...new Set(all.map((b) => b.world || '').filter(Boolean))];
+  const active = worlds && worlds.active;
+  if (active && !ids.includes(active)) ids.unshift(active);
+  const pick = filter === 'all' || ids.includes(filter) ? filter : (active || ids[0] || 'all');
+  const rows = all.filter((b) => pick === 'all' || (b.world || '') === pick).map((b) => ({
+    name: b.name,
+    ref: b.world ? `${b.world}/${b.name}` : b.name,
+    world: b.world || '',
+    worldName: names[b.world] || b.world || '',
+    when: String(b.time || '').replace(/^(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-\d\d$/, '$1 $2:$3'),
+    reason: REASON[b.reason] || b.reason,
+    playTime: fmtPlayTime(b.play_time_h),
+    size: fmtBytes(b.size),
+    legacy: !!b.legacy,
+    running: !!(active && b.world === active),
+    gone: !!(b.world && !(b.world in names)),
+  }));
+  return {
+    filter: pick,
+    options: [...ids.map((id) => ({ id, label: names[id] && names[id] !== id ? `${names[id]} (${id})` : id })),
+      { id: 'all', label: 'All worlds' }],
+    rows,
+    keep: backups && backups.keep,
+  };
+}
+
+const COMPRESSION = ['0: plain copies, full size, fastest', '1: fast, about 35-75% smaller',
+  '2: balanced (default), about 40-80% smaller', '3: strong, 1-2% smaller again, slower',
+  '4: smallest, slowest (minutes per GB); only for small saves or spare cores'];
+const SETTING_ROWS = [
+  ['backups_on', 'Backups', 'bool', 'Save backups while the server runs, at start and before updates.'],
+  ['backup_every', 'Back up every (minutes)', 'number', 'Taken right after the game\'s own autosave. 0: only at start '
+    + 'and before updates.'],
+  ['backup_keep', 'Backups to keep', 'number', 'Per world; the newest one before an update is kept as well.'],
+  ['backup_compression', 'Compression', 'choice', 'Runs on one core at the lowest priority.'],
+];
+const BADGE = { template: 'seeded from template', webui: 'set here', default: 'default' };
+
+// The Settings tab (GET /api/settings).
+export function settingsView(settings) {
+  if (!settings || !settings.values) return null;
+  const v = settings.values, o = settings.origin || {}, env = settings.env || {};
+  const r = settings.ranges || {};
+  const row = ([key, label, type, help]) => {
+    const e = env[key] || {};
+    const from = (o[key] && o[key].from) || 'default';
+    return {
+      key, label, type, help,
+      value: v[key],
+      min: r[key] ? r[key][0] : undefined,
+      max: r[key] ? r[key][1] : undefined,
+      choices: key === 'backup_compression' ? COMPRESSION.map((text, i) => ({ value: i, text })) : null,
+      badge: BADGE[from] || from,
+      stored: !!(o[key] && o[key].stored),
+      templateSays: e.differs ? `Template says ${e.var}=${e.raw} (ignored)` : '',
+      useTemplate: !!e.differs,
+    };
+  };
+  const mods = env.mods || {};
+  return {
+    backups: SETTING_ROWS.map(row),
+    mods: {
+      text: (v.mods || []).join('\n'),
+      badge: BADGE[(o.mods && o.mods.from) || 'default'],
+      installed: settings.mods_installed || [],
+      restartNeeded: !!settings.restart_needed,
+      templateSays: mods.differs ? `Template says MODS=${mods.raw} (ignored)` : '',
+      useTemplate: !!mods.differs,
+      stored: !!(o.mods && o.mods.stored),
+    },
+    pin: { set: !!(settings.pin && settings.pin.state === 'set'),
+      from: (settings.pin && settings.pin.from) || '' },
+  };
+}
+
+const KIND = { import: 'Import', backup: 'Back up now', restore: 'Restore', verify: 'Verify' };
+
+// The long action under way or just finished, or null.
+export function jobView(job) {
+  if (!job) return null;
+  const what = `${KIND[job.kind] || job.kind}${job.label && job.label !== 'now' ? `: ${job.label}` : ''}`;
+  if (job.running) return { id: job.id, title: what, text: 'Running. You can leave this page.', tone: 'busy',
+    running: true, canDismiss: false };
+  const r = job.result || {};
+  let text;
+  if (job.exit === 0 && r.ok !== false) {
+    if (job.kind === 'backup') text = r.backup ? `Made ${r.backup}.` : `No backup made: ${r.skipped || 'see the log'}.`;
+    else if (job.kind === 'import') text = `Imported as world ${r.id}.${r.load ? ' Loading it was requested.' : ''}`;
+    else if (job.kind === 'restore') {
+      text = !r.world ? `Restored as the new world ${r.id}.` : r.done ? `Restored over ${r.world}.`
+        : `Restore over ${r.world} requested; the server restarts for it as chosen.`;
+    }
+    else if (job.kind === 'verify') text = `OK: ${r.files} files checked.`;
+    else text = 'Done.';
+    return { id: job.id, title: what, text, tone: 'ok', running: false, canDismiss: true };
+  }
+  return { id: job.id, title: what, text: errorText(r.error, r.message), tone: 'bad', running: false,
+    canDismiss: true, error: r.error || '', players: r.players };
+}
+
+const ERRORS = {
+  'pin-required': 'Enter the PIN first.',
+  'wrong-pin': 'Wrong PIN.',
+  'too-many': 'Too many wrong PINs; wait a moment.',
+  csrf: 'Refused: reload the page and try again.',
+  host: READONLY.host,
+  busy: 'Another change is under way; try again in a moment.',
+  'job-running': 'Another long action is running; wait until it is done.',
+  'no-room': 'Not enough free disk space.',
+  'no-sign-in': 'The Steam window is only shown while a sign-in needs it.',
+  timeout: 'That took too long; the container log says what happened.',
+  network: 'No answer from the container.',
+};
+
+// A sentence for an error code; the server's own message when it has one (it names the world or file).
+export function errorText(code, message) {
+  if (message && !['csrf', 'pin-required', 'network'].includes(code)) return String(message);
+  return ERRORS[code] || (message ? String(message) : 'Something went wrong; the container log says what.');
+}

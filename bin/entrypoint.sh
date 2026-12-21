@@ -80,7 +80,8 @@ if [[ "$(id -u)" == 0 ]]; then
   if [[ -d /backups && -w /backups/. && "$(stat -c %u:%g /backups/.)" != "$PUID:$PGID" ]]; then chown "$PUID:$PGID" /backups/.; fi
   # Written again below by the dsp user, whose id may differ from the last start's. The setup page's status is from
   # the last start too (a restarted container keeps /tmp): without this, the health check would read it.
-  rm -f /tmp/dsp-mode /tmp/dsp-login/status.json
+  rm -f /tmp/dsp-mode /tmp/dsp-login/status.json /tmp/dsp-web.pid
+  rm -rf /tmp/dsp-web  # the WebUI's job files, made by the user of the last start
   exec setpriv --reuid "$PUID" --regid "$PGID" --init-groups "$0" "$@"
 fi
 if [[ -d /appdata && ! -L /data ]]; then echo "A volume at /appdata needs the container to start as root (it then runs as PUID:PGID). Remove the user setting, or mount /steam, /game, /mods and /data one by one." >&2; exit 1; fi
@@ -89,6 +90,21 @@ shift || true
 printf '%s\n' "$mode" >/tmp/dsp-mode 2>/dev/null || true
 # shellcheck source=lib.sh
 source /usr/local/bin/lib.sh
+# The WebUI (bin/dsp-web, port 6080 in the container): on all the time in mode server unless WEBUI=off. It runs in a
+# subshell that restarts it when it ends (5 s, after five quick ends 60 s); the subshell stays the same process
+# across every restart of server.sh (exec), so the page stays up through updates, switches and "needs attention",
+# and ends with the container. It ignores SIGHUP (server.sh's switch signal). Without it, the setup page appears
+# only while a setup or sign-in needs it (dsp-web --setup-only, firstrun.sh), as in 1.0.
+if [[ "$mode" == server && "${WEBUI:-on}" != [Oo][Ff][Ff] ]]; then
+  export DSP_WEBUI=on
+  ( trap '' HUP; n=0
+    while :; do
+      began=$SECONDS
+      "${DSP_WEB_CMD:-/usr/local/bin/dsp-web}" || true
+      if ((SECONDS - began > 60)); then n=0; fi
+      n=$((n + 1)); sleep $((n < 6 ? 5 : 60))
+    done ) &
+fi
 case "$mode" in
   shell)       start_display; exec bash "$@" ;;
   steam-login) exec /usr/local/bin/steam-login.sh "$@" ;;

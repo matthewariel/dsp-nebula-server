@@ -41,6 +41,10 @@ jobs:
         run: python3 tests/test_backup.py
       - name: Setup page steps
         run: node tests/test-tracker.mjs
+      - name: WebUI views
+        run: node tests/test-views.mjs
+      - name: WebUI server
+        run: python3 tests/test_web.py
 
   # Pull requests and main: build and look inside, nothing is pushed.
   build:

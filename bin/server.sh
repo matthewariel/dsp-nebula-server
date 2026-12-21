@@ -39,13 +39,15 @@ script_args=("$@")
 source /usr/local/bin/lib.sh
 mode="${DSP_MODE:-server}"
 # Only this script's own restarts (below) hand the open setup page on.
-[[ -n "${DSP_SIGNED_IN_AGAIN:-}${DSP_RESTART:-}" ]] || SETUP_PAGE_PID=""
+[[ -n "${DSP_SIGNED_IN_AGAIN:-}${DSP_RESTART:-}" ]] || { SETUP_PAGE_PID=""; SETUP_WEB_PID=""; }
 setup="${SETUP:-auto}"
 if [[ "$mode" == server ]]; then update=on; backups=on; worlds=on; else update=off; backups=off; worlds=off; fi
 WORKERS_DEFAULT=auto
 hooks="/usr/local/lib/dsp-nebula-server/hooks/$mode.sh"
 # shellcheck source=/dev/null
 if [[ -f "$hooks" ]]; then source "$hooks"; fi
+# Backups off for this mode: dsp-backup (and the keeper) read it, whatever the settings say.
+if [[ "$backups" == off ]]; then export DSP_BACKUPS_OFF=1; else unset DSP_BACKUPS_OFF; fi
 
 game=/data/game
 docs="/data/docs/Dyson Sphere Program"
@@ -94,6 +96,12 @@ world_apply() {
 # the import folder, SAVE once per value (a world id becomes a switch request), then a pending switch.
 save_stem=""
 DSP_WORLD=""
+# Settings (mode server): the WebUI's values win; a template variable only seeds the first value (dsp-backup
+# settings). MODS is read from there, so the setup and the updates build what the Settings tab says.
+if [[ "$mode" == server ]]; then
+  dsp-backup settings seed || log "WARNING: Settings: could not read or write data/settings.json"
+  MODS="$(dsp-backup settings get mods || printf '%s' "${MODS:-}")"; export MODS
+fi
 if [[ "$worlds" != off ]]; then
   printf '%s\n' "$$" >/tmp/dsp-server.pid
   dsp-backup world init >/dev/null || log "WARNING: Worlds: could not set up the saves folder (see the line above)"
@@ -105,6 +113,8 @@ if [[ "$worlds" != off ]]; then
     ((save_rc != 2)) || die "Not starting: SAVE=$SAVE cannot be loaded (see the line above)"
   fi
   world_apply
+  # The WebUI has a state to show from here on (the setup or the game's load replace it).
+  login_status server-starting
 fi
 
 start_display
@@ -265,7 +275,7 @@ if ! steam_ready; then
       steam_shutdown
       : >"$SIGN_IN_MARK"
       # The setup page, when it is open, stays open across the restart of this script (same process).
-      DSP_SIGNED_IN_AGAIN=1 SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" exec /usr/local/bin/server.sh "$@"
+      DSP_SIGNED_IN_AGAIN=1 SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec /usr/local/bin/server.sh "$@"
     fi
     steam_login_needed "The saved Steam sign-in has expired. Start this container again with SETUP left on (the default) and sign in on its setup page."
   fi
@@ -316,8 +326,9 @@ keeper_pid=""
 keeper_auto=off
 if [[ "$setup" != off && "$update" != off ]] && updates_on && declare -F mods_spec >/dev/null; then keeper_auto=on; fi
 if [[ "$backups" != off || "$keeper_auto" == on || "$worlds" != off ]]; then
-  keeper_keep="${BACKUP_KEEP:-12}"; [[ "$backups" != off ]] || keeper_keep=0
-  DSP_SERVER_PID=$$ DSP_GAME_LOG="$game/BepInEx/LogOutput.log" DSP_LOADED_SAVE="$loaded_stem" BACKUP_KEEP="$keeper_keep" \
+  # Its backup settings come from dsp-backup's settings (re-read when the WebUI changes them); DSP_BACKUPS_OFF (above)
+  # turns backups off for a mode without them.
+  DSP_SERVER_PID=$$ DSP_GAME_LOG="$game/BepInEx/LogOutput.log" DSP_LOADED_SAVE="$loaded_stem" \
     AUTO_UPDATE="$keeper_auto" DSP_UPDATE_SPEC="$(if [[ "$keeper_auto" == on ]]; then mods_spec; fi)" \
     DSP_SAVES="$saves" dsp-backup keeper &
   keeper_pid=$!
@@ -381,7 +392,7 @@ rollback_restart() {
   # The page, when it was open for the update, shows what happened while the previous pair starts.
   if [[ -n "$page_was_open" ]] && declare -F setup_page_start >/dev/null; then setup_page_start; login_status rolled-back "$msg"; fi
   [[ -z "${DSP_ROLLED_BACK:-}" ]] || return 0
-  DSP_ROLLED_BACK=1 DSP_UNATTENDED=1 DSP_RESTART=rollback SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" exec /usr/local/bin/server.sh "$@"
+  DSP_ROLLED_BACK=1 DSP_UNATTENDED=1 DSP_RESTART=rollback SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec /usr/local/bin/server.sh "$@"
 }
 
 page_was_open="${SETUP_PAGE_PID:-}"

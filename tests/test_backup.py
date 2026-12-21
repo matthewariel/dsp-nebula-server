@@ -1628,5 +1628,241 @@ class KeeperWorlds(WBase):
         self.assertEqual((w.request()["to"], w.request()["back"]), ("main", True))
         self.assertIn("30 minutes", w.state()["switch_failed"]["error"])
 
+class SettingsStore(Base):
+    """data/settings.json: the WebUI's values win; a template variable only seeds the first value."""
+
+    def setUp(self):
+        super().setUp()
+        self.data = Path(self.tmp.name) / "data"
+        self.data.mkdir()
+
+    def s(self):
+        return bk.Settings(self.data)
+
+    def stored(self):
+        return json.loads((self.data / "settings.json").read_text())
+
+    def test_precedence_seed_once_and_reset(self):
+        # Nothing stored: the environment, as before (modes that never seed keep it).
+        cfg = self.cfg(BACKUP_KEEP=5, BACKUP_EVERY=30, BACKUP_COMPRESSION=1)
+        self.assertEqual((cfg.keep, cfg.every, cfg.step), (5, 30, 1))
+        lines, err = quiet(self.s().seed)
+        self.assertEqual(lines, [])
+        d = self.stored()
+        self.assertEqual(d["values"], {"backups_on": True, "backup_keep": 5, "backup_every": 30,
+                                       "backup_compression": 1})
+        self.assertEqual((d["origin"]["backup_keep"]["from"], d["origin"]["backup_keep"]["raw"]), ("template", "5"))
+        self.assertEqual(oct((self.data / "settings.json").stat().st_mode & 0o777), "0o600")
+        # The WebUI changes one; the template then says something else: the WebUI's value stays, one line says so.
+        quiet(self.s().change, {"set": {"backup_keep": 24, "mods": ["A-B"]}})
+        os.environ["BACKUP_KEEP"] = "7"
+        lines, err = quiet(self.s().seed)
+        self.assertIn("Settings: BACKUP_KEEP=7 in the template is ignored; the WebUI's value 24 is used", err)
+        cfg = bk.Config()
+        self.assertEqual((cfg.keep, cfg.every), (24, 30))
+        show = self.s().show(mods_dir=str(Path(self.tmp.name) / "nomods"))
+        self.assertEqual((show["origin"]["backup_keep"]["from"], show["env"]["backup_keep"]["differs"],
+                          show["env"]["backup_every"]["differs"]), ("webui", True, False))
+        self.assertEqual((show["values"]["mods"], show["restart_needed"]), (["A-B"], False))
+        # Reset: the template's value applies at once.
+        r, _ = quiet(self.s().change, {"reset": ["backup_keep"]})
+        self.assertEqual((r["values"]["backup_keep"], r["origin"]["backup_keep"]["from"]), (7, "template"))
+        self.assertEqual(bk.Config().keep, 7)
+        # Seeding again stores it again (from: template).
+        quiet(self.s().seed)
+        self.assertEqual(self.stored()["origin"]["backup_keep"]["from"], "template")
+
+    def test_backups_off_from_template_and_webui(self):
+        os.environ["BACKUP_KEEP"] = "0"
+        quiet(self.s().seed)
+        self.assertEqual(self.stored()["values"], {"backups_on": False, "backup_compression": 2})
+        cfg = bk.Config()
+        self.assertEqual((cfg.on, cfg.keep, cfg.keep_setting), (False, 0, 12))
+        self.assertIn("Backups: off (BACKUP_KEEP=0)", bk.status_line(cfg))
+        quiet(self.s().change, {"set": {"backups_on": True}})
+        self.assertEqual((bk.Config().on, bk.Config().keep), (True, 12))
+        quiet(self.s().change, {"set": {"backups_on": False}})
+        self.assertIn("turned off in the WebUI", bk.status_line(bk.Config()))
+        # A mode without backups (a hook): off, whatever is stored.
+        quiet(self.s().change, {"set": {"backups_on": True}})
+        os.environ["DSP_BACKUPS_OFF"] = "1"
+        self.assertFalse(bk.Config().on)
+
+    def test_validation_all_or_nothing(self):
+        bad = [{"set": {"backup_keep": 0}}, {"set": {"backup_keep": 1001}}, {"set": {"backup_keep": "12"}},
+               {"set": {"backup_keep": True}}, {"set": {"backup_every": -1}}, {"set": {"backup_compression": 5}},
+               {"set": {"backups_on": "yes"}}, {"set": {"mods": ["not a mod"]}}, {"set": {"mods": ["A-B"] * 0 + ["x"]}},
+               {"set": {"mods": [f"A-M{i}" for i in range(31)]}}, {"set": {"nope": 1}}, {"reset": ["nope"]},
+               {"set": {"backup_keep": 3}, "reset": ["backup_keep"]}, {"other": 1}, [], {"set": []}]
+        for p in bad:
+            with self.assertRaises(bk.Fail, msg=p) as f:
+                self.s().change(p)
+            self.assertEqual(f.exception.code, "bad-request")
+        with self.assertRaises(bk.Fail):
+            self.s().change({"set": {"backup_keep": 3, "backup_every": "x"}})
+        self.assertFalse((self.data / "settings.json").exists())  # nothing half-written
+        ok, mods = bk.setting_check("mods", "A-B\nC-D-1.2.3, A-B")
+        self.assertEqual((ok, mods), (True, ["A-B", "C-D-1.2.3"]))
+        self.assertEqual(bk.mods_list("nebula-NebulaMultiplayerMod-0.9.27 Author.X-Some_Mod"),
+                         ["nebula-NebulaMultiplayerMod-0.9.27", "Author.X-Some_Mod"])
+        self.assertIsNone(bk.mods_list("a-b-c-d"))
+
+    def test_template_values_that_are_not_valid(self):
+        os.environ.update(BACKUP_COMPRESSION="9", BACKUP_EVERY="soon", MODS="Bad Mod!")
+        lines, err = quiet(self.s().seed)
+        self.assertNotIn("backup_compression", self.stored()["values"])
+        self.assertIn("BACKUP_COMPRESSION='9' in the template is not valid; using 2", err)
+        self.assertIn("MODS='Bad Mod!' in the template is not valid; using none", err)
+        # The shell gets an unreadable MODS as it is (dsp-mods then says what is wrong), as in 1.0.
+        out = subprocess.run([sys.executable, "-I", PATH, "settings", "get", "mods"], capture_output=True, text=True,
+                             env=dict(os.environ))
+        self.assertEqual(out.stdout, "Bad Mod!\n")
+
+    def test_cli_get_set_show_and_pin(self):
+        def cli(*args, stdin=None):
+            p = subprocess.run([sys.executable, "-I", PATH, "settings", *args], input=stdin, capture_output=True,
+                               text=True, env=dict(os.environ, MODS="A-B,C-D", WEBUI_PIN=""))
+            return p.returncode, p.stdout, p.stderr
+        self.assertEqual(cli("get", "mods")[1], "A-B C-D\n")
+        self.assertEqual(cli("get", "backups_on")[1], "on\n")
+        rc, out, _ = cli("set", "--json", stdin=json.dumps({"set": {"mods": ["X-Y"], "backup_every": 0}}))
+        out = json.loads(out)
+        self.assertEqual((rc, out["ok"], out["values"]["mods"], out["values"]["backup_every"]), (0, True, ["X-Y"], 0))
+        self.assertEqual(cli("get", "mods")[1], "X-Y\n")
+        rc, out, _ = cli("set", "--json", stdin="not json")
+        self.assertEqual((rc, json.loads(out)["error"]), (2, "bad-request"))
+        rc, out, err = cli("pin", "--json", stdin=json.dumps({"new": "8642"}))
+        self.assertEqual((rc, json.loads(out)["pin"]["state"]), (0, "set"))
+        self.assertNotIn("8642", err + (self.data / "settings.json").read_text())
+        rec = self.stored()["pin"]
+        self.assertTrue(bk.pin_matches("8642", rec))
+        self.assertFalse(bk.pin_matches("8643", rec))
+        self.assertFalse(bk.pin_matches(None, rec))
+        self.assertEqual((rec["from"], rec["iter"], rec["ver"]), ("webui", 200000, 1))
+        rc, out, _ = cli("pin", "--json", stdin=json.dumps({"new": "123"}))
+        self.assertEqual(json.loads(out)["error"], "bad-request")  # 4 to 64
+        rc, out, _ = cli("pin", "--json", stdin=json.dumps({"remove": True}))
+        self.assertEqual((self.stored()["pin"]["state"], self.stored()["pin"]["ver"]), ("off", 2))
+        self.assertIn("pin", cli("show")[1])
+
+    def test_pin_seed_once_and_reset(self):
+        os.environ["WEBUI_PIN"] = "1357"
+        quiet(self.s().seed)
+        rec = self.stored()["pin"]
+        self.assertEqual((rec["state"], rec["from"]), ("set", "template"))
+        quiet(self.s().set_pin, {"remove": True})
+        quiet(self.s().seed)  # removed in the WebUI: the template does not bring it back
+        self.assertEqual(self.stored()["pin"]["state"], "off")
+        r, err = quiet(self.s().reset_pin)  # the console recovery: the template's PIN applies again
+        self.assertEqual(r["pin"]["state"], "set")
+        self.assertTrue(bk.pin_matches("1357", self.stored()["pin"]))
+        self.assertEqual(self.stored()["pin"]["ver"], 3)
+        os.environ["WEBUI_PIN"] = ""
+        quiet(self.s().reset_pin)
+        self.assertNotIn("pin", self.stored())
+        os.environ["WEBUI_PIN"] = "abc"
+        _, err = quiet(self.s().seed)
+        self.assertIn("not 4 to 64", err)
+        self.assertNotIn("pin", self.stored())
+
+    def test_keeper_reloads_settings(self):
+        k = KeeperSteps.keeper(self)
+        self.assertFalse(quiet(k.reload_settings)[0])
+        quiet(self.s().change, {"set": {"backup_every": 5, "backup_keep": 3}})
+        changed, err = quiet(k.reload_settings)
+        self.assertTrue(changed)
+        self.assertEqual((k.cfg.every, k.cfg.keep), (5, 3))
+        self.assertIn("Backups: settings changed: keeping 3, every 5 min", err)
+        quiet(self.s().change, {"set": {"backups_on": False}})
+        quiet(k.reload_settings)
+        self.assertFalse(k.cfg.on)
+
+
+class BackUpNow(Base):
+    def test_json_and_lock(self):
+        self.save("mysave")
+        data = Path(self.tmp.name) / "data"
+
+        def now():
+            p = subprocess.run([sys.executable, "-I", PATH, "now", "manual", "--json"], capture_output=True, text=True,
+                               env=dict(os.environ, BACKUP_COMPRESSION="0"))
+            return p.returncode, json.loads(p.stdout)
+        rc, out = now()
+        self.assertEqual((rc, out["ok"], out["skipped"]), (0, True, ""))
+        self.assertTrue(out["backup"].endswith("_manual_mysave"))
+        self.assertIn(out["backup"], [b["name"] for b in bk.Worlds(bk.Config()).backups()["backups"]])
+        # While another backup is written (the lock is held): busy, exit 5.
+        import fcntl
+        fd = os.open(data / ".backup.lock", os.O_RDWR | os.O_CREAT)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            rc, out = now()
+            self.assertEqual((rc, out["ok"], out["error"]), (5, False, "busy"))
+            # The keeper's worker skips its backup then.
+            job = Path(self.tmp.name) / "job.json"
+            job.write_text(json.dumps({"reason": "hourly", "stem": "mysave"}))
+            r, err = quiet(bk.worker, bk.Config(), str(job))
+            self.assertEqual(r, 0)
+            self.assertIn("another backup is being written", err)
+        finally:
+            os.close(fd)
+        os.environ["BACKUP_KEEP"] = "0"
+        rc, out = now()
+        self.assertEqual((rc, out), (0, {"ok": True, "backup": None, "skipped": "backups are off"}))
+
+
+class Players(unittest.TestCase):
+    def test_proc_net_tcp(self):
+        with tempfile.TemporaryDirectory() as d:
+            head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            Path(d, "tcp").write_text(head
+                                      + "   0: 00000000:2116 00000000:0000 0A 00000000:00000000 00:00000000 00000000\n"
+                                      + "   1: 0100007F:2116 0100007F:C350 01 00000000:00000000 00:00000000 00000000\n"
+                                      + "   2: 0100007F:C350 0100007F:2116 01 00000000:00000000 00:00000000 00000000\n"
+                                      + "   3: 0100007F:2116 0100007F:C351 06 00000000:00000000 00:00000000 00000000\n")
+            Path(d, "tcp6").write_text(head + "   0: 00000000000000000000000000000000:2116 "
+                                       "0000000000000000FFFF00000A000002:D000 01 00000000:00000000 00:00000000 0\n")
+            self.assertEqual(bk.players(8470, proc_net=d), 2)  # established on the server's port only
+            self.assertEqual(bk.players(8471, proc_net=d), 0)
+
+
+class WorldExtras(WBase):
+    def setUp(self):
+        super().setUp()
+        self.set_of(self.saves, "_lastexit_")
+        quiet(self.w().init)
+
+    def test_dismiss_retry_save_override(self):
+        w = self.w()
+        self.assertEqual(w.dismiss(), {"dismissed": False})
+        w.set_state(switch_failed={"world": "x", "back_to": "main", "error": "x did not load", "at": 1})
+        self.assertEqual(quiet(w.dismiss)[0], {"dismissed": True})
+        self.assertNotIn("switch_failed", w.state())
+        with self.assertRaises(bk.Fail) as f:
+            w.retry()
+        self.assertEqual(f.exception.code, "refused")
+        w.set_state(needs_attention={"world": "main", "error": "x", "at": 1})
+        self.assertEqual(quiet(w.retry)[0], {"signalled": False})  # no server.sh: at the next start
+        self.assertIsNone(w.save_override())
+        os.environ["SAVE"] = "main"
+        self.assertEqual(w.save_override(), {"value": "main", "applied": False, "at": None})
+        quiet(w.save_var, "main")
+        so = w.save_override()
+        self.assertEqual((so["value"], so["applied"]), ("main", True))
+        self.assertEqual(w.status()["save_override"], so)
+        self.assertEqual(w.list()["save_override"], so)
+
+    def test_verify_and_restore_over_names_the_world(self):
+        cfg = bk.Config()
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")
+        w = self.w()
+        r, _ = quiet(w.verify, f"main/{name}")
+        self.assertEqual((r["backup"], r["world"], r["stem"], r["files"]), (name, "main", "_lastexit_", 2))
+        r, _ = quiet(w.restore_over, f"main/{name}", by="web")
+        self.assertEqual((r["world"], r["done"]), ("main", False))
+        self.assertEqual(w.request()["by"], "web")
+        del cfg
+
+
 if __name__ == "__main__":
     unittest.main()

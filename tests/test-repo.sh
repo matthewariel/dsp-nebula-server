@@ -152,8 +152,9 @@ for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 BACKUP_KEEP:12 BACKUP_EVERY:60 B
 done
 check "code default AUTO_UPDATE on" 'grep -qF "updates_on() { [[ \"\${AUTO_UPDATE:-on}\" != off" bin/update.sh'
 check "code default UPDATE_CHECK_HOURS 6" 'grep -qF "float(e.get(\"UPDATE_CHECK_HOURS\") or 6)" bin/dsp-backup'
-check "code default BACKUP_KEEP 12" 'grep -qF "env_int(\"BACKUP_KEEP\", 12," bin/dsp-backup && grep -qF "\${BACKUP_KEEP:-12}" bin/server.sh'
-check "code default BACKUP_EVERY 60" 'grep -qF "env_int(\"BACKUP_EVERY\", 60," bin/dsp-backup'
+check "code default BACKUP_KEEP 12" 'grep -qF "SETTINGS_DEFAULTS = {\"backups_on\": True, \"backup_keep\": 12," bin/dsp-backup'
+check "code default BACKUP_EVERY 60" 'grep -qF "\"backup_every\": 60," bin/dsp-backup'
+check "the keeper reads the settings, not a BACKUP_KEEP of its own" '! grep -qF "BACKUP_KEEP=" bin/server.sh'
 check "code default BACKUP_COMPRESSION 2" 'grep -qF "DEFAULT_STEP = 2" bin/dsp-backup'
 check "template: compression is a 0-4 dropdown, 2 first" '[[ "$(tpl_attr BACKUP_COMPRESSION Default)" == "2|0|1|3|4" ]]'
 check "template: automatic updates is on|off" '[[ "$(tpl_attr AUTO_UPDATE Default)" == "on|off" ]]'
@@ -170,8 +171,11 @@ done
 for what in "## Updates" "## Backups" "swap-1" "update=off" "SCHED_IDLE"; do
   check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
 done
-check "Dockerfile copies the new scripts" 'grep -qE "^COPY .*bin/update\.sh.*bin/dsp-backup /usr/local/bin/$" Dockerfile'
-check "inspect-image knows the new scripts" 'grep -qF "update\.sh" scripts/inspect-image.sh && grep -qF "dsp-backup" scripts/inspect-image.sh'
+check "Dockerfile copies the new scripts" 'grep -qE "^COPY .*bin/update\.sh.*bin/dsp-backup bin/dsp-web /usr/local/bin/$" Dockerfile'
+check "Dockerfile makes dsp-web executable" 'grep -qE "^ *(RUN chmod 755 .*)?/usr/local/bin/dsp-web( |$|\\\\)" Dockerfile'
+check "inspect-image knows the new scripts" 'grep -qF "update\.sh" scripts/inspect-image.sh && grep -qF "dsp-backup" scripts/inspect-image.sh && grep -qF "dsp-web" scripts/inspect-image.sh'
+check "workflow runs the WebUI tests" 'grep -qF "python3 tests/test_web.py" .github/workflows/build.yml && grep -qF "node tests/test-views.mjs" .github/workflows/build.yml'
+check "CONTRIBUTING lists the WebUI tests" 'grep -qF "python3 tests/test_web.py" CONTRIBUTING.md && grep -qF "node tests/test-views.mjs" CONTRIBUTING.md'
 
 # --- storage on an Unraid user share: the default stays /mnt/user, the advice is everywhere it should be
 pool_path=/mnt/cache/appdata/dyson-sphere-program-nebula
@@ -205,7 +209,30 @@ stopdesc="$(tpl_attr STOP_WAIT Description)"
 for what in "Strongly recommended" "Docker stop timeout 150" "Shutdown time-out" "Stop button" "last autosave"; do
   check "template: Stop wait help names '$what'" '[[ "$stopdesc" == *"$what"* ]]'
 done
-check "template: Stop wait help is shown" '[[ "$(tpl_attr STOP_WAIT Display)" == always ]]'
+# Slim template (1.1.0): shown are the game port, the WebUI port, Appdata and Backups; everything else is under
+# "Show more settings", as an override or a first value (the WebUI's Settings win).
+always="$(python3 -c 'import sys, xml.etree.ElementTree as E
+print("|".join(c.get("Target") for c in E.parse(sys.argv[1]).getroot().findall("Config") if c.get("Display") == "always"))' "$tpl")"
+check "template: only the game port, WebUI port, Appdata and Backups are always shown ($always)" '[[ "$always" == "8469|6080|/appdata|/backups" ]]'
+check "template: Stop wait is under more settings" '[[ "$(tpl_attr STOP_WAIT Display)" == advanced ]]'
+check "template: WEBUI on|off" '[[ "$(tpl_attr WEBUI Default)" == "on|off" && "$(tpl_attr WEBUI Display)" == advanced ]]'
+check "template: WEBUI_PIN is masked and empty" '[[ "$(tpl_attr WEBUI_PIN Mask)" == true && -z "$(tpl_attr WEBUI_PIN Default)" ]]'
+for var in TRASH_DAYS WORLD_LOAD_TIMEOUT_MIN; do check "template has $var" '[[ "$(tpl_attr "$var" Display)" == advanced ]]'; done
+for var in BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION MODS WEBUI_PIN; do
+  check "template: $var says it is a first value only" '[[ "$(tpl_attr "$var" Description)" == *"First value only"* ]]'
+done
+check "template: the WebUI port is the WebUI" '[[ "$(tpl_attr 6080 Default)" == 8479 ]] && grep -qF "<WebUI>http://[IP]:[PORT:6080]/</WebUI>" "$tpl"'
+over="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().findtext("Overview"))' "$tpl")"
+check "template: Overview mentions the WebUI" '[[ "$over" == *WebUI* ]]'
+for var in WEBUI WEBUI_PIN TRASH_DAYS WORLD_LOAD_TIMEOUT_MIN; do check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'; done
+for what in "## WebUI" "### PIN" "WEBUI=off" "seeded from template" "Use template value" "saves/import" "dsp-backup settings reset pin" "Back up now" "Host"; do
+  check "README names '$what'" 'grep -qF -- "$what" README.md'
+done
+for what in "## WebUI" "dsp-web --setup-only" "127.0.0.1:6081" "settings.json" "DNS rebinding" "poll_interval=None"; do
+  check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
+done
+check "compose: the WebUI stays on this machine by default" 'grep -qE "^      - \"127\.0\.0\.1:8479:6080/tcp\"" docker-compose.yml'
+check "compose has WEBUI and WEBUI_PIN" 'grep -qE "^      WEBUI: \"on\" " docker-compose.yml && grep -qE "^      WEBUI_PIN: \"\" " docker-compose.yml'
 check "template: ExtraParams keeps --stop-timeout=150" 'grep -qF "<ExtraParams>--init --stop-timeout=150</ExtraParams>" "$tpl"'
 check "template: Requires does not list the time-outs" 'python3 -c "import sys, xml.etree.ElementTree as E; sys.exit(\"timeout\" in E.parse(sys.argv[1]).getroot().findtext(\"Requires\").lower())" "$tpl"'
 for what in "## Stopping and Unraid's time-outs" "Strongly recommended" "Docker stop timeout" "Shutdown time-out" "52 s" "_lastexit_" "## Releases" "v1.0.0" "set the image tag to \`1\`" "\`dev\` is built from" "not for a live server" "0.9.27-r1" "CONTRIBUTING.md"; do
@@ -234,15 +261,19 @@ done
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup scripts/make-icon.py tests/test_mods.py tests/test_backup.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web scripts/make-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
-# The setup page: its script and the list of steps parse as JavaScript modules (when node is there).
+# The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse
+# as JavaScript modules (when node is there).
+check "index.html has no inline script" '[[ "$(grep -c "<script" web/index.html)" == 1 ]] && grep -qF "<script type=\"module\" src=\"app.js\"></script>" web/index.html'
+check "index.html has no inline event handlers" '! grep -qiE " on[a-z]+=" web/index.html'
+check "the page never sets innerHTML" '! grep -qF "innerHTML" web/app.js web/views.js'
+check "app.js loads tracker.js and views.js" 'grep -q "from '"'"'./tracker.js'"'"'" web/app.js && grep -q "from '"'"'./views.js'"'"'" web/app.js'
+check "app.js loads noVNC only when needed" 'grep -qF "import('"'"'./core/rfb.js'"'"')" web/app.js && ! grep -qE "^import .*core/rfb" web/app.js'
 if command -v node >/dev/null; then
-  sed -n '/<script type="module">/,/<\/script>/{/<\/\?script/d;p}' web/index.html >"$tmp/page.mjs"
-  cp web/tracker.js "$tmp/tracker.mjs"
-  for f in "$tmp/page.mjs" "$tmp/tracker.mjs" tests/test-tracker.mjs; do check "node --check ${f##*/}" 'node --check "$f"'; done
-  check "the page loads tracker.js" 'grep -q "from '"'"'./tracker.js'"'"'" web/index.html'
+  for f in app tracker views; do cp "web/$f.js" "$tmp/$f.mjs"; done
+  for f in "$tmp/app.mjs" "$tmp/tracker.mjs" "$tmp/views.mjs" tests/test-tracker.mjs tests/test-views.mjs; do check "node --check ${f##*/}" 'node --check "$f"'; done
 fi
 
 if ((fails)); then echo "$fails of $checks checks failed"; exit 1; fi

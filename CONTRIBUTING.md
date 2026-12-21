@@ -43,6 +43,8 @@ tests/test-lib.sh
 python3 tests/test_backup.py
 python3 tests/test_mods.py
 node tests/test-tracker.mjs
+node tests/test-views.mjs
+python3 tests/test_web.py
 ```
 
 `scripts/build.sh` builds the image and `scripts/inspect-image.sh IMAGE` checks it without starting it.
