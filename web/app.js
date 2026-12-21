@@ -4,7 +4,7 @@
 import { view, STEP_OF, STICKY } from './tracker.js';
 import {
   mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
-  jobView, errorText, validId,
+  jobView, errorText, validId, READONLY, ID_RULE,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -105,7 +105,12 @@ function renderSetup(m) {
   $('pin-pane').hidden = !pinNeeded;
   $('screen').hidden = pinNeeded;
   if (state && state.vnc && !pinNeeded && state.auth && state.auth.writable) startVnc();
-  else stopVnc();
+  else {
+    stopVnc();
+    // A sign-in is needed, but this address may not open the Steam window: say why instead of "connecting…".
+    const why = state && state.vnc && !pinNeeded && state.auth && state.auth.why_readonly;
+    if (why && READONLY[why]) $('vnc-state').textContent = READONLY[why];
+  }
 }
 
 function drawSteps(status) {
@@ -298,7 +303,8 @@ function jobCard() {
   const j = jobView(state && state.job);
   if (!j) return null;
   return h('div', { class: `card job ${j.tone}` }, h('b', {}, j.title), h('p', {}, j.text),
-    j.canDismiss ? h('button', { type: 'button', onclick: () => run(() => post('/api/job/dismiss', { id: j.id })) }, 'Dismiss') : null);
+    j.canDismiss ? h('button', { type: 'button', onclick: () => run(() => post('/api/job/dismiss', { id: j.id })) }, 'Dismiss') : null,
+    j.canCancel ? h('button', { type: 'button', onclick: () => run(() => post('/api/job/cancel', { id: j.id }), 'Stopping.') }, 'Stop') : null);
 }
 
 // -- Server
@@ -361,7 +367,7 @@ async function newWorld() {
     { name: 'id', label: 'Id (folder name)', placeholder: 'my-world', pattern: '[a-z0-9][a-z0-9_-]{0,39}', required: true },
     { name: 'name', label: 'Display name (optional)', maxlength: 80 }], ok: 'Make it' });
   if (!v) return;
-  if (!validId(v.id)) return note(errorText('bad-request', 'A world id is 1 to 40 characters: a-z, 0-9, - and _.'), 'bad');
+  if (!validId(v.id)) return note(errorText('bad-request', ID_RULE), 'bad');
   run(() => post('/api/worlds/new', { id: v.id, ...(v.name ? { name: v.name } : {}) }), `Made ${v.id}.`);
 }
 
@@ -418,7 +424,7 @@ function importRow(r) {
   const idIn = h('input', { value: r.suggestedId, pattern: '[a-z0-9][a-z0-9_-]{0,39}', 'aria-label': 'World id', size: 20 });
   const tick = r.needsConfirm ? h('input', { type: 'checkbox', id: `mm-${r.name}` }) : null;
   const go = async (load) => {
-    if (!validId(idIn.value)) return note('A world id is 1 to 40 characters: a-z, 0-9, - and _.', 'bad');
+    if (!validId(idIn.value)) return note(ID_RULE, 'bad');
     let when = 'no';
     if (load) {
       const v = await dialog({ title: `Import and load ${idIn.value}`, choice: { name: 'when',
@@ -488,7 +494,15 @@ async function restoreOver(b) {
   if (!v) return;
   const send = (force) => post('/api/backups/restore', { backup: b.ref, mode: 'over',
     ...(running ? { when: v.when } : {}), ...(force ? { force: true } : {}) });
-  run(() => send(false), 'Restore started.');
+  // "Now" with players on: asked again, as for Load (the server refuses it otherwise).
+  let force = false;
+  const n = (state && state.players) || 0;
+  if (running && v.when === 'now' && n > 0) {
+    const d = loadDialog({ id: b.world }, state);
+    if (!(await dialog({ title: 'Players are connected', text: d.confirmNow(n), ok: 'Restore now', danger: true }))) return;
+    force = true;
+  }
+  run(() => send(force), 'Restore started.');
 }
 
 // -- Settings

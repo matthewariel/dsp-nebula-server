@@ -271,28 +271,37 @@ running world only.
 | `saves/` | `DSP_WORLDS`; default `/appdata/saves`, else `/data/saves` (Compose with separate volumes) |
 | `saves/README.txt` | written at every start: which world runs, what goes where |
 | `saves/import/` (`done/`, `rejected/`) | drop zone; sources move to `done/` after an import, refused ones to `rejected/` with `<name>.why.txt` |
-| `saves/worlds/<id>/` | `world.json` (`id`, `name`, `created`, `source`, `last_played`), `<id>.dsv` + its other files while the world is not running, `previous/` (the Save folder's other files from its last switch-out, one generation), `RUNNING.txt` on the running world |
+| `saves/worlds/<id>/` | `world.json` (`id`, `name`, `created`, `source`, `last_played`), `<id>.dsv` + its other files while the world is not running, `previous/` (the Save folder's other files from its last good switch-out, one generation; `previous/failed-<time>/` what a load that failed left), `kept/` (other named saves, as 1.0's Save folder may hold; never deleted), `RUNNING.txt` on the running world; `previous.restore/` only while a restore over it runs |
 | `saves/trash/<time>_<id>/` | deleted worlds, purged at a start after `TRASH_DAYS` (14) days |
-| `backups/<id>/` | that world's backups (the 1.0 ones stay in `backups/` and count as `legacy_world`'s, `main`) |
-| `data/.world-state.json` | `{active, since, previous, legacy_world, pending_load, switch_failed, needs_attention}` |
+| `backups/<id>/` | that world's backups (the 1.0 ones stay in `backups/` and count as `legacy_world`'s, `main`, when they are older than `migrated_at`; newer ones there, or any on an install without a migration, belong to no known world: listed with world `""`, never pruned, restored only with `--new`) |
+| `data/.world-state.json` | `{active, since, previous, legacy_world, migrated_at, pending_load, switch_failed, needs_attention, retry}`; like the request, written to a temporary file that is fsynced, renamed over, and the folder fsynced |
 | `data/.world-request.json` | the pending request, `{action: switch, to, when: idle\|now, by, created}` or `{action: restore, backup, when}`; plus `journal` once `world apply` has begun |
 | `data/.save-applied` | `{value, identity}`: SAVE applies once per value and file |
 | `data/.worlds.lock` | `flock`: every command that changes worlds takes it (10 s, then `busy`); `world apply` waits for it |
 | `/tmp/dsp-server.pid` | `server.sh`'s pid (the same across its `exec`s); `world load --now` sends SIGHUP to it, only when `/proc/<pid>/cmdline` names `server.sh` |
 
-World id: `[a-z0-9][a-z0-9_-]{0,39}`, not `import`, `previous`, `trash`, `worlds`, `done`, `rejected`, `saves` or
-`restored-*`. It is the folder name and the name passed to `-load`, and never changes; the display name is in
-`world.json`.
+World id: `[a-z0-9][a-z0-9_-]{0,39}`, not `import`, `previous`, `trash`, `worlds`, `done`, `rejected`, `saves`,
+`world`, `kept` or `restored-*`. It is the folder name and the name passed to `-load`, and never changes; the display
+name is in `world.json` (`world.json` and `RUNNING.txt` are never part of a save set).
 
 **Start** (`server.sh`, before the setup and Steam, the game stopped): `world init` (folders, README, stale staging
 folders, trash purge; with no state yet, migration: the saves in `Save/` become world `main` in place, nothing
 moves; then every good set in `import/` is imported; with still no world running, the first imported world, else
-an existing one, else a new empty `main`), then SAVE (`world save-var`), then `world apply`.
+an existing one, else a new empty `main`; a restore over a world that was cut short is finished, or its save put
+back), then `world apply` when a request is pending (a SAVE never replaces it), then SAVE (`world save-var`), then
+`world apply --final`. With no request, `world apply` puts the active world's save back into an empty `Save/` (a
+switch cut short whose record was lost), and `--final` keeps a world that needed attention waiting (exit 3) across
+restarts, unless `world retry` set `retry` for one more go.
 
 **Switch** (`world apply`, journal steps in the request, each written before the next step starts):
-`picked` (the running world's newest complete regular `.dsv` and its set; none complete while `.dsv` files exist:
-refused, nothing moves, `switch_failed`), `filed` (that set renamed to `worlds/<from>/<from>.*`, the `.dsv` last),
-`cleared` (everything else in `Save/` to `previous.new/`), `swapped` (`previous.new/` becomes `previous/`),
+`picked` (the running world's newest complete regular `.dsv` and its set, or, for a world that never finished
+loading (`back`, or `pending_load` on it), its own `<id>.dsv` when complete; none complete while `.dsv` files exist:
+refused, nothing moves, `switch_failed`; a `.dsv` in `Save/` that is another world's own `<id>.dsv`, missing from
+its folder, is a switch cut short whose journal is lost: needs attention, nothing moves), `filed` (that set renamed
+to `worlds/<from>/<from>.*`, the `.dsv` last), `cleared` (other named saves, not `_*` or `restored-*`, to `kept/`;
+everything else in `Save/` to `previous.new/`), `swapped` (`previous.new/` becomes `previous/` when it holds
+anything; for a world that never loaded it goes to `previous/failed-<time>/` instead, so its last good autosaves
+stay),
 `moved-in` (`worlds/<to>/<to>.*` into `Save/`, the `.dsv` last), then the records: `RUNNING.txt`, `last_played`,
 state (`active`, `pending_load`), the request deleted. A container stopped at any point, or a disk error (exit 3:
 `server.sh` waits on needs-attention; the next try goes on), resumes from the journal. Renames only; across file
@@ -309,9 +318,12 @@ carries it out. An update restart pending at the same time is done by the same r
 that (`server.sh` greps the log) or `WORLD_LOAD_TIMEOUT_MIN` (30) passing (the keeper) runs `world failed`: a
 request back to the world before (`back: true`), `switch_failed` with the log's last error line. When the world gone
 back to fails too, or there was none: `needs_attention`, and `server.sh` waits (no cpu, no restart loop) for a new
-request (SIGHUP) or a stop. The health check is unhealthy while it waits.
+request (SIGHUP) or a stop; a restart or reboot keeps it waiting (`world apply --final`), and *Try again* (`world
+retry`) gives the world one more go. The health check stays healthy while it waits (an autoheal restart would only
+land there again).
 
-**SAVE** (`world save-var`): a world id that is not running becomes a switch request; a stem in `Save/` is loaded
+**SAVE** (`world save-var`): never while a request is pending (it waits for the next start, and is not recorded);
+a world id that is not running becomes a switch request; a stem in `Save/` is loaded
 at this start (1.0 behaviour) when its `.dsv` is complete; either is recorded in `.save-applied` with its identity
 (the world's `created`, or the save's header time, tick and size) and not applied again until SAVE changes, the file
 is replaced, or SAVE is emptied (which clears the record).
@@ -339,7 +351,7 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world new ID [--name TEXT]` / `world rename ID TEXT` | `id` (, `name`) |
 | `world delete ID --confirm ID` | `id`, `trash` |
 | `world restore BACKUP --new [--id ID] [--name TEXT]` | `id`, `backup`, `from_world` |
-| `world restore BACKUP --over [--now [--force]]` | `id`, `backup`, `done` (true: an idle world, done now; false: a request for the running one), `signalled` |
+| `world restore BACKUP --over [--now [--force]]` | `id`, `backup`, `done` (true: an idle world, done now; false: a request for the running one), `signalled`. An idle world: unpacked and checked first without the worlds lock (100 MB/s and paused while the game saves, when it runs), then renames only under the lock, its old set held in `previous.restore/` until done (refused while a switch of that world is under way); a backup of no known world: `refused` |
 | `world backups` | `folder`, `keep`, `backups` [{`name`, `world`, `legacy`, `reason`, `time`, `size`, `compressed`, `game_version`, `stem`, `play_time_h`}] |
 | `world restore BACKUP --over ... [--by web]` | also `world`: the world it restores over (the backup's own, not always the running one) |
 | `world verify BACKUP` | `backup`, `world`, `legacy`, `files`, `stem`, `game_version`; at the lowest priority and 100 MB/s |
@@ -393,7 +405,14 @@ environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turn
 - The PIN: pbkdf2-sha256, 200 000 rounds, 16-byte salt; `WEBUI_PIN` seeds it once when the file has no `pin` at all
   (a removed PIN is `{"state": "off"}` and is not seeded again). `ver` goes up at every change. `settings reset pin`
   deletes it and seeds from `WEBUI_PIN` again (the console recovery). Neither the PIN nor its hash is ever logged
-  or put in argv: `settings set` and `settings pin` read JSON on stdin.
+  or put in argv: `settings set` and `settings pin` read JSON on stdin. `server.sh` unsets `WEBUI_PIN` after the
+  seed, so the game, Steam and mods never see it.
+- A file that is there but cannot be read (not JSON, a permission error) is never taken for "no PIN": the backup
+  settings fall back to the template's values and the defaults, but reading the PIN raises (the WebUI is read-only,
+  `settings-unreadable`) and every write refuses; only `settings reset pin` moves it aside
+  (`settings.json.bad-<time>`) and starts again from the template.
+- Run as root (the Unraid console, `docker exec`), `dsp-backup` first starts itself again as `PUID:PGID` through
+  `setpriv`, as `entrypoint.sh` does, so the files it writes stay the server's.
 
 ## WebUI
 
@@ -412,14 +431,19 @@ pid. With the WebUI off (`WEBUI=off`, the `steam-login` mode, added modes), `set
 tests/test-lib.sh checks).
 
 **Cost.** `serve_forever(poll_interval=None)`: the accepting thread blocks in `select` until a connection comes; no
-timers, no background threads at rest. It sets nice 19 and `ionice -c3` on itself at start (not `SCHED_IDLE`: the
-page must answer when the game keeps every cpu busy), and long jobs lower themselves further. Thread stacks are
-256 KB; at rest it holds about 30 MB (the test bound is 64 MB). One request per connection (`Connection: close`), a
-10 s socket timeout, at most 16 handler threads (then a raw 503 with `Retry-After: 2`), at most 4 relays, a listen
-queue of 32, POST bodies up to 4096 bytes with a `Content-Length`. No access log. Every read is cached until the
+timers; one watchdog thread, blocked with no timeout while no request is being read. It sets nice 19 and
+`ionice -c2 -n7` on itself at start (not `SCHED_IDLE` or the idle disk class: the page and quick actions must answer
+when the game keeps every cpu busy or writes a save), and long jobs lower themselves further. Thread stacks are
+256 KB; at rest it holds about 30 MB (the test bound is 64 MB). One request per connection (`Connection: close`),
+which must arrive whole (line, headers, body) within 10 s of the accept (the watchdog shuts the socket), at most 16
+handler threads and 8 from one address (then a raw 503 with `Retry-After: 2`), at most 4 relays (TCP keepalive:
+a sleeping browser frees its view within about 90 s), a listen queue of 32, POST bodies up to 4096 bytes with a
+`Content-Length`. Quick actions past 30 s get SIGTERM, then SIGKILL 5 s later. A running backup or verify can be
+stopped (`/api/job/cancel`, SIGTERM; import and restore never). No access log. Every read is cached until the
 file it comes from changes (`st_ino`, `st_mtime_ns`, `st_size`): status.json, the world state and request,
-settings; the world list for 5 s and backups for 15 s, both dropped after any action; players for 5 s (read from
-`/proc/net/tcp` and `tcp6`, no process); the game's port once found in the log. Reads import `dsp-backup` as a
+settings; the world list and the import scan for 5 s and backups for 15 s, all dropped after any action; players
+for 5 s (read from `/proc/net/tcp` and `tcp6`, no process); the game's port once found in the log (then only that
+line's bytes are read again). Reads import `dsp-backup` as a
 module and call the same functions as its JSON commands; every change runs `dsp-backup` as a process (argv a list,
 never a shell). Quick actions (load, cancel, new, rename, delete, dismiss, retry, settings, PIN) run one at a time
 with a 30 s limit; long ones (import, restore, back up now, verify) run in a single job slot, answer 202 at once,
@@ -435,14 +459,21 @@ POST, the sign-in too, needs `Content-Type: application/json`, `X-DSP-Request: 1
 `Sec-Fetch-Site: same-origin` when the browser sends it (else 403 `csrf`). Because `Origin == Host` does not stop
 DNS rebinding and browsers apply no same-origin rule to WebSockets, without a PIN changes and the relay are
 accepted only for a `Host` that is an IP address, `localhost`, a single-label name or one ending in `.local`,
-`.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain` (else read-only, `why_readonly: host`). With a PIN,
+`.lan`, `.home`, `.home.arpa`, `.internal`, `.localdomain` or `.fritz.box` (else read-only, `why_readonly: host`),
+and only from a client address on a home network: private, loopback, link-local, ULA or CGNAT `100.64.0.0/10`
+(else `why_readonly: outside`: a port forwarded from the internet). The `/api/*` lists (all but `/api/state`)
+follow the same `Host` rule, or need a session. A `settings.json` that cannot be read makes every request
+read-only (`why_readonly: settings`, 503 `settings-unreadable`), never cached. With a PIN,
 every POST but the sign-in and the relay need the session cookie `dsp_session_<port>`
 (`expiry ‖ HMAC-SHA256(key, expiry ‖ ver ‖ salt)`, key in `data/.web-secret`, `HttpOnly; SameSite=Strict`, 30 days;
 any PIN change ends every session). The cookie name carries the port so two servers on one host keep apart. Wrong
-PINs: 5 per address per minute, then 429; 10 in all within 10 minutes, then no new sign-ins for 10 minutes;
-`X-Forwarded-For` is never trusted. Ids are checked against `[a-z0-9][a-z0-9_-]{0,39}`, backup names against their
-pattern, an import name must be in a fresh `scan` of that source, nothing starting with `-` reaches argv, options go
-as `--id=VALUE`. Every POST logs one line `WebUI: <address> <action> <target> -> ok|<error>` (never a PIN). The page
+PINs: each try is counted before the hash is computed (parallel tries cannot pass the limit) and given back when
+right; 5 per address per minute, then 429; 10 wrong in all within 10 minutes, then no new sign-ins for 10 minutes
+for the addresses that failed, while any other address keeps 3 tries; `X-Forwarded-For` is never trusted. Ids are
+checked against `[a-z0-9][a-z0-9_-]{0,39}`, backup names against their pattern (no control characters), texts must
+be printable on one line, an import name must be in a fresh `scan` of that source, nothing starting with `-`
+reaches argv, options go as `--id=VALUE`. Every POST logs one line `WebUI: <address> <action> <target> -> ok|<error>`
+with control characters escaped and only known setting keys (never a PIN). The page
 puts text in with `textContent` only. A reverse proxy must pass `Host` on unchanged.
 
 **The relay.** `GET /websockify` with `Upgrade: websocket`, only in the states with a Steam window (wine-prefix,
@@ -466,12 +497,13 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 | `POST /api/worlds/cancel`, `dismiss`, `retry` | `{}` | `world cancel` / `dismiss` / `retry` |
 | `POST /api/worlds/new`, `rename`, `delete` | `{id, name?}`, `{id, name}`, `{id, confirm}` | `world new` / `rename` / `delete --confirm=ID` |
 | `POST /api/import` (job) | `{name, source, id?, display?, allow_server_mismatch?, load: no\|idle\|now, force?}` | `world import` |
-| `POST /api/backups/now` (job) | `{}` | `now manual --json` |
+| `POST /api/backups/now` (job) | `{}` | `now manual --json` (holds the worlds lock while it runs: refused while a switch is under way, and a switch waits for it) |
 | `POST /api/backups/restore` (job) | `{backup, mode: new\|over, id?, name?, when?, force?}` | `world restore` |
 | `POST /api/backups/verify` (job) | `{backup}` | `world verify` |
 | `POST /api/settings` | `{set?, reset?}` | `settings set` (stdin) |
 | `POST /api/pin` | `{current?, new}` or `{current, remove: true}` | `settings pin` (stdin); `current` is checked in dsp-web |
 | `POST /api/job/dismiss` | `{id}` | clears a finished job |
+| `POST /api/job/cancel` | `{id}` | SIGTERM to a running backup or verify (an import or restore: `refused`) |
 
 `web/index.html` is the shell and CSS; `web/app.js` the page code (fetch, elements, the noVNC viewer loaded only
 when `vnc` is true); `web/views.js` pure functions of the state (tested by `tests/test-views.mjs`); `web/tracker.js`

@@ -231,6 +231,15 @@ done
 for what in "## WebUI" "dsp-web --setup-only" "127.0.0.1:6081" "settings.json" "DNS rebinding" "poll_interval=None"; do
   check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
 done
+# 1.1.0 review: what happens to other named saves, a rollback to 1.0, a world that keeps failing, and the WebUI's
+# limits are written down where users and maintainers look.
+for what in "saves/worlds/main/kept/" "Going back to 1.0.0 after switching worlds" "world unknown" "**Needs attention:**" "previous/failed-<time>/" "only from your home network"; do
+  check "README names '$what'" 'grep -qF -- "$what" README.md'
+done
+for what in "migrated_at" "previous.restore/" "ionice -c2 -n7" "world apply --final" "settings-unreadable" "100.64.0.0/10"; do
+  check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
+done
+check "template: SAVE also names a save in the Save folder" '[[ "$(tpl_attr SAVE Description)" == *"save name in the running world"* ]]'
 check "compose: the WebUI stays on this machine by default" 'grep -qE "^      - \"127\.0\.0\.1:8479:6080/tcp\"" docker-compose.yml'
 check "compose has WEBUI and WEBUI_PIN" 'grep -qE "^      WEBUI: \"on\" " docker-compose.yml && grep -qE "^      WEBUI_PIN: \"\" " docker-compose.yml'
 check "template: ExtraParams keeps --stop-timeout=150" 'grep -qF "<ExtraParams>--init --stop-timeout=150</ExtraParams>" "$tpl"'

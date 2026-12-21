@@ -95,10 +95,16 @@ status and the lists) never needs the PIN.
 
 - It is plain HTTP. Keep it on your home network, or put a reverse proxy with TLS in front of it. A reverse proxy
   must pass the `Host` header on unchanged (most do by default).
-- Without a PIN, changes are accepted only when the page is opened by an IP address or a home-network name (a
-  name without dots, or one ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain`).
-  Opened by any other name (a reverse proxy's domain, a Tailscale name), the page is read-only until a PIN is
-  set. This stops a web site you visit from reaching the server through your browser (DNS rebinding).
+- Without a PIN, changes are accepted only from your home network (a private, link-local or Tailscale
+  address; a port forwarded from the internet is not), and only when the page is opened by an IP address or a
+  home-network name (a name without dots, or one ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`,
+  `.localdomain` or `.fritz.box`). Opened by any other name (a reverse proxy's domain, a Tailscale name), the page
+  is read-only and shows no lists: open it by the server's IP address and set a PIN there (*Settings > Access*);
+  after that the other address works with the PIN too. This stops a web site you visit from reaching the server
+  through your browser (DNS rebinding).
+- When `data/settings.json` cannot be read (a hand edit gone wrong, a disk error), the WebUI turns read-only
+  rather than guess whether there is a PIN; the log says why. `dsp-backup settings reset pin` in the console
+  moves the broken file aside and starts again from the template's values.
 - Every change is logged in the container log with the address it came from (never the PIN).
 
 **What it costs.** Nothing while nobody looks: the web server waits without waking up, runs at the lowest CPU and
@@ -113,10 +119,12 @@ Optional, 4 to 64 characters (6 or more recommended).
   value before the first start: it sets the first PIN.
 - **Use it:** the page asks for it the first time you change something (*Enter PIN* at the top), then remembers
   this browser for 30 days. Five wrong PINs from one address make it wait a minute; ten in all within 10 minutes
-  lock new sign-ins for 10 minutes.
+  lock new sign-ins for 10 minutes for the addresses that got it wrong (any other address still has 3 tries).
 - **Change or remove it:** *Settings > Access*, with the current PIN. Every browser has to enter the new one.
 - **Forgot it:** open the container's console (Unraid: container icon > *Console*) and run
-  `dsp-backup settings reset pin`. The template's `WEBUI_PIN` applies again; with none, there is no PIN.
+  `dsp-backup settings reset pin`. The template's `WEBUI_PIN`, if it has one, applies again; with none, there is
+  no PIN. (`dsp-backup` in the console runs as the server's user, `PUID`, by itself, so the files it writes stay
+  readable for the server.)
 
 ### WEBUI=off
 
@@ -177,7 +185,7 @@ and *Backups* are shown; everything else is under *Show more settings*.
 |---|---|
 | `WEBUI` | `on` (default): the WebUI runs all the time. `off`: only the setup page, when a sign-in needs it. See [WEBUI=off](#webuioff). |
 | `WEBUI_PIN` | Optional PIN for changes in the WebUI, 4 to 64 characters. First value only; change it in the WebUI. See [PIN](#pin). |
-| `SAVE` | A world id to switch to (see [Saves and worlds](#saves-and-worlds)), or the name of a save in the Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. Empty (normal): the running world goes on from its newest save. |
+| `SAVE` | A world id to switch to (see [Saves and worlds](#saves-and-worlds)), or the name of a save in the running world's Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. A switch already under way finishes first. Empty (normal): the running world goes on from its newest save. |
 | `TRASH_DAYS` | Days a deleted world stays in `saves/trash/` before it is removed for good. Default 14. |
 | `WORLD_LOAD_TIMEOUT_MIN` | Minutes a world may take to load after a switch before the server switches back to the world before. Default 30. |
 | `UPS` | Simulation speed in ticks per second. Empty: the game's default of 60. |
@@ -199,8 +207,9 @@ Nebula's own settings, such as the server password, are in
 `nebulaGameDescSettings.cfg` in the same folder. Edit them while the server is stopped.
 
 Both files only exist after the first start, which has already created a game. To set a password or
-your own galaxy settings before you play: start once, stop, edit the files, delete the saves in the
-Save folder, and start again.
+your own galaxy settings before you play: start once, stop, edit the files, start again, then WebUI > *Worlds* >
+*New world* and *Load* it (or in the console: `dsp-backup world new <id>`, then `dsp-backup world load <id> --now`).
+The new world is made with the edited settings; the first one stays as it was.
 
 ## Mods
 
@@ -231,7 +240,13 @@ saves/
   Stopping the server saves the game as `_lastexit_` and keeps the one before as `_lastexit_prev`; the next start
   loads the newest complete save (one cut short by a stop is skipped: see [Stopping](#stopping-and-unraids-time-outs)).
 - **Coming from 1.0:** the first start of 1.1 makes your saves world `main` where they are. Nothing moves, so going
-  back to 1.0.0 still works.
+  back to 1.0.0 still works. Other named saves in that folder (ones you picked with `SAVE` in 1.0) stay there
+  until the first switch away from `main`, which moves them to `saves/worlds/main/kept/`; nothing ever deletes
+  that folder. Copy one into `saves/import/` to make a world of it.
+- **Going back to 1.0.0 after switching worlds:** 1.0 sees only the world that is in the Save folder (the running
+  one). Clear `SAVE` first if it holds a world id: 1.0 does not know world ids and would not start. Backups 1.0
+  makes then land in the top of `backups/`; back on 1.1 they are listed as *world unknown*, never pruned, and can
+  only be restored as a new world.
 - **Bring in a save from your PC, with the WebUI:**
   1. On the PC, open `%USERPROFILE%\Documents\Dyson Sphere Program\Save\` and pick the newest save (recent
      progress is often `_lastexit_` or `_autosave_0`).
@@ -250,13 +265,17 @@ saves/
 - **The same by hand:** set `SAVE` to a world id and apply: it is applied once, so you do not have to clear it
   again (the WebUI shows a note while it is set). Or in the container's console: `dsp-backup world load <id>` (add
   `--now` to switch at once). If the new world does not load, the server switches back by itself and shows why on
-  the WebUI.
+  the WebUI. The world that failed keeps its save and its `previous/` folder (its autosaves from its last good
+  run) as they were; what the failed load left behind goes to `previous/failed-<time>/`.
+- **Needs attention:** when no world can be loaded (the one switched back to fails too), the server waits, with
+  the WebUI showing why, instead of restarting over and over; a container restart or reboot keeps waiting. Load
+  another world, or press *Try again*.
 - **Delete a world:** WebUI (*Delete*, then type the id), or `dsp-backup world delete <id> --confirm <id>`: it moves
   to `saves/trash/`. Its backups are kept. By hand: stop the server, then delete `saves/worlds/<id>/`. Never change
   `data/` by hand.
 - **New world:** WebUI > *Worlds* > *New world*: an empty world that becomes a new game, with the current
   `nebulaGameDescSettings.cfg`, when you load it.
-- Mods (`MODS`) are the same for every world.
+- Mods (*Settings > Extra mods*) are the same for every world.
 - The server backs up the running world by itself: see [Backups](#backups).
 
 Give the server time to save when it stops: see [Stopping and Unraid's time-outs](#stopping-and-unraids-time-outs).
@@ -345,7 +364,7 @@ the newest one made before an update. The WebUI's *Settings* tab changes all of 
   the ratios above, an estimate: about 6-8 GB per backup at `2` (12 backups: about 75-95 GB), and at `4` about
   5 GB but more than 2 hours of one core per backup.
 
-  The log says at every start how many backups there are, and warns (also on the setup page) when the kept ones
+  The log says at every start how many backups there are, and warns (also on the WebUI) when the kept ones
   would not fit on the disk. A backup is skipped rather than fill the disk the game saves to.
 - To open one outside the server: `tar --zstd -xf NAME.tar.zst` on Linux or macOS, 7-Zip or PeaZip on Windows.
 
@@ -357,8 +376,10 @@ With the WebUI: *Backups*, pick the world, then on a backup:
   is touched. Load it from *Worlds* when you like.
 - *Restore over <world>*: the backup replaces that world's progress (the save before goes to its `previous/`
   folder). For the running world the newest save is backed up first, and the server restarts for it, when nobody is
-  connected or now, as you choose.
-- *Verify* reads a backup through and checks every file.
+  connected or now, as you choose (*Now* asks again when players would be disconnected).
+- *Verify* reads a backup through and checks every file. A backup or a verify that runs can be stopped (*Stop*).
+- Restores and imports run at the lowest priority while the game runs, at most 100 MB/s, and pause while the game
+  saves.
 
 By hand, with `RESTORE`:
 
@@ -370,7 +391,8 @@ By hand, with `RESTORE`:
 4. Clear *Restore backup* again. While it stays set, later starts do not restore again, but setting it to another
    name does. `RESTORE` takes backups of the running world (and those from 1.0).
 
-Backups are kept per world, in `backups/<world>/`; those from 1.0 stay where they are and count as `main`'s.
+Backups are kept per world, in `backups/<world>/`; those from 1.0 stay where they are and count as `main`'s
+(only those made before the move to 1.1; see *Going back to 1.0.0* above).
 Another world's backup, or a backup as a world of its own: `dsp-backup world restore <world>/<name> --new` in the
 console (or the WebUI's Backups tab). By hand: `dsp-backup extract NAME /data/restore-here` unpacks a backup.
 

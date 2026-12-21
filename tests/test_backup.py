@@ -63,7 +63,9 @@ class Base(unittest.TestCase):
         self.env = {"DSP_SAVES": str(self.saves), "DSP_BACKUPS": str(self.backups),
                     "DSP_BACKUP_STATE": str(base / "state.json"), "BACKUP_COMPRESSION": "2", "BACKUP_KEEP": "12",
                     "DSP_DATA": str(base / "data"), "DSP_WORLDS": str(base / "saves"),
-                    "DSP_GAME_DIR": str(base / "game"), "DSP_SERVER_PIDFILE": str(base / "server.pid")}
+                    "DSP_GAME_DIR": str(base / "game"), "DSP_SERVER_PIDFILE": str(base / "server.pid"),
+                    # CI also runs these as root in the image: no switch to PUID for the CLI runs (drop_root)
+                    "DSP_BACKUP_AS_ROOT": "1"}
         self.old_env = dict(os.environ)
         os.environ.update(self.env)
         # Plenty of room unless a test says otherwise.
@@ -1862,6 +1864,331 @@ class WorldExtras(WBase):
         self.assertEqual((r["world"], r["done"]), ("main", False))
         self.assertEqual(w.request()["by"], "web")
         del cfg
+
+
+
+class SwitchSafety(Switch):
+    """The review's data-safety cases: a SAVE over a journal, a switch back after a failed load, named 1.0 saves,
+    the id "world", a restore over a world cut short, needs attention across restarts, a lost journal."""
+
+    def stop_after(self, step):
+        """main -> b, the container stopped right after journal STEP was written."""
+        w = self.request()
+        real = bk.Worlds.journal
+
+        class Killed(BaseException):
+            pass
+
+        def journal(self_, req, s):
+            real(self_, req, s)
+            if s == step:
+                raise Killed()
+        bk.Worlds.journal = journal
+        try:
+            with self.assertRaises(Killed):
+                quiet(w.apply)
+        finally:
+            bk.Worlds.journal = real
+            w.unlock()
+        return self.w()
+
+    def test_save_never_replaces_a_journal(self):
+        self.w().make_world("c", "C", "t")
+        self.set_of(self.root / "worlds" / "c", "c")
+        w = self.stop_after("filed")
+        r, err = quiet(w.save_var, "c")
+        self.assertEqual(r, (1, ""))
+        self.assertIn("waits", err)
+        self.assertEqual(w.request()["to"], "b")
+        self.assertFalse((self.data / ".save-applied").exists())  # applied at the next start instead
+        quiet(w.apply)
+        self.check_done(w)
+        self.assertEqual(quiet(w.save_var, "c")[0], (1, ""))
+        self.assertEqual(w.request()["to"], "c")  # now it applies
+
+    def test_lost_journal_half_swapped_needs_attention(self):
+        w = self.stop_after("moved-in")
+        w.drop_request()  # the journal is gone (the case the fsync and the SAVE rule now prevent)
+        w.make_world("c", "C", "t")
+        self.set_of(self.root / "worlds" / "c", "c")
+        quiet(w.load, "c")
+        before = self.layout()
+        with self.assertRaises(bk.Attention) as a:
+            quiet(w.apply)
+        w.unlock()
+        self.assertIn("b.dsv", str(a.exception))
+        self.assertEqual(self.layout(), before)  # nothing moved
+        # the CLI waits on it (exit 3, needs attention), never files b over main
+        p = subprocess.run([sys.executable, "-I", bk.__file__, "world", "apply", "--json"], capture_output=True,
+                           text=True)
+        self.assertEqual(p.returncode, 3)
+        self.assertEqual(self.w().state()["needs_attention"]["world"], "c")
+        self.assertEqual((self.root / "worlds" / "main" / "main.dsv").read_bytes(), self.lastexit)
+
+    def test_a_1_0_save_named_like_a_new_world_is_no_half_swap(self):
+        self.set_of(self.saves, "fresh", age=3000)
+        w = self.w()
+        quiet(w.new, "fresh")
+        quiet(w.load, "b")
+        r, _ = quiet(w.apply)
+        self.assertTrue(r["applied"])
+        self.assertTrue((self.root / "worlds" / "main" / "kept" / "fresh.dsv").exists())
+
+    def test_lost_journal_empty_save_folder_gets_its_save_back(self):
+        w = self.stop_after("cleared")
+        w.drop_request()
+        self.assertEqual(list(self.saves.glob("*.dsv")), [])
+        r, err = quiet(w.apply, True)
+        self.assertIn("moved it back", err)
+        self.assertEqual((self.saves / "main.dsv").read_bytes(), self.lastexit)
+        self.assertFalse((self.root / "worlds" / "main" / "main.dsv").exists())
+
+    def test_switch_back_keeps_previous(self):
+        bdir = self.root / "worlds" / "b"
+        (bdir / "previous").mkdir()
+        self.set_of(bdir / "previous", "_autosave_0", tick=77)
+        b_dsv = (bdir / "b.dsv").read_bytes()
+        w = self.request()
+        quiet(w.apply)
+        # the stop during the load wrote an exit save, newer than b.dsv
+        self.set_of(self.saves, "_lastexit_", tick=5, age=1)
+        self.assertEqual(quiet(w.failed, "did not load")[0], 0)
+        quiet(w.apply)
+        self.assertEqual(w.active(), "main")
+        self.assertEqual((bdir / "b.dsv").read_bytes(), b_dsv)  # its own save, not the exit save
+        self.assertEqual(bk.read_header(bdir / "previous" / "_autosave_0.dsv")["tick"], 77)  # kept
+        failed = list((bdir / "previous").glob("failed-*"))
+        self.assertEqual(len(failed), 1)
+        self.assertTrue((failed[0] / "_lastexit_.dsv").exists())
+        # Retry burns nothing either: the same again
+        quiet(w.load, "b")
+        quiet(w.apply)
+        self.assertEqual(quiet(w.failed, "again")[0], 0)
+        quiet(w.apply)
+        self.assertEqual(bk.read_header(bdir / "previous" / "_autosave_0.dsv")["tick"], 77)
+        self.assertEqual((bdir / "b.dsv").read_bytes(), b_dsv)
+
+    def test_empty_previous_new_does_not_rotate(self):
+        mdir = self.root / "worlds" / "main"
+        w = self.request()
+        quiet(w.apply)
+        quiet(w.load, "main")
+        quiet(w.apply)  # b had only b.dsv: nothing else to keep
+        self.assertFalse((self.root / "worlds" / "b" / "previous").exists())
+        self.assertTrue((mdir / "previous").is_dir())  # main's had autosaves: rotated as before
+
+    def test_named_saves_survive_switches(self):
+        self.set_of(self.saves, "MyOtherWorld", age=3000, name="Other")
+        for to in ("b", "main", "b", "main", "b"):
+            w = self.w()
+            quiet(w.load, to)
+            quiet(w.apply)
+            self.w().loaded()
+        kept = self.root / "worlds" / "main" / "kept"
+        self.assertEqual(sorted(p.name for p in kept.iterdir()), ["MyOtherWorld.dsv", "MyOtherWorld.server"])
+
+    def test_world_is_reserved_and_never_a_save_file(self):
+        self.assertTrue(bk.id_problem("world"))
+        self.assertTrue(bk.id_problem("kept"))
+        d = self.root / "worlds" / "x"
+        d.mkdir(parents=True)
+        self.set_of(d, "world")
+        (d / "world.json").write_text("{}")
+        self.assertEqual(sorted(p.name for p in bk.save_set(d, "world")), ["world.dsv", "world.server"])
+        self.assertEqual(self.w().free_id("!!!"), "save")
+
+    def test_needs_attention_survives_a_restart(self):
+        w = self.request()
+        quiet(w.apply)
+        quiet(w.failed, "x")
+        quiet(w.apply)  # back to main
+        self.assertEqual(quiet(w.failed, "main too")[0], 3)
+        # a docker restart: no request, the server must not start the broken world again
+        r, _ = quiet(self.w().apply, True)
+        self.assertIn("did not load", r["needs_attention"])
+        self.assertIsNone(quiet(self.w().apply)[0].get("needs_attention"))  # only the final call holds
+        # Try again: one more go
+        quiet(self.w().retry)
+        r, _ = quiet(self.w().apply, True)
+        self.assertNotIn("needs_attention", r)
+        self.assertEqual(quiet(self.w().failed, "still")[0], 3)  # fails again: waits, no loop
+        r, _ = quiet(self.w().apply, True)
+        self.assertIn("still", r["needs_attention"])
+        self.w().loaded()
+        self.assertNotIn("needs_attention", self.w().state())
+
+    def test_journal_written_whole(self):
+        w = self.request()
+        req = w.request()
+        self.assertEqual(req["to"], "b")
+        self.assertEqual([p.name for p in self.data.glob(".*.tmp")], [])
+
+
+class RestoreOverCutShort(WBase):
+    def setUp(self):
+        super().setUp()
+        self.set_of(self.saves, "_lastexit_")
+        quiet(self.w().init)
+        w = self.w()
+        w.make_world("two", "Two", "t")
+        self.folder = self.root / "worlds" / "two"
+        self.set_of(self.folder, "two", tick=7)
+        self.before = (self.folder / "two.dsv").read_bytes()
+
+    @needs_zstd
+    def test_stop_halfway_puts_the_save_back(self):
+        name, _ = quiet(bk.backup_set, bk.Config(), "manual", "_lastexit_")
+        shutil.move(str(self.backups / "main" / name), self.backups / "main" / name)
+        os.makedirs(self.backups / "two", exist_ok=True)
+        shutil.move(str(self.backups / "main" / name), self.backups / "two" / name)
+        real = bk.os.replace
+        n = [0]
+
+        class Killed(BaseException):
+            pass
+
+        def replace(src, dst):
+            if Path(dst).parent == self.folder and Path(src).parent.name.startswith(".restore-"):
+                n[0] += 1
+                if n[0] == 1:
+                    raise Killed()  # the first staged file is about to move in
+            return real(src, dst)
+        bk.os.replace = replace
+        try:
+            with self.assertRaises(Killed):
+                quiet(self.w().restore_over, f"two/{name}")
+        finally:
+            bk.os.replace = real
+        self.assertFalse((self.folder / "two.dsv").exists())
+        with self.assertRaises(bk.Fail) as f:
+            self.w().load("two")  # it would load as a new game
+        self.assertEqual(f.exception.code, "refused")
+        # a second restore never deletes the only copy
+        _, err = quiet(self.w().init)
+        self.assertIn("back in place", err)
+        self.assertEqual((self.folder / "two.dsv").read_bytes(), self.before)
+        self.assertFalse((self.folder / "previous.restore").exists())
+        r, _ = quiet(self.w().restore_over, f"two/{name}")
+        self.assertTrue(r["done"])
+        self.assertEqual(bk.read_header(self.folder / "previous" / "two.dsv")["tick"], 7)
+
+    def test_refused_while_a_switch_of_it_is_under_way(self):
+        w = self.w()
+        w.put_request({"action": "switch", "to": "two", "journal": {"from": "main", "step": "filed"}})
+        with self.assertRaises(bk.Fail) as f:
+            w.delete("two", "two")
+        self.assertEqual(f.exception.code, "busy")
+        w.put_request({"action": "switch", "to": "main", "journal": {"from": "two", "step": "filed"}})
+        with self.assertRaises(bk.Fail) as f:
+            w.delete("two", "two")
+        self.assertEqual(f.exception.code, "busy")
+
+
+class RollbackBackups(WBase):
+    """Root backups (1.0's place) written after the migration (1.0 run again after a switch) are no world's."""
+
+    def mk(self, folder, when, reason="hourly"):
+        folder.mkdir(parents=True, exist_ok=True)
+        p = folder / f"{time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(when))}_{reason}__lastexit_.tar.zst"
+        p.write_bytes(b"x")
+        return p.name[:-len(".tar.zst")]
+
+    def test_newer_root_backups_are_unknown(self):
+        self.set_of(self.saves, "_lastexit_")
+        now = time.time()
+        old = self.mk(self.backups, now - 86400)
+        quiet(self.w().init)
+        w = self.w()
+        self.assertEqual(w.state()["legacy_world"], "main")
+        st = w.state()
+        st["migrated_at"] = now - 3600
+        bk.write_json(self.data / ".world-state.json", st)
+        new = self.mk(self.backups, now - 60)
+        got = {b["name"]: b["world"] for b in self.w().backups()["backups"]}
+        self.assertEqual(got, {old: "main", new: ""})
+        self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=1)), [])  # the unknown one is never pruned
+        self.assertTrue((self.backups / f"{new}.tar.zst").exists())
+        with self.assertRaises(bk.Fail) as f:
+            self.w().restore_over(new)
+        self.assertEqual(f.exception.code, "refused")
+        with self.assertRaises(SystemExit):
+            bk.restore(bk.Config(), new)
+
+    def test_fresh_install_keeps_old_backups_unknown(self):
+        old = self.mk(self.backups, time.time() - 86400)
+        quiet(self.w().init)  # no saves: a new main, no migration
+        self.assertEqual(bk.Config().legacy_world, "")
+        self.assertEqual([b["world"] for b in self.w().backups()["backups"]], [""])
+        self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=1)), [])
+        self.assertTrue((self.backups / f"{old}.tar.zst").exists())
+
+
+class SafetyMisc(WBase):
+    def setUp(self):
+        super().setUp()
+        self.set_of(self.saves, "_lastexit_")
+        quiet(self.w().init)
+
+    def test_back_up_now_waits_for_a_switch(self):
+        w = self.w()
+        w.make_world("two", "Two", "t")
+        w.put_request({"action": "switch", "to": "two", "journal": {"from": "main", "step": "filed"}})
+        out = io.StringIO()
+        with redirect_stderr(io.StringIO()):
+            import contextlib
+            with contextlib.redirect_stdout(out):
+                rc = bk.cmd_now(bk.Config(), "manual", True)
+        self.assertEqual((rc, json.loads(out.getvalue())["error"]), (5, "busy"))
+
+    def test_keeper_confirms_the_load_with_backups_on(self):
+        w = self.w()
+        w.make_world("two", "Two", "t")
+        self.set_of(self.root / "worlds" / "two", "two")
+        quiet(w.load, "two")
+        quiet(w.apply)
+        glog = Path(self.tmp.name) / "LogOutput.log"
+        glog.write_text("Listening server on port 8470\n==== Game load completed ====\n")
+        status = Path(self.tmp.name) / "status.json"
+        status.write_text('{"state":"server-loading","since":1}\n')
+        os.environ["DSP_STATUS_FILE"] = str(status)
+        e = dict(os.environ, DSP_GAME_LOG=str(glog), DSP_SERVER_PID="424242", DSP_WORLD="two", BACKUP_KEEP="12")
+        k = bk.Keeper(bk.Config(), env=e, clock=time.time)
+        k.spawn = lambda *a: None
+        quiet(k.reload_settings)
+        quiet(k.step_backup)  # runs first, and sees the load too
+        quiet(k.step_world)
+        self.assertNotIn("pending_load", self.w().state())
+        self.assertEqual(json.loads(status.read_text())["state"], "server-running")
+
+    def test_settings_file_unreadable_is_never_written_over(self):
+        s = bk.Settings(self.data)
+        quiet(s.set_pin, {"new": "1234"})
+        good = (self.data / "settings.json").read_text()
+        (self.data / "settings.json").write_text(good[:-5])
+        with self.assertRaises(bk.SettingsUnreadable):
+            quiet(s.pin)
+        with self.assertRaises(bk.Fail) as f:
+            quiet(s.change, {"set": {"backup_keep": 3}})
+        self.assertEqual(f.exception.code, "settings-unreadable")
+        self.assertEqual((self.data / "settings.json").read_text(), good[:-5])
+        self.assertEqual(quiet(bk.Config)[0].keep, 12)  # backups go on with the template's values
+        quiet(s.reset_pin)  # the console's recovery
+        self.assertIsNone(s.pin())
+        self.assertTrue(list(self.data.glob("settings.json.bad-*")))
+
+    def test_root_reexecs_as_puid(self):
+        calls = []
+        real_uid, real_exec = bk.os.geteuid, bk.os.execvp
+        bk.os.geteuid = lambda: 0
+        bk.os.execvp = lambda f, a: calls.append(a)
+        os.environ.update(PUID="99", PGID="100")
+        os.environ.pop("DSP_BACKUP_AS_ROOT", None)
+        try:
+            bk.drop_root(["settings", "reset", "pin"])
+        finally:
+            bk.os.geteuid, bk.os.execvp = real_uid, real_exec
+        self.assertEqual(calls[0][:6], ["setpriv", "--reuid", "99", "--regid", "100", "--init-groups"])
+        self.assertEqual(calls[0][-3:], ["settings", "reset", "pin"])
 
 
 if __name__ == "__main__":

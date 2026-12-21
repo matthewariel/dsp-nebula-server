@@ -13,6 +13,8 @@ const REASON = { start: 'at start', hourly: 'scheduled', update: 'before an upda
   manual: 'by hand' };
 
 export const validId = (s) => typeof s === 'string' && ID.test(s);
+// The same words as dsp-web's and dsp-backup's message.
+export const ID_RULE = 'A world id is 1 to 40 characters: a-z, 0-9, - and _, starting with a letter or digit.';
 
 // 1.2 GB, 860 MB, 12 kB.
 export function fmtBytes(n) {
@@ -79,9 +81,13 @@ export function pollDelay(state, hidden) {
   return 10000;
 }
 
-const READONLY = {
-  host: 'This address is read-only: set a PIN in Settings to make changes from it, or open the page by the '
-    + 'server\'s IP address.',
+export const READONLY = {
+  host: 'This address is read-only without a PIN. Open the page by the server\'s IP address (for example '
+    + 'http://192.168.1.10:8479) and set a PIN there (Settings > Access); after that this address works with the PIN too.',
+  outside: 'Without a PIN, changes are accepted only from your home network. Set a PIN from there (Settings > '
+    + 'Access); after that this address works with the PIN.',
+  settings: 'The settings file cannot be read, so changes are off (it may hold a PIN). The container log says why; '
+    + 'dsp-backup settings reset pin in the container\'s console fixes it.',
   pin: 'Read-only until you enter the PIN.',
 };
 
@@ -385,7 +391,7 @@ export function jobView(job) {
   if (!job) return null;
   const what = `${KIND[job.kind] || job.kind}${job.label && job.label !== 'now' ? `: ${job.label}` : ''}`;
   if (job.running) return { id: job.id, title: what, text: 'Running. You can leave this page.', tone: 'busy',
-    running: true, canDismiss: false };
+    running: true, canDismiss: false, canCancel: !!job.cancellable };
   const r = job.result || {};
   let text;
   if (job.exit === 0 && r.ok !== false) {
@@ -409,6 +415,8 @@ const ERRORS = {
   'too-many': 'Too many wrong PINs; wait a moment.',
   csrf: 'Refused: reload the page and try again.',
   host: READONLY.host,
+  outside: READONLY.outside,
+  'settings-unreadable': READONLY.settings,
   busy: 'Another change is under way; try again in a moment.',
   'job-running': 'Another long action is running; wait until it is done.',
   'no-room': 'Not enough free disk space.',

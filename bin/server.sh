@@ -72,12 +72,14 @@ needs_attention() {
   wait "$pid" 2>/dev/null || true
   if [[ "$restart_for" == switch ]]; then
     trap '' HUP  # until the new run sets its own trap; a request stays in its file meanwhile
-    DSP_NEEDS_ATTENTION="" DSP_UNATTENDED=1 DSP_RESTART=switch exec /usr/local/bin/server.sh "${script_args[@]}"
+    DSP_NEEDS_ATTENTION="" DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
+      SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec /usr/local/bin/server.sh "${script_args[@]}"
   fi
   exit 1
 }
-# world_apply: carries out a pending switch (or restore) with the game stopped; see dsp-backup world apply. Sets
-# DSP_WORLD (the running world) and DSP_SWITCH_FAILED for status.json and the keeper.
+# world_apply [--final]: carries out a pending switch (or restore) with the game stopped; see dsp-backup world apply.
+# Sets DSP_WORLD (the running world) and DSP_SWITCH_FAILED for status.json and the keeper. --final (the last call
+# before the game starts): a world that needed attention when the server stopped still does (no restart loop).
 world_apply() {
   local out rc=0
   DSP_SWITCHING=""
@@ -85,7 +87,7 @@ world_apply() {
     DSP_SWITCHING="$(json_get to </data/.world-request.json)"; export DSP_SWITCHING
     login_status switching "Switching worlds${DSP_SWITCHING:+ to $DSP_SWITCHING}"
   fi
-  out="$(dsp-backup world apply --json)" || rc=$?
+  out="$(dsp-backup world apply --json "$@")" || rc=$?
   DSP_SWITCHING=""
   DSP_WORLD="$(json_get active <<<"$out")"
   DSP_SWITCH_FAILED="$(json_get switch_failed <<<"$out")"
@@ -93,7 +95,8 @@ world_apply() {
   if ((rc == 3)); then needs_attention "$(json_get error <<<"$out")"; fi
 }
 # Worlds, before anything else and with the game stopped: the folders, 1.0's saves as world main (nothing moves),
-# the import folder, SAVE once per value (a world id becomes a switch request), then a pending switch.
+# the import folder, a pending switch (finished first: SAVE never replaces it), then SAVE once per value (a world id
+# becomes a switch request, carried out at once).
 save_stem=""
 DSP_WORLD=""
 # Settings (mode server): the WebUI's values win; a template variable only seeds the first value (dsp-backup
@@ -101,10 +104,13 @@ DSP_WORLD=""
 if [[ "$mode" == server ]]; then
   dsp-backup settings seed || log "WARNING: Settings: could not read or write data/settings.json"
   MODS="$(dsp-backup settings get mods || printf '%s' "${MODS:-}")"; export MODS
+  # Stored now (dsp-web seeds it too): the game, Steam and the mods have no need of it in their environment.
+  unset WEBUI_PIN
 fi
 if [[ "$worlds" != off ]]; then
   printf '%s\n' "$$" >/tmp/dsp-server.pid
   dsp-backup world init >/dev/null || log "WARNING: Worlds: could not set up the saves folder (see the line above)"
+  if [[ -f /data/.world-request.json ]]; then world_apply; fi
   if [[ -z "${SAVE:-}" ]]; then
     rm -f /data/.save-applied
   else
@@ -112,7 +118,7 @@ if [[ "$worlds" != off ]]; then
     save_stem="$(dsp-backup world save-var "$SAVE")" || save_rc=$?
     ((save_rc != 2)) || die "Not starting: SAVE=$SAVE cannot be loaded (see the line above)"
   fi
-  world_apply
+  world_apply --final
   # The WebUI has a state to show from here on (the setup or the game's load replace it).
   login_status server-starting
 fi
@@ -251,7 +257,8 @@ if declare -F hook_prepare >/dev/null; then hook_prepare; fi
 if [[ "$restart_for" == switch ]]; then
   log "Worlds: a switch was requested; starting again to carry it out"
   trap '' HUP
-  DSP_UNATTENDED=1 DSP_RESTART=switch exec /usr/local/bin/server.sh "$@"
+  DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
+    exec /usr/local/bin/server.sh "$@"
 fi
 export STEAM_OFFLINE="${STEAM_OFFLINE:-1}"
 [[ -f "$STEAM_DIR/config/loginusers.vdf" ]] || steam_login_needed "Nobody has signed in to Steam yet. Start this container with SETUP left on (the default) and sign in on its setup page."
@@ -407,7 +414,8 @@ case "$restart_for" in
     keeper_end
     save_and_stop || log "WARNING: the save before the restart did not complete"
     log "Restarting the server to apply the update"
-    DSP_UNATTENDED=1 DSP_RESTART=update DSP_ROLLED_BACK="" exec /usr/local/bin/server.sh "$@" ;;
+    DSP_UNATTENDED=1 DSP_RESTART=update DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
+      SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec /usr/local/bin/server.sh "$@" ;;
   switch)
     # A switch of worlds (or a restore over the running one): the usual stop with its exit save, then this script
     # again, which files this world away and moves the next one in before Steam starts (world_apply).
@@ -419,7 +427,8 @@ case "$restart_for" in
     save_and_stop || log "Worlds: the save before the switch did not complete; the newest complete save goes with the world"
     log "Restarting the server to switch worlds"
     trap '' HUP
-    DSP_UNATTENDED=1 DSP_RESTART=switch DSP_ROLLED_BACK="" exec /usr/local/bin/server.sh "$@" ;;
+    DSP_UNATTENDED=1 DSP_RESTART=switch DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
+      SETUP_WEB_PID="${SETUP_WEB_PID:-}" exec /usr/local/bin/server.sh "$@" ;;
   rollback)
     log "Nebula did not load with this game; ending the game"
     end_game
@@ -439,7 +448,8 @@ if [[ "$worlds" != off ]] && ! grep -q '==== Game load completed ====' "$game/Be
   case "$fail_rc" in
     0) log "Worlds: restarting to switch back"
        trap '' HUP
-       DSP_UNATTENDED=1 DSP_RESTART=switch exec /usr/local/bin/server.sh "$@" ;;
+       DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
+         exec /usr/local/bin/server.sh "$@" ;;
     3) needs_attention "The world ${DSP_WORLD:-} did not load (exit $rc). Pick another world." ;;
   esac
 fi

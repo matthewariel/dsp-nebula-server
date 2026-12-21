@@ -10,18 +10,22 @@ Python standard library only. It holds no save logic: reads import bin/dsp-backu
 its JSON commands), and everything that changes something runs a `dsp-backup` command (argv as a list, never a
 shell), so locking, logging and the console commands stay in one place. See docs/how-it-works.md, WebUI.
 
-Cost: nothing runs while nobody asks. The server blocks in select() until a connection comes (no timers, no
-threads at rest), runs at nice 19 and the idle disk class, answers one request per connection with a 10 s socket
-timeout, at most 16 at once (then 503), and reads only small files the server writes anyway, each cached until the
-file changes. Long jobs (import, restore, back up now, verify) run one at a time as a dsp-backup process that lowers
-its own priority further.
+Cost: nothing runs while nobody asks. The server blocks in select() until a connection comes (no timers; the one
+watchdog thread blocks with no timeout while no request is being read), runs at nice 19 and the lowest best-effort
+disk priority, answers one request per connection, which must arrive whole within 10 s, at most 16 at once and 8
+from one address (then 503), and reads only small files the server writes anyway, each cached until the file
+changes. Long jobs (import, restore, back up now, verify) run one at a time as a dsp-backup process that lowers its
+own priority further.
 
 Security: open on the home network by default, with an optional PIN (WEBUI_PIN seeds it; Settings changes it). Every
 state change is a POST with a JSON body, the header X-DSP-Request: 1, and an Origin equal to Host (CSRF). Without a
-PIN, changes and the Steam window are allowed only for a Host that is an IP address or a home-network name (DNS
-rebinding); with one, they need the session cookie that the PIN gives. PIN attempts are rate-limited per address and
-overall. Ids are checked against fixed patterns, no path ever comes from the browser, every change is logged with
-the client's address (never the PIN).
+PIN, changes and the Steam window are allowed only from a home-network client address (private, loopback,
+link-local, ULA, CGNAT) and for a Host that is an IP address or a home-network name (DNS rebinding); with one, they
+need the session cookie that the PIN gives. The lists (/api/* other than /api/state) follow the Host rule too, or a
+session. A settings file that cannot be read makes the WebUI read-only (it may hold a PIN). PIN attempts are
+counted before the PIN is checked, per address and overall; addresses that never failed keep a few tries during an
+overall lock. Ids are checked against fixed patterns, no path ever comes from the browser, every change is logged
+with the client's address and with control characters escaped (never the PIN).
 
 Environment (tests change all of these): NOVNC_PORT (6080), DSP_WEB_BIND (0.0.0.0), DSP_WEB_ROOT (/opt/dsp-login),
 DSP_NOVNC_ROOT (/opt/novnc), DSP_STATUS_FILE (/tmp/dsp-login/status.json), DSP_VNC_WS (127.0.0.1:6081, websockify),
@@ -73,19 +77,35 @@ GAME_DIR = E.get("DSP_GAME_DIR") or "/game"
 MODS_DIR = E.get("DSP_MODS_DIR") or "/mods"
 
 MAX_THREADS = 16
+MAX_PER_IP = 8      # a browser opens up to 6 connections at once
 MAX_RELAYS = 4
 MAX_BODY = 4096
 QUICK_TIMEOUT = 30
+REQUEST_S = 10      # the whole request (line, headers, body) within this, from the accept
+CANCELLABLE = {"backup", "verify"}  # jobs that stop cleanly on SIGTERM (nothing half-moved)
 SESSION_S = 30 * 86400
 # States with a Steam window to look at (the relay to it is open only then).
 SIGN_IN_STATES = {"wine-prefix", "steam-install", "starting", "waiting-for-sign-in", "steam-stopped"}
-LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain")
+LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".fritz.box")
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
-BACKUP = re.compile(r"(?:[a-z0-9][a-z0-9_-]{0,39}/)?\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-z]+_[^/\\\x00]{1,200}")
+BACKUP = re.compile(r"(?:[a-z0-9][a-z0-9_-]{0,39}/)?\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_[a-z]+_[^/\\\x00-\x1f\x7f]{1,200}")
+# Client addresses that count as the home network when no PIN is set (CGNAT: Tailscale and similar).
+HOME_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+                                               "169.254.0.0/16", "100.64.0.0/10", "::1/128", "fc00::/7", "fe80::/10")]
 # dsp-backup's error codes -> HTTP status. The page keys on the code, not on the status.
 ERR_STATUS = {"bad-request": 400, "not-found": 404, "exists": 409, "running": 409, "refused": 409,
               "needs-confirm": 409, "copying": 409, "busy": 409, "players-connected": 409, "job-running": 409,
-              "no-room": 507, "io": 500, "timeout": 504}
+              "no-room": 507, "io": 500, "timeout": 504, "settings-unreadable": 503}
+READONLY_TEXT = {
+    "pin": "Enter the PIN first.",
+    "host": "This address is read-only without a PIN. Open the page by the server's IP address (for example "
+            "http://192.168.1.10:8479) and set a PIN there (Settings > Access); after that this address works with "
+            "the PIN too.",
+    "outside": "Without a PIN, changes are accepted only from your home network. Set a PIN from there (Settings > "
+               "Access); after that this address works with the PIN.",
+    "settings": "The settings file cannot be read, so changes are off (it may hold a PIN). The container log says "
+                "why; `dsp-backup settings reset pin` in the container's console fixes it.",
+}
 SECURITY_HEADERS = (
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
@@ -105,6 +125,12 @@ NOVNC_PATH = re.compile(r"/(core|vendor)/[A-Za-z0-9_./-]+")
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] WebUI: {msg}", file=sys.stderr, flush=True)
+
+
+def shown(value, limit=200):
+    """A value from the browser, fit for one log line: control characters escaped, cut at LIMIT."""
+    s = str(value)[:limit]
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in s)
 
 
 def stat_key(path):
@@ -130,14 +156,15 @@ def load_backup_module():
 
 
 def lower_own_priority():
-    """nice 19 and the idle disk class: the WebUI never takes time from the game. Not SCHED_IDLE: the page must
-    still answer while the game keeps every cpu busy."""
+    """nice 19 and the lowest best-effort disk priority: the WebUI never takes time from the game. Not SCHED_IDLE or
+    the idle disk class: the page and the quick actions must still answer while the game keeps every cpu busy or
+    writes a save (on BFQ the idle class can wait for seconds). Long jobs lower themselves further."""
     try:
         os.nice(19 - os.nice(0))
     except OSError:
         pass
     try:
-        subprocess.run(["ionice", "-c3", "-p", str(os.getpid())], stdout=subprocess.DEVNULL,
+        subprocess.run(["ionice", "-c2", "-n7", "-p", str(os.getpid())], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -176,14 +203,73 @@ def host_is_local(name):
     return name == "localhost" or "." not in name or name.endswith(LOCAL_SUFFIXES)
 
 
-class Limiter:
-    """Failed PIN attempts: 5 per address per minute, then 429; 10 in all within 10 minutes, then no new sign-ins for
-    10 minutes (sessions keep working). In memory, on the monotonic clock, looked at only when asked."""
+def client_is_home(ip):
+    """The client's own address is on a home network (or this machine): private, loopback, link-local, ULA, CGNAT.
+    A port forwarded from the internet, or a public address on br0, is not."""
+    try:
+        a = ipaddress.ip_address(ip.split("%", 1)[0])
+    except ValueError:
+        return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return any(a in n for n in HOME_NETS if n.version == a.version)
 
-    def __init__(self, per_ip=5, ip_window=60, total=10, total_window=600, lock_s=600):
-        self.per_ip, self.ip_window, self.total, self.total_window, self.lock_s = (
-            per_ip, ip_window, total, total_window, lock_s)
+
+class Deadlines:
+    """Closes a connection whose request has not arrived whole by its deadline (slow clients cannot keep the 16
+    handler threads). One thread, started at the first connection: it sleeps until the next deadline, and blocks
+    with no timeout while there is none."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.items = {}
+        self.thread = None
+
+    def add(self, sock, seconds):
+        key = object()
+        with self.cond:
+            self.items[key] = (time.monotonic() + seconds, sock)
+            if self.thread is None:
+                self.thread = threading.Thread(target=self.run, name="deadlines", daemon=True)
+                self.thread.start()
+            self.cond.notify()
+        return key
+
+    def done(self, key):
+        if key is None:
+            return
+        with self.cond:
+            self.items.pop(key, None)
+
+    def run(self):
+        with self.cond:
+            while True:
+                now = time.monotonic()
+                for key, (when, sock) in list(self.items.items()):
+                    if when <= now:
+                        self.items.pop(key)
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                if self.items:
+                    self.cond.wait(max(0.05, min(w for w, _ in self.items.values()) - now))
+                else:
+                    self.cond.wait()
+
+
+class Limiter:
+    """PIN attempts: 5 per address per minute, then 429; 10 wrong in all within 10 minutes, then no new sign-ins for
+    10 minutes (sessions keep working), except a few tries (SPARE) for each address that had not failed before the
+    lock, so one host on the network cannot lock the owner out for good. An attempt is counted when it starts,
+    before the PIN is hashed (so parallel requests cannot pass the limit), and given back when the PIN was right.
+    In memory, on the monotonic clock, looked at only when asked."""
+
+    def __init__(self, per_ip=5, ip_window=60, total=10, total_window=600, lock_s=600, spare=3):
+        self.per_ip, self.ip_window, self.total, self.total_window, self.lock_s, self.spare = (
+            per_ip, ip_window, total, total_window, lock_s, spare)
         self.fails, self.all, self.locked_until = {}, collections.deque(), 0.0
+        self.offenders, self.spare_used = set(), {}
         self.lock = threading.Lock()
 
     def _prune(self, now):
@@ -195,35 +281,56 @@ class Limiter:
                 d.popleft()
             if not d:
                 del self.fails[ip]
+        if now >= self.locked_until and (self.offenders or self.spare_used):
+            self.offenders.clear()
+            self.spare_used.clear()
 
-    def wait(self, ip):
-        """Seconds until IP may try again (0: now)."""
+    def begin(self, ip):
+        """Counts an attempt by IP before its PIN is checked: (0, token), or (seconds to wait, None)."""
         with self.lock:
             now = time.monotonic()
             self._prune(now)
-            if now < self.locked_until:
-                return math.ceil(self.locked_until - now)
             d = self.fails.get(ip)
-            if d and len(d) >= self.per_ip:
-                return max(1, math.ceil(d[0] + self.ip_window - now))
-            return 0
-
-    def fail(self, ip):
-        """Counts a failure; returns the tries IP has left before it has to wait."""
-        with self.lock:
-            now = time.monotonic()
-            self._prune(now)
+            wait = max(1, math.ceil(d[0] + self.ip_window - now)) if d and len(d) >= self.per_ip else 0
+            if now < self.locked_until:
+                if ip in self.offenders or self.spare_used.get(ip, 0) >= self.spare:
+                    return max(wait, math.ceil(self.locked_until - now)), None
+                if wait:
+                    return wait, None
+                self.spare_used[ip] = self.spare_used.get(ip, 0) + 1
+            elif wait:
+                return wait, None
+            elif len(self.all) >= self.total:
+                return 1, None  # attempts under way fill the overall count; one of them decides
             if len(self.fails) > 1000:
                 self.fails.clear()
-            d = self.fails.setdefault(ip, collections.deque())
-            d.append(now)
-            self.all.append(now)
-            if len(self.all) >= self.total:
+            token = now
+            self.fails.setdefault(ip, collections.deque()).append(token)
+            self.all.append(token)
+            return 0, token
+
+    def right(self, ip, token):
+        """The PIN was right: the attempt is not counted."""
+        with self.lock:
+            for d in (self.fails.get(ip), self.all):
+                try:
+                    if d is not None:
+                        d.remove(token)
+                except ValueError:
+                    pass
+
+    def wrong(self, ip, token):
+        """The PIN was wrong (already counted): returns the tries IP has left before it has to wait."""
+        with self.lock:
+            now = time.monotonic()
+            if now >= self.locked_until and len(self.all) >= self.total:
                 self.locked_until = now + self.lock_s
+                self.offenders = set(self.fails)
+                self.spare_used.clear()
                 self.all.clear()
                 log(f"{self.total} wrong PINs within {self.total_window // 60} minutes: no new sign-ins for "
-                    f"{self.lock_s // 60} minutes")
-            return max(0, self.per_ip - len(d))
+                    f"{self.lock_s // 60} minutes (addresses that had not failed keep {self.spare} tries)")
+            return max(0, self.per_ip - len(self.fails.get(ip, ())))
 
 
 class App:
@@ -232,9 +339,10 @@ class App:
         self.bk = load_backup_module()
         self.cache, self.cache_lock = {}, threading.Lock()
         self.quick = threading.Lock()
-        self.job, self.job_seq, self.job_lock = None, 0, threading.Lock()
+        self.job, self.job_seq, self.job_lock, self.job_proc = None, 0, threading.Lock(), None
         self.relays = threading.BoundedSemaphore(MAX_RELAYS)
         self.limiter = Limiter()
+        self.deadlines = Deadlines()
         self.counter = 0
         self.port_cache = None
         self.data = DATA
@@ -253,8 +361,8 @@ class App:
             s = self.bk.Settings(self.data)
             if "pin" not in s.read():
                 s.seed(pin_only=True)
-        except OSError as err:
-            log(f"could not store the PIN from WEBUI_PIN: {err.strerror or err}")
+        except (OSError, self.bk.Fail, self.bk.SettingsUnreadable) as err:
+            log(f"could not store the PIN from WEBUI_PIN: {getattr(err, 'strerror', None) or err}")
 
     def load_secret(self):
         """The key that signs session cookies (data/.web-secret, 0600): sessions survive a restart of dsp-web."""
@@ -292,7 +400,7 @@ class App:
         """After an action or a job: lists are read again and the page sees a new rev."""
         with self.cache_lock:
             self.counter += 1
-            for name in ("worlds", "backups", "world", "players"):
+            for name in ("worlds", "backups", "world", "players", "import"):
                 self.cache.pop(name, None)
 
     def cfg(self):
@@ -303,6 +411,8 @@ class App:
         return self.bk.Worlds(self.cfg())
 
     def pin_rec(self):
+        """The PIN record, or None (no PIN). Raises bk.SettingsUnreadable (never cached) when settings.json cannot be
+        read: the caller fails closed."""
         return self.cached("pin", stat_key(self.settings_path), lambda: self.bk.Settings(self.data).pin())
 
     def status(self):
@@ -321,23 +431,21 @@ class App:
         return self.cached("world", key, lambda: self.worlds().status())
 
     def port(self):
-        """The game's port, from the mod loader's log; kept once found, until the log is a new one (or shorter)."""
-        try:
-            st = os.stat(GAME_LOG)
-        except OSError:
-            return 8469
+        """The game's port, from the mod loader's log. Once found, only the line where it was found is read again
+        (a few bytes): server.sh empties the log in place at every start, so a new log has other bytes there."""
         c = self.port_cache
-        if c and c[0] == st.st_ino and st.st_size >= c[2]:
-            return c[1]
         try:
             with open(GAME_LOG, "rb") as f:
+                if c and os.pread(f.fileno(), len(c[2]), c[1]) == c[2]:
+                    return c[0]
+                self.port_cache = None
                 m = re.search(rb"Listening server on port (\d+)", f.read(4 << 20))
         except OSError:
-            m = None
+            return 8469
         if not m:
             return 8469
-        self.port_cache = (st.st_ino, int(m.group(1)), st.st_size)
-        return self.port_cache[1]
+        self.port_cache = (int(m.group(1)), m.start(), m.group(0))
+        return self.port_cache[0]
 
     def players(self, status):
         if not status or status.get("state") != "server-running":
@@ -431,8 +539,10 @@ class App:
                     proc.stdin.close()
                 except OSError:
                     pass
-            job = {"id": jid, "kind": kind, "label": label, "started": int(time.time()), "running": True}
+            job = {"id": jid, "kind": kind, "label": label, "started": int(time.time()), "running": True,
+                   "cancellable": kind in CANCELLABLE}
             self.job = job
+            self.job_proc = proc
         threading.Thread(target=self.wait_job, args=(job, proc, out), daemon=True).start()
         self.changed()
         return job
@@ -467,22 +577,44 @@ class Server(http.server.ThreadingHTTPServer):
     def __init__(self, addr, handler, app):
         self.app = app
         self.slots = threading.BoundedSemaphore(MAX_THREADS)
+        self.per_ip, self.per_ip_lock = {}, threading.Lock()
         super().__init__(addr, handler)
 
+    def busy(self, request):
+        try:
+            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\n"
+                            b"Connection: close\r\n\r\n")
+        except OSError:
+            pass
+        self.shutdown_request(request)
+
+    def ip_release(self, ip):
+        with self.per_ip_lock:
+            n = self.per_ip.get(ip, 1) - 1
+            if n > 0:
+                self.per_ip[ip] = n
+            else:
+                self.per_ip.pop(ip, None)
+
     def process_request(self, request, client_address):
-        # All handler threads busy: a short answer from the accepting thread, and the connection is closed.
+        # All handler threads busy, or this address holds MAX_PER_IP of them: a short answer from the accepting
+        # thread, and the connection is closed.
+        ip = client_address[0]
+        with self.per_ip_lock:
+            if self.per_ip.get(ip, 0) >= MAX_PER_IP:
+                ip = None
+            else:
+                self.per_ip[ip] = self.per_ip.get(ip, 0) + 1
+        if ip is None:
+            return self.busy(request)
         if not self.slots.acquire(blocking=False):
-            try:
-                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\n"
-                                b"Connection: close\r\n\r\n")
-            except OSError:
-                pass
-            self.shutdown_request(request)
-            return
+            self.ip_release(ip)
+            return self.busy(request)
         try:
             super().process_request(request, client_address)
         except BaseException:
             self.slots.release()
+            self.ip_release(ip)
             raise
 
     def process_request_thread(self, request, client_address):
@@ -490,6 +622,7 @@ class Server(http.server.ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self.slots.release()
+            self.ip_release(client_address[0])
 
     def handle_error(self, request, client_address):
         log(f"error answering {client_address[0]}: {sys.exc_info()[1]!r}")
@@ -509,6 +642,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def setup(self):
+        super().setup()
+        # The whole request must be in within REQUEST_S (a per-recv timeout alone lets a slow client hold a thread).
+        self.deadline = self.app.deadlines.add(self.connection, REQUEST_S)
+
+    def request_read(self):
+        """The request has arrived whole: its deadline ends (an action may then take its time)."""
+        self.app.deadlines.done(getattr(self, "deadline", None))
+        self.deadline = None
+
+    def finish(self):
+        self.request_read()
+        super().finish()
 
     def version_string(self):
         return "dsp-web"
@@ -566,6 +713,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # -- methods
 
     def do_GET(self):
+        self.request_read()
         try:
             self.get()
         except Refuse as err:
@@ -597,7 +745,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.relay()
         if path == "/api/state":
             return self.send_json(200, self.app.state(self.auth()))
-        if not setup_only:
+        if not setup_only and path.startswith("/api/"):
+            self.need_readable()
             app = self.app
             if path == "/api/worlds":
                 def worlds():
@@ -609,9 +758,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, **app.cached("backups", app.counter,
                                                                      lambda: app.worlds().backups(), max_age=15)})
             if path == "/api/import":
-                return self.send_json(200, {"ok": True, **app.worlds().scan()})
+                return self.send_json(200, {"ok": True, **app.cached("import", app.counter, lambda: app.worlds().scan(),
+                                                                     max_age=5)})
             if path == "/api/settings":
-                return self.send_json(200, {"ok": True, **app.bk.Settings(app.data).show(MODS_DIR)})
+                try:
+                    return self.send_json(200, {"ok": True, **app.bk.Settings(app.data).show(MODS_DIR)})
+                except app.bk.SettingsUnreadable:
+                    raise Refuse(503, "settings-unreadable", READONLY_TEXT["settings"])
         raise Refuse(404, "not-found", "no such page")
 
     def static(self, path, root, cache):
@@ -652,20 +805,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return "dsp_session" + (f"_{port}" if port else "")  # one per port: two servers on one host keep apart
 
     def auth(self):
-        rec = self.app.pin_rec()
+        try:
+            rec = self.app.pin_rec()
+        except self.app.bk.SettingsUnreadable:
+            # Fail closed: the file may hold a PIN that nobody can check now.
+            return {"pin_set": True, "authed": False, "writable": False, "why_readonly": "settings"}
         if rec:
             ok = self.app.session_ok(self.cookie(self.cookie_name()), rec)
             return {"pin_set": True, "authed": ok, "writable": ok, "why_readonly": "" if ok else "pin"}
-        local = host_is_local(split_host(self.headers.get("Host"))[0])
-        return {"pin_set": False, "authed": False, "writable": local, "why_readonly": "" if local else "host"}
+        if not host_is_local(split_host(self.headers.get("Host"))[0]):
+            return {"pin_set": False, "authed": False, "writable": False, "why_readonly": "host"}
+        if not client_is_home(self.ip):
+            return {"pin_set": False, "authed": False, "writable": False, "why_readonly": "outside"}
+        return {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""}
 
     def need_writable(self):
         a = self.auth()
         if not a["writable"]:
-            if a["pin_set"]:
-                raise Refuse(401, "pin-required", "Enter the PIN first.")
-            raise Refuse(403, "host", "This address is read-only without a PIN: set a PIN to make changes from it "
-                                      "(Settings), or open the page by the server's IP address.")
+            why = a["why_readonly"]
+            if why == "settings":
+                raise Refuse(503, "settings-unreadable", READONLY_TEXT["settings"])
+            if why == "pin":
+                raise Refuse(401, "pin-required", READONLY_TEXT["pin"])
+            raise Refuse(403, why, READONLY_TEXT[why])
+
+    def need_readable(self):
+        """The lists: for a home-network Host name (as changes without a PIN), or with a session. A web site that
+        resolves its own name to this server (DNS rebinding) cannot read them."""
+        if host_is_local(split_host(self.headers.get("Host"))[0]):
+            return
+        a = self.auth()
+        if a["pin_set"] and a["authed"]:
+            return
+        raise Refuse(403, "host", READONLY_TEXT["host"])
 
     def origin_ok(self):
         origin, host = self.headers.get("Origin"), self.headers.get("Host")
@@ -721,6 +893,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         "/api/settings": ("settings", {"set", "reset"}),
         "/api/pin": ("pin", {"current", "new", "remove"}),
         "/api/job/dismiss": ("job-dismiss", {"id"}),
+        "/api/job/cancel": ("job-cancel", {"id"}),
     }
     SETUP_ONLY_POSTS = {"/api/login", "/api/logout"}
 
@@ -733,6 +906,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             self.csrf()
             body = self.body(allowed)
+            self.request_read()
             if action == "login":
                 return self.login(body)
             if action == "logout":
@@ -748,7 +922,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def login(self, body):
         pin = body.get("pin")
-        rec = self.app.pin_rec()
+        try:
+            rec = self.app.pin_rec()
+        except self.app.bk.SettingsUnreadable:
+            raise Refuse(503, "settings-unreadable", READONLY_TEXT["settings"])
         if not rec:
             return self.send_json(200, {"ok": True, "pin_set": False})
         if not isinstance(pin, str):
@@ -759,12 +936,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def check_pin(self, pin, rec):
         lim = self.app.limiter
-        wait = lim.wait(self.ip)
+        wait, token = lim.begin(self.ip)  # counted before the hash: parallel tries cannot pass the limit
         if wait:
             raise Refuse(429, "too-many", f"Too many wrong PINs. Try again in {wait} s.", retry_after=wait)
         if not self.app.bk.pin_matches(pin, rec):
-            left = lim.fail(self.ip)
+            left = lim.wrong(self.ip, token)
             raise Refuse(401, "wrong-pin", "Wrong PIN.", left=left)
+        lim.right(self.ip, token)
 
     # Values the page sends, checked before anything runs. No value starting with "-" reaches dsp-backup's argv.
     def want_id(self, body, key="id", required=True):
@@ -780,8 +958,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         v = body.get(key)
         if v is None and not required:
             return None
-        if not isinstance(v, str) or not v.strip() or len(v) > limit or v.lstrip().startswith("-"):
-            raise Refuse(400, "bad-request", f"{key}: 1 to {limit} characters, not starting with -", field=key)
+        if (not isinstance(v, str) or not v.strip() or len(v) > limit or v.lstrip().startswith("-")
+                or not v.isprintable()):
+            raise Refuse(400, "bad-request", f"{key}: 1 to {limit} characters on one line, not starting with -",
+                         field=key)
         return v
 
     def want_flag(self, body, key):
@@ -807,9 +987,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Refuse(409, "busy", "Another change is under way; try again in a moment.")
         try:
             try:
-                p = subprocess.run([BACKUP_CMD, *argv], input=stdin, stdout=subprocess.PIPE, stderr=None, text=True,
-                                   timeout=QUICK_TIMEOUT, check=False)
+                p = run_backup(argv, stdin)
             except subprocess.TimeoutExpired:
+                log(f"{self.ip} {action} {shown(target) or '-'} -> timeout")
                 raise Refuse(504, "timeout", "That took too long; the container log says what happened.")
             except OSError as err:
                 raise Refuse(500, "io", f"could not run dsp-backup: {err.strerror or err}")
@@ -827,16 +1007,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not ok and result.get("ok") is not False:
             result = {"ok": False, "error": "io", "message": f"dsp-backup failed (exit {p.returncode})"}
         status = 200 if ok else ERR_STATUS.get(result.get("error"), 500)
-        log(f"{self.ip} {action} {target or '-'} -> " + ("ok" if ok else str(result.get("error"))))
+        log(f"{self.ip} {action} {shown(target) or '-'} -> " + ("ok" if ok else shown(result.get("error"))))
         self.send_json(status, result)
         return ok, result
 
     def run_job(self, kind, label, argv, stdin=None):
         job = self.app.start_job(kind, label, argv, stdin)
         if job is None:
-            log(f"{self.ip} {kind} {label} -> job-running")
+            log(f"{self.ip} {kind} {shown(label)} -> job-running")
             raise Refuse(409, "job-running", "Another long action is running; wait until it is done.")
-        log(f"{self.ip} {kind} {label} -> started")
+        log(f"{self.ip} {kind} {shown(label)} -> started")
         self.send_json(202, {"ok": True, "job": job})
 
     def act_load(self, body):
@@ -923,11 +1103,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = {"set": body.get("set", {}), "reset": body.get("reset", [])}
         if not isinstance(payload["set"], dict) or not isinstance(payload["reset"], list):
             raise Refuse(400, "bad-request", "set is an object, reset a list")
-        what = ",".join(sorted(list(payload["set"]) + [f"reset:{k}" for k in payload["reset"] if isinstance(k, str)]))
+        keys = self.app.bk.SETTINGS_DEFAULTS
+        what = ",".join(sorted([k for k in payload["set"] if k in keys]
+                               + [f"reset:{k}" for k in payload["reset"] if isinstance(k, str) and k in keys]))
         self.run_quick("settings", what[:200], ["settings", "set", "--json"], json.dumps(payload))
 
     def act_pin(self, body):
-        rec = self.app.pin_rec()
+        try:
+            rec = self.app.pin_rec()
+        except self.app.bk.SettingsUnreadable:
+            raise Refuse(503, "settings-unreadable", READONLY_TEXT["settings"])
         if rec:
             current = body.get("current")
             if not isinstance(current, str):
@@ -943,8 +1128,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Refuse(409, "busy", "Another change is under way; try again in a moment.")
         try:
             try:
-                p = subprocess.run([BACKUP_CMD, "settings", "pin", "--json"], input=json.dumps(payload),
-                                   stdout=subprocess.PIPE, stderr=None, text=True, timeout=QUICK_TIMEOUT, check=False)
+                p = run_backup(["settings", "pin", "--json"], json.dumps(payload))
                 result = json.loads(p.stdout)
             except (subprocess.TimeoutExpired, OSError, ValueError):
                 p, result = None, {"ok": False, "error": "io", "message": "could not change the PIN"}
@@ -960,6 +1144,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         log(f"{self.ip} pin -> ok ({'set' if new else 'removed'})")
         cookie = self.set_cookie(self.app.make_session(new), SESSION_S) if new else self.set_cookie("", 0)
         self.send_json(200, result, (("Set-Cookie", cookie),))
+
+    def act_job_cancel(self, body):
+        """Stops a backup or a verify (SIGTERM: the partial file is removed). Import and restore move files, so
+        they are never stopped halfway from here."""
+        jid = body.get("id")
+        app = self.app
+        with app.job_lock:
+            job, proc = app.job, app.job_proc
+            if not job or job.get("id") != jid or not job.get("running"):
+                raise Refuse(404, "not-found", "No such running job.")
+            if job.get("kind") not in CANCELLABLE:
+                raise Refuse(409, "refused", "Only a backup or a verify can be stopped.")
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        log(f"{self.ip} job-cancel {jid} ({job.get('kind')}) -> ok")
+        self.send_json(200, {"ok": True})
 
     def act_job_dismiss(self, body):
         jid = body.get("id")
@@ -1013,10 +1215,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.connection.setblocking(True)
                 up.settimeout(None)
                 up.sendall(head + extra)
+                keepalive(self.connection)  # a browser that went to sleep frees its view within about 90 s
                 pump(self.connection, up)
         finally:
             self.app.relays.release()
             self.close_connection = True
+
+
+def run_backup(argv, stdin=None):
+    """A quick dsp-backup command. Past QUICK_TIMEOUT: SIGTERM, 5 s to end, then SIGKILL; TimeoutExpired."""
+    p = subprocess.Popen([BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=None, text=True)
+    try:
+        out, _ = p.communicate(stdin, timeout=QUICK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        p.terminate()
+        try:
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+        raise
+    return subprocess.CompletedProcess(p.args, p.returncode, out, None)
+
+
+def keepalive(sock):
+    """TCP keepalive (60 s idle, then 3 probes 10 s apart): kernel-side, nothing runs at rest."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, name):
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+    except OSError:
+        pass
 
 
 def pump(a, b):

@@ -29,8 +29,10 @@ if [[ "${1:-}" == health ]]; then
     server-starting|server-loading|rolled-back) if (($(date +%s) - ${since:-0} < 1800)); then echo "server starting after setup"; exit 0; fi ;;
     # A switch of worlds: the stop's save, then the next world's load (large worlds take minutes).
     switching) if (($(date +%s) - ${since:-0} < 1800)); then echo "switching worlds"; exit 0; fi ;;
-    # No world could be loaded; the server waits for another to be picked (WebUI, or dsp-backup world load).
-    needs-attention) echo "needs attention: no world could be loaded; see the WebUI or the log"; exit 1 ;;
+    # No world could be loaded; the server waits on purpose for another to be picked (WebUI, or dsp-backup world
+    # load). Healthy, like waiting-for-nebula: a restart (an autoheal container) would only land here again and
+    # interrupt the WebUI, where it is fixed.
+    needs-attention) echo "needs attention: no world could be loaded; see the WebUI or the log"; exit 0 ;;
   esac
   echo "server does not listen on $port"
   exit 1

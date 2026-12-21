@@ -683,7 +683,16 @@ eq "settings: seeded before world init" yes "$(before 'dsp-backup settings seed'
 eq "settings: MODS from the settings, before the setup" yes "$(before 'MODS="$(dsp-backup settings get mods' '  first_run')"
 eq "settings: the keeper gets no BACKUP_KEEP of its own" 0 "$(grep -c 'BACKUP_KEEP=' "$srv")"
 eq "settings: backups off for a mode becomes DSP_BACKUPS_OFF" 1 "$(grep -cF 'if [[ "$backups" == off ]]; then export DSP_BACKUPS_OFF=1' "$srv")"
-eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply$/ { w = NR } /^  login_status server-starting$/ { if (w && NR == w + 2) print "yes" }' "$srv")"
+eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply --final$/ { w = NR } /^  login_status server-starting$/ { if (w && NR == w + 2) print "yes" }' "$srv")"
+# Review fixes (1.1.0): a pending switch is finished before SAVE is read, the last apply holds "needs attention"
+# across restarts, the PIN leaves the environment, every restart keeps the setup page's pids, and the health check
+# counts needs-attention as healthy (an autoheal restart would land there again).
+eq "worlds: a pending request is applied before SAVE" yes "$(before '  if [[ -f /data/.world-request.json ]]; then world_apply; fi' 'dsp-backup world save-var "$SAVE"')"
+eq "worlds: the final apply comes after SAVE" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply --final')"
+eq "worlds: world_apply passes its flag on" 1 "$(grep -cF 'out="$(dsp-backup world apply --json "$@")"' "$srv")"
+eq "settings: WEBUI_PIN leaves the environment after the seed" yes "$(before 'dsp-backup settings seed' '  unset WEBUI_PIN')"
+eq "every restart keeps the setup page's pids" "$(grep -c 'DSP_RESTART=' "$srv")" "$(grep -A1 'DSP_RESTART=' "$srv" | grep -c 'SETUP_WEB_PID=')"
+eq "health check: needs-attention is healthy" 1 "$(grep -cE '^ *needs-attention\).*exit 0 ;;$' "$here/../bin/entrypoint.sh")"
 
 # --- the record of tried pairs
 UPDATE_RECORD="$tmp/updates.json"

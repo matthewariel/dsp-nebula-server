@@ -21,7 +21,8 @@ services:
       LOGIN_URL: "http://localhost:8479/"   # only what the log prints; keep it in step with the port above
       WEBUI: "on"                  # on = the WebUI runs all the time; off = only the Steam sign-in page when needed
       WEBUI_PIN: ""                # optional PIN for changes in the WebUI (first value; change it in its Settings)
-      SAVE: ""                     # normally empty. A world id switches to that world, once (see README, Saves and worlds)
+      SAVE: ""                     # normally empty. A world id switches to that world, once (or a save name in the
+                                   # running world's Save folder loads it once); see README, Saves and worlds
       UPS: ""                      # ticks per second. Empty = 60
       NEBULA_VERSION: ""           # empty = the newest, kept up to date; a version number pins it
       MODS: ""                     # more Thunderstore mods: "Author-Name" (newest) or "Author-Name-1.2.3"; first value only

@@ -10,6 +10,8 @@ Usage: python3 tests/test_web.py"""
 import base64
 import hashlib
 import hmac
+import importlib.machinery
+import importlib.util
 import http.client
 import json
 import os
@@ -94,7 +96,7 @@ class Web(unittest.TestCase):
             "DSP_WEB_JOBS": str(b / "jobs"), "DSP_GAME_LOG": str(self.glog), "DSP_GAME_DIR": str(b / "game"),
             "DSP_MODS_DIR": str(b / "mods"), "DSP_BACKUP_LIB": str(BACKUP), "STUB_DIR": str(self.stub_dir),
             "DSP_BACKUP_CMD": str(stub) if self.stub else str(BACKUP), "DSP_IMAGE_VERSION": "1.1.0",
-            "DSP_VNC_WS": "127.0.0.1:1",
+            "DSP_VNC_WS": "127.0.0.1:1", "DSP_BACKUP_AS_ROOT": "1",
         })
         self.env.update(self.env_extra)
         self.proc = None
@@ -370,10 +372,29 @@ class Pin(Web):
         self.assertEqual(self.login("246810", source="127.0.0.2")[0], 200)
         for _ in range(5):
             self.assertEqual(self.login("999999", source="127.0.0.3")[0], 401)
-        st, h, _ = self.login("246810", source="127.0.0.4")
+        st, h, _ = self.login("246810", source="127.0.0.3")  # an address that failed waits out the lock
         self.assertEqual(st, 429)
         self.assertTrue(500 < int(h["retry-after"]) <= 600)
+        # An address that had not failed keeps 3 tries, so one host cannot lock the owner out for good.
+        self.assertEqual(self.login("246810", source="127.0.0.4")[0], 200)
+        for _ in range(2):
+            self.assertEqual(self.login("999999", source="127.0.0.5")[0], 401)
+        self.assertEqual(self.login("246810", source="127.0.0.5")[0], 200)
+        self.assertEqual(self.login("246810", source="127.0.0.5")[0], 429)  # its 3 are used
         self.assertNotIn("999999", self.log())
+
+    def test_parallel_tries_count_before_the_hash(self):
+        """16 wrong PINs sent at once from one address: only 5 are checked, the rest wait (429)."""
+        self.start()
+        out = []
+        threads = [threading.Thread(target=lambda: out.append(self.login("999999", source="127.0.0.6")[0]))
+                   for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertLessEqual(out.count(401), 5, out)
+        self.assertEqual(out.count(401) + out.count(429) + out.count(503), 16, out)
 
 
 class Actions(Web):
@@ -511,6 +532,23 @@ class Actions(Web):
         self.assertEqual(self.post("/api/job/dismiss", {"id": jid})[0], 200)
         self.assertIsNone(self.req("GET", "/api/state")[2]["job"])
         self.assertEqual(list((self.b / "jobs").iterdir()), [])
+        # Stop: a backup (or verify) only; an import moves files and is never stopped halfway.
+        self.replies({"match": "now manual", "sleep": 20, "out": {"ok": True}})
+        jid = self.post("/api/backups/now")[2]["job"]["id"]
+        self.assertTrue(self.req("GET", "/api/state")[2]["job"]["cancellable"])
+        t0 = time.monotonic()
+        self.assertEqual(self.post("/api/job/cancel", {"id": jid})[0], 200)
+        job = Actions.wait_job(self, jid)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertNotEqual(job["exit"], 0)
+        self.post("/api/job/dismiss", {"id": jid})
+        (self.worlds / "import" / "x.dsv").write_bytes(b"x")
+        self.replies({"match": "world import", "sleep": 1.0, "out": {"ok": True, "id": "x"}})
+        st, _, out = self.post("/api/import", {"name": "x"})
+        self.assertEqual(st, 202, out)
+        st, _, out = self.post("/api/job/cancel", {"id": out["job"]["id"]})
+        self.assertEqual((st, out["error"]), (409, "refused"))
+        Actions.wait_job(self, jid + 1)
         # One quick action at a time.
         self.replies({"match": "world cancel", "sleep": 1.0, "out": {"ok": True}})
         results = []
@@ -780,20 +818,93 @@ class Resources(Web):
                 pass
         self.assertGreater(busy, 0)
         slow = socks[0]
-        slow.sendall(b"GET / HTTP/1.1\r\nHo")  # and then nothing
-        slow.settimeout(14)
+        # One header byte every second never trips a per-recv timeout; the request's deadline closes it anyway.
+        slow.sendall(b"GET / HTTP/1.1\r\nHo")
+        slow.settimeout(1)
         t0 = time.monotonic()
-        try:
-            while slow.recv(4096):
+        closed = False
+        while time.monotonic() - t0 < 16 and not closed:
+            try:
+                slow.sendall(b"x")
+                if slow.recv(4096) == b"":
+                    closed = True
+            except socket.timeout:
                 pass
-        except (socket.timeout, ConnectionResetError):
-            pass
+            except (ConnectionResetError, BrokenPipeError):
+                closed = True
+        self.assertTrue(closed, "a request that trickles in is closed")
         self.assertLess(time.monotonic() - t0, 13, "a connection that never finishes is dropped after about 10 s")
         for s in socks:
             s.close()
         time.sleep(0.3)
         self.assertEqual(self.req("GET", "/api/state")[0], 200)
         self.assertIsNone(self.proc.poll())
+
+
+class Hardening(Web):
+    stub = False
+
+    def test_settings_unreadable_fails_closed(self):
+        self.start(WEBUI_PIN="1234")
+        good = (self.data / "settings.json").read_bytes()
+        (self.data / "settings.json").write_bytes(good[:-5])  # a write cut short, a hand edit
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["auth"]["writable"], s["auth"]["why_readonly"]), (False, "settings"))
+        st, _, body = self.post("/api/worlds/new", {"id": "pwned"})
+        self.assertEqual((st, body["error"]), (503, "settings-unreadable"))
+        self.assertEqual(self.post("/api/login", {"pin": "1234"})[0], 503)
+        self.assertEqual(self.req("GET", "/api/settings")[0], 503)
+        self.assertFalse((self.worlds / "worlds" / "pwned").exists())
+        self.assertEqual((self.data / "settings.json").read_bytes(), good[:-5])  # never written over
+        # The console's recovery: moved aside, the template's PIN again.
+        env = dict(self.env, DSP_DATA=str(self.data))
+        p = subprocess.run([sys.executable, "-I", str(BACKUP), "settings", "reset", "pin"], env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(list(self.data.glob("settings.json.bad-*")))
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["auth"]["pin_set"], s["auth"]["why_readonly"]), (True, "pin"))
+        self.assertEqual(self.post("/api/login", {"pin": "1234"})[0], 200)
+
+    def test_lists_follow_the_host_rule_and_control_characters(self):
+        self.start()
+        evil = f"evil.example:{self.port}"
+        for path in ("/api/worlds", "/api/backups", "/api/import", "/api/settings"):
+            st, _, body = self.req("GET", path, host=evil)
+            self.assertEqual((st, body["error"]), (403, "host"), path)
+            self.assertEqual(self.req("GET", path)[0], 200, path)
+        self.assertEqual(self.req("GET", "/api/state", host=evil)[0], 200)
+        st, _, body = self.post("/api/backups/verify", {"backup": "2026-01-01_00-00-00_manual_x\n[12:00:00] forged"})
+        self.assertEqual((st, body["error"]), (400, "bad-request"))
+        st, _, body = self.post("/api/worlds/new", {"id": "a", "name": "x\ny"})
+        self.assertEqual((st, body["error"]), (400, "bad-request"))
+        self.assertNotIn("forged", self.log())
+
+
+class Units(unittest.TestCase):
+    """dsp-web's pieces that a test cannot reach over the loopback: client addresses and the PIN limiter."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("dsp_web", str(WEB))
+        cls.web = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_web", loader))
+        loader.exec_module(cls.web)
+
+    def test_home_addresses(self):
+        for ip in ("192.168.1.5", "10.1.1.1", "172.20.0.1", "100.100.1.1", "127.0.0.1", "::1", "::ffff:192.168.1.2",
+                   "fe80::1", "fd00::1", "169.254.3.4"):
+            self.assertTrue(self.web.client_is_home(ip), ip)
+        for ip in ("8.8.8.8", "2001:4860::1", "::ffff:8.8.8.8", "100.128.0.1", "", "nonsense"):
+            self.assertFalse(self.web.client_is_home(ip), ip)
+
+    def test_limiter_counts_before_the_check(self):
+        lim = self.web.Limiter()
+        tokens = [lim.begin("a") for _ in range(8)]
+        self.assertEqual(sum(1 for w, _ in tokens if w == 0), 5)  # parallel: only 5 go on to the hash
+        for w, t in tokens:
+            if t is not None:
+                lim.right("a", t)
+        self.assertEqual(lim.begin("a")[0], 0)  # right PINs are given back
 
 
 if __name__ == "__main__":
