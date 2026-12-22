@@ -202,6 +202,17 @@ FONT_PATH = re.compile(r"/fonts/[A-Za-z0-9-]+\.(woff2|txt)")
 NOVNC_PATH = re.compile(r"/(core|vendor)/[A-Za-z0-9_./-]+")
 
 
+def with_epoch(d):
+    """The backup list, each with `at`: its time in seconds since 1970 (its name has the container's local time), so
+    the page can show it in the clock of whoever looks. None when the name's time does not exist."""
+    for b in d.get("backups") or []:
+        try:
+            b["at"] = int(time.mktime(time.strptime(b["time"], "%Y-%m-%d_%H-%M-%S")))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            b["at"] = None
+    return d
+
+
 def log(msg):
     line = f"[{time.strftime('%H:%M:%S')}] WebUI: {msg}"
     print(line, file=sys.stderr, flush=True)
@@ -1669,7 +1680,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, **app.cached("worlds", app.counter, worlds, max_age=5)})
             if path == "/api/backups":
                 return self.send_json(200, {"ok": True, **app.cached("backups", app.counter,
-                                                                     lambda: app.worlds().backups(), max_age=15)})
+                                                                     lambda: with_epoch(app.worlds().backups()), max_age=15)})
             if path == "/api/import":
                 return self.send_json(200, {"ok": True, **app.cached("import", app.counter, lambda: app.worlds().scan(),
                                                                      max_age=5)})

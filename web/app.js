@@ -3,7 +3,7 @@
 // noVNC (./core/rfb.js) is loaded only while a Steam sign-in needs its window.
 import { view, STEP_OF, STICKY } from './tracker.js';
 import {
-  mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
+  fmtAgo, mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
   headerView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
@@ -1210,8 +1210,12 @@ function importRow(r) {
 // -- Backups
 
 let backupFilter = '';
+// 12- or 24-hour clock for the backup times: this browser's own way, until the user picks one (kept in this browser).
+let h12 = false;
+try { h12 = !!new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions().hour12; } catch (err) { /* 24 h */ }
+try { const v = localStorage.getItem('dsp-clock'); if (v) h12 = v === '12'; } catch (err) { /* no storage */ }
 function drawBackups() {
-  const g = backupGroups(lists.backups, lists.worlds, backupFilter);
+  const g = backupGroups(lists.backups, lists.worlds, backupFilter, now(), h12);
   // Without the focus the tab is redrawn at once (drawTab waits for a field that has it); the new list then gets it.
   const sel = h('select', { id: 'backup-filter', 'aria-label': 'Save', onchange: (ev) => {
     backupFilter = ev.target.value;
@@ -1221,7 +1225,14 @@ function drawBackups() {
     $('backup-filter').focus({ preventScroll: true });
   } },
     g.options.map((o) => h('option', { value: o.id, selected: o.id === g.filter ? true : null }, o.label)));
-  const out = [jobCard(), h('div', { class: 'row-head' }, h('h2', {}, 'Backups'), sel,
+  const clock = h('span', { class: 'seg', role: 'group', 'aria-label': 'Clock' }, [[true, '12 h'], [false, '24 h']].map(([v, text]) =>
+    h('button', { type: 'button', 'aria-pressed': String(v === h12), onclick: () => {
+      h12 = v;
+      try { localStorage.setItem('dsp-clock', v ? '12' : '24'); } catch (err) { /* no storage */ }
+      lastTabsKey = '';
+      drawTab();
+    } }, text)));
+  const out = [jobCard(), backupSettings(g), h('div', { class: 'row-head' }, h('h2', {}, 'Backups'), clock, sel,
     disabledBtn('Back up save now', can(state, 'backup'), backUpNow))];
   if (!lists.backups) out.push(h('p', { class: 'muted' }, 'Loading…'));
   else if (!g.rows.length) out.push(h('p', { class: 'muted' }, 'No backups of this save yet.'));
@@ -1230,25 +1241,28 @@ function drawBackups() {
       h('p', {}, h('b', {}, 'Restore as a copy'), ' makes a separate save next to the current one; nothing running changes.'),
       h('p', {}, h('b', {}, 'Roll back'), ' puts the save back to that moment. What came after is replaced, and a copy of it is kept.')));
   }
-  const table = h('div', { class: 'backups' });
+  // Newest first, one low row each: when and how long ago, what is in it, and the buttons at the side.
+  const table = h('ul', { class: 'backups' });
   for (const b of g.rows) {
-    table.append(h('div', { class: 'card backup' },
-      h('div', {}, h('b', {}, b.when), ' ', b.reason, b.legacy ? h('span', { class: 'badge' }, 'from 1.0') : null,
-        g.filter === 'all' && b.worldName ? h('span', { class: 'muted' }, ` · ${b.worldName}`) : null),
-      h('p', { class: 'muted' }, [b.playTime && `Play time ${b.playTime}`, b.size].filter(Boolean).join(' · ')),
-      h('div', { class: 'actions' },
-        disabledBtn('Restore as a copy', can(state, 'restore'), () => restoreNew(b)),
-        b.world && !b.gone ? disabledBtn(`Roll back ${b.worldName || b.world}`, can(state, 'restore'), () => rollBack(b), { class: 'danger' }) : null,
+    const name = b.worldName || b.world;
+    const which = `${name ? `${name}, ` : ''}${b.when}`;
+    table.append(h('li', { class: 'backup' },
+      h('div', { class: 'b-when' }, h('b', {}, b.when), h('span', { class: 'b-ago', 'data-at': b.at }, fmtAgo(b.at, now()))),
+      h('div', { class: 'b-what' },
+        h('span', {}, b.reason.charAt(0).toUpperCase() + b.reason.slice(1), g.filter === 'all' && name ? ` · ${name}` : '', b.legacy ? h('span', { class: 'badge' }, 'from 1.0') : null),
+        h('span', { class: 'muted' }, b.details)),
+      h('div', { class: 'b-do' },
+        disabledBtn('Restore as a copy', can(state, 'restore'), () => restoreNew(b), { 'aria-label': `Restore as a copy: ${which}` }),
+        b.world && !b.gone ? disabledBtn('Roll back', can(state, 'restore'), () => rollBack(b), { class: 'danger', 'aria-label': `Roll back: ${which}` }) : null,
         disabledBtn('Check file', can(state, 'verify'), () => run(() => post('/api/backups/verify', { backup: b.ref }), 'Check started.'),
-          { title: 'Reads the backup to see that it is whole.' }))));
+          { title: 'Reads the backup to see that it is whole.', 'aria-label': `Check file: ${which}` }))));
   }
-  out.push(table);
-  if (g.keep !== undefined && g.keep !== null) out.push(h('p', { class: 'muted' }, `Keeping the newest ${g.keep} per save (Backup settings below), plus the newest one made before an update.`));
-  out.push(backupSettings(g));
+  if (g.rows.length) out.push(table);
+  if (g.keep !== undefined && g.keep !== null) out.push(h('p', { class: 'muted small' }, `The newest ${g.keep} of each save are kept, plus the newest one made before an update.`));
   return out.filter(Boolean);
 }
 
-// The backup settings, under the list on the Backups tab. G: the list's view (backupGroups), for the size estimate of
+// The backup settings, above the list on the Backups tab, two in a row. G: the list's view (backupGroups), for the size estimate of
 // the save it shows. What is typed is kept across redraws (drafts), as on the Settings tab.
 function backupSettings(g) {
   const v = settingsView(lists.settings);
@@ -1281,9 +1295,8 @@ function backupSettings(g) {
     const r = await run(() => post('/api/settings', { set: ch.set }), 'Saved. Backup settings apply within 15 seconds.');
     if (r && r.ok) for (const k of Object.keys(gets)) delete drafts[k];
   };
-  const { backups_on: on, backup_activity: extra, ...rest } = rows;
   return h('section', { class: 'card', oninput: estimate }, h('h2', {}, 'Backup settings'),
-    h('div', { class: 'pair' }, on, extra), Object.values(rest),
+    h('div', { class: 'pair' }, rows.backups_on, rows.backup_activity, rows.backup_every, rows.backup_keep, rows.backup_compression, rows.backup_threads),
     h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok, onclick: save }, 'Save backup settings')));
 }
 
@@ -1578,5 +1591,8 @@ $('logout-btn').addEventListener('click', () => run(() => post('/api/logout', {}
 // Keep the step's clock ticking between two replies, without asking the container.
 setInterval(() => { if (state && misses < 3 && !document.hidden && !$('setup-view').hidden) drawSteps(state.status || { state: 'checking' }); }, 1000);
 setInterval(() => { if (tab === 'server' && !document.hidden) drawLive(); }, 1000);
+setInterval(() => {      // "4 min ago" moves on by itself
+  if (tab === 'backups' && !document.hidden) for (const el of document.querySelectorAll('.b-ago')) el.textContent = fmtAgo(Number(el.dataset.at), now());
+}, 15000);
 render();
 poll().then(logPoll);

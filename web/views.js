@@ -26,6 +26,20 @@ export function fmtBytes(n) {
 }
 
 // "just now", "5 min ago", "3 h ago", "2 days ago". THEN and NOW in seconds.
+// A backup's time as this browser's clock shows it: { day: 'Today', time: '5:30 PM' or '17:30' }. H12: 12-hour clock.
+export function fmtClock(at, now, h12) {
+  if (!finite(at) || !at) return null;
+  const d = new Date(at * 1000), n = new Date(now * 1000);
+  const p = (x) => String(x).padStart(2, '0');
+  const h = d.getHours();
+  const time = h12 ? `${h % 12 || 12}:${p(d.getMinutes())} ${h < 12 ? 'AM' : 'PM'}` : `${p(h)}:${p(d.getMinutes())}`;
+  const midnight = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((midnight(n) - midnight(d)) / 864e5);
+  const month = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getMonth()];
+  const day = days === 0 ? 'Today' : days === 1 ? 'Yesterday'
+    : `${month} ${d.getDate()}${d.getFullYear() === n.getFullYear() ? '' : `, ${d.getFullYear()}`}`;
+  return { day, time };
+}
 export function fmtAgo(then, now) {
   if (typeof then !== 'number' || !Number.isFinite(then) || !then) return '';
   const s = Math.max(0, Math.floor(now - then));
@@ -771,7 +785,7 @@ export function importStarted(uploads, scan, name, source) {
 }
 
 // The Backups tab: a save filter (default: the running save) and the rows, newest first.
-export function backupGroups(backups, worlds, filter) {
+export function backupGroups(backups, worlds, filter, now = Date.now() / 1000, h12 = false) {
   const all = (backups && backups.backups) || [];
   const names = {};
   for (const x of (worlds && worlds.worlds) || []) names[x.id] = x.name || x.id;
@@ -784,10 +798,14 @@ export function backupGroups(backups, worlds, filter) {
     ref: b.world ? `${b.world}/${b.name}` : b.name,
     world: b.world || '',
     worldName: names[b.world] || b.world || '',
-    when: String(b.time || '').replace(/^(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-\d\d$/, '$1 $2:$3'),
+    at: finite(b.at) ? b.at : null,
+    when: ((t) => (t ? `${t.day}, ${t.time}` : String(b.time || '').replace(/^(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-\d\d$/, '$1 $2:$3')))(fmtClock(b.at, now, h12)),
     reason: REASON[b.reason] || b.reason,
     playTime: fmtPlayTime(b.play_time_h),
     size: fmtBytes(b.size),
+    // What the save looks like in it, on one line.
+    details: [fmtPlayTime(b.play_time_h) && `${fmtPlayTime(b.play_time_h)} played`, fmtBytes(b.size),
+      b.compressed === false ? 'plain copy' : '', b.game_version && `game ${b.game_version}`].filter(Boolean).join(' · '),
     legacy: !!b.legacy,
     running: !!(active && b.world === active),
     gone: !!(b.world && !(b.world in names)),
@@ -862,21 +880,20 @@ export function keepEstimate({ list, world, active, name, keep, extras, compress
   return { text: `${text}${room}${why}`, low };
 }
 
-const COMPRESSION = ['0: plain copies, full size, fastest', '1: fast, about 35-75% smaller',
-  '2: balanced (default), about 40-80% smaller', '3: strong, 1-2% smaller again, slower',
-  '4: smallest, slowest (minutes per GB); only for small saves or spare cores'];
+const COMPRESSION = ['0: off, full-size copies', '1: fast, 35-75% smaller',
+  '2: balanced (default), 40-80% smaller', '3: strong, 1-2% smaller again',
+  '4: smallest, minutes per GB'];
 const SETTING_ROWS = [
-  ['backups_on', 'Backups', 'bool', 'Save backups while the server runs, at start and before updates.'],
-  ['backup_activity', 'Extra backup after big changes', 'bool', 'Between the timed backups, one more when the save '
-    + 'grew or shrank by 5% or more over 15 minutes or more of play, as after a lot of building. At most one every '
-    + '15 minutes. The newest 3 are kept on top of Backups to keep.'],
+  ['backups_on', 'Backups', 'bool', 'While the server runs, at every start and before updates.'],
+  ['backup_activity', 'Extra backup after big changes', 'bool', 'One more between the timed ones, after a lot of '
+    + 'building: the save changed by 5% or more. At most one every 15 minutes; the newest 3 are kept as extras.'],
   ['backup_every', 'Back up every (minutes)', 'number', 'Taken right after the game\'s own autosave. 0: only at start '
     + 'and before updates.'],
   ['backup_keep', 'Backups to keep', 'number', 'Per save; the newest one before an update is kept as well.'],
-  ['backup_compression', 'Compression', 'choice', 'Smaller files take more CPU time. Applies from the next backup.'],
-  ['backup_threads', 'Compression threads', 'threads', 'Auto uses a quarter of the CPU threads this container may use '
-    + '(1 to 8), at the lowest priority, so the game goes first. With a CPU limit (--cpus) the game shares that limit '
-    + 'with them, so Auto uses 1. More threads finish big saves sooner. At most 16 run at compression 3, and 4 at 4.'],
+  ['backup_compression', 'Compression', 'choice', 'Smaller files take more CPU time. 4 is only for small saves or spare cores. '
+    + 'Applies from the next backup.'],
+  ['backup_threads', 'Compression threads', 'threads', 'More threads finish big saves sooner, at the lowest priority. '
+    + 'Auto: a quarter of the container\'s CPU threads, 1 to 8 (1 with a CPU limit). Compression 3 uses at most 16, 4 at most 4.'],
 ];
 const THREADS_MAX = 64;
 const cpuThreads = (n) => `${n} CPU thread${n === 1 ? '' : 's'}`;

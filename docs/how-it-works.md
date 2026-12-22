@@ -787,7 +787,7 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 | Endpoint | Body | Runs |
 |---|---|---|
 | `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed}` |
-| `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups`, `world scan`, `settings show`, in-process |
+| `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups` (+ `at`: each backup's time in seconds since 1970), `world scan`, `settings show`, in-process |
 | `GET /api/log` | | the server log and the game's key lines (see Server log) |
 | `GET /api/logs.tar.gz` | | the support bundle, streamed (see Support bundle) |
 | `POST /api/upload?name=NAME&mtime=MS` | the file's bytes | into `saves/import/` (see Uploads) |

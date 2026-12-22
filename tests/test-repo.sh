@@ -372,7 +372,7 @@ PY
 )"
 check "no \"world\" in shown text (${wording//$'\n'/ })" '[[ -z "$wording" ]]'
 check "page: a Saves tab, no Worlds tab" 'grep -qF ">Saves</button>" web/index.html && ! grep -qF ">Worlds<" web/index.html'
-check "page: backup settings on the Backups tab, not Settings" 'grep -qF "out.push(backupSettings(g));" web/app.js && ! sed -n "/^function drawSettings/,/^}/p" web/app.js | grep -q "v.backups"'
+check "page: backup settings on the Backups tab, not Settings" 'grep -qF "jobCard(), backupSettings(g)," web/app.js && ! sed -n "/^function drawSettings/,/^}/p" web/app.js | grep -q "v.backups"'
 check "page: drop zone and file picker on the Saves tab" 'grep -qF "Drop a save here" web/app.js && grep -qF "type: '"'"'file'"'"', multiple: true" web/app.js'
 check "page: the drop area has a .dsv and a .server tile, before the path help" 'grep -qF "tile('"'"'.dsv'"'"', '"'"'The game'"'"'" web/app.js && grep -qF "tile('"'"'.server'"'"', '"'"'The players'"'"'" web/app.js && [[ "$(sed -n "/^function drawImport/,/^}/p" web/app.js | grep -oE "dropZone\(\)|map\(importRow\)|uploadList\(\)|Where are my saves" | tr "\n" " ")" == "dropZone() map(importRow) uploadList() Where are my saves " ]]'
 check "page and docs: Back up save now, Game port, Restore as a copy, Roll back" '! grep -nE "Back up now|Join port|Restore as (a )?new save|Restore over" web/app.js web/views.js web/index.html README.md docs/how-it-works.md'

@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+from importlib.machinery import SourceFileLoader
 import urllib.parse
 from pathlib import Path
 
@@ -943,6 +944,22 @@ class SetupOnly(Web):
         c.close()
         self.assertEqual(self.calls(), [])
         self.assertFalse((self.b / "web.pid").exists())
+
+
+class BackupTimes(Web):
+    """/api/backups gives each backup's time as seconds too, read in the container's time zone (summer time as well)."""
+
+    def test_epoch(self):
+        web = SourceFileLoader("dsp_web_times", str(WEB)).load_module()
+        old = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "America/New_York"
+            time.tzset()
+            got = web.with_epoch({"backups": [{"time": "2026-12-21_17-30-00"}, {"time": "2026-07-01_12-00-00"}, {"time": "x"}, {}]})
+        finally:
+            os.environ.pop("TZ") if old is None else os.environ.__setitem__("TZ", old)
+            time.tzset()
+        self.assertEqual([b["at"] for b in got["backups"]], [1797892200, 1782921600, None, None])
 
 
 class Resources(Web):

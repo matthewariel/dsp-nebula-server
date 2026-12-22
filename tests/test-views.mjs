@@ -209,6 +209,17 @@ eq('backups: row text', ['2026-12-20 10:00', 'scheduled', '12.0 h', '100 MB', fa
 eq('backups: from 1.0', true, g.rows[1].legacy);
 eq('backups: options', ['main', 'two', 'gone', 'all'], g.options.map((o) => o.id));
 eq('backups: option label with name', 'Main world (main)', g.options[0].label);
+// Times: this browser's clock, 12 or 24 hours, and how long ago.
+const at0 = new Date(2026, 11, 21, 17, 30).getTime() / 1000, at1 = at0 + 240;
+eq('clock: 12 and 24 h', [['Today', '5:30 PM'], ['Today', '17:30']], [true, false].map((x) => Object.values(V.fmtClock(at0, at1, x))));
+eq('clock: midnight and noon', ['12:05 AM', '12:00 PM', '00:05'], [V.fmtClock(new Date(2026, 11, 21, 0, 5) / 1000, at1, true).time,
+  V.fmtClock(new Date(2026, 11, 21, 12, 0) / 1000, at1, true).time, V.fmtClock(new Date(2026, 11, 21, 0, 5) / 1000, at1, false).time]);
+eq('clock: days', ['Yesterday', 'Dec 19', 'Dec 31, 2025', null], [V.fmtClock(new Date(2026, 11, 20, 23, 59) / 1000, at1, true).day,
+  V.fmtClock(new Date(2026, 11, 19, 1, 0) / 1000, at1, true).day, V.fmtClock(new Date(2025, 11, 31) / 1000, at1, true).day, V.fmtClock(null, at1, true)]);
+const bt = V.backupGroups({ keep: 12, backups: [{ name: 'n', world: 'main', reason: 'hourly', time: '2026-12-21_17-30-00', at: at0, size: 5e7,
+  compressed: true, game_version: '0.10.35.29659', play_time_h: 90.6 }] }, null, 'main', at1, true).rows[0];
+eq('backups: when and details', ['Today, 5:30 PM', at0, '90.6 h played · 50 MB · game 0.10.35.29659'], [bt.when, bt.at, bt.details]);
+eq('backups: no time from the server: the one in its name', '2026-12-21 17:30', V.backupGroups({ backups: [{ name: 'n', world: 'main', reason: 'hourly', time: '2026-12-21_17-30-00', size: 1 }] }, null, 'main').rows[0].when);
 eq('backups: all', 4, V.backupGroups(backups, list, 'all').rows.length);
 eq('backups: another world', ['2026-12-19_10-00-00_start_two'], V.backupGroups(backups, list, 'two').rows.map((r) => r.name));
 eq('backups: a deleted world is marked', true, V.backupGroups(backups, list, 'gone').rows[0].gone);
@@ -239,7 +250,7 @@ eq('settings: badges', ['seeded from template', 'default', 'default', 'set here'
 eq('settings: template says (ignored)', ['', '', '', 'Template says BACKUP_KEEP=24 (ignored)', '', ''], sv2.backups.map((r) => r.templateSays));
 eq('settings: use template value only where it differs', [false, false, false, true, false, false], sv2.backups.map((r) => r.useTemplate));
 eq('settings: ranges', [1, 1000], [sv2.backups[3].min, sv2.backups[3].max]);
-eq('settings: compression has five choices with help', [5, true], [sv2.backups[4].choices.length, sv2.backups[4].choices[0].text.startsWith('0: plain copies')]);
+eq('settings: compression has five choices with help', [5, true], [sv2.backups[4].choices.length, sv2.backups[4].choices[0].text.startsWith('0: off')]);
 eq('settings: mods', { text: 'A-B\nC-D-1.2.3', badge: 'set here', installed: ['A-B'], restartNeeded: true, templateSays: 'Template says MODS=X-Y (ignored)', useTemplate: true, stored: true }, sv2.mods);
 eq('settings: pin', { set: true, from: 'webui' }, sv2.pin);
 eq('settings: extra backup after big changes is a switch', ['bool', true], [sv2.backups[1].type, sv2.backups[1].value]);
