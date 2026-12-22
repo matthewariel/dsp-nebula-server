@@ -164,14 +164,14 @@ print(c[0].get(sys.argv[3]) if c else "MISSING")' "$tpl" "$1" "$2"
 # Settings live in the WebUI (data/settings.json); a variable only seeds the first value. Each one: a commented example
 # in the compose file with the code's default, a row in the README's variables table, and not in the template.
 for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 NEBULA_VERSION: MODS: WORKERS:auto STEAM_OFFLINE:1 \
-            BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 BACKUP_ACTIVITY:on STOP_WAIT:90 STEAM_WAIT:180 WORLD_LOAD_TIMEOUT_MIN:30 \
+            BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 BACKUP_THREADS:auto BACKUP_ACTIVITY:on STOP_WAIT:90 STEAM_WAIT:180 WORLD_LOAD_TIMEOUT_MIN:30 \
             TRASH_DAYS:14 EXTRA_ARGS: SAVE: RESTORE:; do
   var="${pair%%:*}"; def="${pair#*:}"
   check "template has no $var (set in the WebUI)" '[[ "$(tpl_attr "$var" Default)" == MISSING ]] && ! grep -q "\b$var\b" "$tpl"'
   check "compose has $var: \"$def\" as a commented example" 'grep -qE "^      # $var: \"$def\" " docker-compose.yml && ! grep -qE "^      $var:" docker-compose.yml'
   check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'
 done
-for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION BACKUP_ACTIVITY STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS; do
+for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION BACKUP_THREADS BACKUP_ACTIVITY STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS; do
   check "README: $var sets the first value only" 'grep -qE "^\| \`$var\` \| First value only" README.md'
 done
 # UPS is gone (Nebula's -ups never holds on a dedicated server): nowhere offered as settable, only named as ignored.
@@ -196,6 +196,7 @@ done
 check "code default BACKUP_KEEP 12" 'grep -qF "SETTINGS_DEFAULTS = {\"backups_on\": True, \"backup_keep\": 12," bin/dsp-backup'
 check "code default BACKUP_EVERY 60" 'grep -qF "\"backup_every\": 60," bin/dsp-backup'
 check "code default BACKUP_ACTIVITY on" 'grep -qF "\"backup_activity\": True," bin/dsp-backup'
+check "code default BACKUP_THREADS auto" 'grep -qF "\"backup_threads\": \"auto\"," bin/dsp-backup'
 check "README: extra backups after big changes" 'grep -qF "**Extra backup after big changes.**" README.md'
 check "the keeper reads the settings, not a BACKUP_KEEP of its own" '! grep -qF "BACKUP_KEEP=" bin/server.sh'
 check "code default BACKUP_COMPRESSION 2" 'grep -qF "DEFAULT_STEP = 2" bin/dsp-backup'
@@ -281,7 +282,7 @@ over="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.ar
 check "template: Overview mentions the WebUI" '[[ "$over" == *WebUI* ]]'
 for var in WEBUI TRASH_DAYS WORLD_LOAD_TIMEOUT_MIN; do check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'; done
 check "README: advice to keep player commands off" 'grep -qF "Keep player commands off and use the WebUI as the admin panel" README.md && grep -qF "no per-player admins" README.md'
-for what in "## WebUI" "### PIN" "WEBUI=off" "seeded from template" "Use template value" "saves/import" "dsp-backup settings reset pin" "Back up now" "Host"; do
+for what in "## WebUI" "### PIN" "WEBUI=off" "seeded from template" "Use template value" "saves/import" "dsp-backup settings reset pin" "Back up save now" "Host"; do
   check "README names '$what'" 'grep -qF -- "$what" README.md'
 done
 for what in "## WebUI" "dsp-web --setup-only" "127.0.0.1:6081" "settings.json" "DNS rebinding" "poll_interval=None"; do
@@ -371,8 +372,15 @@ PY
 )"
 check "no \"world\" in shown text (${wording//$'\n'/ })" '[[ -z "$wording" ]]'
 check "page: a Saves tab, no Worlds tab" 'grep -qF ">Saves</button>" web/index.html && ! grep -qF ">Worlds<" web/index.html'
-check "page: backup settings on the Backups tab, not Settings" 'grep -qF "out.push(backupSettings());" web/app.js && ! sed -n "/^function drawSettings/,/^}/p" web/app.js | grep -q "v.backups"'
+check "page: backup settings on the Backups tab, not Settings" 'grep -qF "out.push(backupSettings(g));" web/app.js && ! sed -n "/^function drawSettings/,/^}/p" web/app.js | grep -q "v.backups"'
 check "page: drop zone and file picker on the Saves tab" 'grep -qF "Drop a save here" web/app.js && grep -qF "type: '"'"'file'"'"', multiple: true" web/app.js'
+check "page: the drop area has a .dsv and a .server tile, before the path help" 'grep -qF "tile('"'"'.dsv'"'"', '"'"'The game'"'"'" web/app.js && grep -qF "tile('"'"'.server'"'"', '"'"'The players'"'"'" web/app.js && [[ "$(sed -n "/^function drawImport/,/^}/p" web/app.js | grep -oE "dropZone\(\)|map\(importRow\)|uploadList\(\)|Where are my saves" | tr "\n" " ")" == "dropZone() map(importRow) uploadList() Where are my saves " ]]'
+check "page and docs: Back up save now, Game port, Restore as a copy, Roll back" '! grep -nE "Back up now|Join port|Restore as (a )?new save|Restore over" web/app.js web/views.js web/index.html README.md docs/how-it-works.md'
+check "page: an import is told above the rows of the import card" 'grep -A1 -F "importNowEl()," web/app.js | grep -qF "rows.map(importRow)" && grep -qF "class: '"'"'row-error'"'"'" web/app.js'
+check "no old names of the page in bin/" '! grep -rnE "Back up[[:space:]]now|Join port" bin'
+check "README: compression threads under a CPU limit, no word of one core for every backup" 'grep -qF "So *Auto* uses 1 thread there" README.md && ! grep -qE "runs on one CPU" README.md'
+check "README: player.key and who you are in an imported save" 'grep -qF "\`player.key\`" README.md && grep -qF "Never share" README.md'
+check "page: the Thunderstore link is on a line of its own" 'grep -qE "^ *h\(.p., \{\}, h\(.a., \{ class: .touch., href: THUNDERSTORE" web/app.js'
 check "page: the save finder chooses a folder, without the HTTPS-only picker" 'grep -qF "webkitdirectory: true" web/app.js && ! grep -q "showDirectoryPicker(" web/app.js'
 check "README: the save folder paths are the page's" 'grep -qF "%USERPROFILE%\Documents\Dyson Sphere Program\Save" README.md && grep -qF "steamapps/compatdata/1366540/pfx/drive_c/users/steamuser/Documents/Dyson Sphere Program/Save" README.md'
 check "page: the file picker hides no file of a save (no accept filter)" '! grep -qE "type: .file.*accept:|accept: .\.dsv" web/app.js'
@@ -380,7 +388,7 @@ check "page: the Server log sits outside the redrawn tab" 'grep -qF "<div id=\"s
 check "page: Download logs in the Server log panel" 'grep -qF "dlBtn, backupBtn)" web/app.js && grep -qF "fetch('"'"'/api/logs.tar.gz'"'"'" web/app.js && grep -qF "\"/api/logs.tar.gz\"" bin/dsp-web'
 check "README: support asks for the logs download" 'grep -qF "WebUI > Server > *Download logs*, and attach the file" README.md'
 check "page: the redraw key leaves out the clock" 'grep -qF "const key = tabKey(tab, state" web/app.js'
-check "page: Other port? scrolls to and focuses the Join port row" 'grep -qF "jumpTo = '"'"'join_port'"'"'; showTab" web/app.js && grep -qF "getElementById(\`setting-\${jumpTo}\`)" web/app.js'
+check "page: Other port? scrolls to and focuses the Game port row" 'grep -qF "jumpTo = '"'"'join_port'"'"'; showTab" web/app.js && grep -qF "getElementById(\`setting-\${jumpTo}\`)" web/app.js'
 check "page: links in the theme color" 'grep -qF "a, a:visited { color: var(--accent); }" web/index.html'
 check "README: the import folder is not called a drop zone" '! grep -q "drop zone" README.md && grep -qF "uploads from the WebUI land here too" README.md'
 check "README: the upload names .dsv.<mod> files and the room it needs" 'grep -qF "\`.moddsv\` and \`.dsv.<mod>\` files. You can also drop or choose" README.md && grep -qF "the upload, then its copy when it is imported" README.md'

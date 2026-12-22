@@ -102,7 +102,7 @@ eq('server: loading shows the steps', [true, 'busy', null], [loading.rows.length
 eq('server: world from the state alone', { id: 'main', name: 'main', gameName: '' }, loading.world);
 eq('server: pending idle switch can be cancelled', { text: 'Switch to two: once nobody has been connected for 5 minutes.', cancel: true },
   V.serverView(S('server-running', { world: { active: 'main', request: { action: 'switch', to: 'two', when: 'idle' } } }), now, list).pending);
-eq('server: pending restore', true, V.serverView(S('server-running', { world: { active: 'main', request: { action: 'restore', backup: 'main/2026-12-20_10-00-00_hourly_x', when: 'now' } } }), now, list).pending.text.startsWith('Restore of 2026-12-20_10-00-00_hourly_x: now'));
+eq('server: pending restore', true, V.serverView(S('server-running', { world: { active: 'main', request: { action: 'restore', backup: 'main/2026-12-20_10-00-00_hourly_x', when: 'now' } } }), now, list).pending.text.startsWith('Roll back to 2026-12-20_10-00-00_hourly_x: now'));
 eq('server: a switch under way has no cancel', null, V.serverView(S('switching', { world: { active: 'main', request: { to: 'two', journal: {} } } }), now, list).pending);
 eq('server: needs attention is red', 'bad', V.serverView(S('needs-attention'), now, list).tone);
 eq('server: nothing reported yet', 'Waiting for the server', V.serverView(S(null), now, null).title);
@@ -166,8 +166,33 @@ eq('import: suggested id', 'iron-belt', rows[0].suggestedId);
 eq('import: refusal text', ['saved with a newer game (0.11)'], rows[3].refused);
 eq('import: warning text', ['The .server file is from another time.'], rows[1].warnings);
 eq('import: from the Save folder', 'an old named save in the Save folder', rows[4].from);
-eq('import: copying', 'Still being copied', rows[2].statusText);
+eq('import: a save that settles says so', ['Checking', 'Checking that it is complete, up to a minute. Then you can import it.', ''], [rows[2].statusText, rows[2].hint, rows[2].ask]);
+eq('import: an old save in the Save folder waits for nobody', ['', true, true], [rows[4].ask, rows[4].hint.startsWith('It can stay where it is.'), rows[4].canImport]);
+eq('import: what a row waits for', ['Not imported yet. Choose a name, then press Import.', 'Not imported yet. Tick the box, choose a name, then press Import.', '', ''], rows.slice(0, 4).map((r) => r.ask));
+{
+  const ups = [['mysave.dsv', 'mysave', 'done'], ['mysave.server', 'mysave', 'failed'], ['mm.dsv', 'mm', 'done'], ['mysave.moddsv', 'mysave', 'sending']].map(([name, stem, state]) => ({ name, stem, state }));
+  const left = V.importStarted(ups, scan, 'mysave', 'import');
+  eq('import started: finished uploads and the row go', [['mysave.server', 'mm.dsv', 'mysave.moddsv'], ['mm', 'big', 'new', 'old']], [left.uploads.map((u) => u.name), left.scan.sets.map((x) => x.name)]);
+  eq('import started: from the Save folder, the uploads stay', [4, 4], ((l) => [l.uploads.length, l.scan.sets.length])(V.importStarted(ups, scan, 'old', 'save-folder')));
+  eq('import started: no list', null, V.importStarted([], null, 'x', 'import').scan);
+}
 eq('import: nothing', [], V.importRows({ sets: [] }));
+// The import that runs or just ended: its line stands where the save's row was.
+{
+  const J = (x) => ({ id: 7, kind: 'import', label: 'mm', source: 'import', save: 'my-mm', running: false, exit: 0, result: { ok: true, id: 'my-mm' }, ...x });
+  const names = (j) => V.importRows(scan, j).map((r) => r.name);
+  const run = J({ running: true, exit: undefined, result: undefined });
+  eq('import now: runs: its line, and no row for it, although the folder still holds it', [{ tone: 'busy', text: 'Importing my-mm...', id: null }, ['mysave', 'big', 'new', 'old']],
+    [V.importNow(run, scan), names(run)]);
+  eq('import now: no name typed: the file\'s', 'Importing mm...', V.importNow(J({ running: true, save: '' }), scan).text);
+  eq('import now: one of that name in the other folder keeps its row', 5, names({ ...run, source: 'save-folder' }).length);
+  eq('import now: done', { tone: 'ok', text: 'Imported as save my-mm.', id: 7 }, V.importNow(J(), scan));
+  const bad = J({ exit: 2, result: { ok: false, error: 'exists', message: 'there is a save my-mm already' } });
+  eq('import now: failed: told on its row, which comes first', [null, ['mm', 'mysave', 'big', 'new', 'old'], 'Not imported: there is a save my-mm already.', ''],
+    [V.importNow(bad, scan), names(bad), ...V.importRows(scan, bad).slice(0, 2).map((r) => r.error)]);
+  eq('import now: failed and the row is gone', { tone: 'bad', text: 'Not imported: there is a save my-mm already.', id: 7 }, V.importNow(bad, { sets: [] }));
+  eq('import now: nothing, or another action', [null, null, 5], [V.importNow(null, scan), V.importNow({ ...bad, kind: 'backup' }, scan), names({ ...bad, kind: 'verify' }).length]);
+}
 
 // --- backups
 const backups = { keep: 12, backups: [
@@ -209,15 +234,15 @@ const settings = {
   pin: { state: 'set', from: 'webui' }, mods_installed: ['A-B'], restart_needed: true,
 };
 const sv2 = V.settingsView(settings);
-eq('settings: rows', ['backups_on', 'backup_every', 'backup_activity', 'backup_keep', 'backup_compression'], sv2.backups.map((r) => r.key));
-eq('settings: badges', ['seeded from template', 'default', 'default', 'set here', 'seeded from template'], sv2.backups.map((r) => r.badge));
-eq('settings: template says (ignored)', ['', '', '', 'Template says BACKUP_KEEP=24 (ignored)', ''], sv2.backups.map((r) => r.templateSays));
-eq('settings: use template value only where it differs', [false, false, false, true, false], sv2.backups.map((r) => r.useTemplate));
+eq('settings: rows', ['backups_on', 'backup_activity', 'backup_every', 'backup_keep', 'backup_compression', 'backup_threads'], sv2.backups.map((r) => r.key));
+eq('settings: badges', ['seeded from template', 'default', 'default', 'set here', 'seeded from template', 'default'], sv2.backups.map((r) => r.badge));
+eq('settings: template says (ignored)', ['', '', '', 'Template says BACKUP_KEEP=24 (ignored)', '', ''], sv2.backups.map((r) => r.templateSays));
+eq('settings: use template value only where it differs', [false, false, false, true, false, false], sv2.backups.map((r) => r.useTemplate));
 eq('settings: ranges', [1, 1000], [sv2.backups[3].min, sv2.backups[3].max]);
 eq('settings: compression has five choices with help', [5, true], [sv2.backups[4].choices.length, sv2.backups[4].choices[0].text.startsWith('0: plain copies')]);
 eq('settings: mods', { text: 'A-B\nC-D-1.2.3', badge: 'set here', installed: ['A-B'], restartNeeded: true, templateSays: 'Template says MODS=X-Y (ignored)', useTemplate: true, stored: true }, sv2.mods);
 eq('settings: pin', { set: true, from: 'webui' }, sv2.pin);
-eq('settings: extra backup after big changes is a switch', ['bool', true], [sv2.backups[2].type, sv2.backups[2].value]);
+eq('settings: extra backup after big changes is a switch', ['bool', true], [sv2.backups[1].type, sv2.backups[1].value]);
 eq('settings: none yet', null, V.settingsView(null));
 
 // --- jobs
@@ -226,12 +251,99 @@ eq('job: running', ['Import: mysave', true, false, 'busy'], ((j) => [j.title, j.
 eq('job: import done', 'Imported as save iron-belt.', V.jobView({ id: 1, kind: 'import', label: 'x', running: false, exit: 0, result: { ok: true, id: 'iron-belt' } }).text);
 eq('job: backup done', 'Made 2026-12-20_10-00-00_manual_x.', V.jobView({ id: 2, kind: 'backup', label: 'now', running: false, exit: 0, result: { ok: true, backup: '2026-12-20_10-00-00_manual_x', skipped: '' } }).text);
 eq('job: backup skipped', 'No backup made: backups are off.', V.jobView({ id: 2, kind: 'backup', label: 'now', running: false, exit: 0, result: { ok: true, backup: null, skipped: 'backups are off' } }).text);
-eq('job: restore as new', 'Restored as the new save x-restored.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'x-restored', from_world: 'x' } }).text);
-eq('job: restore over, done', 'Restored over two.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'two', world: 'two', done: true } }).text);
-eq('job: restore over, requested', true, V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'main', world: 'main', done: false } }).text.startsWith('Restore over main requested'));
+eq('job: restore as new', 'Restored as a copy: the save x-restored. Load it from Saves.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'x-restored', from_world: 'x' } }).text);
+eq('job: restore over, done', 'Rolled back two.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'two', world: 'two', done: true } }).text);
+eq('job: restore over, requested', true, V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'main', world: 'main', done: false } }).text.startsWith('Rolling back main is requested'));
 const jf = V.jobView({ id: 4, kind: 'import', label: 'x', running: false, exit: 2, result: { ok: false, error: 'no-room', message: 'not enough room for 12 GB' } });
 eq('job: failed', ['bad', 'not enough room for 12 GB', 'no-room', true], [jf.tone, jf.text, jf.error, jf.canDismiss]);
 eq('job: players connected passes the count', 3, V.jobView({ id: 5, kind: 'restore', label: 'b', running: false, exit: 4, result: { ok: false, error: 'players-connected', players: 3 } }).players);
+
+// A job that went well shows only on the tab it belongs to; running and failed ones on every tab.
+{
+  const J = (kind, x) => ({ id: 1, kind, label: 'x', running: false, exit: 0, result: { ok: true }, ...x });
+  const on = (j) => ['server', 'saves', 'backups', 'settings'].filter((t) => V.jobView(j, t));
+  eq('job: done, its own tab only', [['saves'], ['backups'], ['backups'], ['backups']],
+    [J('import'), J('backup', { result: { ok: true, backup: 'x' } }), J('restore'), J('verify')].map(on));
+  const none = J('backup', { result: { ok: true, backup: null, skipped: 'backups are off' } });
+  eq('job: a skipped backup did not go well: on every tab, amber', [4, 'warn'], [on(none).length, V.jobView(none, 'server').tone]);
+  eq('job: running and failed ones on every tab', [4, 4, 4], [J('import', { running: true }), J('backup', { exit: 1, result: { ok: false } }),
+    J('import', { result: { ok: false } })].map((j) => on(j).length));
+  eq('job: titles', ['Back up save now', 'Check file: x'], [J('backup', { label: 'now' }), J('verify')].map((j) => V.jobView(j).title));
+}
+
+// --- the live line under the Server log
+{
+  const L = (state, x = {}, n = now) => V.liveLine(S(state, { status: { state, detail: '', since: now - 12, step_since: now - 95, ...x } }), n);
+  eq('live: gone while it runs, or with nothing reported', [null, null, null], [L('server-running'), V.liveLine(S(null), now), V.liveLine(null, now)]);
+  eq('live: the detail and the time', { text: 'Saving before the switch...', still: false, time: '12 s' }, L('switching', { detail: 'Saving before the switch' }));
+  eq('live: one set of dots', ['Loading x (130 MB)...', 'Closing Steam...', 'Closing Steam...'], ['Loading x (130 MB)...', 'Closing Steam…', 'Closing Steam.'].map((detail) => L('server-loading', { detail }).text));
+  eq('live: no detail, the state in words', 'Switching saves...', L('switching').text);
+  eq('live: a percentage counts from the start of the step', '1 min 35 s', L('game-update', { detail: '40% of 1.9 GB' }).time);
+  eq('live: waiting for somebody: no dots, no clock', { text: 'No save could be loaded', time: '', still: true }, L('needs-attention', { detail: 'x' }));
+  eq('live: no or future since', ['', ''], [L('switching', { since: null }).time, L('switching', { since: now + 60 }).time]);
+}
+
+// --- how much the backups take (the line under Backups to keep)
+{
+  const MB = 1e6;
+  const mk1 = (sizes, x = {}) => sizes.map((size, i) => ({ name: `b${i}`, world: 'main', reason: 'hourly', compressed: true,
+    time: `2026-12-20_${String(23 - i).padStart(2, '0')}-00-00`, size: size * MB, ...x }));   // newest first
+  const K = (list, x = {}) => V.keepEstimate({ list, world: 'main', active: 'main', name: 'Main', keep: 12, extras: true, compressed: true, free: 100e9, ...x });
+  eq('keep: none yet', { text: 'Main: no backups yet. The estimate comes with the first one. 100.0 GB is free on that disk.', low: false }, K([]));
+  eq('keep: one (12, the 3 extra and the one before an update)', { text: 'Main: 1 backup, 100 MB now. Keeping 12, plus 3 after big changes and 1 before an update: about 1.6 GB. 100.0 GB is free on that disk.', low: false }, K(mk1([100])));
+  eq('keep: the extra ones off', true, K(mk1([100]), { extras: false }).text.includes('Keeping 12 and 1 before an update: about 1.3 GB.'));
+  // 4 backups, 3 MB more each: the middle of the newest three is 106; 8 to come: 16 x 106 + 3 x (1 + ... + 8) = 1804.
+  eq('keep: a trend', true, K(mk1([109, 106, 103, 100])).text.includes('about 1.8 GB (growing about 3 MB a backup).'));
+  eq('keep: one odd backup does not set the size', true, K(mk1([1, 100, 100])).text.includes('about 1.6 GB.'));
+  eq('keep: too few, or of one size: no trend', [false, false], [K(mk1([109, 106, 103])), K(mk1([5, 5, 5, 5, 5]))].map((e) => /growing/.test(e.text)));
+  eq('keep: a trend needs timed backups', false, /growing/.test(K(mk1([109, 106, 103, 100], { reason: 'manual' })).text));
+  eq('keep: shrinking counts as no growth', [false, true], ((t) => [/growing|-/.test(t), t.includes('about 1.6 GB.')])(K(mk1([97, 100, 103, 106])).text));
+  // Another level: one jump down between two steady runs is not a trend, and the newest ones set the size.
+  eq('keep: compression changed to another level', [true, true], ((t) => [t.includes('about 808 MB'), t.includes('growing about 1 MB')])(K(mk1([53, 52, 51, 102, 101, 100, 99]), { keep: 14, extras: false }).text));
+  const plain = [...mk1([100]), ...mk1([400, 400, 400], { compressed: false }).map((b) => ({ ...b, time: `2026-12-19${b.time.slice(10)}` }))];
+  eq('keep: compression turned on: only those like the newest one count', true, K(plain).text.includes('about 1.6 GB.'));
+  eq('keep: compression changed, no backup since', [true, false], [K(mk1([100]), { compressed: false }), K(mk1([100]))].map((e) => /Compression was changed/.test(e.text)));
+  const two = [...mk1([100]), ...mk1([500, 500], { world: 'two' }), ...mk1([7], { world: '' })];
+  eq('keep: all saves: the running one grows, the others stay', 'All saves: 4 backups, 1.1 GB now. Keeping 12, plus 3 after big changes and 1 before an update of Main, and the other saves\' as they are: about 2.6 GB. 100.0 GB is free on that disk.',
+    K(two, { world: 'all' }).text);
+  eq('keep: all saves, none runs', 'All saves: 4 backups, 1.1 GB now. 100.0 GB is free on that disk.', K(two, { world: 'all', active: '' }).text);
+  eq('keep: another save', true, K(two, { world: 'two', name: 'Two' }).text.startsWith('Two: 2 backups, 1.0 GB now.'));
+  eq('keep: unknown disk', { text: 'Main: 1 backup, 100 MB now. Keeping 12, plus 3 after big changes and 1 before an update: about 1.6 GB.', low: false }, K(mk1([100]), { free: undefined }));
+  eq('keep: another save gets no new ones, and is never amber', { text: 'Two: 2 backups, 1.0 GB now. It gets new backups only while it runs. 100 MB is free on that disk.', low: false },
+    K(two, { world: 'two', name: 'Two', keep: 100, free: 1e8 }));
+  // What they take now counts as room, and one more is written before the oldest goes. The server keeps 5 GB free here:
+  // 1.6 GB (and 0.1) against 6.5 + 0.1 - 5, then 6.6 + 0.1 - 5.
+  const fit = (free, reserve) => ((e) => [e.low, / That leaves too little room/.test(e.text), /no room for the next one/.test(e.text)])(K(mk1([100]), { free, reserve }));
+  eq('keep: the room the server keeps free counts', [[true, true, false], [false, false, false]], [fit(6.5e9, 5e9), fit(6.6e9, 5e9)]);
+  eq('keep: the server already skips the next one', [true, false, true], fit(5.05e9, 5e9));
+  const first = (world) => V.keepEstimate({ list: [], world, active: 'm', name: 'M', keep: 12, extras: true, compressed: true, free: 7e9, reserve: 10e9 });
+  eq('keep: no backups yet and no room for the first one', [true, true, true, false], [first('m').low, first('m').text.endsWith('point Backups at a bigger disk.'), first('all').low, first('old').low]);
+  eq('keep: the review\'s case: 7 GB free of 200', [true, true], ((e) => [e.low, e.text.includes('7.0 GB is free on that disk; the server keeps 10.0 GB free. There is no room')])(K(mk1([545, 542, 539, 536]), { free: 7e9, reserve: 10e9 })));
+  // Without that number: amber when the server would warn (space_warning): less than half of a small disk's room left.
+  eq('keep: too little room left', [[true, true, false], [false, false, false]], [fit(3.0e9), fit(3.4e9)]);
+  eq('keep: nothing sensible typed', ['Main: 1 backup, 100 MB now.', 'Main: 1 backup, 100 MB now.'], [NaN, 0].map((keep) => K(mk1([100]), { keep, free: null }).text));
+  eq('keep: no list', false, K(null).low);
+}
+
+// --- what Auto gives (settings.cpus)
+{
+  const cpus = { allowed: 32, host: 32, workers_auto: 31, backup_threads_auto: 8 };
+  eq('auto now', ["Auto now: 31 workers and the game's main thread, on 32 CPU threads.", 'Auto now: 8 of 32 CPU threads.', ''],
+    ['workers', 'backup_threads', 'stop_wait'].map((k) => V.autoNow(k, cpus)));
+  eq('auto now: one CPU thread', ["Auto now: only the game's main thread, on 1 CPU thread.", 'Auto now: 1 of 1 CPU thread.'],
+    ['workers', 'backup_threads'].map((k) => V.autoNow(k, { allowed: 1, host: 8, workers_auto: 1, backup_threads_auto: 1 })));
+  eq('auto now: a CPU limit is named', 'Auto now: 1 of 8 CPU threads (this container has a CPU limit).', V.autoNow('backup_threads', { allowed: 8, quota: true, backup_threads_auto: 1 }));
+  eq('auto now: not known, no line', ['', '', ''], [undefined, {}, { allowed: 4 }].map((c) => V.autoNow('workers', c)));
+  eq('auto now: on the rows', ['', 'Auto now: 8 of 32 CPU threads.'], [settings, { ...settings, cpus }].map((x) => V.settingsView(x).backups[5].live));
+  const T = (backup_threads) => V.settingsView({ ...settings, values: { ...settings.values, backup_threads } }).backups;
+  eq('threads: the field', [{ mode: 'auto', number: '' }, { mode: 'auto', number: '' }, { mode: 'number', number: '4' }], [undefined, 'auto', '4'].map((x) => T(x)[5].value));
+  const save = (mode, number, was = 'auto') => V.serverSettingsChange({ rows: T(was) }, { backup_threads: { mode, number } });
+  eq('threads: saved as text', [{ set: { backup_threads: '8' } }, { set: { backup_threads: 'auto' } }, { error: '' }], [save('number', '08'), save('auto', '', '4'), save('auto', '')]);
+  eq('threads: 1 to 64', ['backup_threads', 'backup_threads', 'backup_threads', undefined], ['0', '65', '', '64'].map((n) => save('number', n).key));
+  eq('backup settings: what changed only', { set: { backup_keep: 20, backup_compression: 3 } },
+    V.serverSettingsChange({ rows: T('auto') }, { backups_on: true, backup_activity: true, backup_every: '60', backup_keep: '20', backup_compression: '3' }));
+  eq('backup settings: a bad number', 'Backups to keep: a whole number from 1 to 1000', V.serverSettingsChange({ rows: T('auto') }, { backup_keep: '0' }).error);
+}
 
 // --- wording: users say save, not world (ids and the API keep world)
 eq('wording: needs attention', ['No save could be loaded', 'Saves'], (([b]) => [b.title, b.actions[1].label])(na));
@@ -353,11 +465,11 @@ eq('save card: none', 'No save is running.', V.saveCard('', null, null, now).fac
 const hv = V.headerView(S('server-running', { versions: { image: '1.1.0', game: '0.10.35.29659', nebula: '0.9.27' },
   speed: { running_since: now - 3 * 3600 - 12 * 60 }, backup: { every: 60, due: now + 22 * 60 } }), now, 'tower');
 eq('header: facts, versions, badge', { facts: 'tower · port 8469 · up 3h 12m · next backup in 22 min', image: 'dsp-nebula 1.1.0', nebula: 'Nebula 0.9.27 · for DSP 0.10.35.29659', badge: { label: 'Running', tone: 'ok' } }, hv);
-// The join port: the setting (state.join_port) wins over the game's own port; the header and the Server tab use it.
-eq('header: the join port', 'tower · port 8460', V.headerView(S('server-starting', { port: 8469, join_port: 8460 }), now, 'tower').facts);
-eq('join port: setting, game port, default', [8460, 8470, 8469, 8469],
+// The game port: the setting (state.join_port) wins over the game's own port; the header and the Server tab use it.
+eq('header: the game port', 'tower · port 8460', V.headerView(S('server-starting', { port: 8469, join_port: 8460 }), now, 'tower').facts);
+eq('game port: setting, game port, default', [8460, 8470, 8469, 8469],
   [V.joinPort({ port: 8469, join_port: 8460 }), V.joinPort({ port: 8470 }), V.joinPort(null), V.joinPort({ port: 0, join_port: 'x' })]);
-eq('server: the card port is the join port', 8460, V.serverView(S('server-running', { join_port: 8460 }), now, null).port);
+eq('server: the card port is the game port', 8460, V.serverView(S('server-running', { join_port: 8460 }), now, null).port);
 eq('join: address, copyable', { address: '192.168.1.10:8460', port: 8460, copyable: true },
   ((j) => ({ address: j.address, port: j.port, copyable: j.copyable }))(V.joinView({ port: 8469, join_port: 8460 }, '192.168.1.10')));
 eq('join: a host name', 'tower.local:8469', V.joinView({ port: 8469 }, 'tower.local').address);
@@ -550,21 +662,22 @@ eq('server settings: not loaded', null, V.serverSettingsView(null, S('server-run
 let scards = V.serverSettingsView(SRV(), S('server-running', { players: { count: 0 } }));
 eq('server settings: three scards', ['game', 'updates', 'advanced'], scards.map((c) => c.id));
 eq('server settings: game rows', ['workers', 'steam_offline', 'join_port'], scards[0].rows.map((r) => r.key));
-eq('server settings: join port is a number from 1 to 65535, no restart', [8469, 1, 65535, 1, false],
+eq('server settings: game port is a number from 1 to 65535, no restart', [8469, 1, 65535, 1, false],
   ((r) => [r.value, r.min, r.max, r.step, r.restart])(scards[0].rows[2]));
-eq('server settings: join port help names the host port', true, /host port in your template/.test(scards[0].rows[2].help));
-eq('server settings: join port change', { set: { join_port: 8460 } }, V.serverSettingsChange(scards[0], { join_port: '8460' }));
-eq('server settings: join port out of range', 'join_port', V.serverSettingsChange(scards[0], { join_port: '70000' }).key);
-// Join port not set: the row shows the same port as the Server tab (the game's own, from the log); a stored one wins.
-eq('server settings: join port default follows the game port', [8471, 8471],
+eq('server settings: game port, its label and help: forward it, and the host port', ['Game port', true, true, true], ((r) => [r.label, /forward on your router/.test(r.help), /host port/.test(r.help),
+  /only changes the address shown/.test(r.help)])(scards[0].rows[2]));
+eq('server settings: game port change', { set: { join_port: 8460 } }, V.serverSettingsChange(scards[0], { join_port: '8460' }));
+eq('server settings: game port out of range', 'join_port', V.serverSettingsChange(scards[0], { join_port: '70000' }).key);
+// Game port not set: the row shows the same port as the Server tab (the game's own, from the log); a stored one wins.
+eq('server settings: game port default follows the game port', [8471, 8471],
   [V.serverSettingsView(SRV(), S('server-running', { port: 8471 }))[0].rows[2].value,
     V.joinView(S('server-running', { port: 8471 }), '10.0.0.2').port]);
-eq('server settings: a stored join port wins over the game port', 8460,
+eq('server settings: a stored game port wins over the game port', 8460,
   V.serverSettingsView(SRV({ values: { join_port: 8460 }, origin: { join_port: { from: 'webui', stored: true } } }),
     S('server-running', { port: 8471 }))[0].rows[2].value);
-eq('server settings: join port default unchanged is no change', { error: '' },
+eq('server settings: game port default unchanged is no change', { error: '' },
   ((c) => V.serverSettingsChange(c, { join_port: '8471' }))(V.serverSettingsView(SRV(), S('server-running', { port: 8471 }))[0]));
-eq('server settings: workers help says more workers cost CPU', true, /cost CPU, not speed/.test(scards[0].rows[0].help));
+eq('server settings: workers help says what fewer workers do', true, /follows CPU pinning.*Fewer workers use less CPU/.test(scards[0].rows[0].help));
 // Ticks per second is gone (Nebula's -ups never holds on a dedicated server): no field for it on any card.
 eq('server settings: no ticks per second field', [false, false, 'ups'],
   [scards.some((c) => c.rows.some((r) => r.key === 'ups' || r.type === 'ups')), scards.some((c) => c.rows.some((r) => /tick/i.test(r.label + r.help))),

@@ -183,6 +183,7 @@
   .card.state { border-left: 3px solid var(--wait); }
   .card.ok, .card.state.ok { border-left: 3px solid var(--ok); }
   .card.bad, .card.state.bad { border-left: 3px solid var(--bad); }
+  .card.job.warn { border-left: 3px solid var(--wait); }
   .card.state.warn, .card.state.busy { border-left: 3px solid var(--wait); }
   .card.state h2 { font-size: 19px; letter-spacing: .01em; text-transform: none; color: var(--bright); margin-bottom: 4px; }
   .card.world.running { border-color: var(--ok-line); }
@@ -209,7 +210,38 @@
   .note-line { padding: 8px 12px; border-radius: 8px; margin: 0 0 12px; font-size: 14px; background: var(--panel); border: 1px solid var(--line); }
   .note-line.bad { color: var(--bad); border-color: var(--bad-line); }
   .note-line.ok { color: var(--ok-text); border-color: var(--ok-line); }
-  .import-row { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
+  .import-row { border-top: 1px solid var(--line); padding-top: 12px; margin: 12px 0; overflow-wrap: anywhere; }
+  /* A save that waits for a name and a press on Import: amber, with bigger buttons. */
+  .import-row.ask { border: 1px solid var(--wait); border-left-width: 4px; border-radius: var(--r); padding: 16px 18px; background: var(--wait-bg); }
+  .import-row.ask .muted { color: var(--soft); }
+  .import-row .hint-line { margin: 6px 0; color: var(--soft); }
+  .row-error { margin: 8px 0 0; font-weight: 600; color: var(--bad); }
+  .name-row input[aria-invalid=true] { border-color: var(--bad); }
+  /* The import that runs, and how it ended, where the save's row was. */
+  .import-now { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 12px 0; padding: 16px 18px; border: 1px solid var(--wait);
+                border-left-width: 4px; border-radius: var(--r); background: var(--wait-bg); overflow-wrap: anywhere; }
+  .import-now[hidden] { display: none; }
+  .import-now:focus { outline: none; }
+  .import-now .now-text { flex: 1 1 12em; min-width: 0; }
+  .import-now p { margin: 0; }
+  .import-now p[role=status] { font: 600 16px/1.4 var(--body); color: var(--wait); }
+  .import-now .muted { color: var(--soft); }
+  .import-now .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--wait); animation: pulse 1.4s ease-in-out infinite; }
+  .import-now:not(.busy) .dot { display: none; }
+  .import-now.ok { border-color: var(--ok); background: var(--ok-bg); }
+  .import-now.ok p[role=status] { color: var(--ok-text); }
+  .import-now.bad { border-color: var(--bad); background: var(--bad-bg); }
+  .import-now.bad p[role=status] { color: var(--bad); }
+  .import-row b { font-family: var(--head); font-size: 18px; color: var(--bright); }
+  .ask-line { margin: 6px 0; font: 600 16px/1.4 var(--body); color: var(--wait); }
+  .name-row { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-top: 12px; }
+  .name-row label { font-weight: 600; color: var(--bright); }
+  .name-row input { min-width: 0; font-family: var(--mono); }
+  label.tick { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+  button.go, button.go2 { min-height: 52px; padding: 0 28px; font-size: 16px; font-weight: 700; border-color: var(--wait); color: var(--wait); }
+  button.go { min-width: 160px; background: var(--wait); color: #1a1204; }
+  button.go:hover:not([disabled]) { background: #ffc875; border-color: #ffc875; color: #1a1204; }
+  button.go2:hover:not([disabled]) { border-color: #ffc875; color: #ffc875; }
   .bad-list { color: var(--bad); margin: 4px 0; font-size: 14px; }
   .warn-list, .warn-text { color: var(--wait); margin: 4px 0; font-size: 14px; }
   .setting { border-top: 1px solid var(--line); padding: 12px 0 6px; }
@@ -218,6 +250,12 @@
   .setting .label, dialog .label { min-width: 200px; display: inline-block; }
   .setting p { margin: 4px 0; font-size: 13.5px; }
   .setting input.short { width: 9em; }
+  .setting select { flex: 0 1 auto; min-width: 0; }
+  .setting .live-value { color: var(--link); }
+  .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 28px; }
+  .ways { margin: 0 0 14px; font-size: 14px; color: var(--soft); }
+  .ways p { margin: 0 0 4px; }
+  .ways b { color: var(--bright); }
   .setting input.wide { flex: 1 1 18em; min-width: 0; }
   .setting h3 { margin: 0 0 4px; font-size: 15px; }
   .pin-fields { display: flex; gap: 12px 20px; flex-wrap: wrap; }
@@ -262,19 +300,40 @@
   .log-body { padding: 12px 20px 14px; }
   pre.log { margin: 0 0 8px; max-height: 440px; min-height: 220px; overflow: auto; padding: 0; background: none; border: 0;
             font: 13px/1.75 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--logtext); }
-  /* Uploads of saves: the drop zone and one line per file. */
-  .drop { margin: 12px 0; padding: 20px 14px; text-align: center; border: 2px dashed var(--line2); border-radius: var(--r); background: var(--panel2); }
-  .drop.over { border-color: var(--accent); }
+  /* What the server does now, while it does not run: a pulsing dot, the text, the time so far. */
+  .log-live { display: flex; align-items: baseline; gap: 10px; margin: 0 0 8px; font: 13px/1.75 var(--mono); color: var(--wait); }
+  .log-live .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--wait); animation: pulse 1.4s ease-in-out infinite; }
+  .log-live.still .dot { animation: none; }
+  .log-live .live-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  /* Uploads of saves: the drop area with its two tiles, and one line per file. */
+  .drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; min-height: 340px;
+          margin: 4px 0 14px; padding: 22px 20px; text-align: center; border: 2px dashed var(--field-line); border-radius: var(--r);
+          background: radial-gradient(ellipse at 50% 0, rgba(56, 200, 255, .07), transparent 70%) var(--panel2);
+          transition: border-color .15s, background-color .15s; }
+  .drop-title { font: 600 20px/1.2 var(--head); color: var(--bright); }
+  .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; width: 100%; max-width: 860px; }
+  .tile { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 20px 16px 18px; border-radius: var(--r);
+          border: 1px solid rgba(56, 200, 255, .22); background: rgba(56, 200, 255, .045); color: var(--soft); font-size: 14px;
+          transition: border-color .15s, background-color .15s; }
+  .tile .ext { font: 700 64px/1.1 var(--head); letter-spacing: .01em; color: rgba(56, 200, 255, .62); transition: color .15s; }
+  .tile b { font: 600 17px/1.3 var(--head); color: var(--bright); }
+  .tile > span:last-child { max-width: 34ch; }
+  .drop .actions { margin: 0; justify-content: center; }
+  /* A file is dragged over it: the area and both tiles light up. */
+  .drop.over { border-color: var(--accent); border-style: solid; background-color: #0c1f33; }
+  .drop.over .tile { border-color: var(--accent); background: rgba(56, 200, 255, .13); }
+  .drop.over .ext { color: var(--link); }
   .drop.off { opacity: .6; }
-  .drop p { margin: 2px 0; }
-  .linkish { color: var(--accent); text-decoration: underline; cursor: pointer; display: inline-block; padding: 12px 2px; margin: -12px 0; }
-  .drop.off .linkish { cursor: not-allowed; }
+  .drop p { margin: 0; }
+  .uploads:not(:empty) { margin: 14px 0; }
   .upload { padding: 8px 0; border-top: 1px solid var(--line); font-size: 14px; }
   .upload-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .upload-head code { flex: 0 1 auto; }
   .upload-head .muted, .upload-head .bad-text { flex: 1; }
   .bad-text { color: var(--bad); }
-  /* The save finder: the folder's path, then the saves found in it. */
+  /* The save finder: the saves found in the chosen folder, and the help with the folder's path. */
+  .card.import h3 { margin: 20px 0 4px; font-size: 16px; }
+  .finder > p:empty { display: none; }
   .finder-steps { margin: 12px 0; padding-left: 22px; overflow-wrap: anywhere; }
   .finder-steps > li { margin: 0 0 14px; }
   .path-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
@@ -296,6 +355,7 @@
   dialog h2 { margin-top: 0; font-size: 18px; letter-spacing: .01em; text-transform: none; color: var(--bright); }
   dialog::backdrop { background: rgba(3, 6, 14, .75); }
   dialog label { display: block; margin: 10px 0; }
+  dialog .label { margin-bottom: 6px; }
   dialog label.radio { display: flex; gap: 10px; align-items: center; min-height: 44px; margin: 4px 0; }
   dialog input:not([type=radio]) { width: 100%; }
 
@@ -322,6 +382,11 @@
     .facts { grid-template-columns: 1fr; }
     .setting .label, dialog .label { min-width: 0; }
     .big { font-size: 34px; }
+    .tiles, .pair { grid-template-columns: minmax(0, 1fr); }
+    .drop { padding: 18px 12px; }
+    .tile { padding: 14px 12px; }
+    .tile .ext { font-size: 52px; }
+    button.go, button.go2 { flex: 1 1 100%; }
     .log-head, .log-body { padding-left: 14px; padding-right: 14px; }
     pre.log { max-height: 60vh; font-size: 12px; }
   }

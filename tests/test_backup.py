@@ -70,6 +70,11 @@ class Base(unittest.TestCase):
                     "DSP_BACKUP_AS_ROOT": "1"}
         self.old_env = dict(os.environ)
         os.environ.update(self.env)
+        # Not in this process: it cannot be undone, and the rest of the tests would run at idle priority.
+        self.priority = []
+        p = mock.patch.object(bk, "lower_priority", lambda: self.priority.append(1))
+        p.start()
+        self.addCleanup(p.stop)
         # Plenty of room unless a test says otherwise.
         self.real_free, self.real_disk = bk.free_bytes, bk.disk_bytes
         bk.free_bytes = lambda path: 500 * bk.GB
@@ -510,6 +515,21 @@ class Disk(Base):
         self.assertEqual(bk.room_for(cfg, 1 * bk.GB, 1, free_saves=1e12, free_backups=2.5 * bk.GB,
                                      disk_backups=20 * bk.GB), "the backups disk has only 2.5 GB free")
 
+    def test_reserve_for_the_page(self):
+        """What the page's estimate counts with is what room_for keeps free."""
+        cfg = self.cfg()
+        self.save(size=3_000_000)
+        with mock.patch.object(bk, "same_disk", lambda a, b: False):
+            self.assertEqual([bk.backup_reserve(cfg, n * bk.GB) for n in (2, 50, 1000)], [1e9, 5e9, 10e9])
+        # On the game's own disk: 5 GB or twice the save at least.
+        self.assertEqual([bk.backup_reserve(cfg, n * bk.GB) for n in (2, 1000)], [5e9, 10e9])
+        with mock.patch.object(bk, "read_header", lambda p: {"size": 12 * bk.GB, "complete": True}):
+            self.assertEqual(bk.backup_reserve(cfg, 1000 * bk.GB), 24e9)
+        bk.disk_bytes = lambda path: 200 * bk.GB
+        reserve = bk.backup_reserve(cfg, 200 * bk.GB)
+        bk.free_bytes = lambda path: reserve + 1000
+        self.assertEqual((bk.room_for(cfg, 1000, 1), bk.room_for(cfg, 1001, 1) != ""), ("", True))
+
     def test_backups_folder_made_or_named(self):
         stem = self.save()
         shutil.rmtree(self.backups)
@@ -580,7 +600,11 @@ class RoundTrip(Base):
         original = (self.saves / "mysave.dsv").read_bytes()
         dsv(self.saves / "_lastexit_.dsv", tick=5000)
         os.utime(self.saves / "_lastexit_.dsv")
-        new, err = quiet(bk.restore, bk.Config(), name[: -len(".tar.zst")])
+        self.priority.clear()
+        real, order = bk.backup_set, []
+        with mock.patch.object(bk, "backup_set", lambda *a, **k: order.append(len(self.priority)) or real(*a, **k)):
+            new, err = quiet(bk.restore, bk.Config(), name[: -len(".tar.zst")])
+        self.assertEqual(order, [1])  # the backup before the restore runs at the lowest priority
         self.assertRegex(new, r"^restored-\d{4}-\d\d-\d\d_\d{4}$")
         self.assertEqual((self.saves / f"{new}.dsv").read_bytes(), original)
         self.assertEqual((self.saves / f"{new}.server").read_bytes(), b"side.server")
@@ -591,10 +615,16 @@ class RoundTrip(Base):
         self.assertFalse([p for p in self.saves.iterdir() if p.name.startswith(".restore")])
         # The same backup again, the same minute: another new name, never over the first one.
         again, _ = quiet(bk.restore, bk.Config(), name)
-        self.assertEqual(again, f"{new}-2")
+        # -2, or the next minute when the clock moved on in between.
+        self.assertTrue(again == f"{new}-2" or again[:len(new)] != new, again)
         with self.assertRaises(SystemExit) as ctx:
             quiet(bk.restore, bk.Config(), "2026-01-01_00-00-00_hourly_nothing")
         self.assertIn("no backup named", str(ctx.exception))
+        # At a start (server.sh with RESTORE) the server waits for it: not at idle priority.
+        self.priority.clear()
+        with mock.patch.dict(os.environ, {"DSP_AT_START": "1"}):
+            quiet(bk.restore, bk.Config(), name)
+        self.assertEqual(self.priority, [])
 
     def test_changed_while_read_leaves_nothing(self):
         stem = self.save("_lastexit_", size=200_000)
@@ -854,6 +884,245 @@ class Worker(Base):
             bk.time.sleep, bk.time.monotonic = real_sleep, real_monotonic
 
 
+class Threads(Base):
+    """Compression on several threads (backup_threads): how many, their priority, and that a pause, a file that
+    changes and a stop work as with one thread."""
+    BIG = 24 << 20
+    # dsp-backup in a process of its own, with room on the disk whatever the machine that runs the tests has.
+    LOAD = ("import importlib.machinery as m, importlib.util as u, os, json, subprocess\n"
+            f"l = m.SourceFileLoader('b', {PATH!r}); b = u.module_from_spec(u.spec_from_loader('b', l)); l.exec_module(b)\n"
+            "b.free_bytes = lambda path: 500 * b.GB\n")
+
+    def setUp(self):
+        super().setUp()
+        cg = Path(self.tmp.name) / "cgroup"
+        cg.mkdir()
+        (cg / "cpuset.cpus.effective").write_text("0-31\n")
+        os.environ["DSP_CGROUP_ROOT"] = str(cg)
+
+    def big(self, stem="_autosave_0", size=BIG):
+        """A save that does not compress to nothing, so the compressing takes some time."""
+        self.save(stem)
+        path = self.saves / f"{stem}.dsv"
+        head = bytearray(path.read_bytes()[:64])
+        head[6:14] = struct.pack("<q", size)
+        path.write_bytes(bytes(head) + os.urandom((size - len(head)) // 2).hex().encode())
+        os.utime(path, (time.time() - 60, time.time() - 60))
+        return stem
+
+    def test_cpu_rules_as_in_lib_sh(self):
+        """cpus_allowed, cpus_host and workers_auto give what bin/lib.sh gives."""
+        lib = str(Path(PATH).with_name("lib.sh"))
+        root = Path(self.tmp.name) / "rules"
+        online = Path(self.tmp.name) / "online"
+        for files, host in (({"cpuset.cpus.effective": "0-3"}, "0-31"),
+                            ({"cpuset.cpus.effective": "0-3,8,10-11\n", "cpu.max": "max 100000\n"}, "0-15"),
+                            ({"cpuset.cpus.effective": "0-7", "cpu.max": "250000 100000\n"}, "0-7"),
+                            ({"cpuset.cpus.effective": "5", "cpu.max": "800000 100000"}, "0-1"),
+                            ({"cpuset.cpus.effective": "0-1"}, "0-1"), ({"cpuset.cpus.effective": "0"}, "0"),
+                            ({"cpuset/cpuset.effective_cpus": "0-5", "cpu/cpu.cfs_quota_us": "-1",
+                              "cpu/cpu.cfs_period_us": "100000"}, "0-11"),
+                            ({"cpuset/cpuset.effective_cpus": "0-5", "cpu/cpu.cfs_quota_us": "300000",
+                              "cpu/cpu.cfs_period_us": "100000"}, "0-11"),
+                            ({"cpuset.cpus.effective": ""}, "0-63"), ({}, "0-63")):
+            with self.subTest(files=files):
+                shutil.rmtree(root, ignore_errors=True)
+                for n, text in files.items():
+                    (root / n).parent.mkdir(parents=True, exist_ok=True)
+                    (root / n).write_text(text)
+                online.write_text(host + "\n")
+                env = dict(os.environ, DSP_CGROUP_ROOT=str(root), DSP_CPU_ONLINE=str(online), WINEPREFIX="/nowhere")
+                out = subprocess.run(["bash", "-c", 'source "$1"; a="$(cpus_allowed)"; h="$(cpus_host)"; '
+                                      'echo "$a $h $(workers_pick auto "$a" "$h")"', "_", lib], env=env,
+                                     capture_output=True, text=True, check=True).stdout.split()
+                a, h = bk.cpus_allowed(env), bk.cpus_host(env)
+                self.assertEqual([str(a), str(h), str(bk.workers_auto(a, h))], out)
+                # A quota counts as the limit only when it is smaller than the cpu set.
+                self.assertEqual(bk.cpu_quota_limits(env), "250000 100000\n" in files.values() or "300000" in files.values())
+
+    def test_how_many(self):
+        auto = {1: 1, 2: 1, 4: 1, 7: 1, 8: 2, 12: 3, 16: 4, 24: 6, 32: 8, 128: 8}
+        self.assertEqual({n: bk.threads_for("auto", n) for n in auto}, auto)
+        self.assertEqual([bk.threads_for(s, 16) for s in ("1", "6", "64")], [1, 6, 16])
+        # The memory limits: 4 threads at the strongest level, 16 at the one below, none under that.
+        self.assertEqual([bk.threads_for(s, 32, 4) for s in ("auto", "2", "32")], [4, 2, 4])
+        self.assertEqual([bk.threads_for(s, 64, 3) for s in ("auto", "12", "64")], [8, 12, 16])
+        self.assertEqual(bk.threads_for("64", 64, 2), 64)
+
+    def test_one_thread_under_a_cpu_quota(self):
+        """Threads at idle priority still spend the container's quota, so auto uses one; a number stays as it is."""
+        self.assertEqual([bk.threads_for("auto", n, quota=True) for n in (1, 8, 32)], [1, 1, 1])
+        self.assertEqual(bk.threads_for("6", 8, quota=True), 6)
+        quota = Path(os.environ["DSP_CGROUP_ROOT"]) / "cpu.max"
+        for text, auto in (("1600000 100000\n", 1), ("max 100000\n", 8), ("3200000 100000\n", 8)):
+            quota.write_text(text)
+            with self.subTest(quota=text):
+                self.assertEqual(self.cfg(BACKUP_THREADS="auto").threads, auto)
+                cpus = bk.Settings(Path(self.tmp.name) / "data").show()["cpus"]
+                self.assertEqual((cpus["quota"], cpus["backup_threads_auto"]), (auto == 1, auto))
+
+    @needs_zstd
+    def test_read_limit_and_log_lines(self):
+        for setting, step, threads, rate in (("auto", 2, 8, 400), ("1", 2, 1, 100), ("3", 2, 3, 300), ("8", 0, 8, 100)):
+            cfg = self.cfg(BACKUP_THREADS=setting, BACKUP_COMPRESSION=step)
+            self.assertEqual((cfg.threads, cfg.rate), (threads, rate * 1e6))
+        self.assertNotIn("thread", bk.status_line(cfg))  # plain copies
+        self.assertIn("compression 2 (zstd 3), 1 thread", bk.status_line(self.cfg(BACKUP_THREADS=1, BACKUP_COMPRESSION=2)))
+        self.assertIn("compression 2 (zstd 3), 8 threads", bk.status_line(self.cfg(BACKUP_THREADS="auto")))
+        # The worker and "Back up save now" use that limit.
+        seen = []
+        with mock.patch.object(bk, "backup_set", lambda *a, **k: seen.append(k["rate"]) or "x"), \
+                mock.patch.object(bk, "lower_priority", lambda: None), mock.patch.object(bk.signal, "signal"):
+            self.save()
+            job = Path(self.tmp.name) / "job.json"
+            job.write_text(json.dumps({"reason": "hourly", "stem": "_autosave_0"}))
+            quiet(bk.worker, self.cfg(BACKUP_THREADS="2"), str(job))
+        with mock.patch.object(bk, "backup_set", lambda *a, **k: seen.append(k["rate"]) or "x"), \
+                mock.patch.object(bk, "lower_priority", lambda: None), mock.patch.object(bk.signal, "signal"), \
+                mock.patch.object(bk, "backup_lock", lambda cfg: -1):
+            quiet(bk.cmd_now, self.cfg(BACKUP_THREADS="3"), "manual")
+        self.assertEqual(seen, [200e6, 300e6])
+
+    @needs_zstd
+    def test_round_trip(self):
+        self.big()
+        for step in (1, 2, 3):
+            name, err = quiet(bk.backup_set, self.cfg(BACKUP_THREADS=3, BACKUP_COMPRESSION=step), "manual", "_autosave_0")
+            self.assertTrue(name, err)
+            out = Path(self.tmp.name) / f"out{step}"
+            out.mkdir()
+            bk.unpack(bk.Config(), self.backups / name, out)
+            self.assertEqual((out / "_autosave_0.dsv").read_bytes(), (self.saves / "_autosave_0.dsv").read_bytes())
+            (self.backups / name).unlink()
+
+    @needs_zstd
+    def test_every_thread_runs_at_idle_priority(self):
+        """A real worker process; while it reads the last piece, each of its threads is looked up in /proc: nice 19,
+        SCHED_IDLE, and the idle disk class."""
+        self.big()
+        job = Path(self.tmp.name) / "job.json"
+        job.write_text(json.dumps({"reason": "hourly", "stem": "_autosave_0"}))
+        code = (self.LOAD + "real, seen = b.Source.read, []\n"
+                "def read(self, n=-1):\n"
+                "    data = real(self, n)\n"
+                "    if self.done == self.size and not seen:\n"
+                "        for t in os.listdir('/proc/self/task'):\n"
+                "            f = open(f'/proc/self/task/{t}/stat').read().rsplit(')', 1)[1].split()\n"
+                "            io = subprocess.run(['ionice', '-p', t], capture_output=True, text=True).stdout.strip()\n"
+                "            seen.append([int(f[16]), int(f[38]), os.sched_getscheduler(int(t)), io])\n"
+                "    return data\n"
+                "b.Source.read = read\n"
+                f"rc = b.worker(b.Config(), {str(job)!r})\n"
+                "print(json.dumps([rc, seen]))\n")
+        out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=300,
+                             env=dict(os.environ, BACKUP_THREADS="3"))
+        rc, seen = json.loads(out.stdout)
+        self.assertEqual(rc, 0, out.stderr)
+        self.assertGreaterEqual(len(seen), 5, seen)  # reading, the one that calls zstd, zstd's three
+        io = "idle" if shutil.which("ionice") else ""
+        self.assertEqual([x for x in seen if x != [19, os.SCHED_IDLE, os.SCHED_IDLE, io]], [], seen)
+
+    @needs_zstd
+    def test_changed_while_read_leaves_nothing(self):
+        stem = self.big()
+        real, calls = bk.Source.read, []
+
+        def touch(self_, n=-1):
+            calls.append(1)
+            if len(calls) == 4:
+                os.utime(self_.f.name)
+            return real(self_, n)
+        with mock.patch.object(bk.Source, "read", touch), self.assertRaises(bk.Stop):
+            quiet(bk.backup_set, self.cfg(BACKUP_THREADS=3), "start", stem)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertTrue(bk.LEFT)
+        bk.LEFT.clear()
+
+    def run_worker(self, **env):
+        job = Path(self.tmp.name) / "job.json"
+        job.write_text(json.dumps({"reason": "hourly", "stem": "_autosave_0"}))
+        code = self.LOAD + f"b.finish(b.main(['worker', {str(job)!r}]))\n"
+        return subprocess.Popen([sys.executable, "-I", "-c", code], stderr=subprocess.PIPE, text=True,
+                                env=dict(os.environ, **env))
+
+    def wait_partial(self):
+        deadline = time.time() + 120
+        while time.time() < deadline and not list(self.backups.glob(".*.partial")):
+            time.sleep(0.05)
+        got = list(self.backups.glob(".*.partial"))
+        self.assertTrue(got, "the worker did not start writing")
+        return got[0]
+
+    @needs_zstd
+    def test_pauses_while_the_game_saves(self):
+        self.big()
+        tmp = self.saves / "_autosave_tmp.dsv"
+        tmp.write_bytes(b"the game is saving")
+        p = self.run_worker(BACKUP_THREADS="3")
+        partial = self.wait_partial()
+        size = partial.stat().st_size
+        time.sleep(1.5)
+        self.assertEqual(partial.stat().st_size, size)
+        self.assertIsNone(p.poll())
+        tmp.unlink()  # the game's save is done: the backup goes on
+        _, err = p.communicate(timeout=300)
+        self.assertEqual(p.returncode, 0, err)
+        name = [e[1] for e in bk.entries(self.backups)]
+        self.assertEqual(len(name), 1)
+        bk.unpack(bk.Config(), name[0], None)
+
+    @needs_zstd
+    def test_stop_at_the_strongest_level(self):
+        """Pieces of 32 MB at zstd 19 take a thread many seconds each; a stop does not wait for them, neither while
+        the save is still read (160 MB: more than the threads take in at once) nor at the end (48 MB: all of it is
+        read, the last pieces are compressed)."""
+        for size in (160 << 20, 48 << 20):
+            with self.subTest(size=size):
+                self.stop_at_19(size)
+
+    def stop_at_19(self, size):
+        self.big(size=size)
+        p = self.run_worker(BACKUP_THREADS="2", BACKUP_COMPRESSION="4")
+        self.wait_partial()
+        # Until the threads have work and the reading waits for them.
+        deadline = time.time() + 60
+        while time.time() < deadline and len(os.listdir(f"/proc/{p.pid}/task")) < 4:
+            time.sleep(0.05)
+        self.assertGreaterEqual(len(os.listdir(f"/proc/{p.pid}/task")), 4)
+        time.sleep(2)
+        self.assertIsNone(p.poll())
+        t0 = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        _, err = p.communicate(timeout=120)
+        self.assertEqual((p.returncode, list(self.backups.iterdir())), (1, []), err)
+        self.assertLess(time.monotonic() - t0, 20)  # 0.02 s here; about 40 s when it waits for the pieces
+
+    def test_a_killed_worker_leaves_nothing(self):
+        """The keeper kills a worker that does not end in time, and removes what it left."""
+        k = KeeperSteps.keeper(self)
+        (self.backups / ".x.tar.zst.partial").write_bytes(b"half")
+        calls = []
+
+        class Stuck:
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                calls.append("wait")
+                if timeout is None:
+                    raise AssertionError("waits without a limit")
+                else:
+                    raise subprocess.TimeoutExpired("x", timeout)
+
+            terminate = lambda self: calls.append("terminate")
+            kill = lambda self: calls.append("kill")
+        k.worker = Stuck()
+        k.stop_worker()  # it does not end after the kill either (a disk that hangs): not waited for
+        self.assertEqual((calls, list(self.backups.iterdir())), (["terminate", "wait", "kill", "wait"], []))
+        self.assertIsNone(k.worker)
+
+
 class FakeProc:
     def __init__(self):
         self.done = False
@@ -916,6 +1185,21 @@ class KeeperSteps(Base):
         self.now[0] += 3601
         k.step_backup(), k.step_backup()
         self.assertEqual(self.spawned[-1], ("hourly", "_autosave_errored"))
+
+    def test_says_when_the_save_is_loaded(self):
+        """One line once the game has loaded, also with backups off and for a new game."""
+        for env, world, name in (({"DSP_LOADED_SAVE": "_lastexit_"}, "golden-lantern", "golden-lantern"),
+                                 ({"BACKUP_KEEP": 0}, "cygnus-drift", "cygnus-drift"),  # a new game: no save yet
+                                 ({"DSP_LOADED_SAVE": "mysave", "BACKUP_KEEP": 0}, "", "mysave"),
+                                 ({"BACKUP_KEEP": 0}, "", "the new game")):
+            with self.subTest(name=name):
+                k = self.keeper(DSP_LOAD_STARTED=1_000_000 - 2, **env)
+                k.cfg.world = world
+                self.assertEqual(quiet(k.step_loaded)[1], "")
+                self.log.write_text("==== Game load completed ====\n")
+                self.now[0] += 44
+                self.assertIn(f"Saves: {name} is loaded (46 s); players can join", quiet(k.step_loaded)[1])
+                self.assertEqual(quiet(k.step_loaded)[1], "")
 
     def test_same_save_not_twice(self):
         self.save("mysave")
@@ -1450,6 +1734,19 @@ class Import(WBase):
             self.w_.import_set("again", wid="jason-s-run")
         self.assertEqual(f.exception.code, "exists")
 
+    def test_name_follows_an_id_the_user_chose(self):
+        """A save imported under an id of the user's own is shown under it; the suggested id keeps the in-game name,
+        and a display name that was given wins. The in-game name stays in the save's facts."""
+        for wid, display, name in (("personal-game-test1", None, "personal-game-test1"), ("multiplayer1", None,
+                                   "Multiplayer1"), (None, None, "Multiplayer1"), ("mine", "My game", "My game")):
+            with self.subTest(wid=wid, display=display):
+                self.set_of(self.imp, "_lastexit_", name="Multiplayer1")
+                r, _ = quiet(self.w_.import_set, "_lastexit_", wid=wid, display=display)
+                self.assertEqual((r["id"], r["name"], self.w_.info(r["id"])["name"]), (wid or "multiplayer1", name, name))
+                e = next(x for x in self.w_.list()["worlds"] if x["id"] == r["id"])
+                self.assertEqual((e["name"], e["save"]["game_name"]), (name, "Multiplayer1"))
+                shutil.rmtree(self.root / "worlds" / r["id"])
+
     def test_refused_sets_go_to_rejected(self):
         (self.imp / "junk.dsv").write_bytes(b"not a save, but long enough to look at" * 4)
         os.utime(self.imp / "junk.dsv", (time.time() - 300, time.time() - 300))
@@ -1795,6 +2092,11 @@ class WorldBackups(WBase):
         self.assertEqual(r["id"], "copy")
         self.assertEqual(sorted(p.name for p in (self.root / "worlds" / "copy").iterdir()),
                          ["copy.dsv", "copy.server", "world.json"])
+        # Shown under the id the user chose; with a default one, or a display name of its own, under that.
+        self.assertEqual(self.w().info("copy")["name"], "copy")
+        for args, want in (((name,), r" \(restored "), ((name, "main-restored-20261221-1800"), r" \(restored "),
+                           ((name, "copy2", "Mine"), "^Mine$")):
+            self.assertRegex(self.w().info(quiet(self.w().restore_new, *args)[0]["id"])["name"], want)
         # over a world that is not running: done at once, its old save kept in previous/
         full_dsv(self.root / "worlds" / "copy" / "copy.dsv", tick=1)
         r, _ = quiet(self.w().restore_over, f"main/{name}")
@@ -2151,6 +2453,9 @@ class SettingsStore(Base):
         self.assertTrue(changed)
         self.assertEqual((k.cfg.every, k.cfg.keep), (5, 3))
         self.assertIn("Backups: settings changed: keeping 3, every 5 min", err)
+        if HAVE_ZSTD:
+            quiet(self.s().change, {"set": {"backup_threads": 1}})
+            self.assertIn("compression 2, 1 thread, extra after big changes on", quiet(k.reload_settings)[1])
         quiet(self.s().change, {"set": {"backups_on": False}})
         quiet(k.reload_settings)
         self.assertFalse(k.cfg.on)
@@ -2181,6 +2486,7 @@ class ServerSettings(Base):
         "steam_wait": ("STEAM_WAIT", "300", 300, 200),
         "extra_args": ("EXTRA_ARGS", " -a   -b ", "-a -b", ""),
         "backup_activity": ("BACKUP_ACTIVITY", "off", False, True),
+        "backup_threads": ("BACKUP_THREADS", "6", "6", "auto"),
     }
 
     def shell(self, *args, **env):
@@ -2235,6 +2541,7 @@ class ServerSettings(Base):
                "world_load_timeout_min": [-1, 1441, 0.5], "trash_days": [-1, 100001, "14"],
                "steam_wait": [9, 3601], "workers": ["1000", "-1", "lots", 2.5, True, None, ""],
                "nebula_version": ["0.9", "v0.9.27", "0.9.27-beta", 927, None],
+               "backup_threads": ["0", 65, "-1", "game", 2.5, True, None, ""],
                "extra_args": ["a\nb", "x" * 1001, 5, None]}
         for key, values in bad.items():
             for v in values:
@@ -2243,7 +2550,7 @@ class ServerSettings(Base):
                 self.assertEqual((f.exception.code, f.exception.extra.get("key")), ("bad-request", key))
         self.assertFalse((self.data / "settings.json").exists())
         good = {"update_check_hours": (0.25, 0.25), "nebula_version": ("latest", ""),
-                "workers": (12, "12"), "extra_args": ("  -x   y ", "-x y"), "stop_wait": (90.0, 90)}
+                "workers": (12, "12"), "backup_threads": (64, "64"), "extra_args": ("  -x   y ", "-x y"), "stop_wait": (90.0, 90)}
         for key, (sent, want) in good.items():
             r, _ = quiet(self.s().change, {"set": {key: sent}})
             self.assertEqual(r["values"][key], want, key)
@@ -2253,6 +2560,16 @@ class ServerSettings(Base):
             with self.subTest(payload=payload), self.assertRaises(bk.Fail) as f:
                 self.s().change(payload)
             self.assertEqual(f.exception.code, "bad-request")
+
+    def test_cpus_in_the_answer(self):
+        cg = Path(self.tmp.name) / "cg"
+        cg.mkdir()
+        (cg / "cpuset.cpus.effective").write_text("0-15\n")
+        (Path(self.tmp.name) / "online").write_text("0-31\n")
+        os.environ.update(DSP_CGROUP_ROOT=str(cg), DSP_CPU_ONLINE=str(Path(self.tmp.name) / "online"))
+        self.assertEqual(self.s().show()["cpus"], {"allowed": 16, "host": 32, "quota": False, "workers_auto": 15,
+                                                   "backup_threads_auto": 4})
+        self.assertNotIn("backup_threads", self.s().show()["ranges"])
 
     def test_join_port_is_webui_only(self):
         """The port players join on (the container cannot see Docker's mapping): WebUI only, 1 to 65535, default
