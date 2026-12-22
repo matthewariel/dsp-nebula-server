@@ -1083,6 +1083,10 @@ class LogAndSpeed(Web):
         slog.parent.mkdir()
         slog.write_bytes(b"x" * ((4 << 20) + 10))
         self.start(DSP_LOG_FILE=slog)
+        for _ in range(100):  # the first line, which moves it, comes just after the port opens
+            if slog.with_name("server.log.1").exists() and slog.exists():
+                break
+            time.sleep(0.05)
         self.assertEqual(slog.with_name("server.log.1").stat().st_size, (4 << 20) + 10)
         self.assertLess(slog.stat().st_size, 1000)
         for _ in range(60):  # refused before any check of who it is: at most 20 lines a minute from one address
