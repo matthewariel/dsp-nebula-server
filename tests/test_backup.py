@@ -615,10 +615,16 @@ class RoundTrip(Base):
         self.assertFalse([p for p in self.saves.iterdir() if p.name.startswith(".restore")])
         # The same backup again, the same minute: another new name, never over the first one.
         again, _ = quiet(bk.restore, bk.Config(), name)
-        self.assertEqual(again, f"{new}-2")
+        # -2, or the next minute when the clock moved on in between.
+        self.assertTrue(again == f"{new}-2" or again[:len(new)] != new, again)
         with self.assertRaises(SystemExit) as ctx:
             quiet(bk.restore, bk.Config(), "2026-01-01_00-00-00_hourly_nothing")
         self.assertIn("no backup named", str(ctx.exception))
+        # At a start (server.sh with RESTORE) the server waits for it: not at idle priority.
+        self.priority.clear()
+        with mock.patch.dict(os.environ, {"DSP_AT_START": "1"}):
+            quiet(bk.restore, bk.Config(), name)
+        self.assertEqual(self.priority, [])
 
     def test_changed_while_read_leaves_nothing(self):
         stem = self.save("_lastexit_", size=200_000)

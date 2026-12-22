@@ -746,7 +746,7 @@ export function importRows(scan, job) {
       ask: s.source === 'save-folder' ? '' : s.status === 'needs-confirm' ? 'Not imported yet. Tick the box, choose a name, then press Import.'
         : ['ok', 'warn'].includes(s.status) ? 'Not imported yet. Choose a name, then press Import.' : '',
       hint: s.status === 'copying' ? 'Checking that it is complete, up to a minute. Then you can import it.'
-        : s.source === 'save-folder' && s.status !== 'refused' ? 'It can stay where it is. Import it to load it from here.' : '',
+        : s.source === 'save-folder' && s.status !== 'refused' ? 'It can stay where it is. Import makes a copy of it in the list of saves above.' : '',
     };
   });
 }
@@ -819,12 +819,17 @@ export function keepEstimate({ list, world, active, name, keep, extras, compress
   const who = world === 'all' ? 'All saves' : name || world;
   const now = sum(own);
   const kept = finite(reserve) ? reserve : 0;
-  const room = finite(free) ? ` ${fmtBytes(free)} is free on that disk${kept ? `; the server keeps ${fmtBytes(kept)} of it free` : ''}.` : '';
-  if (!own.length) return { text: `${who}: no backups yet. The estimate comes with the first one.${room}`, low: false };
+  const room = finite(free) ? ` ${fmtBytes(free)} is free on that disk${kept ? `; the server keeps ${fmtBytes(kept)} free` : ''}.` : '';
+  const noRoom = ' There is no room for the next one: make room, or point Backups at a bigger disk.';
+  const none = finite(free) && free < kept;       // not even a small one: the server skips it
+  if (!own.length) {
+    const low = none && (world === 'all' || world === active);
+    return { text: `${who}: no backups yet. The estimate comes with the first one.${room}${low ? noRoom : ''}`, low };
+  }
   let text = `${who}: ${count(own.length)}, ${fmtBytes(now)} now.`;
   if (world !== 'all' && world !== active) return { text: `${text} It gets new backups only while it runs.${room}`, low: false };
   const mine = world === 'all' ? own.filter((b) => b.world && b.world === active) : own;
-  if (!Number.isInteger(keep) || keep < 1 || !mine.length) return { text: text + room, low: false };
+  if (!Number.isInteger(keep) || keep < 1 || !mine.length) return { text: text + room + (none ? noRoom : ''), low: none };
   const alike = mine.filter((b) => b.compressed === mine[0].compressed);
   const middle = (sizes) => {
     const x = sizes.slice().sort((a, b) => a - b), mid = x.length >> 1;
@@ -852,7 +857,7 @@ export function keepEstimate({ list, world, active, name, keep, extras, compress
   if (compressed !== undefined && compressed !== mine[0].compressed) {
     text += ' Compression was changed after the newest backup, so this changes with the next one.';
   }
-  const why = full ? ' There is no room for the next one: make room, or point Backups at a bigger disk.'
+  const why = full ? noRoom
     : low ? ' That leaves too little room: keep fewer, or point Backups at a bigger disk.' : '';
   return { text: `${text}${room}${why}`, low };
 }

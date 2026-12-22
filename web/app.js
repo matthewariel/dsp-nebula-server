@@ -315,13 +315,13 @@ function drawBanner(b) {
 
 // Redraws the open tab when what it shows changed, unless an input in it has the focus (the next poll does it then).
 // The save finder's tick boxes do not count: their state is kept in `finder`. Nor do the fields of a save to import
-// (kept in `importDrafts`) when the import list or the import itself has news.
+// (kept in `importDrafts`) when the import list, the saves or the import itself have news.
 // What had the focus gets it back after the redraw, a text field with its cursor.
 let lastImports = '';
 function drawTab() {
   const box = $(`tab-${tab}`);
   const act = document.activeElement;
-  const imports = tab === 'saves' ? JSON.stringify([lists.scan, state && state.job]) : '';
+  const imports = tab === 'saves' ? JSON.stringify([lists.scan, lists.worlds, state && state.job]) : '';
   if (box.contains(act) && act.matches('input:not([type=file]), textarea, select') && !act.closest('.found-list')
     && !(act.closest('.import-row') && imports !== lastImports)) return;
   const key = tabKey(tab, state, lists[{ server: 'worlds', saves: 'worlds' }[tab] || tab],

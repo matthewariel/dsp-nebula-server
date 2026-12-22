@@ -316,7 +316,9 @@ eq('job: players connected passes the count', 3, V.jobView({ id: 5, kind: 'resto
   const fit = (free, reserve) => ((e) => [e.low, / That leaves too little room/.test(e.text), /no room for the next one/.test(e.text)])(K(mk1([100]), { free, reserve }));
   eq('keep: the room the server keeps free counts', [[true, true, false], [false, false, false]], [fit(6.5e9, 5e9), fit(6.6e9, 5e9)]);
   eq('keep: the server already skips the next one', [true, false, true], fit(5.05e9, 5e9));
-  eq('keep: the review\'s case: 7 GB free of 200', [true, true], ((e) => [e.low, e.text.includes('7.0 GB is free on that disk; the server keeps 10.0 GB of it free. There is no room')])(K(mk1([545, 542, 539, 536]), { free: 7e9, reserve: 10e9 })));
+  const first = (world) => V.keepEstimate({ list: [], world, active: 'm', name: 'M', keep: 12, extras: true, compressed: true, free: 7e9, reserve: 10e9 });
+  eq('keep: no backups yet and no room for the first one', [true, true, true, false], [first('m').low, first('m').text.endsWith('point Backups at a bigger disk.'), first('all').low, first('old').low]);
+  eq('keep: the review\'s case: 7 GB free of 200', [true, true], ((e) => [e.low, e.text.includes('7.0 GB is free on that disk; the server keeps 10.0 GB free. There is no room')])(K(mk1([545, 542, 539, 536]), { free: 7e9, reserve: 10e9 })));
   // Without that number: amber when the server would warn (space_warning): less than half of a small disk's room left.
   eq('keep: too little room left', [[true, true, false], [false, false, false]], [fit(3.0e9), fit(3.4e9)]);
   eq('keep: nothing sensible typed', ['Main: 1 backup, 100 MB now.', 'Main: 1 backup, 100 MB now.'], [NaN, 0].map((keep) => K(mk1([100]), { keep, free: null }).text));

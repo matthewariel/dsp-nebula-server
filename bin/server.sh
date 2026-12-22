@@ -180,7 +180,7 @@ if [[ "$backups" != off ]]; then
     rm -f /data/.restored
   elif [[ "$(cat /data/.restored 2>/dev/null)" == "$RESTORE" ]]; then
     log "Backups: $RESTORE was restored at an earlier start; it is not restored again. Remove the RESTORE variable when you like."
-  elif restored="$(dsp-backup restore "$RESTORE")" && [[ -n "$restored" ]]; then
+  elif restored="$(DSP_AT_START=1 dsp-backup restore "$RESTORE")" && [[ -n "$restored" ]]; then
     printf '%s\n' "$RESTORE" >/data/.restored
   else
     restored=""

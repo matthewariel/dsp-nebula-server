@@ -1831,7 +1831,10 @@ def restore(cfg, name):
                          f"older version). `dsp-backup world restore {entry[0]} --new` makes it a save of its own.")
     newest = newest_save(cfg.saves)
     if newest and cfg.on:
-        lower_priority()  # several compression threads: from the console the game may be running
+        # From the console the game may be running, so it goes first. At a start (RESTORE, server.sh) the server waits for
+        # this: at idle priority a busy host would hold it up for a long time.
+        if not os.environ.get("DSP_AT_START"):
+            lower_priority()
         try:
             backup_set(cfg, "restore", newest)
         except Stop:
