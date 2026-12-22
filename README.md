@@ -278,7 +278,8 @@ Every setting is set in the WebUI:
   that one here: the container cannot see it. It changes only the address the page shows; it is a WebUI setting with no variable.
 - *Settings > Multiplayer*: join password, player commands, pause, invincibility (see
   [Player commands and passwords](#player-commands-and-passwords)).
-- *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned).
+- *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned),
+  and whether to tell you about [important updates](#important-updates) of the image.
 - *Settings > Advanced*: stop wait, save load time-out, how long deleted saves are kept, Steam wait, extra game
   arguments.
 - *Settings > Access*: the PIN (see [PIN](#pin)).
@@ -327,6 +328,7 @@ is not valid is ignored with a line in the log, and the default applies.
 | `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`. |
 | `STEAM_WAIT` | First value only. Seconds a start waits for Steam before giving up, default `180`. |
 | `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
+| `UPDATE_NOTICES` | First value only (*Settings > Updates*). `on` (default): the WebUI and the log say when an important release of this image is out. `off`: never asks. See [Important updates](#important-updates). |
 | `SAVE` | Not a setting: a one-shot action. A save's id to switch to (see [Saves](#saves)), or the name of a save file in the running save's Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. A switch already under way finishes first. In the WebUI: *Saves* > *Load*. |
 | `RESTORE` | Not a setting: a one-shot action. The name of a backup to restore once at the next start. In the WebUI: *Backups* > *Restore*. See [Restore](#restore). |
 
@@ -751,6 +753,24 @@ The log says at every start which versions run:
 ```
 Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matching pair; this image was tested with the same pair)
 ```
+
+### Important updates
+
+The container never updates itself, so from release 1.1.1 on it tells you when it should be updated. Twice a day
+it reads one small file, [notices.json](notices.json), from this project's page on GitHub.
+
+- **An update you need** (a critical fix): a banner on every tab and on the setup page says what it fixes and how to
+  update, and the log has a `WARNING: Update needed` line at every start. *Hide for 7 days* hides the banner in that
+  browser; the next notice shows again.
+- **Any other newer release:** one quiet line on the *Server* tab and in *Settings > About*, and one in the log.
+- **What GitHub sees:** a request for that file, with your server's IP address, as with any download. Nothing about
+  you, your server or its version is sent.
+- **What it can do:** show words, nothing else. It never updates, restarts or changes anything.
+- **Turn it off:** *Settings > Updates > Tell me about important updates*, or start with `UPDATE_NOTICES=off`. Then
+  nothing is asked and nothing is shown. It is separate from *Automatic updates*, which is about the game, Nebula
+  and the mods.
+
+Test images (`dev`) and images you build yourself never ask.
 
 ## Troubleshooting
 

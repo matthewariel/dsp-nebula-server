@@ -113,8 +113,47 @@ export const READONLY = {
   pin: 'Read-only until you enter the PIN.',
 };
 
-// The notes above the tabs: [{ id, tone: bad|warn|info|busy, title, text, actions: [{ id, label }] }].
-export function banners(state) {
+// Update notices (bin/dsp-notice; state.notice: { critical: [{ id, title, text }], info: [...], latest }). Their words
+// are plain text from this project's notices.json; the link is always this one, never one from that file.
+export const RELEASES = 'https://github.com/matthewariel/dsp-nebula-server/releases';
+export const NOTICE_HIDE_MS = 7 * 86400e3;
+const UPDATE_HOW = [
+  { where: 'Unraid:', text: 'Docker tab, dsp-nebula, "update ready". Not there? Press Check for Updates.' },
+  { where: 'Docker Compose:', code: 'docker compose pull && docker compose up -d' },
+  { where: '', text: 'The game is saved first; players are disconnected while it restarts.' },
+];
+// HIDDEN: { id: until (ms) }, what this browser hid; NOWMS: its clock. A time further off than 7 days (a clock that
+// was wrong) does not count.
+const isHidden = (id, hidden, nowMs) => {
+  const until = (hidden || {})[id];
+  return typeof until === 'number' && until > nowMs && until <= nowMs + NOTICE_HIDE_MS;
+};
+export function noticeBanners(state, hidden, nowMs) {
+  const n = (state && state.notice) || {};
+  return (n.critical || []).filter((x) => !isHidden(x.id, hidden, nowMs)).map((x) => ({
+    id: `update-${x.id}`, tone: 'bad', title: `Update needed: ${x.title}`, text: x.text, how: UPDATE_HOW, link: RELEASES,
+    actions: [{ id: 'hide-notice', label: 'Hide for 7 days', notice: x.id }] }));
+}
+// The hidden notices after ID is hidden; those that ran out are dropped.
+export function hideNotice(hidden, id, nowMs) {
+  const kept = Object.entries(hidden || {}).filter(([k]) => isHidden(k, hidden, nowMs));
+  return Object.fromEntries([...kept, [id, nowMs + NOTICE_HIDE_MS]]);
+}
+// The quiet lines: on the Server tab what no banner says now (info, a newer release, a hidden critical one); in
+// Settings > About (ALL) everything.
+export function noticeLines(state, hidden, nowMs, all = false) {
+  const n = (state && state.notice) || {};
+  const open = noticeBanners(state, hidden, nowMs).map((b) => b.id);
+  const out = (n.critical || []).filter((x) => all || !open.includes(`update-${x.id}`)).map((x) => `Update needed: ${x.title}. ${x.text}`);
+  out.push(...(n.info || []).map((x) => `${x.title}: ${x.text}`));
+  const image = state && state.versions && state.versions.image;
+  if (n.latest && (all || !open.length)) out.push(`Release ${n.latest} is out${image ? `; this server runs ${image}` : ''}.`);
+  return out;
+}
+
+// The notes above the tabs: [{ id, tone: bad|warn|info|busy, title, text, actions: [{ id, label }] }]; an update notice
+// also has how (lines) and link. HIDDEN, NOWMS: see noticeBanners.
+export function banners(state, hidden, nowMs) {
   const out = [];
   if (!state) return out;
   const w = state.world || {};
@@ -126,6 +165,7 @@ export function banners(state) {
       text: `${na.error || 'The server waits for another save to be picked.'} Load another save, or try again.`,
       actions: [{ id: 'retry', label: 'Try again' }, { id: 'worlds', label: 'Saves' }] });
   }
+  out.push(...noticeBanners(state, hidden, nowMs));
   if (w.switch_failed) {
     const f = w.switch_failed;
     out.push({ id: 'switch-failed', tone: 'warn', title: 'The switch did not work',
@@ -1051,6 +1091,8 @@ const SERVER_CARDS = [
       + 'update once nobody has been connected for 5 minutes. 0: only at a start.'],
     ['nebula_version', 'Nebula version', 'version', 'Newest: kept up to date. A pinned version stays; the game then '
       + 'stays on the version that Nebula is made for.'],
+    ['update_notices', 'Tell me about important updates', 'bool', 'Looks at this project\'s page on GitHub twice a day. '
+      + 'Nothing about you or your server is sent. The container is never updated by itself.'],
   ]],
   ['advanced', 'Advanced', [
     ['stop_wait', 'Stop wait (seconds)', 'number', 'How long a stop waits for the exit save. 90 fits a stop timeout '

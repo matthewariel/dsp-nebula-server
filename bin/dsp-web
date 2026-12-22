@@ -31,7 +31,7 @@ with the client's address and with control characters escaped (never the PIN).
 
 Environment (tests change all of these): NOVNC_PORT (6080), DSP_WEB_BIND (0.0.0.0), DSP_WEB_ROOT (/opt/dsp-login),
 DSP_NOVNC_ROOT (/opt/novnc), DSP_STATUS_FILE (/tmp/dsp-login/status.json), DSP_VNC_WS (127.0.0.1:6081, websockify),
-DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
+DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_NOTICE_LIB (dsp-notice, too), DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
 DSP_WEB_PIDFILE (/tmp/dsp-web.pid), DSP_GAME_LOG, DSP_GAME_DIR, DSP_MODS_DIR, DSP_IMAGE_VERSION, DSP_LOG_FILE (the
 server log: data/logs/server.log), DSP_UPLOAD_MARGIN (free room an upload must leave; dsp-backup's 5 GB),
 DSP_UPLOAD_IDLE_S (60), DSP_UPLOAD_GRACE_S (120) and DSP_UPLOAD_MIN_RATE (64 kB/s), and
@@ -83,6 +83,7 @@ STATUS_FILE = Path(E.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json")
 VNC_WS = E.get("DSP_VNC_WS") or "127.0.0.1:6081"
 BACKUP_CMD = E.get("DSP_BACKUP_CMD") or str(HERE / "dsp-backup")
 BACKUP_LIB = E.get("DSP_BACKUP_LIB") or str(HERE / "dsp-backup")
+NOTICE_LIB = E.get("DSP_NOTICE_LIB") or str(HERE / "dsp-notice")
 DATA = Path(E.get("DSP_DATA") or "/data")
 JOBS_DIR = Path(E.get("DSP_WEB_JOBS") or "/tmp/dsp-web")
 PIDFILE = Path(E.get("DSP_WEB_PIDFILE") or "/tmp/dsp-web.pid")
@@ -352,10 +353,15 @@ def stat_key(path):
         return None
 
 
-def load_backup_module():
-    loader = importlib.machinery.SourceFileLoader("dsp_backup", BACKUP_LIB)
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_backup", loader))
+def load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
     loader.exec_module(mod)
+    return mod
+
+
+def load_backup_module():
+    mod = load_module("dsp_backup", BACKUP_LIB)
     seen = set()
 
     def once(msg):  # reads log the same warning at every request otherwise
@@ -835,6 +841,11 @@ class App:
     def __init__(self, setup_only=False):
         self.mode = "setup-only" if setup_only else "on"
         self.bk = load_backup_module()
+        try:
+            self.notices = load_module("dsp_notice", NOTICE_LIB)
+        except Exception as err:  # the page works without the update notices
+            self.notices = None
+            log(f"no update notices: {err!r}")
         self.cache, self.cache_lock = {}, threading.Lock()
         self.quick = threading.Lock()
         self.job, self.job_seq, self.job_lock, self.job_proc = None, 0, threading.Lock(), None
@@ -1062,6 +1073,21 @@ class App:
         return {"image": E.get("DSP_IMAGE_VERSION", ""), "game": game,
                 "nebula": self.cached("nebula-version", stat_key(lock), nebula)}
 
+    def notice(self):
+        """The update notices for this release (bin/dsp-notice: applying), or None: nothing to say, the setting is off,
+        or it cannot be read."""
+        def read():
+            try:
+                s = self.bk.Settings(self.data)
+                d = s.read()
+                if d.get("_unreadable") or not s.effective("update_notices", d)[0]:
+                    return None
+                return self.notices.applying(self.notices.stored(path), E.get("DSP_IMAGE_VERSION"))
+            except Exception:  # noqa: BLE001 - a notice never takes the page down
+                return None
+        path = self.data / ".notice.json"
+        return self.cached("notice", (stat_key(path), stat_key(self.settings_path)), read)
+
     def rev(self):
         cfg = self.cfg()
         keys = [stat_key(self.data / n) for n in (".world-state.json", ".world-request.json", "settings.json",
@@ -1074,7 +1100,7 @@ class App:
     def state(self, auth):
         status = self.status()
         st = {"v": 1, "now": int(time.time()), "webui": self.mode, "status": status, "auth": auth,
-              "vnc": bool(status and status.get("state") in SIGN_IN_STATES)}
+              "vnc": bool(status and status.get("state") in SIGN_IN_STATES), "notice": self.notice()}
         if self.mode == "setup-only":
             st["rev"] = self.counter
             return st

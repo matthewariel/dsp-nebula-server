@@ -249,7 +249,7 @@ class State(Web):
         st, h, s = self.req("GET", "/api/state")
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
         self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "join_port", "disk",
-                                  "versions", "job", "auth", "vnc", "rev", "speed", "backup"})
+                                  "versions", "job", "auth", "vnc", "rev", "speed", "backup", "notice"})
         self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["join_port"], s["job"]),
                          ("on", None, False, None, 8469, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
@@ -921,6 +921,52 @@ class Relay(Web):
         c.close()
 
 
+class UpdateNotice(Web):
+    """notice in /api/state: what bin/dsp-notice stored, for this release and while the setting is on."""
+    stub = False
+    NOTICE = {"id": "n1", "level": "critical", "below": "1.1.1", "title": "Bad\u202e <b>bug</b>", "text": "Update\x1b[31m now."}
+    WANT = {"critical": [{"id": "n1", "title": "Bad <b>bug</b>", "text": "Update [31m now."}], "info": [], "latest": "1.1.1"}
+
+    def put(self, **kw):
+        (self.data / ".notice.json").write_text(json.dumps({"v": 1, "latest": "1.1.1", "notices": [self.NOTICE], **kw}))
+
+    def notice(self):
+        return self.req("GET", "/api/state")[2]["notice"]
+
+    def test_shown_changed_and_off(self):
+        self.start()
+        self.assertIsNone(self.notice())
+        self.put()  # checked again on reading, whatever is in the file
+        self.assertEqual(self.notice(), self.WANT)
+        self.post("/api/settings", {"set": {"update_notices": False}})
+        self.assertIsNone(self.notice())
+        self.post("/api/settings", {"set": {"update_notices": True}})
+        self.assertEqual(self.notice(), self.WANT)
+        (self.data / "settings.json").write_text("{")  # it may say off
+        self.assertIsNone(self.notice())
+        (self.data / "settings.json").unlink()
+        self.put(latest="1.1.0", notices=[])
+        self.assertIsNone(self.notice())
+        (self.data / ".notice.json").write_text("[" * 100000)
+        self.assertIsNone(self.notice())
+
+    def test_dev_build_variable_off_and_missing_program(self):
+        self.put()
+        for env in ({"DSP_IMAGE_VERSION": "dev-abc1234"}, {"DSP_IMAGE_VERSION": "1.1.1"},
+                    {"DSP_IMAGE_VERSION": "1.1.0", "UPDATE_NOTICES": "off"},
+                    {"UPDATE_NOTICES": "", "DSP_NOTICE_LIB": "/nonexistent"}):
+            with self.subTest(env=env):
+                self.start(**env)
+                self.assertIsNone(self.notice())
+                self.stop()
+
+    def test_setup_only_page(self):
+        self.put()
+        self.set_status("waiting-for-sign-in")
+        self.start("--setup-only")
+        self.assertEqual(self.notice(), self.WANT)
+
+
 class SetupOnly(Web):
     args = ("--setup-only",)
 
@@ -933,7 +979,7 @@ class SetupOnly(Web):
         self.assertEqual(self.req("GET", "/status.json")[2]["state"], "waiting-for-sign-in")
         st, _, s = self.req("GET", "/api/state")
         self.assertEqual((st, s["webui"], s["vnc"], set(s)), (200, "setup-only", True,
-                                                              {"v", "now", "webui", "status", "auth", "vnc", "rev"}))
+                                                              {"v", "now", "webui", "status", "auth", "vnc", "rev", "notice"}))
         for p in ("/api/worlds", "/api/backups", "/api/import", "/api/settings"):
             self.assertEqual(self.req("GET", p)[0], 404, p)
         for p in ("/api/worlds/new", "/api/worlds/load", "/api/backups/now", "/api/settings", "/api/pin"):

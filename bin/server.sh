@@ -127,6 +127,8 @@ if [[ -n "${UPS:-}" ]]; then
   log "Settings: UPS=$UPS is ignored: Nebula's -ups does not hold on a dedicated server (the game always runs at 60 ticks per second)."
 fi
 unset WEBUI_PIN
+# A release that matters is out (bin/dsp-notice): said at every start.
+if [[ "$mode" == server ]]; then dsp-notice log || true; fi
 if [[ "$worlds" != off ]]; then
   printf '%s\n' "$$" >/tmp/dsp-server.pid
   dsp-backup world init >/dev/null || log "WARNING: Saves: could not set up the saves folder (see the line above)"

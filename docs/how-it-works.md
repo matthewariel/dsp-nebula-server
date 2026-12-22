@@ -269,6 +269,39 @@ which cannot happen next to the running game's offline Steam, so it is downloade
 | `auto_update` (`AUTO_UPDATE`) | `on` (default) or `off`. The keeper re-reads it with the other settings: turned off, it stops checking (and forgets an update it had found); turned on, it checks again without a restart. A mode without updates (or `SETUP=off`) passes `DSP_UPDATES_OFF=1`, which wins. |
 | `update_check_hours` (`UPDATE_CHECK_HOURS`) | While running, default 6 (fractions allowed); `0` = only at a start. A shorter interval takes effect at once. |
 
+### Update notices (`bin/dsp-notice`)
+
+The image cannot update itself, so it tells its owner when an important release is out. `notices.json` in the root of
+the main branch is the source (how to write one: [CONTRIBUTING.md](../CONTRIBUTING.md#update-notices)):
+
+```
+{"v": 1, "latest": "1.1.2", "notices": [{"id": "2027-01-critical", "level": "critical", "below": "1.1.2",
+  "title": "...", "text": "..."}]}
+```
+
+`level` is `critical` or `info`; `below`: shown to releases older than that. Unknown fields and entries that are not
+right are left out, so an old image can read a later file; `v` stays 1 as long as that holds (any other `v` is refused).
+
+- `dsp-notice loop`: started once per container by `entrypoint.sh` in mode server (also with `WEBUI=off`), like the
+  WebUI's subshell: it stays through every `exec server.sh` and ends with the container. It checks 60 s after the start, then every
+  12 hours, give or take 10%, each time in a process of its own. With the setting off it only looks at `settings.json`
+  every 10 minutes, so turning it on works without a restart.
+- `dsp-notice check`: one request with a fixed `User-Agent` (no version, id or name), https only, no redirect to
+  another host, 10 s in all, at most 64 KB. The checked answer goes to `data/.notice.json`, written whole. Any failure is
+  silent and keeps the last good answer.
+- `dsp-notice log`: `server.sh` runs it at each of its starts: one `WARNING: Update needed: ...` line per critical
+  notice, else one plain line when `latest` is newer. The loop logs a notice that is new since then.
+- **Which release this is:** `DSP_IMAGE_VERSION` as `x.y.z`, compared as numbers. Anything else (`dev`,
+  `dev-<commit>`, an own build) makes no request and shows nothing.
+- **Trust:** the file is only words. A title has at most 80 characters, a text 400 (longer ones are cut), at most 5 notices;
+  control and invisible characters go out; the page uses text nodes, and its link is the releases page, fixed in
+  `views.js`. Nothing in the file can start an action.
+- **Setting:** `update_notices`, read through `dsp-backup settings get`. A settings file that cannot be read counts
+  as off: it may say so.
+- **On the page:** `notice` in `/api/state` (also with `--setup-only`): `{critical: [{id, title, text}], info: [...],
+  latest}` for this release, or null. `noticeBanners` and `noticeLines` in `views.js` draw it. *Hide for 7 days* is kept in the
+  browser (`localStorage`, by `id`); a hidden critical notice still has its quiet line on the Server tab.
+
 ## Worlds
 
 Users call a world a **save**: the WebUI (the *Saves* tab, *New save*, *Load this save*), the README, the template
@@ -453,6 +486,7 @@ at the seed, `setting_from_env` and `setting_env_note`; `EXTRA_ARGS` from a vari
 | `trash_days` | `TRASH_DAYS` | 0-100000 days | `Config` (each `dsp-backup` run, the WebUI) |
 | `steam_wait` | `STEAM_WAIT` | 10-3600 s | `server.sh` at a start |
 | `extra_args` | `EXTRA_ARGS` | up to 1000 characters on one line | `server.sh` at a start |
+| `update_notices` | `UPDATE_NOTICES` | on/off (default on) | `bin/dsp-notice` before each check, `dsp-web` (live) |
 | `join_port` | none (WebUI only) | 1-65535, default 8469 | `dsp-web` (`join_port` in `/api/state`: the port the header and the Server tab's join address show; not set, the game's own port) |
 
 ```
@@ -965,6 +999,8 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
   input checks, jobs, the real `dsp-backup` end to end (a switch request and SIGHUP to a stand-in `server.sh`),
   the relay, `--setup-only`, and the cost at rest (cpu ticks, wake-ups, memory, nice 19, overload, a connection
   that never sends).
+- `python3 tests/test_notice.py`: `bin/dsp-notice` against a web server on this machine: good, huge, slow, redirecting,
+  wrong and hostile answers, 404, offline, the setting off (no request), dev builds, the loop and the log lines.
 - `scripts/inspect-image.sh IMAGE`: a built image, without starting it.
 
 Not covered by tests: a real start (it needs a Steam account that owns the game), a real game update through

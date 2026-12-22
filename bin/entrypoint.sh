@@ -123,6 +123,11 @@ if [[ "$mode" == server && "${WEBUI:-on}" != [Oo][Ff][Ff] ]]; then
       n=$((n + 1)); sleep $((n < 6 ? 5 : 60))
     done ) &
 fi
+# Update notices (bin/dsp-notice): one small loop per container, also with WEBUI=off, that looks twice a day for an
+# important release. Started here for the same reasons as the WebUI; it does nothing in a dev build or with the setting off.
+if [[ "$mode" == server ]]; then
+  ( trap '' HUP; exec nice -n 19 "${DSP_NOTICE_CMD:-/usr/local/bin/dsp-notice}" loop ) &
+fi
 case "$mode" in
   shell)       start_display; exec bash "$@" ;;
   steam-login) exec /usr/local/bin/steam-login.sh "$@" ;;

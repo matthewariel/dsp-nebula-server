@@ -377,6 +377,8 @@ SETTINGS_DEFAULTS = {"backups_on": True, "backup_keep": 12, "backup_every": 60, 
                      "auto_update": True, "update_check_hours": 6, "nebula_version": "", "workers": "auto",
                      "steam_offline": True, "stop_wait": 90, "world_load_timeout_min": 30, "trash_days": 14,
                      "steam_wait": 180, "extra_args": "",
+                     # Important releases of the image: bin/dsp-notice looks twice a day, the page and the log say so.
+                     "update_notices": True,
                      # The port players join on, as the header and the Server tab show it. The container cannot see
                      # Docker's port mapping, so a host port other than 8469 is set here. WebUI only: no variable.
                      "join_port": 8469}
@@ -386,12 +388,12 @@ SETTINGS_ENV = {"backups_on": "BACKUP_KEEP", "backup_keep": "BACKUP_KEEP", "back
                 "auto_update": "AUTO_UPDATE", "update_check_hours": "UPDATE_CHECK_HOURS", "nebula_version": "NEBULA_VERSION",
                 "workers": "WORKERS", "steam_offline": "STEAM_OFFLINE", "stop_wait": "STOP_WAIT",
                 "world_load_timeout_min": "WORLD_LOAD_TIMEOUT_MIN", "trash_days": "TRASH_DAYS",
-                "steam_wait": "STEAM_WAIT", "extra_args": "EXTRA_ARGS"}
+                "steam_wait": "STEAM_WAIT", "extra_args": "EXTRA_ARGS", "update_notices": "UPDATE_NOTICES"}
 SETTINGS_RANGE = {"backup_keep": (1, 1000), "backup_every": (0, 100000), "backup_compression": (0, 4),
                   "update_check_hours": (0, 720), "stop_wait": (5, 3600),
                   "world_load_timeout_min": (0, 1440), "trash_days": (0, 100000), "steam_wait": (10, 3600),
                   "join_port": (1, 65535)}
-SETTINGS_BOOL = ("backups_on", "auto_update", "steam_offline", "backup_activity")
+SETTINGS_BOOL = ("backups_on", "auto_update", "steam_offline", "backup_activity", "update_notices")
 # Numbers that may have a fraction (hours: 0.5 is half an hour); the others are whole numbers.
 SETTINGS_FRACTION = ("update_check_hours",)
 # Read once when the game starts (server.sh): a change waits for the next restart of the server. The others apply
@@ -482,7 +484,7 @@ def setting_from_env(key, raw):
     if key == "mods":
         got = mods_list(raw)
         return got is not None, got
-    if key in ("auto_update", "steam_offline", "backup_activity"):
+    if key in ("auto_update", "steam_offline", "backup_activity", "update_notices"):
         low = raw.lower()
         if key == "auto_update":  # as before: anything but off, 0, false or no is on
             return True, low not in ENV_FALSE

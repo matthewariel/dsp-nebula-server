@@ -2528,6 +2528,7 @@ class ServerSettings(Base):
         "steam_wait": ("STEAM_WAIT", "300", 300, 200),
         "extra_args": ("EXTRA_ARGS", " -a   -b ", "-a -b", ""),
         "backup_activity": ("BACKUP_ACTIVITY", "off", False, True),
+        "update_notices": ("UPDATE_NOTICES", "off", False, True),
         "backup_threads": ("BACKUP_THREADS", "6", "6", "auto"),
     }
 

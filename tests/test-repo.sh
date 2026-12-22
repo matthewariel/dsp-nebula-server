@@ -154,6 +154,61 @@ check "release notes: first line names the pinned game and Nebula" '[[ "$(head -
 check "release notes: then the Wine version" '[[ "$(sed -n 3p <<<"$notes")" == "Wine 9.99" ]]'
 check "workflow runs the backup tests in the image" 'grep -qF "dsp-nebula-server:ci tests/test_backup.py" .github/workflows/build.yml'
 
+# --- notices.json: what running servers read from main (CONTRIBUTING, Update notices). Every entry must be one that
+# bin/dsp-notice shows as it is, no notice may ask for a release that is not out, and latest must be a published one
+# (a tag; not checked in a checkout without tags).
+notices_ok() {  # notices_ok FILE [TAG ...]: prints what is wrong
+  python3 - "$@" <<'PY'
+import importlib.machinery, importlib.util, json, re, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("dsp_notice", "bin/dsp-notice")
+nt = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_notice", loader))
+loader.exec_module(nt)
+problems = []
+try:
+    raw = json.load(open(sys.argv[1]))
+    data = nt.clean(raw)
+except ValueError as err:
+    raw, data = None, None
+    problems.append(f"not JSON: {err}")
+if raw is not None and data is None:
+    problems.append('needs "v": 1 and a list of notices')
+if data:
+    latest = nt.version(data["latest"])
+    if not latest:
+        problems.append("latest is not x.y.z")
+    if data["notices"] != [{k: n.get(k) for k in ("id", "level", "below", "title", "text")} if isinstance(n, dict) else n
+                           for n in raw["notices"]]:
+        problems.append("a notice would be left out or changed (id, level, below, title up to 80, text up to 400, "
+                        "at most 5, no id twice, plain characters)")
+    for n in data["notices"]:
+        if latest and nt.version(n["below"]) > latest:
+            problems.append(f"{n['id']}: below {n['below']} is newer than latest")
+        if re.search(r"https?://|www\.", n["title"] + n["text"]):
+            problems.append(f"{n['id']}: no links")
+    tags = [t[1:] for t in sys.argv[2:] if nt.version(t[1:])]
+    if tags and data["latest"] not in tags:
+        problems.append(f"latest {data['latest']} is not a published release")
+print("; ".join(problems))
+PY
+}
+mapfile -t release_tags < <(git tag -l 'v*' 2>/dev/null)
+wrong="$(notices_ok notices.json "${release_tags[@]}")"
+check "notices.json is right (${wrong})" '[[ -z "$wrong" ]]'
+note='{"id": "a", "level": "critical", "below": "1.1.1", "title": "t", "text": "x"}'
+notices_case() { printf '%s' "$1" >"$tmp/notices.json"; notices_ok "$tmp/notices.json" v1.1.0 v1.1.1; }
+check "notices check: a good one" '[[ -z "$(notices_case "{\"v\": 1, \"latest\": \"1.1.1\", \"notices\": [$note]}")" ]]'
+check "notices check: latest that is not published" '[[ "$(notices_case "{\"v\": 1, \"latest\": \"1.1.2\", \"notices\": []}")" == *"not a published release"* ]]'
+check "notices check: below newer than latest" '[[ "$(notices_case "{\"v\": 1, \"latest\": \"1.1.0\", \"notices\": [$note]}")" == *"newer than latest"* ]]'
+check "notices check: a level it does not know" '[[ "$(notices_case "{\"v\": 1, \"latest\": \"1.1.1\", \"notices\": [${note/critical/urgent}]}")" == *"left out"* ]]'
+check "notices check: a link" '[[ "$(notices_case "{\"v\": 1, \"latest\": \"1.1.1\", \"notices\": [${note/\"x\"/\"see https://x\"}]}")" == *"no links"* ]]'
+check "notices check: not JSON" '[[ "$(notices_case "{")" == *"not JSON"* ]]'
+check "dsp-notice reads notices.json of this repository's main" 'grep -qF "\"$raw/notices.json\"" bin/dsp-notice'
+check "the page and the log link to the releases page, fixed in the code" 'grep -qF "RELEASES = '"'"'$repo_url/releases'"'"'" web/views.js && grep -qF "RELEASES = \"$repo_url/releases\"" bin/dsp-notice'
+check "workflow and CONTRIBUTING run the update notice tests" 'grep -qF "python3 tests/test_notice.py" .github/workflows/build.yml && grep -qF "python3 tests/test_notice.py" CONTRIBUTING.md'
+check "README: what the update notices send and how to turn them off" 'grep -qF "### Important updates" README.md && grep -qF "What GitHub sees" README.md && grep -qF "UPDATE_NOTICES=off" README.md'
+check "image: dsp-notice is copied, executable and looked for" 'grep -qE "^COPY .*bin/dsp-notice " Dockerfile && grep -qE "^ +/usr/local/bin/dsp-notice " Dockerfile && grep -qF "usr/local/bin/dsp-notice" scripts/inspect-image.sh'
+
 # --- the update and backup settings: one default, the same in the code, the template, the compose file and the README
 tpl=templates/dyson-sphere-program-nebula.xml
 tpl_attr() {  # tpl_attr TARGET ATTRIBUTE
@@ -165,13 +220,13 @@ print(c[0].get(sys.argv[3]) if c else "MISSING")' "$tpl" "$1" "$2"
 # in the compose file with the code's default, a row in the README's variables table, and not in the template.
 for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 NEBULA_VERSION: MODS: WORKERS:auto STEAM_OFFLINE:1 \
             BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 BACKUP_THREADS:auto BACKUP_ACTIVITY:on STOP_WAIT:90 STEAM_WAIT:180 WORLD_LOAD_TIMEOUT_MIN:30 \
-            TRASH_DAYS:14 EXTRA_ARGS: SAVE: RESTORE:; do
+            TRASH_DAYS:14 EXTRA_ARGS: UPDATE_NOTICES:on SAVE: RESTORE:; do
   var="${pair%%:*}"; def="${pair#*:}"
   check "template has no $var (set in the WebUI)" '[[ "$(tpl_attr "$var" Default)" == MISSING ]] && ! grep -q "\b$var\b" "$tpl"'
   check "compose has $var: \"$def\" as a commented example" 'grep -qE "^      # $var: \"$def\" " docker-compose.yml && ! grep -qE "^      $var:" docker-compose.yml'
   check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'
 done
-for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION BACKUP_THREADS BACKUP_ACTIVITY STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS; do
+for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION BACKUP_THREADS BACKUP_ACTIVITY STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS UPDATE_NOTICES; do
   check "README: $var sets the first value only" 'grep -qE "^\| \`$var\` \| First value only" README.md'
 done
 # UPS is gone (Nebula's -ups never holds on a dedicated server): nowhere offered as settable, only named as ignored.
@@ -189,7 +244,7 @@ check "README: Settings are set in the WebUI" 'grep -qF "Every setting is set in
 check "compose: points to the README's variables table" 'grep -qF "README, \"Environment variables" docker-compose.yml'
 check "compose: only PUID, PGID, LOGIN_URL and WEBUI are set" '[[ "$(sed -n "/^    environment:/,/^    volumes:/p" docker-compose.yml | grep -cE "^      [A-Z_]+:")" == 4 ]]'
 # The code's defaults, the same as the compose examples and the README.
-for pair in auto_update:True update_check_hours:6 nebula_version:'""' workers:'"auto"' steam_offline:True stop_wait:90 world_load_timeout_min:30 trash_days:14 steam_wait:180 extra_args:'""'; do
+for pair in auto_update:True update_check_hours:6 nebula_version:'""' workers:'"auto"' steam_offline:True stop_wait:90 world_load_timeout_min:30 trash_days:14 steam_wait:180 extra_args:'""' update_notices:True; do
   key="${pair%%:*}"; def="${pair#*:}"
   check "code default $key $def" 'grep -qF "\"$key\": $def" bin/dsp-backup'
 done
@@ -418,7 +473,7 @@ done
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup bin/dsp-web scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web bin/dsp-notice scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/test_notice.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse
