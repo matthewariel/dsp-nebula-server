@@ -242,11 +242,20 @@ docker compose -f docker-compose.headless.yml up -d
 docker compose -f docker-compose.headless.yml logs -f
 ```
 
+The user in `PUID` must be able to read `join_password.txt`. If you made it as root, give it to that user
+(`chown 1000 join_password.txt` with the example's `PUID`), or the server does not start.
+
 - **The Steam sign-in needs a browser once,** at the first start, and again if Steam asks for a new sign-in. The log
   says when, with the address. The page closes by itself afterwards.
 - **`ENV_WINS=on`:** every settings variable with a value wins over the WebUI, at every start. To change a setting,
   edit the file and run `up -d` again: the server saves, stops and starts with the new value. A variable that is empty
   or left out leaves its setting alone. `WEBUI=off` does not turn this on by itself.
+- **Already have a server?** Check your variables before you turn `ENV_WINS` on, `BACKUP_KEEP` first: the 1.0 template
+  set it to `12`. If you raised the number in the WebUI since then, the variable's lower one counts again, and the next
+  backup deletes the older backups over it. The log names each value that replaces another one.
+- A value that came from a variable at an earlier start without `ENV_WINS` stays when you take the variable away. The
+  log says so at each start. To go back to the default: `dsp-backup settings reset mods` in the console (or
+  `extra_args`, `nebula_version`, ...), then restart.
 - One log line at each start names the variables in use. A value that is not valid is named in the log and sets
   nothing.
 - **It works with the WebUI too.** The settings your variables set are greyed out there, with a badge such as *set by
@@ -255,9 +264,16 @@ docker compose -f docker-compose.headless.yml logs -f
 - **Passwords:** `JOIN_PASSWORD` and `COMMANDS_PASSWORD`, or better `JOIN_PASSWORD_FILE` and `COMMANDS_PASSWORD_FILE`
   with the path of a file that holds the password (a Docker secret, as in the example; the user `PUID` must be able to
   read it). A password in a plain variable can be read with `docker inspect`. Neither is written to the log or to
-  *Download logs*, and Steam and the game do not get the variables. If you remove a password variable, the last
-  password stays: the server is never opened by accident. To really remove one, take the
-  variable away first, then use *Settings > Multiplayer* in the WebUI, or in the console
+  *Download logs*, and Steam and the game do not get the variables. In a Compose file, put a plain password in quotes
+  and write each `$` as `$$`, or Compose changes it; a file is taken exactly as written.
+- **To change the password in the file,** edit it, then run
+  `docker compose -f docker-compose.headless.yml up -d --force-recreate`. A plain `up -d` does not notice the change,
+  and the old password goes on working.
+- **If the join password cannot be used** (no such file, not readable, longer than 64 characters, a space at either
+  end) and no other one is set, the server does not start, and the log says why. If you remove a password variable, the
+  last password stays. With no join password anywhere the server is open to anyone; the log warns when the variable is
+  there but empty. To really remove a password, take the variable away first, then use *Settings > Multiplayer* in the
+  WebUI, or in the console
   `echo '{"set":{"join_password":""}}' | dsp-backup multiplayer set` (or `commands_password`), and restart.
 - **Updates:** with `AUTO_UPDATE=on` the game, Nebula and the mods update by themselves (see [Updating](#updating)). The
   image itself updates with `docker compose -f docker-compose.headless.yml pull`, then `up -d`. A tool that does this

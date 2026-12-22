@@ -1149,7 +1149,8 @@ class App:
     def wine_version(self):
         def read():
             try:
-                p = subprocess.run(["wine", "--version"], capture_output=True, text=True, timeout=10, check=False)
+                env = {k: v for k, v in os.environ.items() if k not in ("JOIN_PASSWORD", "COMMANDS_PASSWORD")}
+                p = subprocess.run(["wine", "--version"], capture_output=True, text=True, timeout=10, check=False, env=env)
                 return p.stdout.strip() or p.stderr.strip()[:200] or f"(wine --version: exit {p.returncode})"
             except (OSError, subprocess.TimeoutExpired) as e:
                 return f"(not found: {e.__class__.__name__})"

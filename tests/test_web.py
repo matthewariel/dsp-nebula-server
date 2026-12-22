@@ -816,8 +816,11 @@ class MultiplayerSettings(Web):
         logs = self.data / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         (logs / "server.log").write_text('a line with Env-join-42 and Cmd"file-99 in it\n')
+        wine = self.stub_dir / "wine"  # says how many of the password variables it was given
+        wine.write_text('#!/bin/sh\necho "wine-stub passwords=$(env | grep -c "^\\(JOIN\\|COMMANDS\\)_PASSWORD=")"\n')
+        wine.chmod(0o755)
         self.start(ENV_WINS="on", BACKUP_KEEP="5", JOIN_PASSWORD="Env-join-42", COMMANDS_PASSWORD_FILE=str(secret),
-                   DSP_LOG_FILE=logs / "server.log")
+                   COMMANDS_PASSWORD=" not usable ", PATH=f"{self.stub_dir}:{os.environ['PATH']}", DSP_LOG_FILE=logs / "server.log")
         out = self.req("GET", "/api/settings")[2]
         self.assertEqual((out["fixed"], out["values"]["backup_keep"]), ({"backups_on": "BACKUP_KEEP", "backup_keep": "BACKUP_KEEP"}, 5))
         self.assertEqual(out["multiplayer"]["fixed"], {"join_password": "JOIN_PASSWORD", "commands_password": "COMMANDS_PASSWORD_FILE"})
@@ -835,6 +838,7 @@ class MultiplayerSettings(Web):
         self.assertEqual(st, 200)
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as t:
             files = {m.name.split("/", 1)[1]: t.extractfile(m).read().decode() for m in t.getmembers()}
+        self.assertIn("wine: wine-stub passwords=0", files["versions.txt"])
         self.assertIn("set by variables (ENV_WINS=on): BACKUP_KEEP, JOIN_PASSWORD, COMMANDS_PASSWORD_FILE", files["summary.txt"])
         self.assertIn("a line with (removed) and (removed) in it", files["server.log"])
         for value in ("Env-join-42", "file-99"):

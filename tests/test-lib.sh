@@ -863,6 +863,14 @@ pw_run() { bash -c 'set -euo pipefail; trap "restart_for=switch" HUP
 env | grep -c PASSWORD || true; with_passwords sh -c "echo with:\${JOIN_PASSWORD-unset}:\${COMMANDS_PASSWORD-unset}"
 env | grep -c PASSWORD || true; with_passwords false || echo "status kept"; restart_self' 2>&1 | paste -sd' '; }
 eq "passwords: only for those commands and this script's next run" "0 with:j w:unset 0 status kept next:j w:unset" "$(env -u COMMANDS_PASSWORD JOIN_PASSWORD='j w' bash -c "$(declare -f pw_run); pw_code=\$1; srv=\$2; tmp=\$3; pw_run" _ "$pw_code" "$srv" "$tmp")"
+# The join password asked for cannot be used (exit code 3): the server stops there. Anything else: a warning, as before.
+mp_code="$(sed -n '/^mp_rc=0$/,/^fi$/p' "$srv")"
+mp_case() { bash -c 'set -euo pipefail; with_passwords() { return '"$1"'; }
+  log() { echo "log $*"; }; setup_failed() { echo "stop $*"; exit 1; }
+'"$mp_code"'
+echo started' | cut -c1-38 | paste -sd'|'; }
+eq "join password: exit code 3 stops the start, others do not" "started / stop Not starting: the join password f / log WARNING: Multiplayer: could not ap|started" "$(mp_case 0) / $(mp_case 3) / $(mp_case 2)"
+eq "join password: checked before Steam and the game start" yesyes "$(before 'if ((mp_rc == 3)); then' 'start_steam "${steam_args[@]}"')$(before 'if ((mp_rc == 3)); then' 'wine DSPGAME.exe "${args[@]}"')"
 eq "passwords: not for the steam-login mode either" 1 "$(grep -cE '^  steam-login\) unset JOIN_PASSWORD COMMANDS_PASSWORD; exec' "$ep")"
 
 # --- the record of tried pairs

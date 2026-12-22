@@ -6,6 +6,9 @@
 # First start: the Steam sign-in needs a browser once. Open http://localhost:8479/ when the log asks for it; the page
 # closes by itself afterwards, and comes back only if Steam asks for a new sign-in.
 # To change a setting: edit this file, then `up -d` again (the server saves, stops and starts with the new values).
+# To change the join password: edit join_password.txt, then `up -d --force-recreate` (a plain `up -d` does not notice).
+# Already have a server in ./dsp-nebula? Check BACKUP_KEEP below first: with a lower number than the one you use now, the
+# next backup deletes the older ones.
 
 services:
   dsp-nebula:
@@ -19,19 +22,22 @@ services:
       - "127.0.0.1:8479:6080/tcp"  # the Steam sign-in page, this machine only. From another PC:
                                    # ssh -L 8479:localhost:8479 yourserver
     environment:
-      PUID: "1000"                 # owner of ./dsp-nebula and join_password.txt (`id -u`)
+      PUID: "1000"                 # owner of ./dsp-nebula and join_password.txt (`id -u`); it must be able to read
+                                   # the password, or the server does not start
       PGID: "1000"                 # (`id -g`)
       LOGIN_URL: "http://localhost:8479/"   # only what the log prints; keep it in step with the port above
       WEBUI: "off"                 # only the sign-in page, when it is needed
       ENV_WINS: "on"               # the values below apply at every start, over anything set in the WebUI
 
-      JOIN_PASSWORD_FILE: /run/secrets/join_password   # or JOIN_PASSWORD: "..." (then `docker inspect` shows it)
+      JOIN_PASSWORD_FILE: /run/secrets/join_password   # or JOIN_PASSWORD: "..." (then `docker inspect` shows it;
+                                   # keep the quotes and write $ as $$)
       AUTO_UPDATE: "on"            # Nebula, its mods and the game update by themselves
       UPDATE_CHECK_HOURS: "6"      # a running server looks this often; it restarts once nobody is on
       BACKUP_KEEP: "12"            # backups to keep per save; 0 = no backups
       BACKUP_EVERY: "60"           # minutes between backups while it runs
       AUTO_PAUSE: "on"             # the game stops while nobody is connected
-      # Every other variable: README, "Environment variables". Empty or left out: the default.
+      # Every other variable: README, "Environment variables". Empty or left out: the default, or
+      # the value an earlier start stored (the log says so).
       # MODS: "Author-Name"        # more Thunderstore mods, separated by spaces
       # WORKERS: "auto"            # simulation worker threads: auto, game or a number
       # INVINCIBLE: "off"          # on = players can't be hurt

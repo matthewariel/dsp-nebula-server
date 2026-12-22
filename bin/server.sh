@@ -237,7 +237,14 @@ if [[ -d /mods/user ]]; then dsp-mods user /mods/user "$game" /mods/profile.lock
 # Nebula's settings saved in the WebUI before the first start (Settings > Multiplayer) go into nebula.cfg now, and
 # the marks "applies at the next restart" and a pending restart are cleared: this start reads what the WebUI shows.
 # With ENV_WINS=on so do the values of JOIN_PASSWORD, PLAYER_COMMANDS, COMMANDS_PASSWORD, AUTO_PAUSE and INVINCIBLE.
-with_passwords dsp-backup multiplayer apply || log "WARNING: Multiplayer: could not apply the settings to nebula.cfg (see the line above)"
+# Exit code 3: JOIN_PASSWORD (or its _FILE) asks for a join password and there is none, so the server would be open.
+mp_rc=0
+with_passwords dsp-backup multiplayer apply || mp_rc=$?
+if ((mp_rc == 3)); then
+  setup_failed "Not starting: the join password from JOIN_PASSWORD or JOIN_PASSWORD_FILE could not be used, and the server must not run without it. The log says why. Correct it, then start the container again."
+elif ((mp_rc != 0)); then
+  log "WARNING: Multiplayer: could not apply the settings to nebula.cfg (see the line above)"
+fi
 rm -f "$game/steam_appid.txt"
 # The game looks for Steam's app id next to the exe when Steam did not launch it.
 echo "$DSP_APP_ID_DEFAULT" >"$game/steam_appid.txt"

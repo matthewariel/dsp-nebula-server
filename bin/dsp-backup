@@ -646,6 +646,25 @@ class Settings:
             return False, None
         return setting_from_env(key, raw)
 
+    def overruled_note(self, key, d):
+        """A log line when KEY's variable (ENV_WINS=on) gives another value than the stored one, as a list; a WARNING
+        when that means fewer backups, as the next one deletes those over the number."""
+        var, v = SETTINGS_ENV[key], self.fixed(key)[1]
+        raw = " ".join(self.env[var].split())
+        ok, cur = self.stored(d, key)
+        if key == "backups_on" and not v:
+            if (cur if ok else self.stored(d, "backup_keep")[0]) or raw.startswith("-"):
+                return [f"Settings: WARNING: {var}={raw} turns backups off, over the WebUI"]
+            return []
+        if not ok or cur == v:
+            return []
+        if key == "backups_on":
+            return [f"Settings: {var}={raw} turns backups on; they are off in the WebUI"]
+        text = f"{var}={raw} is used instead of the WebUI's {setting_text(key, cur)}"
+        if key == "backup_keep" and v < cur:
+            return [f"Settings: WARNING: {text}; the next backup deletes the older ones over that number"]
+        return [f"Settings: {text}"]
+
     def effective(self, key, d=None, warn=False):
         """(value, where from: env|webui|template|default; env: fixed by its variable). WARN: one log line for a
         template value that is not valid."""
@@ -744,7 +763,14 @@ class Settings:
                 if self.fixed(key)[0]:
                     if setting_env_note(key, raw):
                         lines.append(setting_env_note(key, raw))
+                    lines.extend(self.overruled_note(key, d))
                     continue
+                if wins and not raw and (d["origin"].get(key) or {}).get("from") == "template":
+                    ok, v = self.stored(d, key)
+                    if ok and v != SETTINGS_DEFAULTS[key]:  # kept on purpose: fewer backups or mods could cost progress
+                        lines.append(f"Settings: {var} is not set, so its value from an earlier start is still used: "
+                                     f"{setting_text(key, v)}. `dsp-backup settings reset {key}` in the container's "
+                                     f"console goes back to the default ({setting_text(key, SETTINGS_DEFAULTS[key])})")
                 if wins and raw:
                     if key != "backup_keep":  # its variable is backups_on's too: 0 is valid there, the rest said there
                         lines.append(f"Settings: {var}={raw!r} is not valid, so it sets nothing; using "
@@ -2585,7 +2611,8 @@ RESERVED_IDS = {"import", "previous", "trash", "worlds", "done", "rejected", "sa
 LARGE_WORLD = 1 * GB
 READY_AFTER_S = 60  # a file in import/ changed in the last minute may still be being copied in
 EXIT = {"bad-request": 2, "refused": 2, "not-found": 2, "exists": 2, "running": 2, "no-room": 2, "copying": 2,
-        "needs-confirm": 2, "settings-unreadable": 2, "fixed": 2, "busy": 5, "players-connected": 4}
+        "needs-confirm": 2, "settings-unreadable": 2, "fixed": 2, "busy": 5, "players-connected": 4,
+        "no-join-password": 3}
 
 
 class Fail(Exception):
@@ -4263,8 +4290,9 @@ def cmd_now(cfg, reason, as_json=False):
 # ENV_WINS=on (see Settings): the variables of MP_ENV overrule the WebUI here too (mp_fixed). apply writes them into
 # nebula.cfg, which is also where the WebUI's values live, so it first keeps the WebUI's own value of each switch in
 # data/.multiplayer-webui.json and puts it back when the variable is gone. Not so for a password: the last one stays
-# in nebula.cfg, so a variable that goes missing never opens the server. Player commands turned on without a password
-# stay off, as Nebula would give them to everybody.
+# in nebula.cfg, so a variable that goes missing never opens the server. A join password that is asked for but cannot
+# be used, with no other one set, stops the start (apply: Fail "no-join-password", exit code 3). Player commands turned
+# on without a password stay off, as Nebula would give them to everybody.
 
 NEBULA_SECTION = "Nebula - Settings"
 # The WebUI's names -> (Nebula's key, type, Nebula's default).
@@ -4279,6 +4307,7 @@ MP_PASSWORDS = ("join_password", "commands_password")
 MP_ENV = {"join_password": "JOIN_PASSWORD", "commands_on": "PLAYER_COMMANDS", "commands_password": "COMMANDS_PASSWORD",
           "auto_pause": "AUTO_PAUSE", "invincible": "INVINCIBLE"}
 MP_ENV_NAMES = [n for k, var in MP_ENV.items() for n in ((var, f"{var}_FILE") if k in MP_PASSWORDS else (var,))]
+MP_JOIN_NAMES = ("JOIN_PASSWORD", "JOIN_PASSWORD_FILE")
 MP_PASSWORD_MAX = 64
 CFG_SECTION = re.compile(r"^\s*\[(.*)\]\s*$")
 CFG_ENTRY = re.compile(r"^(\s*([^#=\s][^=]*?)\s*=[ \t]*)(.*?)([ \t]*)$")
@@ -4398,43 +4427,54 @@ def mp_fixed(env):
     if not env_wins(env):
         return values, names, problems
     for key, var in MP_ENV.items():
-        raw, name = env.get(var) or "", var
-        path = (env.get(f"{var}_FILE") or "").strip() if key in MP_PASSWORDS else ""
-        if path and raw.strip():
-            problems.append(f"{var} and {var}_FILE are both set; using {var}")
-        elif path:
-            name = f"{var}_FILE"
-            try:
-                with open(path, encoding="utf-8-sig") as f:
-                    raw = f.read(4096).rstrip("\r\n")
-            except (OSError, UnicodeDecodeError) as err:
-                why = getattr(err, "strerror", None) or "not text"
-                problems.append(f"{name}: {path} cannot be read ({why}), so it sets nothing")
-                continue
-            if not raw.strip():
-                problems.append(f"{name}: {path} is empty, so it sets nothing")
-        if not raw.strip():
-            continue
+        raw = env.get(var) or ""
         if MP_KEYS[key][1] == "bool":
             low = raw.strip().lower()
-            if low not in ENV_TRUE + ENV_FALSE:
-                problems.append(f"{var}={raw.strip()!r} is not on or off, so it sets nothing")
-                continue
-            values[key] = low in ENV_TRUE
-        else:
-            ok, why = mp_check(key, raw)
-            if not ok:
-                problems.append(f"{name} is not valid, so it sets nothing. {why}")
-                continue
-            values[key] = raw
-        names[key] = name
+            if low in ENV_TRUE + ENV_FALSE:
+                values[key], names[key] = low in ENV_TRUE, var
+            elif low:  # the value is not named: it may be a password in the wrong place
+                problems.append(f"{var} is not on or off, so it sets nothing")
+            continue
+        path = (env.get(f"{var}_FILE") or "").strip()
+        for name in [var] * bool(raw.strip()) + [f"{var}_FILE"] * bool(path):  # the first one that can be used
+            why = ""
+            if name != var:
+                raw, why = mp_password_file(path)
+            if not why:
+                ok, why = mp_check(key, raw)
+                if ok:
+                    values[key], names[key] = raw, name
+                    break
+            problems.append(f"{name} cannot be used, so it sets nothing. {why}")
+        if path and (env.get(var) or "").strip() and key in names:
+            problems.append(f"{var} and {var}_FILE are both set; using {names[key]}")
     return values, names, problems
+
+
+def mp_password_file(path):
+    """(the password in the file PATH, "") or ("", why not). A PATH that is not one may be the password itself, so it
+    is not repeated."""
+    if not path.startswith("/"):
+        return "", "It must be the full path of a file that holds the password."
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            raw = f.read(4096).rstrip("\r\n")
+    except (OSError, UnicodeDecodeError) as err:
+        return "", f"{path} cannot be read ({getattr(err, 'strerror', None) or 'not text'})."
+    return (raw, "") if raw.strip() else ("", f"{path} is empty.")
+
+
+def mp_join_asked(env):
+    """ENV_WINS is on and a variable asks for a join password, whether it can be used or not."""
+    return env_wins(env) and any((env.get(n) or "").strip() for n in MP_JOIN_NAMES)
 
 
 def mp_secrets(env):
     """The passwords in the variables, valid or not and whatever ENV_WINS says, also as nebula.cfg has them: for the
     support bundle, which cuts them out of the logs."""
     found = {(env.get(MP_ENV[k]) or "").strip() for k in MP_PASSWORDS}
+    paths = {(env.get(f"{MP_ENV[k]}_FILE") or "").strip() for k in MP_PASSWORDS}
+    found |= {p for p in paths if not p.startswith("/")}  # a password given where its file's path belongs
     found |= {v for k, v in mp_fixed(env)[0].items() if k in MP_PASSWORDS}
     return {x for v in found if v for x in (v, cfg_escape(v))}
 
@@ -4501,8 +4541,9 @@ class Multiplayer:
         text = self.read_text() if text is None else text
         fixed = mp_fixed(self.cfg.env)[0] if fixed is None else fixed
         out = self.wanted(text, fixed)
-        # On by a variable, or back on after one, with no password: off (the WebUI itself refuses that, see change).
-        if ("commands_on" in fixed or "commands_on" in self.own()) and not mp_password_set(out["commands_password"]):
+        # On by a variable, back on after one, or waiting since a password variable that is gone now, with no password:
+        # off (the WebUI itself refuses that, see change). Only a file edited by hand is left as it is.
+        if any("commands_on" in x for x in (fixed, self.own(), self.pending())) and not mp_password_set(out["commands_password"]):
             out["commands_on"] = False
         return out
 
@@ -4583,9 +4624,11 @@ class Multiplayer:
                 # there is one, and kept for the next start's apply either way (see the top of this section).
                 pend = dict(self.pending(), **clean)
                 if text is not None:
-                    # Fixed ones are apply's to write; commands go on together with a password only apply writes.
+                    # Fixed ones are apply's to write; commands go on together with a password only apply writes, and
+                    # never without one.
                     self.write_cfg(text, {k: v for k, v in pend.items() if k not in fixed
-                                          and not (k == "commands_on" and "commands_password" in fixed)})
+                                          and not (k == "commands_on" and ("commands_password" in fixed or
+                                                                          (v and not mp_password_set(after["commands_password"]))))})
                 write_json(self.pending_path, {"values": pend, "at": int(time.time())}, mode=0o600)
                 self.changed_path.write_text(f"{int(time.time())}\n")
         finally:
@@ -4599,13 +4642,20 @@ class Multiplayer:
         """server.sh, before the game starts: the wanted values into the file (made when there is none), then they
         and the mark "applies at the next restart" are dropped (the game now reads what the WebUI shows). The
         restart request is used up first, so a file that cannot be written never restarts the server again and
-        again; the wanted values then stay for the next start."""
+        again; the wanted values then stay for the next start. Fail("no-join-password"), with nothing written: a
+        variable asks for a join password, but there is none to use."""
         fd = self.lock()
         try:
             self.restart_path.unlink(missing_ok=True)
             fixed, names, problems = mp_fixed(self.cfg.env)
             text, pend, own = self.read_text(), self.pending(), self.own()
             before, after = self.file_values(text), self.values(text, fixed)
+            if mp_join_asked(self.cfg.env) and not mp_password_set(after["join_password"]):
+                for x in problems:
+                    if x.startswith("JOIN_PASSWORD"):
+                        log(f"Multiplayer: WARNING: {x}")
+                raise Fail("no-join-password", "ERROR: there is no join password, so anyone who can reach the game "
+                           "port could join")
             # The WebUI's own value of a switch a variable now overrules is kept first: the file is about to lose it.
             keep = {**own, **{k: pend.get(k, own.get(k, before[k])) for k in fixed if k not in MP_PASSWORDS}}
             if keep != own:
@@ -4623,13 +4673,25 @@ class Multiplayer:
                 write_json(self.webui_path, {"values": left}, mode=0o600)
             if fixed.get("commands_on") and not after["commands_on"]:
                 log("Multiplayer: WARNING: PLAYER_COMMANDS is on, but there is no password for them; they stay off")
-            if any(x.startswith("JOIN_PASSWORD") for x in problems) and not mp_password_set(after["join_password"]):
-                log("Multiplayer: WARNING: JOIN_PASSWORD could not be used and no other join password is set: anyone "
-                    "who can reach the game port can join")
+            elif self.wanted(text, fixed)["commands_on"] and not after["commands_on"]:
+                log("Multiplayer: WARNING: player commands were turned on, but there is no password for them; they stay off")
+            empty = [n for n in MP_JOIN_NAMES if n in self.cfg.env]  # set, but empty: such as an unset ${VAR} in Compose
+            if empty and env_wins(self.cfg.env) and not mp_password_set(after["join_password"]):
+                log(f"Multiplayer: WARNING: {empty[0]} is empty and no other join password is set: anyone who can reach "
+                    "the game port can join")
             self.pending_path.unlink(missing_ok=True)
             self.changed_path.unlink(missing_ok=True)
         finally:
             os.close(fd)
+
+    def join_missing(self):
+        """After an apply that failed: nebula.cfg does not have the join password the variables ask for."""
+        want = mp_fixed(self.cfg.env)[0].get("join_password")
+        try:
+            have = self.file_values(self.read_text())["join_password"]
+        except OSError:
+            have = ""
+        return have != want if want else mp_join_asked(self.cfg.env) and not mp_password_set(have)
 
     def restart(self, when, by="console"):
         """A restart for the settings: "idle" (once nobody has been connected for 5 minutes), "now" (only with nobody
@@ -4708,7 +4770,13 @@ def multiplayer_main(cfg, argv, cmd):
                 d = None
             return out(mp.change(d), "Saved")
         if args == ["apply"]:
-            mp.apply()
+            try:
+                mp.apply()
+            except Exception as err:
+                if isinstance(err, Fail) or not mp.join_missing():
+                    raise
+                why = err if isinstance(err, OSError) else err.__class__.__name__
+                raise Fail("no-join-password", f"ERROR: could not write the join password to nebula.cfg ({why})") from err
             return 0
         raise Fail("bad-request", MULTIPLAYER_USAGE)
     except Fail as f:

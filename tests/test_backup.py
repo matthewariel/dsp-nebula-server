@@ -2667,6 +2667,137 @@ class EnvWins(Base):
         quiet(self.mp(**env).apply)
         self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["commands_password"]), ("true", "from-env"))
 
+    def test_commands_waiting_for_a_password_that_is_gone(self):
+        # Turned on in the WebUI while a variable gives the password, which is gone at the next start: never on without.
+        f = Path(self.tmp.name) / "cmd.txt"
+        for env in ({"COMMANDS_PASSWORD": "x"}, {"COMMANDS_PASSWORD_FILE": str(f)}):
+            for cfg in (None, NEBULA_CFG):
+                for later in ({}, {"ENV_WINS": "on"}, {"ENV_WINS": "on", "COMMANDS_PASSWORD_FILE": str(f)}):
+                    with self.subTest(env=env, cfg=bool(cfg), later=later):
+                        f.write_text("x")
+                        self.path.unlink(missing_ok=True)
+                        if cfg:
+                            self.path.write_text(cfg)
+                        quiet(self.mp(ENV_WINS="on", **env).change, {"set": {"commands_on": True}})
+                        f.unlink()
+                        self.assertFalse(self.mp(**later).show()["values"]["commands_on"])
+                        quiet(self.mp(**later).change, {"set": {"invincible": True}})  # not refused, and not on by it
+                        if cfg:
+                            self.assertEqual(self.cfg_now()["commands_on"], "false")
+                        _, err = quiet(self.mp(**later).apply)
+                        self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["commands_password"]), ("false", ""))
+                        self.assertIn("player commands were turned on, but there is no password for them", err)
+        # A file edited by hand that nothing here touches stays as it is.
+        self.path.write_text(NEBULA_CFG.replace("RemoteAccessEnabled = false", "RemoteAccessEnabled = true"))
+        quiet(self.mp(ENV_WINS="on", AUTO_PAUSE="off").apply)
+        self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["auto_pause"]), ("true", "false"))
+
+    def apply_cli(self, **env):
+        """(exit code, log) of `dsp-backup multiplayer apply`, as server.sh runs it."""
+        return quiet(bk.multiplayer_main, bk.Config({**self.env, **env}), ["apply"], "multiplayer")
+
+    def test_no_start_without_the_join_password(self):
+        f = Path(self.tmp.name) / "join.txt"
+        f.write_text("good-one\n")
+        (Path(self.tmp.name) / "dir").mkdir()
+        for bad in ({"JOIN_PASSWORD_FILE": str(f) + "-not"}, {"JOIN_PASSWORD_FILE": str(f.parent / "dir")},
+                    {"JOIN_PASSWORD": "a" * 65}, {"JOIN_PASSWORD": " pw "}, {"JOIN_PASSWORD": "a\nb"},
+                    {"JOIN_PASSWORD": " pw ", "JOIN_PASSWORD_FILE": "nofile"}):
+            with self.subTest(bad):
+                self.path.unlink(missing_ok=True)
+                quiet(self.mp().change, {"set": {"invincible": True}})
+                rc, err = self.apply_cli(ENV_WINS="on", **bad)
+                self.assertEqual(rc, 3)
+                self.assertIn("ERROR: there is no join password", err)
+                self.assertFalse(self.path.exists())
+                self.assertEqual(self.mp().pending(), {"invincible": True})  # kept for the next start
+                self.assertEqual(self.apply_cli(**bad)[0], 0)  # without ENV_WINS nothing asks for one
+                # Another join password is there: it stays in use.
+                self.path.write_text(NEBULA_CFG)
+                self.assertEqual(self.apply_cli(ENV_WINS="on", **bad)[0], 0)
+                self.assertEqual(self.cfg_now()["join_password"], "old-join")
+        # The plain one cannot be used, the file can.
+        self.path.unlink()
+        env = {"ENV_WINS": "on", "JOIN_PASSWORD": " pw ", "JOIN_PASSWORD_FILE": str(f)}
+        self.assertIn("both set; using JOIN_PASSWORD_FILE", quiet(self.s(**env).seed)[1])
+        self.assertEqual(self.apply_cli(**env)[0], 0)
+        self.assertEqual(self.cfg_now()["join_password"], "good-one")
+        # Set but empty (an unset ${VAR} in Compose) asks for nothing: a warning, only while there is none.
+        self.path.unlink()
+        for name in ("JOIN_PASSWORD", "JOIN_PASSWORD_FILE"):
+            rc, err = self.apply_cli(ENV_WINS="on", **{name: ""})
+            self.assertEqual(rc, 0)
+            self.assertIn(f"WARNING: {name} is empty and no other join password is set", err)
+        self.assertEqual(self.apply_cli(ENV_WINS="on"), (0, ""))
+        self.path.write_text(NEBULA_CFG)
+        self.assertEqual(self.apply_cli(ENV_WINS="on", JOIN_PASSWORD=""), (0, ""))
+
+    def test_no_start_when_the_join_password_cannot_be_written(self):
+        full = OSError(28, "No space left on device")
+        for err in (full, KeyError("x")):
+            for cfg, env, want in ((None, {"JOIN_PASSWORD": "new"}, 3), (NEBULA_CFG, {"JOIN_PASSWORD": "new"}, 3),
+                                   (NEBULA_CFG, {"JOIN_PASSWORD": "old-join"}, None), (None, {}, None)):
+                with self.subTest(err=err, cfg=bool(cfg), env=env):
+                    self.path.unlink(missing_ok=True)
+                    if cfg:
+                        self.path.write_text(cfg)
+                    with mock.patch.object(bk.Multiplayer, "write_cfg", side_effect=err):
+                        run = lambda: self.apply_cli(ENV_WINS="on", INVINCIBLE="on", **env)
+                        if want is None and err is not full:
+                            self.assertRaises(KeyError, run)
+                        else:
+                            rc, said = run()
+                            self.assertEqual(rc, want or 2)
+                            self.assertNotIn("new", said)
+
+    def test_a_password_in_the_wrong_variable_is_not_logged(self):
+        self.path.write_text(NEBULA_CFG)
+        for name in ("JOIN_PASSWORD_FILE", "COMMANDS_PASSWORD_FILE", "PLAYER_COMMANDS", "AUTO_PAUSE", "INVINCIBLE"):
+            env = {"ENV_WINS": "on", name: "hunter2-secret"}
+            err = quiet(self.s(**env).seed)[1] + self.apply_cli(**env)[1]
+            self.assertIn(name, err)
+            self.assertNotIn("hunter2", err)
+            if name.endswith("_FILE"):
+                self.assertIn("must be the full path of a file", err)
+                self.assertIn("hunter2-secret", bk.mp_secrets(env))
+        self.assertIn("/no/such cannot be read", quiet(self.s(ENV_WINS="on", JOIN_PASSWORD_FILE="/no/such").seed)[1])
+
+    def test_overruled_values_are_named(self):
+        quiet(self.s().change, {"set": {"backup_keep": 60, "workers": "game", "stop_wait": 60}})
+
+        def said(**env):
+            return quiet(self.s(ENV_WINS="on", **env).seed)[1]
+        err = said(BACKUP_KEEP="12", WORKERS="8", STOP_WAIT="60")
+        self.assertIn("WARNING: BACKUP_KEEP=12 is used instead of the WebUI's 60; the next backup deletes the older", err)
+        self.assertIn("Settings: WORKERS=8 is used instead of the WebUI's game\n", err)
+        self.assertNotIn("STOP_WAIT=", err)
+        err = said(BACKUP_KEEP="90")
+        self.assertIn("Settings: BACKUP_KEEP=90 is used instead of the WebUI's 60\n", err)
+        self.assertNotIn("WARNING", err)
+        for raw in ("0", "-5"):
+            self.assertIn(f"WARNING: BACKUP_KEEP={raw} turns backups off, over the WebUI", said(BACKUP_KEEP=raw))
+        quiet(self.s().change, {"set": {"backups_on": False}})
+        self.assertNotIn("WARNING", said(BACKUP_KEEP="0"))
+        self.assertIn("BACKUP_KEEP=90 turns backups on; they are off in the WebUI", said(BACKUP_KEEP="90"))
+        (self.data / "settings.json").unlink()  # a new server: nothing to compare with
+        self.assertNotIn("instead of", said(BACKUP_KEEP="5"))
+        self.assertNotIn("WARNING", said(BACKUP_KEEP="0"))
+
+    def test_values_left_from_an_earlier_start_are_named(self):
+        # Seeded without ENV_WINS, then the variables are gone: still used (safe for backups and mods), and said.
+        quiet(self.s(MODS="A-B", EXTRA_ARGS="-x", BACKUP_KEEP="60", WORKERS="auto").seed)
+        _, err = quiet(self.s(ENV_WINS="on").seed)
+        for key, var, text in (("mods", "MODS", "A-B"), ("extra_args", "EXTRA_ARGS", "-x"), ("backup_keep", "BACKUP_KEEP", "60")):
+            self.assertIn(f"{var} is not set, so its value from an earlier start is still used: {text}. "
+                          f"`dsp-backup settings reset {key}`", err)
+        self.assertNotIn("WORKERS", err)
+        self.assertEqual(self.s(ENV_WINS="on").effective("backup_keep"), (60, "template"))
+        quiet(self.s(ENV_WINS="on").change, {"reset": ["mods"]})
+        self.assertNotIn("MODS", quiet(self.s(ENV_WINS="on").seed)[1])
+        self.assertEqual(self.s(ENV_WINS="on").effective("mods"), ([], "default"))
+        quiet(self.s().change, {"set": {"mods": ["X-Y"]}})  # the WebUI's own values are no surprise
+        self.assertNotIn("MODS", quiet(self.s(ENV_WINS="on").seed)[1])
+
     def test_password_files(self):
         f = Path(self.tmp.name) / "join.txt"
         self.path.write_text("[Nebula - Settings]\nServerPassword = \n")
@@ -2676,7 +2807,7 @@ class EnvWins(Base):
                              ({"join_password": "s3cret pw"}, {"join_password": "JOIN_PASSWORD_FILE"}, []))
         env = {"ENV_WINS": "on", "JOIN_PASSWORD_FILE": str(f), "JOIN_PASSWORD": "plain"}
         self.assertEqual(bk.mp_fixed(env)[0], {"join_password": "plain"})
-        # Not usable: named, never shown, nothing set, and a word about the open server.
+        # Not usable: named, never shown, nothing set, and no start (the exit code: test_no_start_without_the_join_password).
         bad = [("missing", None), ("empty", b"\n"), ("long", b"q7" * 40), ("binary", b"\xff\xfe\x00q7q7"), ("spaces", b" q7q7 ")]
         for name, raw in bad:
             with self.subTest(name):
@@ -2685,9 +2816,9 @@ class EnvWins(Base):
                     p.write_bytes(raw)
                 env = {"ENV_WINS": "on", "JOIN_PASSWORD_FILE": str(p)}
                 self.assertEqual(bk.mp_fixed(env)[0], {})
-                err = quiet(self.s(**env).seed)[1] + quiet(self.mp(**env).apply)[1]
+                err = quiet(self.s(**env).seed)[1] + self.apply_cli(**env)[1]
                 self.assertIn("JOIN_PASSWORD_FILE", err)
-                self.assertIn("anyone who can reach the game port can join", err)
+                self.assertIn("anyone who can reach the game port could join", err)
                 self.assertNotIn("q7q7", err)
         self.assertEqual(self.cfg_now()["join_password"], "")
         _, _, problems = bk.mp_fixed({"ENV_WINS": "on", "JOIN_PASSWORD": "q7" * 40, "AUTO_PAUSE": "perhaps"})
