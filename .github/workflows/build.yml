@@ -97,8 +97,8 @@ jobs:
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Push
         run: |
-          docker push "$IMAGE:$SHORT"
-          docker push "$IMAGE:dev"
+          scripts/push-image.sh "$IMAGE:$SHORT"
+          scripts/push-image.sh "$IMAGE:dev"
       - name: Summary
         run: |
           {
@@ -185,9 +185,9 @@ jobs:
           [[ -s notes.md ]] || { echo "::error::empty release notes"; exit 1; }
       - name: Push
         run: |
-          if [[ "${RERUN:-}" != 1 ]]; then docker push "$IMAGE:$VERSION"; fi
+          if [[ "${RERUN:-}" != 1 ]]; then scripts/push-image.sh "$IMAGE:$VERSION"; fi
           # The moving tags point at the same image; pushing them again on a rerun changes nothing.
-          for t in $MOVING; do docker tag "$IMAGE:$VERSION" "$IMAGE:$t"; docker push "$IMAGE:$t"; done
+          for t in $MOVING; do docker tag "$IMAGE:$VERSION" "$IMAGE:$t"; scripts/push-image.sh "$IMAGE:$t"; done
       - name: GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
