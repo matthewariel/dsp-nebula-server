@@ -34,9 +34,11 @@ Nebula team.**
    It starts by itself.
 
    *Appdata* defaults to `/mnt/user/appdata/dsp-nebula` (and *Backups* to its `backups` folder), which works on
-   every server. For a much faster first start (about 1 minute instead of 23), set both to the pool path,
-   `/mnt/cache/appdata/dsp-nebula` with your pool's name in place of `cache`, before you click *Apply*.
-   See [Storage on Unraid](#storage-on-unraid).
+   every server. Two changes are worth making before you click *Apply*:
+   - *Appdata*: for a much faster first start (about 1 minute instead of 23), the pool path,
+     `/mnt/cache/appdata/dsp-nebula` with your pool's name in place of `cache`. See [Storage on Unraid](#storage-on-unraid).
+   - *Backups*: a share on the array, such as `/mnt/user/backups/dsp-nebula`, so that backups of big late-game saves
+     do not fill your SSD pool. See [Backups](#backups).
 
 2. **Sign in to Steam (once).** Open the container's WebUI. Scan the QR code with the Steam app on
    your phone, or type your account name and password. Leave *Remember me* ticked, so the sign-in is
@@ -212,7 +214,8 @@ WebUI is on your network already, so a short PIN is enough.
 Set *WebUI* (`WEBUI`, under *Show more settings* in the template) to `off` to run without it. Port 8479 then answers only while a
 setup step or a Steam sign-in needs the page, as in 1.0, and only for that. Saves, backups and settings are then
 done in the container's console (`dsp-backup world ...`, `dsp-backup settings ...`), and `SAVE` and `RESTORE`
-work as in 1.0 (see [Environment variables](#environment-variables-compose--docker-run)).
+work as in 1.0 (see [Environment variables](#environment-variables-compose--docker-run)). *WebUI* is
+read at a start only: changing it in the template restarts the server (it saves first), also to turn the WebUI back on.
 
 A variable only gives a setting its first value, so to change one later use the console (Unraid: container icon >
 *Console*), then restart the container:
@@ -249,7 +252,7 @@ start writes tens of thousands of small files (Wine and the Steam client; the `s
 - The first server after switching to `/mnt/cache/...`: a restart took 47 s from container start to
   `Game load completed`. The game and Steam were already in place then, so that is not like-for-like either.
 
-For the fast path, set *Appdata* (and *Backups*) to `/mnt/cache/appdata/dsp-nebula`, your pool's name in place of
+For the fast path, set *Appdata* to `/mnt/cache/appdata/dsp-nebula`, your pool's name in place of
 `cache`, when the appdata share is kept on that pool only (*Shares > appdata*: *Secondary storage* is *None*; on
 older Unraid, *Use cache pool* is *Only*), or the mover can move files away from that path. That is how Unraid sets
 up appdata by itself, so on most servers there is nothing else to do. On a server already running from
@@ -522,7 +525,14 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
 
 - **Where:** the *Backups* path (`/mnt/user/appdata/dsp-nebula/backups` by default; with Compose
   `./dsp-nebula/backups`). Backups on the same disk protect against mistakes, a broken save or a bad update,
-  not against a failed disk. For that, point *Backups* at a share on another disk (for example on the array).
+  not against a failed disk. For that, point *Backups* at a share on another disk.
+- **Keep them off your SSD pool (recommended on Unraid).** Your saves belong on the fast pool with *Appdata*;
+  their backups do not. A late-game save of 10 GB gives backups of very roughly 5 GB each, so 12 of them (plus up to 4
+  extra) can take 60-80 GB. Set *Backups* to a share on the array, such as `/mnt/user/backups/dsp-nebula`. A share
+  that writes to the pool first and lets the mover take the files to the array (*Primary storage*: your pool,
+  *Secondary storage*: Array) also keeps the array disks from spinning up for every backup. Backups made before the
+  change stay in the old folder: stop the container and move that folder's contents to the new one to see them in the
+  WebUI again. The *Backups* tab shows how much space they take.
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
   made (`start`, `hourly`, `activity`, `update`, `restore`, `manual`) and the save's name. It holds the save, Nebula's `.server` file
   for the players, and any file a mod keeps next to the save.

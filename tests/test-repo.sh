@@ -201,6 +201,7 @@ check "README: extra backups after big changes" 'grep -qF "**Extra backup after 
 check "the keeper reads the settings, not a BACKUP_KEEP of its own" '! grep -qF "BACKUP_KEEP=" bin/server.sh'
 check "code default BACKUP_COMPRESSION 2" 'grep -qF "DEFAULT_STEP = 2" bin/dsp-backup'
 check "template: a Backups path at /backups" '[[ "$(tpl_attr /backups Type)" == Path && "$(tpl_attr /backups Default)" == /mnt/user/appdata/dsp-nebula/backups ]]'
+check "template and README: Backups recommend a share on the array" '[[ "$(tpl_attr /backups Description)" == *"a share on the array, such as /mnt/user/backups/dsp-nebula"* ]] && grep -qF "/mnt/user/backups/dsp-nebula" README.md'
 check "template: Backups says the same disk is not a real backup" '[[ "$(tpl_attr /backups Description)" == *"not against a failed disk"* ]]'
 check "README: compression table has every step" '[[ "$(grep -cE "^ *\| \`[0-4]\` (off|fast|balanced|strong|max)" README.md)" == 5 ]]'
 for what in "## Backups" "### Restore" "dsp-backup list" "not against a failed disk" "5 minutes" "Waiting for Nebula" "did not load with game"; do
