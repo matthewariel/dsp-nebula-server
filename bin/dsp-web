@@ -202,6 +202,46 @@ FONT_PATH = re.compile(r"/fonts/[A-Za-z0-9-]+\.(woff2|txt)")
 NOVNC_PATH = re.compile(r"/(core|vendor)/[A-Za-z0-9_./-]+")
 
 
+def mount_of(path, mountinfo=None):
+    """(file system type, device, folder on it) of PATH, from mountinfo: the host's own folder behind a Docker path,
+    without the disk's mount point. None when it cannot be told."""
+    try:
+        text = Path(mountinfo or E.get("DSP_MOUNTINFO") or "/proc/self/mountinfo").read_text(errors="replace")
+        path = os.path.realpath(path)
+    except OSError:
+        return None
+    best = None
+    for line in text.splitlines():
+        head, _, tail = line.partition(" - ")
+        f, t = head.split(" "), tail.split(" ")
+        if len(f) < 6 or len(t) < 2:
+            continue
+        root, point = (re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), x) for x in f[3:5])
+        if path == point or path.startswith(point.rstrip("/") + "/"):
+            if best is None or len(point) >= len(best[0]):  # a later mount on the same point is the one in use
+                # ZFS: every dataset has a device number of its own; what they share is the pool, first in the source.
+                best = (point, t[0], t[1].split("/")[0] if t[0] == "zfs" else f[2], (root.rstrip("/") + path[len(point.rstrip("/")):]) or "/")
+    return best[1:] if best else None
+
+
+def backups_place(saves, backups, mountinfo=None):
+    """Where the backups are, for the page: {"folder", "share", "shared"}. folder: the folder on its disk or share;
+    share: the Unraid user share it is in (a path under /mnt/user), else None; shared: on the same storage as the
+    saves (True, False), or None when that cannot be told: two different shares may or may not use the same pool."""
+    a, b = mount_of(saves, mountinfo), mount_of(backups, mountinfo)
+    if not b or b[0] == "overlay":
+        return None
+    share = (b[2].strip("/").split("/")[0] or None) if b[0] == "fuse.shfs" else None
+    shared = None
+    if a:
+        mine = a[2].strip("/").split("/")[0] if a[0] == "fuse.shfs" else None
+        if share or mine:
+            shared = True if share == mine else None
+        else:
+            shared = a[1] == b[1]
+    return {"folder": b[2], "share": share, "shared": shared}
+
+
 def with_epoch(d):
     """The backup list, each with `at`: its time in seconds since 1970 (its name has the container's local time), so
     the page can show it in the clock of whoever looks. None when the name's time does not exist."""
@@ -996,6 +1036,14 @@ class App:
             try:
                 out["backups"]["reserve"] = self.cached("reserve", str(cfg.backup_root), lambda: self.bk.backup_reserve(
                     cfg, out["backups"]["total"]), max_age=60)
+            except OSError:
+                pass
+            # Where they are and what they take, all saves together: the page warns when they fill the saves' storage.
+            try:
+                out["backups"]["used"] = self.cached("backups-used", (self.counter, stat_key(cfg.backups)), lambda: sum(
+                    self.bk.size_of(e[2][1]) for e in self.bk.all_entries(cfg)), max_age=60)
+                out["backups"]["place"] = self.cached("backups-place", str(cfg.backup_root), lambda: backups_place(
+                    cfg.worlds, cfg.backup_root), max_age=300)
             except OSError:
                 pass
         return out

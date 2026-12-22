@@ -709,6 +709,14 @@ removed at once; `.uploading-*` left by a dsp-web that ended is removed when dsp
 last, one at a time with progress and *Cancel* (XHR), and checks names, sizes, room and the `.dsv`'s first bytes
 before it sends anything.
 
+**Where the backups are** (`disk.backups.used` and `.place` in `/api/state`). A container cannot see the host's paths,
+but `/proc/self/mountinfo` gives the file system and the folder on it behind each Docker path. `place` is `{folder,
+share, shared}`: `share` the Unraid user share for a path under `/mnt/user` (file system `fuse.shfs`), `shared` whether
+the backups are on the saves' storage: the same share, the same device, or the same ZFS pool. It is null for two
+different shares, since nothing in the container tells whether a share is on a pool or on the array. The page warns
+(`backupsPlace` in `views.js`) only when it is true and all backups together take 50 GB, or 10 GB that are a fifth of the
+disk. It works the same on any Docker host.
+
 **The save finder** (Saves tab, in the page only; no API of its own). A page on plain HTTP has no
 `showDirectoryPicker`, and no browser lets a page open a folder by itself. So the page shows the save folder's path
 (*Where are my saves?*) for Windows or Linux (guessed from the user agent) to paste into the window of an `<input webkitdirectory>`, or takes

@@ -1,7 +1,11 @@
 # Dyson Sphere Program (DSP) dedicated server with Nebula, in Docker
 
-A headless multiplayer server for [Dyson Sphere Program](https://store.steampowered.com/app/1366540/),
-using the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula). It runs the Windows game
+Run [Dyson Sphere Program](https://store.steampowered.com/app/1366540/) on a server instead of your gaming PC. The
+server takes over the heavy factory simulation, so your PC mostly just handles the graphics and the factories around
+you. **That's worth it even if you play solo**, and with the Nebula multiplayer mod your friends can join a galaxy
+that's always up. Saves, backups, settings and updates are all managed from a built-in [WebUI](#webui).
+
+It is a headless server that uses the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula). It runs the Windows game
 under Wine, next to a real Steam client. Made and tested on Unraid; the same image runs on other Linux
 Docker hosts (see [Other Docker hosts](#other-docker-hosts)).
 
@@ -532,7 +536,9 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   that writes to the pool first and lets the mover take the files to the array (*Primary storage*: your pool,
   *Secondary storage*: Array) also keeps the array disks from spinning up for every backup. Backups made before the
   change stay in the old folder: stop the container and move that folder's contents to the new one to see them in the
-  WebUI again. The *Backups* tab shows how much space they take.
+  WebUI again. The *Backups* tab shows where they are and how
+  much space they take, and warns when they take a lot (50 GB, or a fifth of the disk) of the storage your saves are on. It
+  cannot see whether another Unraid share is on the array or on a pool.
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
   made (`start`, `hourly`, `activity`, `update`, `restore`, `manual`) and the save's name. It holds the save, Nebula's `.server` file
   for the players, and any file a mod keeps next to the save.

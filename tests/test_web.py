@@ -946,6 +946,44 @@ class SetupOnly(Web):
         self.assertFalse((self.b / "web.pid").exists())
 
 
+class BackupsPlace(unittest.TestCase):
+    """Where the backups are, from mountinfo: an Unraid share, a pool or disk, a volume; and whether the saves share it."""
+
+    def test_places(self):
+        web = SourceFileLoader("dsp_web_place", str(WEB)).load_module()
+        base = "600 500 0:61 / / rw - overlay overlay rw\n"
+        shfs = "70{} 600 0:52 {} {} rw,noatime - fuse.shfs shfs rw\n"
+        disk = "70{} 600 {} {} {} rw shared:1 - {} {} rw\n"
+        cases = {
+            "one share": (base + shfs.format(0, "/appdata/dsp-nebula", "/appdata") + shfs.format(1, "/appdata/dsp-nebula/backups", "/backups"),
+                          {"folder": "/appdata/dsp-nebula/backups", "share": "appdata", "shared": True}),
+            "two shares": (base + shfs.format(0, "/appdata/dsp-nebula", "/appdata") + shfs.format(1, "/my\\040backups/dsp", "/backups"),
+                           {"folder": "/my backups/dsp", "share": "my backups", "shared": None}),
+            "pool and share": (base + disk.format(0, "0:40", "/appdata/dsp-nebula", "/appdata", "btrfs", "/dev/nvme0n1p1")
+                               + shfs.format(1, "/backups/dsp", "/backups"), {"folder": "/backups/dsp", "share": "backups", "shared": None}),
+            "one disk": (base + disk.format(0, "8:1", "/srv/dsp", "/appdata", "ext4", "/dev/sda1")
+                         + disk.format(1, "8:1", "/srv/dsp/backups", "/backups", "ext4", "/dev/sda1"),
+                         {"folder": "/srv/dsp/backups", "share": None, "shared": True}),
+            "two disks": (base + disk.format(0, "8:1", "/srv/dsp", "/appdata", "ext4", "/dev/sda1")
+                          + disk.format(1, "8:17", "/", "/backups", "ext4", "/dev/sdb1"), {"folder": "/", "share": None, "shared": False}),
+            "one zfs pool": (base + disk.format(0, "0:50", "/dsp-nebula", "/appdata", "zfs", "cache/appdata")
+                             + disk.format(1, "0:51", "/dsp", "/backups", "zfs", "cache/backups"), {"folder": "/dsp", "share": None, "shared": True}),
+            "two zfs pools": (base + disk.format(0, "0:50", "/", "/appdata", "zfs", "fast/a") + disk.format(1, "0:51", "/", "/backups", "zfs", "slow/b"),
+                              {"folder": "/", "share": None, "shared": False}),
+            "not mounted at all": (base, None),
+            "nothing readable": ("junk\n\n - \n", None),
+        }
+        with tempfile.TemporaryDirectory() as d:
+            for name, (text, want) in cases.items():
+                f = Path(d) / "mi"
+                f.write_text(text)
+                self.assertEqual(web.backups_place("/appdata/saves", "/backups", str(f)), want, name)
+            f.write_text(cases["one share"][0].splitlines()[1] + "\n")  # no /backups path: the folder in Appdata
+            self.assertEqual(web.backups_place("/appdata/saves", "/appdata/backups", str(f)),
+                             {"folder": "/appdata/dsp-nebula/backups", "share": "appdata", "shared": True})
+            self.assertIsNone(web.backups_place("/appdata/saves", "/backups", d + "/none"))
+
+
 class BackupTimes(Web):
     """/api/backups gives each backup's time as seconds too, read in the container's time zone (summer time as well)."""
 
