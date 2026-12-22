@@ -152,6 +152,7 @@ check "release notes: a non-empty line follows \"## Changes\"" '[[ -n "$(sed -n 
 game_pin="$(sed -n "s/^ARG DSP_GAME_VERSION=//p" Dockerfile)"; nebula_pin="$(sed -n "s/^ARG NEBULA_VERSION=//p" Dockerfile)"
 check "release notes: first line names the pinned game and Nebula" '[[ "$(head -n 1 <<<"$notes")" == "**For Dyson Sphere Program $game_pin and Nebula $nebula_pin** (tested together; the container keeps both up to date by itself)" ]]'
 check "release notes: then the Wine version" '[[ "$(sed -n 3p <<<"$notes")" == "Wine 9.99" ]]'
+check "workflow runs the backup scenarios, with new numbers every time" 'grep -qE "run: python3 tests/torture_backup.py --seconds 60$" .github/workflows/build.yml'
 check "workflow runs the backup tests in the image" 'grep -qF "dsp-nebula-server:ci tests/test_backup.py" .github/workflows/build.yml'
 
 # --- the update and backup settings: one default, the same in the code, the template, the compose file and the README
@@ -418,7 +419,7 @@ done
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup bin/dsp-web scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/torture_backup.py tests/torture_prove.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse

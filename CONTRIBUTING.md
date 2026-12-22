@@ -45,7 +45,27 @@ python3 tests/test_mods.py
 node tests/test-tracker.mjs
 node tests/test-views.mjs
 python3 tests/test_web.py
+python3 tests/torture_backup.py
 ```
+
+The last one tries for one minute to make `bin/dsp-backup` lose a backup or a save: random scenarios, several at once,
+with small made-up saves in a temporary folder. Commands are killed halfway, the disk fills up, files are damaged and
+two things happen at the same time; after each step it checks that every backup and every save is still there and whole.
+Each scenario has a number. When one fails, the line it prints runs that scenario again, and its folder is kept
+(`steps.txt` in it says what was done).
+
+After a change to anything that writes, moves, restores or deletes backups or saves, run a few thousand, on a real
+disk rather than a RAM disk:
+
+```
+TMPDIR=/some/disk nice -n 19 python3 tests/torture_backup.py --count 5000 --jobs 8
+python3 tests/torture_backup.py --only restore,over --seconds 300    # only these actions (--list names them)
+python3 tests/torture_backup.py --seed 12345 --count 1               # scenario 12345 again
+python3 tests/torture_prove.py                                       # after a change to the runner itself
+```
+
+Bugs it found that are not fixed yet are in `OPEN_BUGS` at the top of the file, each with an action that shows it.
+Those run only when named with `--only`. Fix the bug, then move its action up to `ACTIONS`.
 
 `scripts/build.sh` builds the image and `scripts/inspect-image.sh IMAGE` checks it without starting it.
 How the scripts work: [docs/how-it-works.md](docs/how-it-works.md).
