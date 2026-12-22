@@ -993,13 +993,50 @@ def by_time(saves, links=False, tmp=False):
     return [p for _, p in sorted(found, key=lambda x: x[0], reverse=True)]
 
 
+# At a stop Nebula writes _lastexit_ with its .server file (the players' mechas and inventories). When the game has shown
+# an error in this run (common on a headless server), the game then saves once more on its own as it closes
+# (GameMain.End: _autosave_errored), and by then Nebula has ended its session: that newer .dsv gets no .server, or
+# keeps an older one. Loading it would make every player new. So of the saves of one moment (this many game ticks and
+# seconds apart at most) the one with the newest .server is taken.
+SAME_MOMENT_TICKS = 60 * 60
+SAME_MOMENT_S = 15 * 60
+
+
+def with_players(newest, paths):
+    """NEWEST (the newest complete .dsv of PATHS), or, when it is _autosave_errored (no other save is written that way),
+    the save of the same moment whose .server file is newer."""
+    if newest.name != "_autosave_errored.dsv":
+        return newest
+    def facts(p):
+        try:
+            header, at = read_header(p), p.stat().st_mtime
+        except OSError:
+            return None
+        try:
+            server = p.with_name(p.name[:-4] + ".server").stat().st_mtime
+        except OSError:
+            server = 0
+        return (header, at, server) if header and header["complete"] else None
+    mine = facts(newest)
+    if mine is None:
+        return newest
+    best, best_server = newest, mine[2]
+    for p in paths:
+        f = facts(p) if p != newest else None
+        if (f and abs(f[0]["tick"] - mine[0]["tick"]) <= SAME_MOMENT_TICKS and abs(f[1] - mine[1]) <= SAME_MOMENT_S
+                and f[2] > best_server):
+            best, best_server = p, f[2]
+    return best
+
+
 def newest_save(saves):
     """The stem of the newest complete .dsv (a regular file, not a link), or "". An incomplete one (an exit save
-    cut short) is passed over, as pick_save does."""
-    for p in by_time(saves):
+    cut short) is passed over, and of one moment the one with the players is taken, as pick_save does."""
+    paths = by_time(saves)
+    for p in paths:
         header = read_header(p)
         if header and header["complete"]:
-            return p.name[:-4]
+            return with_players(p, paths).name[:-4]
     return ""
 
 
@@ -1025,10 +1062,15 @@ def pick_save(saves):
     running when this is asked). Nothing is renamed or deleted: a broken file stays for a look, and the game's next save of that
     name (the exit save writes _lastexit_ anew) replaces it."""
     skipped = []
-    for p in by_time(saves, links=True, tmp=True):
+    paths = by_time(saves, links=True, tmp=True)
+    for p in paths:
         why = why_not(read_header(p))
         if not why:
-            return p.name[:-4], skipped
+            best = with_players(p, paths)
+            if best != p:
+                skipped.append((p.name[:-4], f"the game wrote it while closing, without the players; {best.name} is of "
+                                             "the same moment and has them"))
+            return best.name[:-4], skipped
         skipped.append((p.name[:-4], why))
     return "", skipped
 
@@ -2688,10 +2730,12 @@ def move_file(src, dst):
 
 
 def newest_complete(folder):
-    """The stem of the newest complete regular .dsv in FOLDER (an _autosave_tmp left by a crash counts), or ""."""
-    for p in by_time(folder, links=False, tmp=True):
+    """The stem of the newest complete regular .dsv in FOLDER (an _autosave_tmp left by a crash counts), or "".
+    Of one moment the one with the players (with_players)."""
+    paths = by_time(folder, links=False, tmp=True)
+    for p in paths:
         if not why_not(read_header(p)):
-            return p.name[:-4]
+            return with_players(p, paths).name[:-4]
     return ""
 
 
@@ -4127,7 +4171,7 @@ def cmd_pick(saves, name):
     stem, skipped = pick_save(saves)
     for bad, why in skipped:
         log(f"Saves: skipped {bad}.dsv, {why}. "
-            + (f"Loading {stem} instead, the newest complete save. " if stem else "")
+            + (f"Loading {stem} instead{'' if 'has them' in why else ', the newest complete save'}. " if stem else "")
             + f"{bad}.dsv is left as it is.")
     if stem:
         print(stem)
