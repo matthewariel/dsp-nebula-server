@@ -51,7 +51,7 @@ writes a save.
 
 Environment: BACKUP_KEEP (12; 0 = no backups), BACKUP_EVERY (minutes, 60; 0 = only at start and before updates),
   BACKUP_COMPRESSION (0-4, default 2: see LEVELS), BACKUP_THREADS (auto, or 1 to 64); these four only when data/settings.json has no value of its own
-  (Settings: the WebUI wins), DSP_BACKUPS_OFF=1 (no backups in this mode), DSP_BACKUPS (the folder; default /backups when it is mounted, else
+  (Settings: the WebUI wins, unless ENV_WINS=on), DSP_BACKUPS_OFF=1 (no backups in this mode), DSP_BACKUPS (the folder; default /backups when it is mounted, else
   /appdata/backups, else /data/backups), DSP_SAVES (the Save folder), DSP_WORLDS (saves/: /appdata/saves, else
   /data/saves), DSP_WORLD (the running world; default: data/.world-state.json), DSP_DATA (/data), TRASH_DAYS (14).
   For the keeper (set by server.sh): DSP_SERVER_PID, DSP_GAME_LOG, DSP_LOADED_SAVE, AUTO_UPDATE, UPDATE_CHECK_HOURS,
@@ -223,7 +223,7 @@ class Config:
         self.trash_days = self.settings.effective("trash_days", d, warn)[0]
         if self.env.get("DSP_BACKUPS_OFF") == "1":
             on, on_from = False, "mode"
-        self.off_why = "" if on else {"template": "BACKUP_KEEP=0", "mode": "not in this mode"}.get(
+        self.off_why = "" if on else {"template": "BACKUP_KEEP=0", "env": "BACKUP_KEEP=0", "mode": "not in this mode"}.get(
             on_from, "turned off in the WebUI (Backups tab)")
         self.keep = self.keep_setting if on else 0
         if LEVELS[step] is not None and zstd is None:
@@ -366,6 +366,8 @@ def write_json(path, data, sync=True, mode=None):
 # after that it is ignored, with one log line, until the setting is reset in the WebUI. Rule, everywhere: the stored
 # value when the key is there, else a valid environment value, else the default. Modes that never seed (an image
 # built on this one) therefore keep the plain environment behaviour.
+# ENV_WINS=on turns this round, for a server without the WebUI: a variable with a valid value fixes its setting
+# (Settings.fixed). The stored value stays in the file, unused, and applies again when the variable is gone.
 #   {"version": 1, "values": {key: value}, "origin": {key: {"from": "template"|"webui", "raw", "at"}},
 #    "pin": {"state": "set", "salt", "hash", "iter", "from", "at", "ver"} | {"state": "off", ...}}
 # The file is mode 0600 (it holds the PIN's hash) and written whole under the flock data/.settings.lock.
@@ -470,6 +472,23 @@ def setting_check(key, value):
 
 
 ENV_TRUE, ENV_FALSE = ("on", "1", "true", "yes"), ("off", "0", "false", "no")
+
+
+def env_wins(env):
+    """ENV_WINS=on: the variables overrule the WebUI. Off by default: the 1.0 template put nine of them into every
+    install."""
+    return (env.get("ENV_WINS") or "").strip().lower() in ENV_TRUE
+
+
+def fixed_names(env):
+    """The variables that fix a setting now (ENV_WINS=on), by name, multiplayer ones last."""
+    s = Settings("/", env)
+    return list(dict.fromkeys([SETTINGS_ENV[k] for k in SETTINGS_ENV if s.fixed(k)[0]] + list(mp_fixed(env)[1].values())))
+
+
+def fixed_fail(name, var, **extra):
+    return Fail("fixed", f"{name} is set by {var} (ENV_WINS=on). Change or remove that variable, then start the "
+                "container again.", **extra)
 
 
 def setting_from_env(key, raw):
@@ -618,8 +637,21 @@ class Settings:
                 return True, v
         return False, None
 
+    def fixed(self, key):
+        """(True, value) when ENV_WINS is on and KEY's variable has a valid value: it overrules the WebUI's."""
+        raw = (self.env.get(SETTINGS_ENV.get(key, "")) or "").strip()
+        if not raw or not env_wins(self.env):
+            return False, None
+        if key == "auto_update" and raw.lower() not in ENV_TRUE + ENV_FALSE:  # setting_from_env takes any word for on
+            return False, None
+        return setting_from_env(key, raw)
+
     def effective(self, key, d=None, warn=False):
-        """(value, where from: webui|template|default). WARN: one log line for a template value that is not valid."""
+        """(value, where from: env|webui|template|default; env: fixed by its variable). WARN: one log line for a
+        template value that is not valid."""
+        ok, v = self.fixed(key)
+        if ok:
+            return v, "env"
         d = self.read() if d is None else d
         ok, v = self.stored(d, key)
         if ok:
@@ -682,7 +714,7 @@ class Settings:
                 d = {"values": {}, "origin": {}}
                 for key in SETTINGS_DEFAULTS:  # the template's values, as at a first start
                     ok, v = setting_from_env(key, self.env.get(SETTINGS_ENV.get(key, "")))
-                    if ok:
+                    if ok and not self.fixed(key)[0]:
                         d["values"][key] = v
                         d["origin"][key] = {"from": "template", "raw": str(self.env.get(SETTINGS_ENV.get(key, ""))).strip(),
                                             "at": int(time.time())}
@@ -696,8 +728,10 @@ class Settings:
 
     def seed(self):
         """Stores the template's value of every setting the file does not have yet (from: template). A stored value
-        that the template now contradicts stays, with one log line saying so."""
+        that the template now contradicts stays, with one log line saying so. With ENV_WINS=on a variable fixes its
+        setting instead and nothing is stored for it; one line names them all (never a value: some are passwords)."""
         lines = []
+        wins = env_wins(self.env)
 
         def go(d):
             now = int(time.time())
@@ -707,6 +741,15 @@ class Settings:
             for key in SETTINGS_DEFAULTS:
                 var = SETTINGS_ENV.get(key, "")
                 raw = (self.env.get(var) or "").strip()
+                if self.fixed(key)[0]:
+                    if setting_env_note(key, raw):
+                        lines.append(setting_env_note(key, raw))
+                    continue
+                if wins and raw:
+                    if key != "backup_keep":  # its variable is backups_on's too: 0 is valid there, the rest said there
+                        lines.append(f"Settings: {var}={raw!r} is not valid, so it sets nothing; using "
+                                     f"{setting_text(key, self.effective(key, d)[0])}")
+                    continue
                 ok, v = setting_from_env(key, raw)
                 present, cur = self.stored(d, key)
                 if not present:
@@ -724,6 +767,16 @@ class Settings:
                     lines.append(f"Settings: {var}={raw} in the template is ignored; the WebUI's value "
                                  f"{setting_text(key, cur)} is used ({where} tab, Use template value)")
         self.update(go)
+        lines += [f"Multiplayer: WARNING: {x}" for x in mp_fixed(self.env)[2]]
+        said = (self.env.get("ENV_WINS") or "").strip()
+        if wins:
+            lines.append("Settings: ENV_WINS=on; set by variables, over the WebUI: "
+                         + (", ".join(fixed_names(self.env)) or "none (no settings variable has a valid value)"))
+        elif said and said.lower() not in ENV_FALSE:
+            lines.append(f"Settings: ENV_WINS={said!r} is not on or off; the WebUI's values win")
+        unused = [] if wins else [n for n in MP_ENV_NAMES if (self.env.get(n) or "").strip()]
+        if unused:
+            lines.append(f"Settings: WARNING: {', '.join(unused)} set, but used only with ENV_WINS=on")
         for line in dict.fromkeys(lines):
             log(line)
         return lines
@@ -760,7 +813,8 @@ class Settings:
         allowed, host, quota = cpus_allowed(self.env), cpus_host(self.env), cpu_quota_limits(self.env)
         cpus = {"allowed": allowed, "host": host, "quota": quota, "workers_auto": workers_auto(allowed, host),
                 "backup_threads_auto": threads_for("auto", allowed, values["backup_compression"], quota)}
-        return {"values": values, "origin": origin, "env": env,
+        fixed = {k: SETTINGS_ENV[k] for k in SETTINGS_DEFAULTS if origin[k]["from"] == "env"}
+        return {"values": values, "origin": origin, "env": env, "fixed": fixed,
                 "defaults": {k: (list(v) if isinstance(v, list) else v) for k, v in SETTINGS_DEFAULTS.items()},
                 "ranges": {k: list(v) for k, v in SETTINGS_RANGE.items()}, "cpus": cpus, "pin": pin,
                 "mods_installed": installed or [],
@@ -779,7 +833,7 @@ class Settings:
             text = setting_shell(key, v)
             if key == "mods" and src == "default":
                 raw = (self.env.get("MODS") or "").strip()
-                if raw and mods_list(raw) is None:
+                if raw and mods_list(raw) is None and not env_wins(self.env):
                     text = raw
             if key == "workers" and src == "default":
                 text = ""
@@ -812,6 +866,9 @@ class Settings:
         for k in resets:
             if k not in SETTINGS_DEFAULTS or k in clean:
                 raise Fail("bad-request", f"cannot reset {k}")
+        for k in [*clean, *resets]:
+            if self.fixed(k)[0]:
+                raise fixed_fail(k, SETTINGS_ENV[k], key=k)
 
         def go(d):
             now = int(time.time())
@@ -2528,7 +2585,7 @@ RESERVED_IDS = {"import", "previous", "trash", "worlds", "done", "rejected", "sa
 LARGE_WORLD = 1 * GB
 READY_AFTER_S = 60  # a file in import/ changed in the last minute may still be being copied in
 EXIT = {"bad-request": 2, "refused": 2, "not-found": 2, "exists": 2, "running": 2, "no-room": 2, "copying": 2,
-        "needs-confirm": 2, "settings-unreadable": 2, "busy": 5, "players-connected": 4}
+        "needs-confirm": 2, "settings-unreadable": 2, "fixed": 2, "busy": 5, "players-connected": 4}
 
 
 class Fail(Exception):
@@ -4203,6 +4260,11 @@ def cmd_now(cfg, reason, as_json=False):
 # data/.multiplayer-restart: a change made since the game last started (apply removes it); data/.restart-request.json:
 # a restart asked for in the WebUI (`restart`), carried out by the keeper once nobody has been connected for 5
 # minutes, or at once (SIGHUP to server.sh) for "now" with nobody connected. Every start removes it.
+# ENV_WINS=on (see Settings): the variables of MP_ENV overrule the WebUI here too (mp_fixed). apply writes them into
+# nebula.cfg, which is also where the WebUI's values live, so it first keeps the WebUI's own value of each switch in
+# data/.multiplayer-webui.json and puts it back when the variable is gone. Not so for a password: the last one stays
+# in nebula.cfg, so a variable that goes missing never opens the server. Player commands turned on without a password
+# stay off, as Nebula would give them to everybody.
 
 NEBULA_SECTION = "Nebula - Settings"
 # The WebUI's names -> (Nebula's key, type, Nebula's default).
@@ -4212,6 +4274,11 @@ MP_KEYS = {"join_password": ("ServerPassword", "str", ""),
            "auto_pause": ("AutoPauseEnabled", "bool", True),
            "invincible": ("EnableInvincibleMode", "bool", False)}
 MP_PASSWORDS = ("join_password", "commands_password")
+# The variables, used only with ENV_WINS=on. A password's may be NAME_FILE instead: a file that holds it (a Docker
+# secret). server.sh keeps the first two out of the environment of Steam, Wine and the game (with_passwords).
+MP_ENV = {"join_password": "JOIN_PASSWORD", "commands_on": "PLAYER_COMMANDS", "commands_password": "COMMANDS_PASSWORD",
+          "auto_pause": "AUTO_PAUSE", "invincible": "INVINCIBLE"}
+MP_ENV_NAMES = [n for k, var in MP_ENV.items() for n in ((var, f"{var}_FILE") if k in MP_PASSWORDS else (var,))]
 MP_PASSWORD_MAX = 64
 CFG_SECTION = re.compile(r"^\s*\[(.*)\]\s*$")
 CFG_ENTRY = re.compile(r"^(\s*([^#=\s][^=]*?)\s*=[ \t]*)(.*?)([ \t]*)$")
@@ -4324,12 +4391,61 @@ def cfg_set(text, section, changes, kinds=None):
     return "".join(b + e for b, e in lines)
 
 
+def mp_fixed(env):
+    """({key: value}, {key: its variable}, [what is wrong]) of the multiplayer settings the variables fix; all empty
+    unless ENV_WINS is on. A text never holds a password."""
+    values, names, problems = {}, {}, []
+    if not env_wins(env):
+        return values, names, problems
+    for key, var in MP_ENV.items():
+        raw, name = env.get(var) or "", var
+        path = (env.get(f"{var}_FILE") or "").strip() if key in MP_PASSWORDS else ""
+        if path and raw.strip():
+            problems.append(f"{var} and {var}_FILE are both set; using {var}")
+        elif path:
+            name = f"{var}_FILE"
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    raw = f.read(4096).rstrip("\r\n")
+            except (OSError, UnicodeDecodeError) as err:
+                why = getattr(err, "strerror", None) or "not text"
+                problems.append(f"{name}: {path} cannot be read ({why}), so it sets nothing")
+                continue
+            if not raw.strip():
+                problems.append(f"{name}: {path} is empty, so it sets nothing")
+        if not raw.strip():
+            continue
+        if MP_KEYS[key][1] == "bool":
+            low = raw.strip().lower()
+            if low not in ENV_TRUE + ENV_FALSE:
+                problems.append(f"{var}={raw.strip()!r} is not on or off, so it sets nothing")
+                continue
+            values[key] = low in ENV_TRUE
+        else:
+            ok, why = mp_check(key, raw)
+            if not ok:
+                problems.append(f"{name} is not valid, so it sets nothing. {why}")
+                continue
+            values[key] = raw
+        names[key] = name
+    return values, names, problems
+
+
+def mp_secrets(env):
+    """The passwords in the variables, valid or not and whatever ENV_WINS says, also as nebula.cfg has them: for the
+    support bundle, which cuts them out of the logs."""
+    found = {(env.get(MP_ENV[k]) or "").strip() for k in MP_PASSWORDS}
+    found |= {v for k, v in mp_fixed(env)[0].items() if k in MP_PASSWORDS}
+    return {x for v in found if v for x in (v, cfg_escape(v))}
+
+
 class Multiplayer:
     def __init__(self, cfg):
         self.cfg = cfg
         e = cfg.env
         self.path = Path(e.get("DSP_NEBULA_CFG") or cfg.data / "game" / "BepInEx" / "config" / "nebula.cfg")
         self.pending_path = cfg.data / ".multiplayer-pending.json"
+        self.webui_path = cfg.data / ".multiplayer-webui.json"
         self.changed_path = cfg.data / ".multiplayer-restart"
         self.restart_path = cfg.data / ".restart-request.json"
         self.lock_path = cfg.data / ".multiplayer.lock"
@@ -4347,16 +4463,23 @@ class Multiplayer:
         except FileNotFoundError:
             return None
 
-    def pending(self):
-        d, problem = read_json_checked(self.pending_path)
+    def kept(self, path):
+        """The valid values in one of this module's own files (pending_path, webui_path)."""
+        d, problem = read_json_checked(path)
         if problem:
-            log(f"Multiplayer: WARNING: {self.pending_path.name} {problem}; treated as empty")
+            log(f"Multiplayer: WARNING: {path.name} {problem}; treated as empty")
         v = d.get("values") if isinstance(d.get("values"), dict) else {}
         return {k: v[k] for k in MP_KEYS if k in v and mp_check(k, v[k])[0]}
 
-    def values(self, text=None):
-        """The values in effect at the next start: the file's (or Nebula's defaults), then the pending ones."""
-        text = self.read_text() if text is None else text
+    def pending(self):
+        return self.kept(self.pending_path)
+
+    def own(self):
+        """The WebUI's own values of switches a variable overrules, or overruled until this start (see apply)."""
+        return self.kept(self.webui_path)
+
+    def file_values(self, text):
+        """What nebula.cfg says (TEXT, None when there is none), or Nebula's defaults."""
         found = cfg_read(text or "")
         out = {}
         for k, (key, kind, default) in MP_KEYS.items():
@@ -4367,7 +4490,20 @@ class Multiplayer:
                 out[k] = raw.strip().lower() == "true" if raw.strip().lower() in ("true", "false") else default
             else:
                 out[k] = cfg_unescape(raw)
-        out.update(self.pending())
+        return out
+
+    def wanted(self, text, fixed):
+        """The file's values, over them the WebUI's own ones that come back, the pending ones and the fixed ones."""
+        return {**self.file_values(text), **self.own(), **self.pending(), **fixed}
+
+    def values(self, text=None, fixed=None):
+        """The values in effect at the next start."""
+        text = self.read_text() if text is None else text
+        fixed = mp_fixed(self.cfg.env)[0] if fixed is None else fixed
+        out = self.wanted(text, fixed)
+        # On by a variable, or back on after one, with no password: off (the WebUI itself refuses that, see change).
+        if ("commands_on" in fixed or "commands_on" in self.own()) and not mp_password_set(out["commands_password"]):
+            out["commands_on"] = False
         return out
 
     def restart_request(self):
@@ -4375,9 +4511,11 @@ class Multiplayer:
 
     def show(self):
         text = self.read_text()
-        v = self.values(text)
+        fixed, names, _ = mp_fixed(self.cfg.env)
+        v = self.values(text, fixed)
         return {"values": {k: v[k] for k in MP_KEYS if k not in MP_PASSWORDS},
                 "passwords": {k: mp_password_set(v[k]) for k in MP_PASSWORDS},
+                "fixed": names, "commands_need_password": bool(fixed.get("commands_on")) and not v["commands_on"],
                 "file": text is not None, "pending": bool(self.pending()),
                 "restart_needed": self.changed_path.exists(), "restart": self.restart_request()}
 
@@ -4409,7 +4547,8 @@ class Multiplayer:
             os.fsync(f.fileno())
 
     def change(self, payload):
-        """{"set": {name: value}}: all or nothing. A password "" removes it. Player commands on need a password."""
+        """{"set": {name: value}}: all or nothing. A password "" removes it. Player commands on need a password. A
+        setting its variable fixes is refused."""
         if not isinstance(payload, dict) or set(payload) - {"set"} or not isinstance(payload.get("set"), dict):
             raise Fail("bad-request", 'send {"set": {...}}')
         clean = {}
@@ -4420,22 +4559,33 @@ class Multiplayer:
             if not ok:
                 raise Fail("bad-request", why, field=k)
             clean[k] = v
+        fixed, names, _ = mp_fixed(self.cfg.env)
+        for k in clean:
+            if k in fixed:
+                raise fixed_fail(k, names[k], field=k)
         fd = self.lock()
         try:
             text = self.read_text()
             # Values already in effect (in the file, or waiting for the next start) are no change: no restart mark.
-            now = dict(self.values(text), **self.pending())
-            clean = {k: v for k, v in clean.items() if now.get(k) != v}
-            after = dict(self.values(text), **clean)
+            now = self.wanted(text, fixed)
+            clean = {k: v for k, v in clean.items() if now[k] != v}
+            after = {**now, **clean}
             if after["commands_on"] and not mp_password_set(after["commands_password"]):
-                raise Fail("bad-request", "Set a password for player commands, or leave them off.",
-                           field="commands_password")
+                if fixed.get("commands_on") and "commands_password" in clean:
+                    raise Fail("bad-request", "PLAYER_COMMANDS turns player commands on, and they need a password.",
+                               field="commands_password")
+                # On by a variable and still without a password: off (values), so no reason to refuse other changes.
+                if self.values(text, fixed)["commands_on"] or {"commands_on", "commands_password"} & set(clean):
+                    raise Fail("bad-request", "Set a password for player commands, or leave them off.",
+                               field="commands_password")
             if clean:
                 # The wanted values: the older ones still waiting and this change on top. Into the file now when
                 # there is one, and kept for the next start's apply either way (see the top of this section).
                 pend = dict(self.pending(), **clean)
                 if text is not None:
-                    self.write_cfg(text, pend)
+                    # Fixed ones are apply's to write; commands go on together with a password only apply writes.
+                    self.write_cfg(text, {k: v for k, v in pend.items() if k not in fixed
+                                          and not (k == "commands_on" and "commands_password" in fixed)})
                 write_json(self.pending_path, {"values": pend, "at": int(time.time())}, mode=0o600)
                 self.changed_path.write_text(f"{int(time.time())}\n")
         finally:
@@ -4453,9 +4603,29 @@ class Multiplayer:
         fd = self.lock()
         try:
             self.restart_path.unlink(missing_ok=True)
-            pend = self.pending()
-            if pend and self.write_cfg(self.read_text(), pend):
-                log("Multiplayer: applied " + ", ".join(mp_text(k, v) for k, v in pend.items()))
+            fixed, names, problems = mp_fixed(self.cfg.env)
+            text, pend, own = self.read_text(), self.pending(), self.own()
+            before, after = self.file_values(text), self.values(text, fixed)
+            # The WebUI's own value of a switch a variable now overrules is kept first: the file is about to lose it.
+            keep = {**own, **{k: pend.get(k, own.get(k, before[k])) for k in fixed if k not in MP_PASSWORDS}}
+            if keep != own:
+                write_json(self.webui_path, {"values": keep}, mode=0o600)
+            write = {k: after[k] for k in MP_KEYS if k in pend or k in own or k in fixed}
+            if write and self.write_cfg(text, write):
+                said = [mp_text(k, v) for k, v in write.items() if k in pend or v != before[k]]
+                if said:
+                    log("Multiplayer: applied " + ", ".join(said))
+            # The others are back in the file.
+            left = {k: v for k, v in keep.items() if k in fixed}
+            if not left:
+                self.webui_path.unlink(missing_ok=True)
+            elif left != keep:
+                write_json(self.webui_path, {"values": left}, mode=0o600)
+            if fixed.get("commands_on") and not after["commands_on"]:
+                log("Multiplayer: WARNING: PLAYER_COMMANDS is on, but there is no password for them; they stay off")
+            if any(x.startswith("JOIN_PASSWORD") for x in problems) and not mp_password_set(after["join_password"]):
+                log("Multiplayer: WARNING: JOIN_PASSWORD could not be used and no other join password is set: anyone "
+                    "who can reach the game port can join")
             self.pending_path.unlink(missing_ok=True)
             self.changed_path.unlink(missing_ok=True)
         finally:
@@ -4504,7 +4674,8 @@ def mp_text(key, value):
 MULTIPLAYER_USAGE = """dsp-backup multiplayer COMMAND [--json]   (Nebula's nebula.cfg; the WebUI's Settings > Multiplayer)
   show                 the values (passwords: set or not), whether a restart is needed
   set                  stdin: {"set": {NAME: VALUE}}; NAME: """ + ", ".join(MP_KEYS) + """
-  apply                (server.sh, before the game starts) the values saved since the last start into nebula.cfg
+  apply                (server.sh, before the game starts) the values saved since the last start, and those of
+                       variables with ENV_WINS=on, into nebula.cfg
 dsp-backup restart [--by web] [--now|--cancel] [--json]   restart the server once nobody has been connected for 5 minutes
                        (--now: at once, only with nobody connected)"""
 
@@ -4596,7 +4767,7 @@ def settings_main(cfg, argv):
             key = args[1]
             d = s.read()
             raw = (s.env.get("MODS") or "").strip()
-            if key == "mods" and not s.stored(d, key)[0] and raw and mods_list(raw) is None:
+            if key == "mods" and not s.stored(d, key)[0] and raw and mods_list(raw) is None and not env_wins(s.env):
                 print(raw)  # not a list this version can read: passed on as it is (dsp-mods says what is wrong)
                 return 0
             v = s.effective(key, d)[0]

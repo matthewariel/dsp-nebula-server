@@ -1,0 +1,48 @@
+# Dyson Sphere Program (DSP) + Nebula dedicated server, set up from this file only (no WebUI).
+# https://github.com/matthewariel/dsp-nebula-server  README, "Without the WebUI".
+#   printf '%s' 'your join password' > join_password.txt && chmod 600 join_password.txt
+#   docker compose -f docker-compose.headless.yml up -d
+#   docker compose -f docker-compose.headless.yml logs -f
+# First start: the Steam sign-in needs a browser once. Open http://localhost:8479/ when the log asks for it; the page
+# closes by itself afterwards, and comes back only if Steam asks for a new sign-in.
+# To change a setting: edit this file, then `up -d` again (the server saves, stops and starts with the new values).
+
+services:
+  dsp-nebula:
+    image: ghcr.io/matthewariel/dsp-nebula-server:latest
+    container_name: dsp-nebula
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 150s        # the server saves on stop; do not shorten this
+    ports:
+      - "8469:8469/tcp"            # Nebula. Forward this port for players outside your network.
+      - "127.0.0.1:8479:6080/tcp"  # the Steam sign-in page, this machine only. From another PC:
+                                   # ssh -L 8479:localhost:8479 yourserver
+    environment:
+      PUID: "1000"                 # owner of ./dsp-nebula and join_password.txt (`id -u`)
+      PGID: "1000"                 # (`id -g`)
+      LOGIN_URL: "http://localhost:8479/"   # only what the log prints; keep it in step with the port above
+      WEBUI: "off"                 # only the sign-in page, when it is needed
+      ENV_WINS: "on"               # the values below apply at every start, over anything set in the WebUI
+
+      JOIN_PASSWORD_FILE: /run/secrets/join_password   # or JOIN_PASSWORD: "..." (then `docker inspect` shows it)
+      AUTO_UPDATE: "on"            # Nebula, its mods and the game update by themselves
+      UPDATE_CHECK_HOURS: "6"      # a running server looks this often; it restarts once nobody is on
+      BACKUP_KEEP: "12"            # backups to keep per save; 0 = no backups
+      BACKUP_EVERY: "60"           # minutes between backups while it runs
+      AUTO_PAUSE: "on"             # the game stops while nobody is connected
+      # Every other variable: README, "Environment variables". Empty or left out: the default.
+      # MODS: "Author-Name"        # more Thunderstore mods, separated by spaces
+      # WORKERS: "auto"            # simulation worker threads: auto, game or a number
+      # INVINCIBLE: "off"          # on = players can't be hurt
+      # PLAYER_COMMANDS: "off"     # on = /server commands in the chat; needs COMMANDS_PASSWORD or its _FILE
+    secrets:
+      - join_password
+    volumes:
+      - ./dsp-nebula:/appdata      # steam/, game/, mods/, saves/, data/ and backups/ are created in it
+      # Backups on another disk: uncomment and point at a folder there.
+      # - /mnt/otherdisk/dsp-backups:/backups
+
+secrets:
+  join_password:
+    file: ./join_password.txt

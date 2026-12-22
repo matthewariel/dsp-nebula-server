@@ -169,7 +169,7 @@ HOME_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "1
 # dsp-backup's error codes -> HTTP status. The page keys on the code, not on the status.
 ERR_STATUS = {"bad-request": 400, "not-found": 404, "exists": 409, "running": 409, "refused": 409,
               "needs-confirm": 409, "copying": 409, "busy": 409, "players-connected": 409, "job-running": 409,
-              "no-room": 507, "io": 500, "timeout": 504, "settings-unreadable": 503}
+              "no-room": 507, "io": 500, "timeout": 504, "settings-unreadable": 503, "fixed": 409}
 READONLY_TEXT = {
     "pin": "Enter the PIN first.",
     "host": "This address is read-only without a PIN. Open the page by the server's IP address (for example "
@@ -1256,6 +1256,8 @@ class App:
         add("memory", memory)
         add("cpus", cpus)
         add("uptime", uptime)
+        if self.bk.env_wins(E):
+            add("set by variables (ENV_WINS=on)", lambda: ", ".join(self.bk.fixed_names(E)) or "none")
         return "\n".join(lines) + "\n"
 
     def bundle_settings(self):
@@ -1286,7 +1288,7 @@ class App:
         return None
 
     def secret_values(self):
-        """The secret values the settings and nebula.cfg hold (4 characters or more), as bytes, longest first: they
+        """The secret values the settings, nebula.cfg and the variables hold (4 characters or more), as bytes, longest first: they
         are cut out of every log in the bundle, should a line ever show one."""
         vals = set()
 
@@ -1312,6 +1314,7 @@ class App:
                 m = CFG_LINE.match(line)
                 if m and secret_name(m.group(2)):
                     vals.add(m.group(4).strip())
+        vals.update(self.bk.mp_secrets(E))
         return sorted({v.encode("utf-8", "replace") for v in vals if len(v.strip()) >= 4}, key=len, reverse=True)
 
     def bundle_logs(self):

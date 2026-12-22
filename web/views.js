@@ -941,13 +941,15 @@ const modeValue = (value, modes) => {
   const w = String(value == null ? 'auto' : value);
   return modes.includes(w) ? { mode: w, number: '' } : { mode: 'number', number: w };
 };
+// A setting its variable fixes (ENV_WINS=on): the page shows it greyed out, with this badge.
+const fixedBadge = (name) => `set by ${name}`;
 const BADGE = { template: 'seeded from template', webui: 'set here', default: 'default' };
 
 // The backup settings (Backups tab) and the Settings tab (GET /api/settings).
 export function settingsView(settings) {
   if (!settings || !settings.values) return null;
   const v = settings.values, o = settings.origin || {}, env = settings.env || {};
-  const r = settings.ranges || {};
+  const r = settings.ranges || {}, fixed = settings.fixed || {};
   const row = ([key, label, type, help]) => {
     const e = env[key] || {};
     const from = (o[key] && o[key].from) || 'default';
@@ -958,7 +960,8 @@ export function settingsView(settings) {
       min: r[key] ? r[key][0] : undefined,
       max: r[key] ? r[key][1] : undefined,
       choices: key === 'backup_compression' ? COMPRESSION.map((text, i) => ({ value: i, text })) : null,
-      badge: BADGE[from] || from,
+      badge: fixed[key] ? fixedBadge(fixed[key]) : BADGE[from] || from,
+      fixed: fixed[key] || '',
       stored: !!(o[key] && o[key].stored),
       templateSays: e.differs ? `Template says ${e.var}=${e.raw} (ignored)` : '',
       useTemplate: !!e.differs,
@@ -969,7 +972,8 @@ export function settingsView(settings) {
     backups: SETTING_ROWS.map(row),
     mods: {
       text: (v.mods || []).join('\n'),
-      badge: BADGE[(o.mods && o.mods.from) || 'default'],
+      badge: fixed.mods ? fixedBadge(fixed.mods) : BADGE[(o.mods && o.mods.from) || 'default'],
+      fixed: fixed.mods || '',
       installed: settings.mods_installed || [],
       restartNeeded: !!settings.restart_needed,
       templateSays: mods.differs ? `Template says MODS=${mods.raw} (ignored)` : '',
@@ -979,6 +983,13 @@ export function settingsView(settings) {
     pin: { set: !!(settings.pin && settings.pin.state === 'set'),
       from: (settings.pin && settings.pin.from) || '' },
   };
+}
+
+// The line that says why settings are greyed out, when variables fix some of them (ROWS: anything with `fixed`), else
+// ''. Which variable: each one's badge.
+export function fixedNote(rows) {
+  return rows.some((r) => r.fixed) ? 'Greyed out settings are set by variables (ENV_WINS=on). To change one, change its '
+    + 'variable and start the container again. Without the variable, this page sets it.' : '';
 }
 
 // Settings > Multiplayer: Nebula's own settings (nebula.cfg). SETTINGS: /api/settings (its multiplayer part); the
@@ -1018,14 +1029,18 @@ export function multiplayerView(settings, state) {
   const m = settings && settings.multiplayer;
   if (!m) return null;
   if (m.error) return { error: m.error };
-  const v = m.values || {}, pw = m.passwords || {};
+  const v = m.values || {}, pw = m.passwords || {}, fixed = m.fixed || {};
   let status = '';
   if (!m.file) status = 'The server has not started yet. These settings are kept and apply at its first start.';
   else if (m.restart_needed) status = 'Your changes apply at the next restart.';
   return {
-    switches: MP_SWITCHES.map(([key, label, help, advice]) => ({ key, label, help, advice: advice || '', value: !!v[key] })),
+    switches: MP_SWITCHES.map(([key, label, help, advice]) => ({ key, label, help, advice: advice || '', value: !!v[key],
+      fixed: fixed[key] || '', badge: fixed[key] ? fixedBadge(fixed[key]) : '',
+      warn: key === 'commands_on' && m.commands_need_password
+        ? `${fixed[key]} is on, but player commands stay off until there is a password for them.` : '' })),
     passwords: MP_PASSWORD_ROWS.map(([key, label, help, unset]) => ({ key, label, help,
-      set: !!pw[key], badge: pw[key] ? 'set' : 'not set', unsetText: pw[key] ? '' : unset })),
+      set: !!pw[key], fixed: fixed[key] || '',
+      badge: fixed[key] ? fixedBadge(fixed[key]) : pw[key] ? 'set' : 'not set', unsetText: pw[key] ? '' : unset })),
     status,
     ...restartBits(!!(m.file && m.restart_needed), m.restart || null, state),
   };
@@ -1074,6 +1089,7 @@ const LABEL_OF = Object.fromEntries(SERVER_CARDS.flatMap(([, , rows]) => rows.ma
 // One setting row: value, limits, the origin chip and the template's value when it differs (env.differs).
 function settingRow(settings, [key, label, type, help], restartKeys, state) {
   const v = settings.values, o = settings.origin || {}, env = (settings.env || {})[key] || {};
+  const fixed = (settings.fixed || {})[key] || '';
   const r = (settings.ranges || {})[key];
   const from = (o[key] && o[key].from) || 'default';
   const restart = restartKeys.includes(key);
@@ -1092,7 +1108,8 @@ function settingRow(settings, [key, label, type, help], restartKeys, state) {
     min: r ? r[0] : undefined,
     max: r ? r[1] : undefined,
     step: FRACTION.includes(key) ? 'any' : 1,
-    badge: BADGE[from] || from,
+    badge: fixed ? fixedBadge(fixed) : BADGE[from] || from,
+    fixed,
     stored: !!(o[key] && o[key].stored),
     templateSays: env.differs ? `Template says ${env.var}=${env.raw} (ignored)` : '',
     useTemplate: !!env.differs,
@@ -1175,7 +1192,7 @@ export function settingValue(row, raw) {
 export function serverSettingsChange(card, fields) {
   const set = {};
   for (const row of card.rows) {
-    if (!(row.key in fields)) continue;
+    if (!(row.key in fields) || row.fixed) continue;
     const got = settingValue(row, fields[row.key]);
     if (got.error) return { error: got.error, key: row.key };
     const now = settingValue(row, row.value).value;
@@ -1191,8 +1208,9 @@ export const settingLabel = (key) => LABEL_OF[key] || key;
 // { set } or { error } (commands on without a password).
 export function multiplayerChange(view, fields) {
   const set = {};
-  for (const r of view.switches) if (fields[r.key] !== undefined && fields[r.key] !== r.value) set[r.key] = fields[r.key];
+  for (const r of view.switches) if (!r.fixed && fields[r.key] !== undefined && fields[r.key] !== r.value) set[r.key] = fields[r.key];
   for (const r of view.passwords) {
+    if (r.fixed) continue;
     if (fields[`${r.key}_remove`]) set[r.key] = '';
     else if (fields[r.key]) set[r.key] = fields[r.key];
   }

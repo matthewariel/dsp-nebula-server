@@ -12,7 +12,8 @@
 #   options.xml), STEAM_ARGS, STEAM_FAIL_HOLD (seconds to wait before exiting when Steam needs a new sign-in,
 #   default 300; exit code 78), RESTORE (the name of a backup to restore once, before the game starts).
 # Settings (the WebUI's Settings tab; data/settings.json, see dsp-backup's Settings): in mode server the WebUI's
-#   values win and an environment variable only seeds a setting's first value. settings_load (lib.sh) reads them at
+#   values win and an environment variable only seeds a setting's first value (ENV_WINS=on: the variable wins, at
+#   every start). settings_load (lib.sh) reads them at
 #   each start into DSP_CFG_* shell variables, leaving the environment as it came in (the next seed reads it):
 #   EXTRA_ARGS, WORKERS (simulation worker threads: auto, game or a number; see "Worker threads" below),
 #   STEAM_OFFLINE (default 1), STEAM_WAIT (seconds, default 180), STOP_WAIT (default 90; read again at the stop),
@@ -41,8 +42,13 @@ trap 'restart_for=switch' HUP
 # file removed first, so a request that comes in between only stays in its file (the new run reads it at its
 # start). `env --default-signal` gives HUP back its default for the new run: bash cannot trap a signal that was
 # ignored when it started, so without it every later switch in this container run would be dropped.
-restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; exec env --default-signal=HUP /usr/local/bin/server.sh "$@"; }
+restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; export JOIN_PASSWORD COMMANDS_PASSWORD; exec env --default-signal=HUP /usr/local/bin/server.sh "$@"; }
 script_args=("$@")
+# The multiplayer passwords (ENV_WINS=on, see dsp-backup's Multiplayer) are only for the dsp-backup commands run
+# through with_passwords and for this script's next run (restart_self): nothing else started from here, Steam, Wine,
+# the game and the mods among them, gets them in its environment. (export of a variable that is not set does nothing.)
+export -n JOIN_PASSWORD COMMANDS_PASSWORD
+with_passwords() { ( export JOIN_PASSWORD COMMANDS_PASSWORD; exec "$@" ); }
 # shellcheck source=lib.sh
 source /usr/local/bin/lib.sh
 mode="${DSP_MODE:-server}"
@@ -108,10 +114,10 @@ world_apply() {
 save_stem=""
 DSP_WORLD=""
 # Settings (mode server): the WebUI's values win; a template variable only seeds the first value (dsp-backup
-# settings). They are read once here, before the setup, so the setup, the updates, Steam and the game use what the
+# settings); with ENV_WINS=on a variable with a value wins instead. They are read once here, before the setup, so the setup, the updates, Steam and the game use what the
 # Settings tab says; --started keeps them as this run's, so the WebUI can say which changes wait for a restart.
 if [[ "$mode" == server ]]; then
-  dsp-backup settings seed || log "WARNING: Settings: could not read or write data/settings.json"
+  with_passwords dsp-backup settings seed || log "WARNING: Settings: could not read or write data/settings.json"
   settings_load --started
 fi
 # The first 1.1 test builds had a PIN variable in the template. It is not read any more, and the game, Steam and the mods get
@@ -230,7 +236,8 @@ if [[ -d /mods/BepInEx/config ]]; then rsync -a --ignore-existing /mods/BepInEx/
 if [[ -d /mods/user ]]; then dsp-mods user /mods/user "$game" /mods/profile.lock || log "WARNING: could not add the mods from /mods/user"; fi
 # Nebula's settings saved in the WebUI before the first start (Settings > Multiplayer) go into nebula.cfg now, and
 # the marks "applies at the next restart" and a pending restart are cleared: this start reads what the WebUI shows.
-dsp-backup multiplayer apply || log "WARNING: Multiplayer: could not apply the settings to nebula.cfg (see the line above)"
+# With ENV_WINS=on so do the values of JOIN_PASSWORD, PLAYER_COMMANDS, COMMANDS_PASSWORD, AUTO_PAUSE and INVINCIBLE.
+with_passwords dsp-backup multiplayer apply || log "WARNING: Multiplayer: could not apply the settings to nebula.cfg (see the line above)"
 rm -f "$game/steam_appid.txt"
 # The game looks for Steam's app id next to the exe when Steam did not launch it.
 echo "$DSP_APP_ID_DEFAULT" >"$game/steam_appid.txt"
