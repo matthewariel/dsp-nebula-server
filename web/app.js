@@ -3,7 +3,7 @@
 // noVNC (./core/rfb.js) is loaded only while a Steam sign-in needs its window.
 import { view, STEP_OF, STICKY } from './tracker.js';
 import {
-  fmtAgo, mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
+  backupsPlace, fmtAgo, mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
   headerView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
@@ -1295,7 +1295,10 @@ function backupSettings(g) {
     const r = await run(() => post('/api/settings', { set: ch.set }), 'Saved. Backup settings apply within 15 seconds.');
     if (r && r.ok) for (const k of Object.keys(gets)) delete drafts[k];
   };
+  const place = backupsPlace(state && state.disk);
   return h('section', { class: 'card', oninput: estimate }, h('h2', {}, 'Backup settings'),
+    place.advice ? h('div', { class: 'banner warn' }, h('b', {}, `Backups take ${fmtBytes(disk.used)}`), h('span', {}, place.advice)) : null,
+    place.line ? h('p', { class: 'muted small', id: 'backups-place' }, place.line) : null,
     h('div', { class: 'pair' }, rows.backups_on, rows.backup_activity, rows.backup_every, rows.backup_keep, rows.backup_compression, rows.backup_threads),
     h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok, onclick: save }, 'Save backup settings')));
 }

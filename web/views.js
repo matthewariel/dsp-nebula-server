@@ -185,7 +185,14 @@ export function serverView(state, now, list) {
   for (const [k, label] of [['saves', 'Saves'], ['backups', 'Backups']]) {
     const x = d[k];
     if (!x) continue;
-    if (k === 'backups' && x.same_disk) { disk.push({ label: 'Backups', text: 'on the same disk as the saves' }); continue; }
+    if (k === 'backups') {
+      const place = backupsPlace(d);
+      if (place.big || x.same_disk) {
+        disk.push({ label: 'Backups', text: place.big ? `${fmtBytes(x.used)}, on the same storage as the saves (Backups tab)`
+          : 'on the same disk as the saves', ...(place.big ? { low: true } : {}) });
+        continue;
+      }
+    }
     disk.push({ label, text: `${fmtBytes(x.free)} free of ${fmtBytes(x.total)}`, low: x.free < 10e9 });
   }
   const v = (state && state.versions) || {};
@@ -817,6 +824,24 @@ export function backupGroups(backups, worlds, filter, now = Date.now() / 1000, h
     rows,
     keep: backups && backups.keep,
   };
+}
+
+// Where the backups are and whether they take much of the storage the saves are on. DISK: state.disk (backups: used,
+// total, place). Returns { line, big, advice }: LINE '' when the place is not known. Big: 50 GB, or 10 GB that are a
+// fifth of the disk. Only when they share the saves' storage: whether another Unraid share is on the array or on a
+// pool cannot be seen from inside the container.
+export const BACKUPS_BIG = 50e9;
+export function backupsPlace(disk) {
+  const b = (disk && disk.backups) || {}, p = b.place;
+  if (!p || !finite(b.used)) return { line: '', big: false, advice: '' };
+  const where = p.share ? `the Unraid share ${p.share} (/mnt/user${p.folder})` : p.folder;
+  const line = `All backups: ${fmtBytes(b.used)}, in ${where}${p.shared ? ', on the same storage as your saves' : ''}.`;
+  const big = p.shared === true && (b.used >= BACKUPS_BIG || (b.used >= 10e9 && finite(b.total) && b.used >= b.total / 5));
+  const unraid = 'On Unraid, set the template\'s Backups path to a share on the array, such as /mnt/user/backups/dsp-nebula.';
+  const other = 'With Docker or Compose, mount a folder on another disk at /backups.';
+  const advice = big ? `Your backups take a lot of the storage your saves are on. ${p.share ? unraid : `${unraid} ${other}`} `
+    + 'Then move the old backups there, or keep fewer.' : '';
+  return { line, big, advice };
 }
 
 // How much the backups of the shown save take now, and what KEEP of them would take: the line under Backups to keep.

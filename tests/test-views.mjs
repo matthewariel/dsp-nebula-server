@@ -209,6 +209,16 @@ eq('backups: row text', ['2026-12-20 10:00', 'scheduled', '12.0 h', '100 MB', fa
 eq('backups: from 1.0', true, g.rows[1].legacy);
 eq('backups: options', ['main', 'two', 'gone', 'all'], g.options.map((o) => o.id));
 eq('backups: option label with name', 'Main world (main)', g.options[0].label);
+// Where the backups are, and when they take too much of the saves' storage.
+const BP = (used, place, total = 1e12) => { const x = V.backupsPlace({ backups: { used, total, place } }); return [x.big, x.line, x.advice.includes('On Unraid'), x.advice.includes('at /backups')]; };
+const inShare = { folder: '/appdata/dsp-nebula/backups', share: 'appdata', shared: true };
+eq('backups place: the saves\' share, small', [false, `All backups: ${V.fmtBytes(4e9)}, in the Unraid share appdata (/mnt/user/appdata/dsp-nebula/backups), on the same storage as your saves.`, false, false], BP(4e9, inShare));
+eq('backups place: big there', [true, true, false], ((x) => [x[0], x[2], x[3]])(BP(50e9, inShare)));
+eq('backups place: a fifth of a small disk', [true, false, false], [BP(12e9, inShare, 60e9)[0], BP(12e9, inShare, 100e9)[0], BP(9e9, inShare, 20e9)[0]]);
+eq('backups place: another share or disk is never warned about', [false, false], [BP(900e9, { folder: '/backups/x', share: 'backups', shared: null })[0], BP(900e9, { folder: '/srv/b', share: null, shared: false })[0]]);
+eq('backups place: plain Docker gets both ways', [true, true, true], ((x) => [x[0], x[2], x[3]])(BP(60e9, { folder: '/srv/dsp/backups', share: null, shared: true })));
+eq('backups place: not known', { line: '', big: false, advice: '' }, V.backupsPlace({ backups: { used: 9e12, total: 1, place: null } }));
+eq('server: the disk line turns amber', [['Backups', true]], V.serverView(S('server-running', { disk: { backups: { free: 1e12, total: 2e12, same_disk: true, used: 60e9, place: inShare } } }), now, list).disk.map((x) => [x.label, x.low]));
 // Times: this browser's clock, 12 or 24 hours, and how long ago.
 const at0 = new Date(2026, 11, 21, 17, 30).getTime() / 1000, at1 = at0 + 240;
 eq('clock: 12 and 24 h', [['Today', '5:30 PM'], ['Today', '17:30']], [true, false].map((x) => Object.values(V.fmtClock(at0, at1, x))));
