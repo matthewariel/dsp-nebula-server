@@ -596,12 +596,13 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
 
 ### Restore
 
-With the WebUI: *Backups*, pick the save, then on a backup:
+With the WebUI: *Backups*, pick the save, then on a backup (newest first, in your PC's own time; *12 h* / *24 h* picks
+the clock):
 
 - *Restore as a copy* (safe): the backup becomes a separate save next to the current one, under the name you type or
   `<id>-restored-<time>`; nothing running changes. Good for looking at an old state, or for taking back one mistake
   without losing newer play. Load it from *Saves* when you like.
-- *Roll back <save>*: puts that save back to that moment. What came after is replaced (a copy of it goes to the save's
+- *Roll back*: puts that save back to that moment. What came after is replaced (a copy of it goes to the save's
   `previous/` folder). For the running save the newest progress is backed up first, and the server restarts for it, when nobody
   is connected or now, as you choose (*Now* asks again when players would be disconnected).
 - *Check file* reads a backup through to see that it is whole. A backup or a check that runs can be stopped (*Stop*).
