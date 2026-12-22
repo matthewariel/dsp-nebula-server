@@ -387,9 +387,10 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world backups` | `folder`, `keep`, `backups` [{`name`, `world`, `legacy`, `reason`, `time`, `size`, `compressed`, `game_version`, `stem`, `play_time_h`}] |
 | `world restore BACKUP --over ... [--by web]` | also `world`: the world it restores over (the backup's own, not always the running one) |
 | `world verify BACKUP` | `backup`, `world`, `legacy`, `files`, `stem`, `game_version`; at the lowest priority and 100 MB/s |
+| `world move-backups` | `moved`, `bytes`, `left` [{`name`, `why`}], `stopped` (why it ended early, or ""), `cancelled`, `over` and `over_later` (moved ones over Backups to keep: of the running save, of the others); `refused` with `same` when both folders are one; `busy` while another move runs. See Backups, Moving old backups |
 | `world dismiss` | `dismissed`: closes the `switch_failed` note |
 | `world retry` | `signalled`: with `needs_attention` or a journal, SIGHUP to `server.sh` (the switch resumes, or the world loads again); otherwise `refused` |
-| `now manual --json` | `backup` (its name as `world backups` lists it, or null) and `skipped` (why not); `busy` (exit 5) while another backup is written: it and the keeper's worker share the non-blocking `flock` `data/.backup.lock` |
+| `now manual --json` | `backup` (its name as `world backups` lists it, or null) and `skipped` (why not); `busy` (exit 5) while another backup is written or moved: it and the keeper's worker share the non-blocking `flock` `data/.backup.lock` |
 | `settings show` | `values`, `origin` {key: {`from`: webui, template or default, `stored`}}, `env` {key: {`var`, `raw`, `valid`, `value`, `differs`}}, `defaults`, `ranges`, `cpus` {`allowed`: the CPU threads this container may use, `host`: the host's, `quota`: a CPU quota and not the cpu set is what limits it, `workers_auto`: the game's worker threads with `workers` on `auto`, `backup_threads_auto`: the compression threads with `backup_threads` on `auto` at the compression set now}, `pin` {`state`, `from`}, `mods_installed`, `restart_needed` (the mods), `restart_keys` (the settings read only at a start), `pending_restart` (those that changed since the server started), `restart` (the restart asked for, `data/.restart-request.json`, or null) |
 | `settings set` | stdin `{"set": {...}, "reset": [...]}`, all or nothing; the answer is `settings show`'s |
 | `settings pin` | stdin `{"new": PIN}` or `{"remove": true}`: `pin` {`state`} |
@@ -583,9 +584,10 @@ for 5 s (read from `/proc/net/tcp` and `tcp6`, no process); the game's port once
 line's bytes are read again). Reads import `dsp-backup` as a
 module and call the same functions as its JSON commands; every change runs `dsp-backup` as a process (argv a list,
 never a shell). Quick actions (load, cancel, new, rename, delete, dismiss, retry, settings, PIN) run one at a time
-with a 30 s limit; long ones (import, restore, back up save now, verify) run in a single job slot, answer 202 at once,
+with a 30 s limit; long ones (import, restore, back up save now, verify, moving old backups) run in a single job slot, answer 202 at once,
 and a thread that only waits for the process records the result in `/api/state`'s `job` (an import's also has `source`
-and `save`, the id asked for). The page polls
+and `save`, the id asked for; a running move has `progress` {`done`, `count`, `bytes`, `size`, `waiting`}, from the file
+`DSP_JOB_PROGRESS` names). The page polls
 `/api/state` every 2 s while something changes and every 10 s otherwise, not while its tab is hidden, and reads the
 lists again only when `rev` changes. The Server tab also asks for `/api/log` every 5 s while it is open and visible.
 
@@ -715,7 +717,9 @@ share, shared}`: `share` the Unraid user share for a path under `/mnt/user` (fil
 the backups are on the saves' storage: the same share, the same device, or the same ZFS pool. It is null for two
 different shares, since nothing in the container tells whether a share is on a pool or on the array. The page warns
 (`backupsPlace` in `views.js`) only when it is true and all backups together take 50 GB, or 10 GB that are a fifth of the
-disk. It works the same on any Docker host.
+disk. It works the same on any Docker host. `disk.backups.old` is `{count, size, over, over_later, place}` while backups in
+the old folder can be moved to the one in use (else null; a poll only lists that folder, at most once a minute), and
+`movable` is true while the backups in use are in that default folder, so the warning can promise the button.
 
 **The save finder** (Saves tab, in the page only; no API of its own). A page on plain HTTP has no
 `showDirectoryPicker`, and no browser lets a page open a folder by itself. So the page shows the save folder's path
@@ -807,6 +811,7 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 | `POST /api/backups/now` (job) | `{}` | `now manual --json` (holds the worlds lock while it runs: refused while a switch is under way, and a switch waits for it) |
 | `POST /api/backups/restore` (job) | `{backup, mode: new\|over, id?, name?, when?, force?}` | `world restore` |
 | `POST /api/backups/verify` (job) | `{backup}` | `world verify` |
+| `POST /api/backups/move` (job) | `{}` | `world move-backups` |
 | `POST /api/settings` | `{set?, reset?}` | `settings set` (stdin) |
 | `POST /api/pin` | `{current?, new}` or `{current, remove: true}` | `settings pin` (stdin); `current` is checked in dsp-web |
 | `POST /api/job/dismiss` | `{id}` | clears a finished job |
@@ -895,6 +900,27 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
   disk the game saves to, or less than a tenth of the backups disk's size (at least 1 GB, at most 10 GB) free there:
   on Unraid that disk is often a pool other containers write to as well. A Backups folder that does not exist yet is
   made; one that cannot be written gives one log line, not a traceback.
+- **Moving old backups** (`MoveBackups`, `world move-backups`). From `/appdata/backups` (`DSP_OLD_BACKUPS` in tests) to the
+  folder in use: backups and their `.meta.json`, from the top folder (1.0) and the saves' folders, to the same place,
+  newest first. Links, unknown files and partial files stay. Whatever happens, each backup is whole in at least one folder:
+  - *Apart.* On Unraid `/mnt/cache/appdata/...` and `/mnt/user/appdata/...` are one folder with different device and inode
+    numbers. So a file with a random name, made in one, must not show in the other: for the top folders and what is next
+    to and above them before anything moves, and for each save's folder before a copy and again before a delete. Any doubt
+    or error refuses. The new folder is never walked: it may be a share with other files.
+  - *Copy.* To `.<name>.moving`, synced, read back, sha256 compared, renamed (`RENAME_NOREPLACE`). A name that is there
+    already: equal contents count as moved, others stay on both sides and are reported.
+  - *Delete.* The original is renamed to `.<name>.moved`, and the new one is listed and opened again. When it is gone, both
+    were the same file: the original gets its name back and the move stops. Only then is the original deleted (a plain
+    folder as `.<name>.deleting`). This works alone too, without the test files.
+  - *Locks.* `data/.move.lock` for the whole move, the backup lock per backup. The keeper's worker, which skips its backup
+    when that lock is held, waits instead while a move runs (`wait_for_move`): it holds `data/.backup.wait`, the move lets
+    it go first, and it backs up the newest finished autosave there is by then. `now update` and `restore` take no lock.
+  - *Room.* Each copy must leave what `room_for` keeps free plus one more backup of the running save (and the staging copy of
+    `_autosave_errored`): a backup is written before older ones are pruned, so without that room none would fit again.
+    The move itself never prunes.
+  - *Stop.* SIGTERM ends it at the next 4 MB piece, never between the rename and the delete. After a kill, `world init` at the
+    next start removes half copies and gives set-aside originals their name back, and the page offers the rest again. There
+    it also tests whether the two folders are one, for the offer (`data/.old-backups.json`).
 - **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`, at the
   lowest priority like every backup), checks the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
   `restored-<YYYY-MM-DD_HHMM>.<ext>` (never over a file); `server.sh` loads it with `-load` and writes the name to
@@ -948,7 +974,8 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
 - `python3 tests/test_backup.py`: save headers, settling, the exit-save guard (a truncated `_lastexit_` next to a good autosave, `keep-exit`, `pick`), backups, restore, keeping, disk checks, the worker's stop,
   the keeper's steps; worlds: the full header parser, ids, migration, import checks, `world apply` with a disk error
   injected at every file operation and a stop after every journal step (then resumed), the switch back, SAVE once,
-  per-world prune, trash, the JSON commands and the SIGHUP to a stand-in `server.sh`; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
+  per-world prune, trash, the JSON commands and the SIGHUP to a stand-in `server.sh`; moving old backups, killed before every file
+  operation, with one folder under two paths and each guard alone; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
 - `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.
 - `node tests/test-views.mjs`: the WebUI's view module (which view, polling, banners, the tabs' contents, what may be

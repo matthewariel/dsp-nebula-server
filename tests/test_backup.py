@@ -4,7 +4,8 @@ reading and restoring backups, keeping the newest N, the disk checks, the worker
 and update steps (with stand-ins for the clock, the players and dsp-mods). Worlds: the full header parser, world ids,
 migration from 1.0, the import folder, world apply (happy path, a failure injected at each step, a stop after each
 journal step, then resume), switch back and needs attention, SAVE once per value, per-world backups and prune,
-trash, restore, the JSON commands, and the request plus SIGHUP against a stand-in server.sh.
+trash, restore, the JSON commands, and the request plus SIGHUP against a stand-in server.sh. Moving old backups: killed
+at every file operation, two paths to one folder, no room, and a scheduled backup that waits.
 Compression needs Python 3.14 (compression.zstd, as in the image); with an older Python those checks are skipped.
 Usage: python3 tests/test_backup.py"""
 import importlib.machinery
@@ -66,6 +67,7 @@ class Base(unittest.TestCase):
                     "DSP_BACKUP_STATE": str(base / "state.json"), "BACKUP_COMPRESSION": "2", "BACKUP_KEEP": "12",
                     "DSP_DATA": str(base / "data"), "DSP_WORLDS": str(base / "saves"),
                     "DSP_GAME_DIR": str(base / "game"), "DSP_SERVER_PIDFILE": str(base / "server.pid"),
+                    "DSP_OLD_BACKUPS": str(base / "old"),
                     # CI also runs these as root in the image: no switch to PUID for the CLI runs (drop_root)
                     "DSP_BACKUP_AS_ROOT": "1"}
         self.old_env = dict(os.environ)
@@ -3536,6 +3538,451 @@ class KeeperReloadRestart(Base):
         self.assertIn("new settings", self.hups[-1])
         bk.write_json(mp.restart_path, {"when": "now", "created": 2})
         self.assertTrue(quiet(k.step_restart)[0])
+
+
+class MoveOld(WBase):
+    """`world move-backups`: the backups left in the old folder go to the one in use, and none is ever lost."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = Path(self.tmp.name) / "old"
+        self.old.mkdir()
+        bk.write_json(self.data / ".world-state.json", {"active": "main", "legacy_world": "main", "migrated_at": 2e9})
+        self.save()
+
+    def archive(self, rel, name, size=5000, root=None, meta=True):
+        """A made-up compressed backup (the move never looks inside)."""
+        p = (root or self.old) / rel / f"{name}.tar.zst"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes((name.encode() * (size // len(name) + 1))[:size])
+        os.utime(p, (1_700_000_000, 1_700_000_000))
+        if meta:
+            bk.write_json(bk.meta_path(p), {"reason": "hourly", "stem": "_autosave_0", "game_tick": size})
+        return p
+
+    def plain(self, rel, name, root=None):
+        """A made-up backup at compression 0: a folder with its backup.json."""
+        p = (root or self.old) / rel / name
+        p.mkdir(parents=True)
+        files = {"_autosave_0.dsv": b"dsv" + name.encode() * 50, "_autosave_0.server": b"players"}
+        for n, b in files.items():
+            (p / n).write_bytes(b)
+        (p / "backup.json").write_text(json.dumps({"stem": "_autosave_0", "files": {
+            n: {"size": len(b), "sha256": bk.hashlib.sha256(b).hexdigest()} for n, b in files.items()}}))
+        bk.write_json(bk.meta_path(p), {"reason": "manual", "stem": "_autosave_0"})
+        return p
+
+    def some(self):
+        self.archive("main", "2026-12-20_10-00-00_hourly__autosave_0")
+        self.plain("main", "2026-12-20_09-00-00_manual__autosave_0")
+        self.archive("", "2026-12-01_09-00-00_start_mysave")
+        self.archive("two", "2026-12-10_09-00-00_update__autosave_0", meta=False)
+        return self.whole(self.old)
+
+    @staticmethod
+    def whole(root):
+        """{save id/name: content} of every backup in ROOT."""
+        def content(p):
+            return {q.name: q.read_bytes() for q in p.iterdir()} if p.is_dir() else p.read_bytes()
+        return {f"{rel}/{e[1].name}": content(e[1]) for rel, f in bk.save_folders(root)[0] for e in bk.entries(f)}
+
+    def everything(self, root):
+        return sorted(str(p.relative_to(root)) for p in Path(root).rglob("*"))
+
+    def move(self, **env):
+        return quiet(bk.MoveBackups(self.cfg(**env)).run)
+
+    def tidy(self):
+        return quiet(bk.move_tidy, self.cfg())[1]
+
+    def assert_safe(self, want, msg=""):
+        """Every backup of WANT is whole in at least one of the two folders, and nothing under a backup's name is not."""
+        old, new = self.whole(self.old), self.whole(self.backups)
+        for k, v in want.items():
+            self.assertIn(v, (old.get(k), new.get(k)), f"{msg}: {k} is lost")
+            self.assertIn(new.get(k, v), (v,), f"{msg}: {k} is damaged in the new folder")
+
+    def test_moves_everything_and_nothing_else(self):
+        want = self.some()
+        (self.old / "notes.txt").write_text("mine")
+        (self.old / "main" / ".2026-12-20_11-00-00_hourly_x.tar.zst.partial").write_bytes(b"half")
+        self.archive("main", "2026-12-19_10-00-00_hourly__autosave_0", root=self.backups)
+        self.assertIsNone(bk.old_backups(self.cfg()))  # not looked at yet: nothing is offered
+        self.tidy()
+        got = bk.old_backups(self.cfg())
+        self.assertEqual((got["count"], got["over"], got["over_later"]), (4, 0, 0))
+        r, err = self.move()
+        self.assertEqual((r["moved"], r["left"], r["stopped"], r["cancelled"], r["bytes"]), (4, [], "", False, got["size"]))
+        new = self.whole(self.backups)
+        for k, v in want.items():
+            self.assertEqual(new[k], v)
+        p = self.backups / "main" / "2026-12-20_10-00-00_hourly__autosave_0.tar.zst"
+        self.assertEqual(p.stat().st_mtime, 1_700_000_000)
+        self.assertEqual(bk.read_json(bk.meta_path(p))["game_tick"], 5000)
+        # What is not a backup stays; a save's folder that is empty goes; the old folder itself stays.
+        self.assertEqual(self.everything(self.old), ["main", "main/.2026-12-20_11-00-00_hourly_x.tar.zst.partial", "notes.txt"])
+        self.assertFalse([p for p in self.everything(self.backups) if "moving" in p or "probe" in p])
+        self.assertEqual(len([x for x in err.splitlines() if "Backups:" in x]), 2, err)
+        self.assertIsNone(bk.old_backups(self.cfg()))
+        self.assertEqual(len(bk.own_entries(self.cfg())), 4)  # the 1.0 one counts as main's here too
+        self.assertEqual(self.move()[0]["moved"], 0)  # again: nothing to do
+
+    def test_command(self):
+        want = self.some()
+        env = dict(os.environ, DSP_BACKUP_AS_ROOT="1", DSP_JOB_PROGRESS=str(self.data / "progress.json"))
+        # The real disk's free room counts here: a small one would stop it.
+        p = subprocess.run([sys.executable, "-I", PATH, "world", "move-backups", "--json"], capture_output=True, text=True, env=env)
+        out = json.loads(p.stdout)
+        self.assertEqual((p.returncode, out["ok"], out["moved"], out["left"]), (0, True, 4, []), p.stderr)
+        self.assert_safe(want)
+        self.assertEqual(json.loads((self.data / "progress.json").read_text())["count"], 4)
+        env["DSP_OLD_BACKUPS"] = str(self.backups)
+        p = subprocess.run([sys.executable, "-I", PATH, "world", "move-backups", "--json"], capture_output=True, text=True, env=env)
+        self.assertEqual((p.returncode, json.loads(p.stdout)["error"]), (2, "refused"))
+
+    def test_killed_at_every_step(self):
+        """The process ends (as by kill -9) before the 1st, 2nd, 3rd... file operation. Each time every backup is whole
+        somewhere; the next start tidies up and offers the rest; the next move ends it."""
+        want = self.some()
+        keep = Path(self.tmp.name) / "keep"
+        shutil.copytree(self.old, keep)
+        steps, kills, offered = {}, 0, 0
+        for k in range(1, 2000):
+            shutil.rmtree(self.old)
+            shutil.rmtree(self.backups)
+            shutil.copytree(keep, self.old)
+            self.backups.mkdir()
+            self.tidy()
+            pid = os.fork()
+            if not pid:
+                left = [k]
+
+                def deadly(fn):
+                    def call(*a, **kw):
+                        left[0] -= 1
+                        if not left[0]:
+                            os._exit(9)
+                        return fn(*a, **kw)
+                    return call
+                try:
+                    os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
+                    for name in ("open", "mkdir", "rename", "replace", "unlink", "rmdir", "fsync", "fdatasync", "utime"):
+                        setattr(os, name, deadly(getattr(os, name)))
+                    bk.rename_new = deadly(bk.rename_new)
+                    bk.Sink.write = deadly(bk.Sink.write)
+                    bk.MoveBackups(bk.Config()).run()
+                    os._exit(0)
+                except BaseException:
+                    os._exit(1)
+            code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            self.assertIn(code, (0, 9), k)
+            self.assert_safe(want, f"step {k}")
+            if code == 0:
+                break
+            kills += 1
+            self.tidy()
+            self.assert_safe(want, f"step {k}, after the start")
+            self.assertFalse([p for r in (self.old, self.backups) for p in self.everything(r)
+                              if p.endswith((".moving", ".moved", ".deleting", ".probe"))], k)
+            # The offer is there as long as something is left in the old folder, an equal twin of a moved one too.
+            rest = len(self.whole(self.old))
+            offered += bool(rest)
+            self.assertEqual((bk.old_backups(self.cfg()) or {}).get("count", 0), rest, k)
+            r, _ = self.move()
+            self.assertEqual((r["left"], r["stopped"], self.whole(self.old)), ([], "", {}), k)
+            self.assertEqual(self.whole(self.backups), want, k)
+            self.assertEqual([p for p in self.everything(self.old)], [], k)
+        self.assertGreater(kills, 100)
+        self.assertGreater(offered, 90)
+
+    def linked(self, fn):
+        """FN with the new folder being the old one under another path, and stat not showing it."""
+        self.backups.rmdir()
+        self.backups.symlink_to(self.old)
+        with mock.patch.object(bk, "one_place", lambda cfg: False), \
+                mock.patch.object(bk.os.path, "realpath", os.path.abspath):
+            return fn()
+
+    def test_one_folder_by_two_paths_the_probe(self):
+        want, before = self.some(), self.everything(self.old)
+
+        def go():
+            self.tidy()
+            self.assertIs(bk.read_json(self.data / ".old-backups.json")["same"], True)
+            self.assertIsNone(bk.old_backups(self.cfg()))  # nothing is offered
+            with self.assertRaises(bk.Fail) as e:
+                self.move()
+            self.assertIn("same folder", e.exception.message)
+        self.linked(go)
+        self.assertEqual((self.whole(self.old), self.everything(self.old)), (want, before))
+
+    def test_one_folder_by_two_paths_the_second_guard_alone(self):
+        want, before = self.some(), self.everything(self.old)
+        with mock.patch.object(bk.MoveBackups, "shows_in", lambda *a: False):
+            r = self.linked(lambda: self.move()[0])
+        self.assertEqual(r["moved"], 0)
+        self.assertIn("put back", r["stopped"])
+        self.assertEqual((self.whole(self.old), self.everything(self.old)), (want, before))
+
+    def test_one_inside_the_other(self):
+        want = self.some()
+        for new in (self.old / "main", self.old / "new", self.old.parent):
+            new.mkdir(exist_ok=True)
+            with self.assertRaises(bk.Fail):
+                self.move(DSP_BACKUPS=new)
+            # Also when only the probe can tell.
+            with mock.patch.object(bk.os.path, "commonpath", lambda x: ""), self.assertRaises(bk.Fail):
+                bk.MoveBackups(self.cfg(DSP_BACKUPS=new)).check_apart()
+            self.assertEqual(self.whole(self.old), want)
+
+    def test_a_save_folder_that_is_the_same_one(self):
+        want = self.some()
+        (self.backups / "main").symlink_to(self.old / "main")
+        for probe in (True, False):
+            with mock.patch.object(bk.MoveBackups, "shows_in", bk.MoveBackups.shows_in if probe else lambda *a: False):
+                r, _ = self.move()
+            self.assertEqual({k: v for k, v in self.whole(self.old).items() if k.startswith("main/")},
+                             {k: v for k, v in want.items() if k.startswith("main/")})
+            self.assert_safe(want)
+            self.assertEqual(r["moved"], 2 if probe else 0)
+            if probe:
+                self.assertEqual({x["why"] for x in r["left"]}, {"this folder is the same one in both places"})
+
+    def test_links_and_odd_folders_stay(self):
+        self.some()
+        elsewhere = Path(self.tmp.name) / "elsewhere"
+        kept = self.archive("", "2026-12-18_10-00-00_hourly__autosave_0", root=elsewhere)
+        (self.old / "three").symlink_to(elsewhere)
+        (self.old / "main" / "2026-12-17_10-00-00_hourly__autosave_0.tar.zst").symlink_to(kept)
+        odd = self.plain("main", "2026-12-16_10-00-00_hourly__autosave_0")
+        (odd / "sub").mkdir()
+        self.tidy()
+        self.assertEqual(bk.old_backups(self.cfg())["count"], 5)
+        r, _ = self.move()
+        self.assertEqual((r["moved"], sorted(x["name"] for x in r["left"])), (4, [
+            "main/2026-12-16_10-00-00_hourly__autosave_0", "main/2026-12-17_10-00-00_hourly__autosave_0", "three/"]))
+        self.assertTrue(kept.exists() and (self.old / "three").is_symlink() and (odd / "_autosave_0.dsv").exists())
+
+    def test_a_backup_with_that_name_is_there(self):
+        n = "2026-12-20_10-00-00_hourly__autosave_0"
+        a = self.archive("main", n)
+        self.archive("main", n, root=self.backups, meta=False)
+        r, _ = self.move()  # an equal one: the old one goes, its record comes along
+        self.assertEqual((r["moved"], a.exists()), (1, False))
+        self.assertTrue(bk.meta_path(self.backups / "main" / a.name).exists())
+        for other in (lambda: self.archive("main", n, size=5000).write_bytes(b"x" * 5000),
+                      lambda: self.plain("main", n)):
+            shutil.rmtree(self.old / "main", ignore_errors=True)
+            other()
+            before = self.whole(self.old), self.whole(self.backups)
+            r, _ = self.move()
+            self.assertEqual((r["moved"], len(r["left"])), (0, 1))
+            self.assertIn("another backup with this name", r["left"][0]["why"])
+            self.assertEqual((self.whole(self.old), self.whole(self.backups)), before)
+
+    def test_a_folder_backup_that_loses_a_file_meanwhile(self):
+        """Somebody else removes files of the new copy after it got its name (a clean-up that began before): the old one
+        is not deleted."""
+        src = self.plain("main", "2026-12-20_09-00-00_manual__autosave_0")
+        want = self.whole(self.old)
+        real = bk.rename_new
+
+        def rename(a, b):
+            real(a, b)
+            if Path(b).name.endswith(".moved") or Path(a).name.endswith(".moving") and self.when == "early":
+                (self.backups / "main" / src.name / "_autosave_0.server").unlink()
+        for self.when in ("early", "late"):
+            with mock.patch.object(bk, "rename_new", rename):
+                r, _ = self.move()
+            self.assertEqual((r["moved"], self.whole(self.old)), (0, want))
+            self.assertTrue(r["stopped"])
+            shutil.rmtree(self.backups / "main")
+
+    def test_the_keeper_cleans_up_during_a_move(self):
+        want = self.some()
+        real = bk.MoveBackups.copy
+
+        def copy(m, src, tmp, have):
+            real(m, src, tmp, have)
+            (tmp.parent / ".x.partial").mkdir()
+            KeeperSteps.keeper(self).clear_partials()
+            self.assertTrue(tmp.exists())
+        with mock.patch.object(bk.MoveBackups, "copy", copy):
+            r, _ = self.move()
+        self.assertEqual((r["moved"], self.whole(self.backups)), (4, want))
+
+    def test_a_backup_without_the_lock_during_a_move(self):
+        """`now update` takes no lock and prunes: moved ones may go (the keep rule), nothing else."""
+        for h in range(4):
+            self.archive("main", f"2026-12-20_0{h}-00-00_hourly__autosave_0")
+        real = bk.MoveBackups.drop
+
+        def drop(m, *a):
+            quiet(bk.cmd_now, self.cfg(), "update")
+            real(m, *a)
+        with mock.patch.object(bk.MoveBackups, "drop", drop):
+            r, _ = self.move(BACKUP_KEEP=2)
+        names = {k for d in (self.old, self.backups) for k in self.whole(d) if "hourly" in k}
+        self.assertLessEqual({f"main/2026-12-20_0{h}-00-00_hourly__autosave_0.tar.zst" for h in (2, 3)}, names)
+        self.assertEqual(r["left"], [])
+
+    def test_copies_that_do_not_match(self):
+        want = self.some()
+        real = bk.Sink.write
+        with mock.patch.object(bk.Sink, "write", lambda s, b: real(s, b"X" + bytes(b)[1:])):
+            r, _ = self.move()
+        self.assertEqual((r["moved"], {x["why"] for x in r["left"]}), (0, {"its copy did not match, so the old one stays"}))
+        self.assertEqual((self.whole(self.old), self.whole(self.backups)), (want, {}))
+        self.assertEqual(self.everything(self.backups), ["main", "two"])
+
+    def test_disk_errors(self):
+        want = self.some()
+        for code, stops in ((bk.errno.ENOSPC, True), (bk.errno.EIO, False)):
+            with mock.patch.object(bk.Sink, "write", mock.Mock(side_effect=OSError(code, "no"))):
+                r, _ = self.move()
+            self.assertEqual((r["moved"], bool(r["stopped"]), bool(r["left"])), (0, stops, not stops))
+            self.assertEqual((self.whole(self.old), self.whole(self.backups)), (want, {}))
+
+    def test_room_for_the_next_backup_stays(self):
+        """The move stops while the next scheduled backup still fits (it is written before older ones are deleted)."""
+        gb = int(bk.GB)
+        sizes = {}
+        for h in range(6):
+            sizes[self.archive("main", f"2026-12-20_0{h}-00-00_hourly__autosave_0", size=5000).name] = 5 * gb
+        real = bk.size_of
+        size_of = lambda p: sizes.get(Path(p).name, real(p))
+        # 100 GB, 10 of them always free (the reserve); 24 GB free at first: 5 + 5 more fit twice only.
+        free = lambda p: 24 * gb - 5 * gb * len(bk.entries(self.backups / "main"))
+        with mock.patch.object(bk, "size_of", size_of), mock.patch.object(bk, "free_bytes", free), \
+                mock.patch.object(bk, "disk_bytes", lambda p: 100 * gb), mock.patch.object(bk, "same_disk", lambda a, b: False), \
+                mock.patch.object(bk.MoveBackups, "room", lambda m, f, size, own, room=bk.MoveBackups.room: room(m, f, 5 * gb, own)):
+            r, _ = self.move()
+            self.assertEqual(r["moved"], 1)
+            self.assertIn("no room for more", r["stopped"])
+            name, err = quiet(bk.backup_set, self.cfg(), "hourly", "_autosave_0")
+            self.assertTrue(name, err)
+        self.assertEqual(len(self.whole(self.old)), 5)
+
+    def test_over_the_keep_limit(self):
+        """The number told before and after is what the next backup really deletes."""
+        for h in range(8):
+            self.archive("main", f"2026-12-20_0{h}-00-00_{'activity' if h > 3 else 'hourly'}__autosave_0")
+        self.archive("", "2026-12-01_09-00-00_start_mysave")
+        for h in range(3):
+            self.archive("two", f"2026-12-10_0{h}-00-00_hourly__autosave_0")
+            self.archive("main", f"2026-12-21_0{h}-00-00_hourly__autosave_0", root=self.backups)
+            self.archive("main", f"2026-12-19_0{h}-00-00_update__autosave_0")
+        for keep in (0, 1, 2, 4, 6, 12):
+            c = self.cfg(BACKUP_KEEP=keep)
+            now, later = bk.over_keep(c, bk.old_items(self.old)[0])
+            with tempfile.TemporaryDirectory() as d:
+                shutil.copytree(self.old, d, dirs_exist_ok=True)
+                shutil.copytree(self.backups, d, dirs_exist_ok=True)
+                moved = {e[0] for r, e in bk.old_items(self.old)[0] if r != "two"}
+                c.backup_root, c.backups = Path(d), Path(d) / "main"
+                self.archive("main", "2026-12-22_00-00-00_hourly__autosave_0", root=Path(d))
+                self.assertEqual(now, len(moved & set(bk.prune(c))) if keep else 0, keep)
+            self.assertEqual(later, max(0, 3 - (keep - 1)) if keep else 0)
+        self.cfg(BACKUP_KEEP=4)
+        self.tidy()
+        told = bk.old_backups(self.cfg())
+        r, _ = self.move()
+        self.assertEqual((r["over"], r["over_later"]), (told["over"], told["over_later"]))
+        self.assertGreater(r["over"], 0)
+
+    def test_stop_keeps_everything(self):
+        want = self.some()
+        for at in range(1, 12):
+            m, n = bk.MoveBackups(self.cfg()), [0]
+            real = m.tell
+
+            def tell(*a, **k):
+                n[0] += 1
+                if n[0] == at:
+                    m.cancel()
+                real(*a, **k)
+            m.tell = tell
+            r, _ = quiet(m.run)
+            self.assert_safe(want, at)
+            self.assertTrue(r["cancelled"] or not self.whole(self.old), (at, r))
+            self.assertFalse([p for p in self.everything(self.backups) if "moving" in p])
+
+    def test_sigterm(self):
+        self.archive("main", "2026-12-20_10-00-00_hourly__autosave_0", size=40 << 20)
+        want = self.whole(self.old)
+        p = subprocess.Popen([sys.executable, "-I", PATH, "world", "move-backups", "--json"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=dict(os.environ))
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.stderr.close)
+        deadline = time.time() + 60
+        while time.time() < deadline and not list(self.backups.glob("main/.*.moving")):
+            time.sleep(0.01)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=60)
+        out = json.loads(out)
+        self.assertEqual((p.returncode, out["cancelled"], out["moved"]), (0, True, 0))
+        self.assertEqual((self.whole(self.old), self.everything(self.backups)), (want, ["main"]))
+
+    def test_one_at_a_time_and_no_data_folder(self):
+        want = self.some()
+        m = bk.MoveBackups(self.cfg())
+        m.lock()
+        with self.assertRaises(bk.Fail) as e:
+            self.move()
+        self.assertEqual(e.exception.code, "busy")
+        self.archive("main", "2026-12-20_10-00-00_hourly_x", root=self.backups).rename(
+            self.backups / "main" / ".2026-12-20_10-00-00_hourly_x.tar.zst.moving")
+        self.tidy()  # a start while a move runs leaves its files alone
+        self.assertTrue(list(self.backups.glob("main/.*.moving")))
+        m.unlock()
+        with mock.patch.object(bk, "backup_lock", lambda cfg: -1), self.assertRaises(bk.Fail):
+            self.move()
+        self.assertEqual(self.whole(self.old), want)
+
+    def test_a_scheduled_backup_waits_for_a_move(self):
+        """The worker of the keeper: with the lock held it skips its backup, unless a move runs; then it waits, goes
+        first at the move's next backup, and takes the autosave there is by then."""
+        self.some()
+        m = bk.MoveBackups(self.cfg())
+        m.lock()
+        m.take()
+        old = bk.identity(bk.read_header(self.saves / "_autosave_0.dsv"))
+        job = Path(self.tmp.name) / "job.json"
+        job.write_text(json.dumps({"reason": "hourly", "stem": "_autosave_0", "identity": old}))
+        code = ("import importlib.machinery, importlib.util\n"
+                f"l = importlib.machinery.SourceFileLoader('b', {PATH!r})\n"
+                "b = importlib.util.module_from_spec(importlib.util.spec_from_loader('b', l)); l.exec_module(b)\n"
+                "b.POLL_S = 0.1; b.free_bytes = lambda p: 500 * b.GB; b.lower_priority = lambda: None\n"
+                f"b.finish(b.worker(b.Config(), {str(job)!r}))\n")
+        p = subprocess.Popen([sys.executable, "-c", code], env=dict(os.environ), stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 60
+        while time.time() < deadline and not bk.flock_held(self.data / ".backup.wait"):
+            time.sleep(0.02)
+        self.assertIsNone(p.poll())
+        self.save(tick=9000, utc=638000009000000000)  # the game wrote its next autosave meanwhile
+        m.release()
+        m.take()  # the move's next one: the waiting backup was first
+        _, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("waits for the one under way", err)
+        made = [e for e in bk.entries(self.backups / "main") if e[2] == "hourly"]
+        self.assertEqual(len(made), 1, err)
+        self.assertEqual(bk.read_json(bk.meta_path(made[0][1]))["game_tick"], 9000)
+        m.release()
+        m.unlock()
+        self.assertFalse(bk.wait_for_move(self.cfg(), {"stem": "_autosave_0"}))  # no move: skipped, as ever
+
+    def test_other_folders_in_the_new_place_do_not_matter(self):
+        """Backups may be a share with other files: a folder the server may not read does not stop the move."""
+        self.some()
+        for n in ("other", "Another App", "lost+found"):
+            (self.backups / n).mkdir(mode=0)
+        try:
+            r, _ = self.move()
+            self.assertEqual((r["moved"], r["left"]), (4, []))
+        finally:
+            for n in ("other", "Another App", "lost+found"):
+                (self.backups / n).chmod(0o700)
 
 
 if __name__ == "__main__":
