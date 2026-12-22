@@ -2454,8 +2454,13 @@ class SettingsStore(Base):
         self.assertEqual((k.cfg.every, k.cfg.keep), (5, 3))
         self.assertIn("Backups: settings changed: keeping 3, every 5 min", err)
         if HAVE_ZSTD:
+            # From one fixed number to another: Auto may be 1 already on a machine with few CPUs.
             quiet(self.s().change, {"set": {"backup_threads": 1}})
-            self.assertIn("compression 2, 1 thread, extra after big changes on", quiet(k.reload_settings)[1])
+            quiet(k.reload_settings)
+            self.assertEqual(k.cfg.threads, 1)
+            with mock.patch.object(bk, "cpus_allowed", lambda *a, **k: 8):
+                quiet(self.s().change, {"set": {"backup_threads": 2}})
+                self.assertIn("compression 2, 2 threads, extra after big changes on", quiet(k.reload_settings)[1])
         quiet(self.s().change, {"set": {"backups_on": False}})
         quiet(k.reload_settings)
         self.assertFalse(k.cfg.on)
