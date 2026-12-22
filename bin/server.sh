@@ -392,12 +392,19 @@ keeper_end() {
 # Stop: Nebula saves to _lastexit_ on Ctrl+C, which Wine delivers for SIGINT. Wine can then hang in its
 # console handler, so wait until both save files are newer than the stop request and no longer changing.
 # Returns 0 when both save files were written after the request.
-# save_and_stop [WHY]: WHY ("before the switch to x") is for the log line.
+# save_and_stop [WHY]: WHY ("before the switch to x") is for the log line. A game that had not loaded its save yet has
+# nothing to save: it is asked to stop the same way, but the log says so, and it is not a failed save (0).
 # shellcheck disable=SC2329  # called from the traps below and from hooks
 save_and_stop() {
-  log "Saves: saving ${DSP_WORLD:-the save} ${1:-before the stop}..."
-  log "Stop requested: asking the server to save and exit"
-  local marker=/data/.stop-request prev="" stable=0 sig
+  local marker=/data/.stop-request prev="" stable=0 sig loaded=""
+  if game_loaded; then
+    loaded=1
+    log "Saves: saving ${DSP_WORLD:-the save} ${1:-before the stop}..."
+    log "Stop requested: asking the server to save and exit"
+  else
+    log "Saves: ${DSP_WORLD:-the save} had not finished loading; nothing to save"
+    log "Stop requested: asking the server to exit"
+  fi
   # The game writes _lastexit_ over in place: a complete one is renamed to _lastexit_prev first (no copy, no time),
   # so a save cut short here cannot take the last good exit save with it. The next start skips an incomplete one.
   dsp-backup keep-exit || true
@@ -413,8 +420,12 @@ save_and_stop() {
     sleep 1
   done
   end_game
-  [[ "$saves/_lastexit_.dsv" -nt "$marker" && "$saves/_lastexit_.server" -nt "$marker" ]]
+  [[ -z "$loaded" ]] || [[ "$saves/_lastexit_.dsv" -nt "$marker" && "$saves/_lastexit_.server" -nt "$marker" ]]
 }
+# game_loaded: the game of this start has loaded its save (its log is emptied before it starts).
+game_loaded() { grep -q '==== Game load completed ====' "$game/BepInEx/LogOutput.log" 2>/dev/null; }
+# stop_saving WHY: the page's text for the save of a stop.
+stop_saving() { if game_loaded; then echo "Saving $1"; else echo "Stopping the load"; fi; }
 # stop_wait_now: seconds to wait for the exit save. Read at the stop, so a change in the WebUI (Settings > Advanced)
 # needs no restart; the value read at the start (or the environment) when the settings cannot be read in 5 s.
 stop_wait_now() {
@@ -471,7 +482,7 @@ done
 case "$restart_for" in
   update)
     keeper_end
-    stop_state=server-starting; rm -f "$LOGIN_STATUS_FILE"; stop_step "Saving before the update"
+    stop_state=server-starting; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the update")"
     save_and_stop "before the update" || log "WARNING: the save before the restart did not complete"
     log "Restarting the server to apply the update"
     DSP_UNATTENDED=1 DSP_RESTART=update DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
@@ -485,7 +496,7 @@ case "$restart_for" in
     if [[ -f /data/.world-request.json ]]; then DSP_SWITCHING="$(json_get to </data/.world-request.json)"; fi
     export DSP_SWITCHING
     if [[ ! -f /data/.world-request.json ]]; then
-      stop_state=server-starting; rm -f "$LOGIN_STATUS_FILE"; stop_step "Saving before the restart"
+      stop_state=server-starting; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the restart")"
       save_and_stop "before the restart" || log "WARNING: the save before the restart did not complete"
       log "Restarting the server for the new settings"
       DSP_UNATTENDED=1 DSP_RESTART=restart DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
@@ -493,7 +504,7 @@ case "$restart_for" in
     fi
     stop_for=switch
     if [[ "$(json_get action </data/.world-request.json)" == restore ]]; then stop_for=restore; fi
-    stop_state=switching; rm -f "$LOGIN_STATUS_FILE"; login_status switching "Saving before the $stop_for"
+    stop_state=switching; rm -f "$LOGIN_STATUS_FILE"; login_status switching "$(stop_saving "before the $stop_for")"
     save_and_stop "before the $stop_for${DSP_SWITCHING:+ to $DSP_SWITCHING}" || log "Saves: the save before the switch did not complete; the newest complete save goes along"
     log "Restarting the server to switch saves"
     DSP_UNATTENDED=1 DSP_RESTART=switch DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
@@ -506,13 +517,15 @@ case "$restart_for" in
     exit 1 ;;
 esac
 log "Game process ended (exit $rc)"
+# Before its save had loaded, the server goes on (a rollback, or back to the save before): the page follows that.
+if ! game_loaded; then stop_state=server-starting; fi
 end_game
 # Ended before it had loaded, on the first start after an update: roll back. Without Nebula's own words this may
 # also be a one-off (memory), so the pair is tried again after 24 hours.
 if [[ -f "$UPDATE_PENDING" ]]; then rollback_why=crash rollback_restart "$@"; fi
 # Ended before its world had loaded, right after a switch: back to the world before (a restart), or, when there is
 # none to go back to, wait for somebody to pick another one instead of a restart loop.
-if [[ "$worlds" != off ]] && ! grep -q '==== Game load completed ====' "$game/BepInEx/LogOutput.log" 2>/dev/null; then
+if [[ "$worlds" != off ]] && ! game_loaded; then
   fail_rc=0
   DSP_GAME_LOG="$game/BepInEx/LogOutput.log" dsp-backup world failed "the game ended before it had loaded (exit $rc)" || fail_rc=$?
   case "$fail_rc" in

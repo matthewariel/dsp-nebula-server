@@ -181,7 +181,6 @@ export function serverView(state, now, list) {
     tone: TONE[s] || 'busy',
     running: s === 'server-running',
     rows: s && s !== 'server-running' && s !== 'needs-attention' ? t.rows : [],
-    elapsed: t.elapsed,
     world: id ? { id, name: (run && run.name) || id, gameName: save && save.game_name !== (run && run.name)
       ? save.game_name || '' : '' } : null,
     playTime: save ? fmtPlayTime(save.play_time_h) : '',
@@ -209,7 +208,7 @@ export function joinPort(state) {
 }
 
 // The join address on the Server tab: this page's host (an IP address or a name, as the browser opened it) and the
-// join port. HOST: location.hostname. A host only this computer knows (localhost) gets a note instead.
+// game port. HOST: location.hostname. A host only this computer knows (localhost) gets a note instead.
 export function joinView(state, host) {
   const port = joinPort(state);
   let h = String(host || '').trim();
@@ -711,11 +710,21 @@ export function loadDialog(world, state) {
 }
 
 const STATUS_TEXT = { ok: 'Ready', warn: 'Ready, with warnings', 'needs-confirm': 'Needs a tick',
-  copying: 'Still being copied', refused: 'Refused' };
+  copying: 'Checking', refused: 'Refused' };
 
-// The rows of the import panel (GET /api/import).
-export function importRows(scan) {
-  return ((scan && scan.sets) || []).map((s) => {
+// Which save a long action imports, as source/name; '' for any other action.
+const importOf = (job) => (job && job.kind === 'import' ? `${job.source || 'import'}/${job.label}` : '');
+const jobOk = (job) => job.exit === 0 && (job.result || {}).ok !== false;
+
+// The rows of the import panel (GET /api/import). JOB: the long action of /api/state. The save it imports has no row
+// while it runs (its files are still in the folder); when that failed, its row comes first and says why (error).
+export function importRows(scan, job) {
+  const its = importOf(job);
+  const mine = (s) => its !== '' && `${s.source}/${s.name}` === its;
+  const failed = its && !job.running && !jobOk(job);
+  const sets = ((scan && scan.sets) || []).filter((s) => !(mine(s) && job.running));
+  if (failed) sets.sort((a, b) => mine(b) - mine(a));
+  return sets.map((s) => {
     const warn = (s.warnings || []).map((x) => x.text || String(x.code || ''));
     return {
       name: s.name,
@@ -731,11 +740,25 @@ export function importRows(scan) {
       needsConfirm: s.status === 'needs-confirm',
       suggestedId: s.suggested_id || '',
       canImport: ['ok', 'warn', 'needs-confirm'].includes(s.status),
-      // What the row waits for, from the person at the page ('' when it waits for nobody).
-      ask: s.status === 'needs-confirm' ? 'Not imported yet. Tick the box, choose a name, then press Import.'
+      error: failed && mine(s) ? notImported(job) : '',
+      // What the row waits for, from the person at the page ('' when it waits for nobody: an old save in the Save
+      // folder may stay there).
+      ask: s.source === 'save-folder' ? '' : s.status === 'needs-confirm' ? 'Not imported yet. Tick the box, choose a name, then press Import.'
         : ['ok', 'warn'].includes(s.status) ? 'Not imported yet. Choose a name, then press Import.' : '',
+      hint: s.status === 'copying' ? 'Checking that it is complete, up to a minute. Then you can import it.'
+        : s.source === 'save-folder' && s.status !== 'refused' ? 'It can stay where it is. Import it to load it from here.' : '',
     };
   });
+}
+const notImported = (job) => `Not imported: ${jobView(job).text.replace(/([^.!?])$/, '$1.')}`;
+
+// The line above those rows, where the row of the save was: the import that runs, or how it ended. { tone, text, id }
+// (id: the job, once it can be dismissed), or null. A failed one whose row is back is told there.
+export function importNow(job, scan) {
+  if (!importOf(job)) return null;
+  if (job.running) return { tone: 'busy', text: `Importing ${job.save || job.label}...`, id: null };
+  if (jobOk(job)) return { tone: 'ok', text: jobView(job).text, id: job.id };
+  return importRows(scan, job).some((r) => r.error) ? null : { tone: 'bad', text: notImported(job), id: job.id };
 }
 
 // An import of the save NAME has started: its finished uploads leave the upload list and its row leaves the import
@@ -782,11 +805,12 @@ export function backupGroups(backups, worlds, filter) {
 // LIST: GET /api/backups' backups; WORLD: the shown save's id, or 'all'; ACTIVE: the running save (only it gets new
 // backups, so with 'all' the others count as they are); NAME: what to call the save; KEEP: the field's value; EXTRAS:
 // extra backups after big changes are on; COMPRESSED: false when backups are plain copies, undefined when not known;
-// FREE: free bytes on the backups disk. Returns { text, low }.
+// FREE: free bytes on the backups disk; RESERVE: what the server keeps free there (state.disk.backups.reserve): it
+// skips a backup that would leave less. Returns { text, low }.
 // The size: the middle one of the newest three, only of those stored like the newest one (compressed or plain copies).
 // Growth: the middle one of the steps between timed backups, so one jump (another compression) does not count as growth.
 export const EXTRA_KEEP = 3;             // dsp-backup's ACTIVITY_KEEP
-export function keepEstimate({ list, world, active, name, keep, extras, compressed, free }) {
+export function keepEstimate({ list, world, active, name, keep, extras, compressed, free, reserve }) {
   const all = (list || []).filter((b) => finite(b.size)).slice()
     .sort((a, b) => String(b.time).localeCompare(String(a.time)));
   const sum = (x) => x.reduce((n, b) => n + b.size, 0);
@@ -794,9 +818,11 @@ export function keepEstimate({ list, world, active, name, keep, extras, compress
   const own = world === 'all' ? all : all.filter((b) => (b.world || '') === world);
   const who = world === 'all' ? 'All saves' : name || world;
   const now = sum(own);
-  const room = finite(free) ? ` ${fmtBytes(free)} is free on that disk.` : '';
+  const kept = finite(reserve) ? reserve : 0;
+  const room = finite(free) ? ` ${fmtBytes(free)} is free on that disk${kept ? `; the server keeps ${fmtBytes(kept)} of it free` : ''}.` : '';
   if (!own.length) return { text: `${who}: no backups yet. The estimate comes with the first one.${room}`, low: false };
   let text = `${who}: ${count(own.length)}, ${fmtBytes(now)} now.`;
+  if (world !== 'all' && world !== active) return { text: `${text} It gets new backups only while it runs.${room}`, low: false };
   const mine = world === 'all' ? own.filter((b) => b.world && b.world === active) : own;
   if (!Number.isInteger(keep) || keep < 1 || !mine.length) return { text: text + room, low: false };
   const alike = mine.filter((b) => b.compressed === mine[0].compressed);
@@ -815,14 +841,20 @@ export function keepEstimate({ list, world, active, name, keep, extras, compress
   const extra = extras ? EXTRA_KEEP : Math.min(EXTRA_KEEP, mine.filter((b) => b.reason === 'activity').length);
   const total = (keep + extra + 1) * one + (growth * more * (more + 1)) / 2;
   const others = now - sum(mine);
-  const low = finite(free) && total + others > free + now;
+  // As the server decides: a new backup is written before the oldest one goes, and must leave RESERVE free
+  // (room_for); it warns when all of them would leave less than 10 GB, on a small disk half of the room (space_warning).
+  const full = finite(free) && free - one < kept;
+  const low = full || (finite(free)
+    && free + now - total - others < Math.max(kept + one, Math.min(10e9, (free + now) / 2)));
   text += ` Keeping ${keep}${extra ? `, plus ${extra} after big changes` : ''} and 1 before an update`
     + `${world === 'all' ? ` of ${name || active}, and the other saves' as they are` : ''}: about ${fmtBytes(total + others)}`
     + `${growth >= 1e3 ? ` (growing about ${fmtBytes(growth)} a backup)` : ''}.`;
   if (compressed !== undefined && compressed !== mine[0].compressed) {
     text += ' Compression was changed after the newest backup, so this changes with the next one.';
   }
-  return { text: `${text}${room}${low ? ' That does not fit: keep fewer, or point Backups at a bigger disk.' : ''}`, low };
+  const why = full ? ' There is no room for the next one: make room, or point Backups at a bigger disk.'
+    : low ? ' That leaves too little room: keep fewer, or point Backups at a bigger disk.' : '';
+  return { text: `${text}${room}${why}`, low };
 }
 
 const COMPRESSION = ['0: plain copies, full size, fastest', '1: fast, about 35-75% smaller',
@@ -838,7 +870,8 @@ const SETTING_ROWS = [
   ['backup_keep', 'Backups to keep', 'number', 'Per save; the newest one before an update is kept as well.'],
   ['backup_compression', 'Compression', 'choice', 'Smaller files take more CPU time. Applies from the next backup.'],
   ['backup_threads', 'Compression threads', 'threads', 'Auto uses a quarter of the CPU threads this container may use '
-    + '(1 to 8), at the lowest priority, so the game goes first. More threads finish big saves sooner.'],
+    + '(1 to 8), at the lowest priority, so the game goes first. With a CPU limit (--cpus) the game shares that limit '
+    + 'with them, so Auto uses 1. More threads finish big saves sooner. At most 16 run at compression 3, and 4 at 4.'],
 ];
 const THREADS_MAX = 64;
 const cpuThreads = (n) => `${n} CPU thread${n === 1 ? '' : 's'}`;
@@ -847,7 +880,10 @@ const cpuThreads = (n) => `${n} CPU thread${n === 1 ? '' : 's'}`;
 export function autoNow(key, cpus) {
   const c = cpus || {};
   if (!finite(c.allowed)) return '';
-  if (key === 'backup_threads') return finite(c.backup_threads_auto) ? `Auto now: ${c.backup_threads_auto} of ${cpuThreads(c.allowed)}.` : '';
+  if (key === 'backup_threads') {
+    return finite(c.backup_threads_auto) ? `Auto now: ${c.backup_threads_auto} of ${cpuThreads(c.allowed)}`
+      + `${c.quota ? ' (this container has a CPU limit)' : ''}.` : '';
+  }
   if (key !== 'workers' || !finite(c.workers_auto)) return '';
   // 1 is the game's word for no worker threads (workers_pick in bin/lib.sh).
   return c.workers_auto < 2 ? `Auto now: only the game's main thread, on ${cpuThreads(c.allowed)}.`
@@ -1124,17 +1160,18 @@ export function multiplayerChange(view, fields) {
 const KIND = { import: 'Import', backup: 'Back up save now', restore: 'Restore', verify: 'Check file' };
 
 // The long action under way or just finished, or null. TAB: the open tab; one that went well shows only on the tab it
-// belongs to (leave TAB out to always get it).
+// belongs to (leave TAB out to always get it). A backup that was skipped did not go well: there is none.
 export function jobView(job, tab) {
   if (!job) return null;
-  if (tab && !job.running && job.exit === 0 && (job.result || {}).ok !== false
+  const skipped = job.kind === 'backup' && !job.running && jobOk(job) && !(job.result || {}).backup;
+  if (tab && !job.running && jobOk(job) && !skipped
     && tab !== (job.kind === 'import' ? 'saves' : 'backups')) return null;
   const what = `${KIND[job.kind] || job.kind}${job.label && job.label !== 'now' ? `: ${job.label}` : ''}`;
   if (job.running) return { id: job.id, title: what, text: 'Running. You can leave this page.', tone: 'busy',
     running: true, canDismiss: false, canCancel: !!job.cancellable };
   const r = job.result || {};
   let text;
-  if (job.exit === 0 && r.ok !== false) {
+  if (jobOk(job)) {
     if (job.kind === 'backup') text = r.backup ? `Made ${r.backup}.` : `No backup made: ${r.skipped || 'see the log'}.`;
     else if (job.kind === 'import') text = `Imported as save ${r.id}.${r.load ? ' Loading it was requested.' : ''}`;
     else if (job.kind === 'restore') {
@@ -1143,7 +1180,7 @@ export function jobView(job, tab) {
     }
     else if (job.kind === 'verify') text = `OK: ${r.files} files checked.`;
     else text = 'Done.';
-    return { id: job.id, title: what, text, tone: 'ok', running: false, canDismiss: true };
+    return { id: job.id, title: what, text, tone: skipped ? 'warn' : 'ok', running: false, canDismiss: true };
   }
   return { id: job.id, title: what, text: errorText(r.error, r.message), tone: 'bad', running: false,
     canDismiss: true, error: r.error || '', players: r.players };

@@ -14,7 +14,7 @@ Cost: nothing runs while nobody asks. The server blocks in select() until a conn
 watchdog thread blocks with no timeout while no request is being read), runs at nice 19 and the lowest best-effort
 disk priority, answers one request per connection, which must arrive whole within 10 s, at most 16 at once and 8
 from one address (then 503), and reads only small files the server writes anyway, each cached until the file
-changes. Long jobs (import, restore, back up now, verify) run one at a time as a dsp-backup process that lowers its
+changes. Long jobs (import, restore, back up save now, verify) run one at a time as a dsp-backup process that lowers its
 own priority further. An upload of a save (POST /api/upload) is the one request with a long body: only its headers
 have the 10 s, the body may pause up to 60 s at a time; it is written in 1 MiB pieces at the idle disk priority, one
 upload at a time.
@@ -879,7 +879,7 @@ class App:
         return self.cached("pin", stat_key(self.settings_path), lambda: self.bk.Settings(self.data).pin())
 
     def join_port(self, port):
-        """The port players join on (Settings > Game, Join port): the stored value, else the game's own port. The
+        """The port players join on (Settings > Game, Game port): the stored value, else the game's own port. The
         container cannot see Docker's port mapping, so a different host port has to be set there."""
         def read():
             try:
@@ -981,6 +981,12 @@ class App:
                 out[name] = None
         if out.get("backups") is not None:
             out["backups"]["same_disk"] = self.bk.same_disk(cfg.worlds, cfg.backup_root)
+            # What the server keeps free there: a backup that would leave less is skipped (room_for).
+            try:
+                out["backups"]["reserve"] = self.cached("reserve", str(cfg.backup_root), lambda: self.bk.backup_reserve(
+                    cfg, out["backups"]["total"]), max_age=60)
+            except OSError:
+                pass
         return out
 
     def versions(self):
@@ -1397,9 +1403,9 @@ class App:
 
     # -- jobs
 
-    def start_job(self, kind, label, argv, stdin=None):
-        """A long action as a dsp-backup process; its JSON answer lands in JOBS_DIR. Returns the job, or None when
-        one is running."""
+    def start_job(self, kind, label, argv, stdin=None, **more):
+        """A long action as a dsp-backup process; its JSON answer lands in JOBS_DIR. Returns the job (with MORE in
+        it), or None when one is running."""
         with self.job_lock:
             if self.job and self.job.get("running"):
                 return None
@@ -1417,7 +1423,7 @@ class App:
                 except OSError:
                     pass
             job = {"id": jid, "kind": kind, "label": label, "started": int(time.time()), "running": True,
-                   "cancellable": kind in CANCELLABLE}
+                   "cancellable": kind in CANCELLABLE, **more}
             self.job = job
             self.job_proc = proc
         threading.Thread(target=self.wait_job, args=(job, proc, out), daemon=True).start()
@@ -1437,6 +1443,7 @@ class App:
             out.unlink()
         except OSError:
             pass
+        self.changed()  # before the end shows: a list read after it never comes from before it
         done = dict(job, running=False, finished=int(time.time()), exit=rc, result=result)
         with self.job_lock:
             if self.job is job:
@@ -2115,8 +2122,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_json(status, result)
         return ok, result
 
-    def run_job(self, kind, label, argv, stdin=None):
-        job = self.app.start_job(kind, label, argv, stdin)
+    def run_job(self, kind, label, argv, stdin=None, **more):
+        job = self.app.start_job(kind, label, argv, stdin, **more)
         if job is None:
             log(f"{self.ip} {kind} {shown(label)} -> job-running")
             raise Refuse(409, "job-running", "Another long action is running; wait until it is done.")
@@ -2180,7 +2187,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         argv += ["--allow-server-mismatch"] if mismatch else []
         if load != "no":
             argv += ["--load"] + (["--now"] + (["--force"] if force else []) if load == "now" else [])
-        self.run_job("import", name, argv + ["--by", "web", "--json"])
+        # The page shows the import where the save's row was: which one, and under what id.
+        self.run_job("import", name, argv + ["--by", "web", "--json"], source=source, save=wid or "")
 
     def act_backup(self, body):
         self.run_job("backup", "now", ["now", "manual", "--json"])

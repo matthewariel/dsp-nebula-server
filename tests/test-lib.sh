@@ -634,21 +634,25 @@ eq "worlds: switch branch marks the status" 1 "$(grep -c 'login_status switching
 # with the save's name where it matters, and the same steps in status.json for the page.
 eq "load_text" "golden-lantern (_lastexit_, 130 MB)|x (1.2 GB)|x (40 kB)|x (_autosave_0)|x" \
   "$(load_text golden-lantern _lastexit_ 130200300)|$(load_text x x 1234567890)|$(load_text "" x 40000)|$(load_text x _autosave_0 "")|$(load_text x "" "")"
-stop_run() {  # stop_run KIND [REQUEST]: the branch of KIND; prints the log lines and "STATUS state|detail"
-  local d="$tmp/stop"; rm -rf "$d"; mkdir -p "$d/save"
+stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the log lines and "STATUS state|detail"
+  # LOG: the game's log, by default one that says the save is loaded. KIND ended: the game ended by itself.
+  local d="$tmp/stop"; rm -rf "$d"; mkdir -p "$d/save" "$d/BepInEx"
+  printf '%s\n' "${3-==== Game load completed ====}" >"$d/BepInEx/LogOutput.log"
   if [[ -n "${2:-}" ]]; then printf '%s\n' "$2" >"$d/.world-request.json"; fi
   ( set -euo pipefail
-    LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" tail_pid=""
+    LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" game="$d" worlds=on UPDATE_PENDING="$d/none" tail_pid=""
     page_was_open=""; follow_pid=""; script_args=()
     sleep 60 & game_pid=$!
+    if [[ "$1" == ended ]]; then kill "$game_pid"; wait "$game_pid" 2>/dev/null || true; rc=3; fi
     log() { echo "$*"; }
     eval "$(declare -f login_status | sed '1s/login_status/real_status/')"
     login_status() { real_status "$@"; echo "STATUS $1|${2:-}"; }
     keeper_end() { :; }; follow_end() { :; }; dsp-backup() { :; }; wineserver() { :; }
     steam_up=1; steam_running() { ((steam_up)); }; steam_shutdown() { steam_up=0; }
     restart_self() { exit 0; }; rollback_restart() { exit 0; }
-    eval "$({ sed -n '/^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p' "$srv"
-             printf 'restart_for=%s\n' "$1"; sed -n '/^case "\$restart_for" in$/,/^esac$/p' "$srv"; } | sed "s#/data/#$d/#g")" ) 2>&1
+    eval "$({ sed -n '/^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
+             if [[ "$1" == ended ]]; then sed -n '/^log "Game process ended/,$p' "$srv"; else
+               printf 'restart_for=%s\n' "$1"; sed -n '/^case "\$restart_for" in$/,/^esac$/p' "$srv"; fi; } | sed "s#/data/#$d/#g")" ) 2>&1
 }
 closing="Closing the game...|STATUS %s|Closing the game|Closing Steam...|STATUS %s|Closing Steam|"
 asking="Stop requested: asking the server to save and exit|"
@@ -663,6 +667,17 @@ eq "stop: an update" "STATUS server-starting|Saving before the update|Saves: sav
 eq "stop: a rollback" "Nebula did not load with this game; ending the game|${closing//%s/server-starting}" "$(stop_run rollback | paste -sd'|')|"
 eq "stop: status.json has state, detail and since" "server-starting|Closing Steam|True" \
   "$(python -c 'import json, sys, time; d = json.load(open(sys.argv[1])); print("%s|%s|%s" % (d["state"], d["detail"], abs(time.time() - d["since"]) < 60))' "$tmp/stop/status.json")"
+# The save had not loaded yet: nothing to save, and no word of a save that failed.
+early="Saves: golden-lantern had not finished loading; nothing to save|Stop requested: asking the server to exit|"
+eq "stop: a switch during the load" "STATUS switching|Stopping the load|${early}${closing//%s/switching}Restarting the server to switch saves" \
+  "$(stop_run switch '{"action": "switch", "to": "personal-game-test1"}' "Loading" | paste -sd'|')"
+eq "stop: a restart during the load" "STATUS server-starting|Stopping the load|${early}${closing//%s/server-starting}Restarting the server for the new settings" \
+  "$(stop_run switch "" "Loading" | paste -sd'|')"
+# The game ended by itself. Before its save had loaded, the page shows the steps to the save before.
+steam="Closing Steam...|STATUS server-starting|Closing Steam|"
+eq "ended during the load: the page shows the steps" "Game process ended (exit 3)|${steam}Saves: restarting to switch back" \
+  "$(stop_run ended "" "Loading" | paste -sd'|')"
+eq "ended while it ran: the status stays" "Game process ended (exit 3)|Closing Steam..." "$(stop_run ended | paste -sd'|')"
 eq "stop: the container's own stop names the save too" 1 "$(grep -cF 'log "Saves: saving ${DSP_WORLD:-the save} ${1:-before the stop}..."' "$srv")"
 # The start: Steam, then the save that loads, each in the log and in status.json, before the game runs.
 eq "start: the page shows Steam starting" yes "$(before 'login_status server-starting "Starting Steam"' 'start_steam "${steam_args[@]}"')"

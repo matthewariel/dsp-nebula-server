@@ -70,6 +70,11 @@ class Base(unittest.TestCase):
                     "DSP_BACKUP_AS_ROOT": "1"}
         self.old_env = dict(os.environ)
         os.environ.update(self.env)
+        # Not in this process: it cannot be undone, and the rest of the tests would run at idle priority.
+        self.priority = []
+        p = mock.patch.object(bk, "lower_priority", lambda: self.priority.append(1))
+        p.start()
+        self.addCleanup(p.stop)
         # Plenty of room unless a test says otherwise.
         self.real_free, self.real_disk = bk.free_bytes, bk.disk_bytes
         bk.free_bytes = lambda path: 500 * bk.GB
@@ -510,6 +515,21 @@ class Disk(Base):
         self.assertEqual(bk.room_for(cfg, 1 * bk.GB, 1, free_saves=1e12, free_backups=2.5 * bk.GB,
                                      disk_backups=20 * bk.GB), "the backups disk has only 2.5 GB free")
 
+    def test_reserve_for_the_page(self):
+        """What the page's estimate counts with is what room_for keeps free."""
+        cfg = self.cfg()
+        self.save(size=3_000_000)
+        with mock.patch.object(bk, "same_disk", lambda a, b: False):
+            self.assertEqual([bk.backup_reserve(cfg, n * bk.GB) for n in (2, 50, 1000)], [1e9, 5e9, 10e9])
+        # On the game's own disk: 5 GB or twice the save at least.
+        self.assertEqual([bk.backup_reserve(cfg, n * bk.GB) for n in (2, 1000)], [5e9, 10e9])
+        with mock.patch.object(bk, "read_header", lambda p: {"size": 12 * bk.GB, "complete": True}):
+            self.assertEqual(bk.backup_reserve(cfg, 1000 * bk.GB), 24e9)
+        bk.disk_bytes = lambda path: 200 * bk.GB
+        reserve = bk.backup_reserve(cfg, 200 * bk.GB)
+        bk.free_bytes = lambda path: reserve + 1000
+        self.assertEqual((bk.room_for(cfg, 1000, 1), bk.room_for(cfg, 1001, 1) != ""), ("", True))
+
     def test_backups_folder_made_or_named(self):
         stem = self.save()
         shutil.rmtree(self.backups)
@@ -580,7 +600,11 @@ class RoundTrip(Base):
         original = (self.saves / "mysave.dsv").read_bytes()
         dsv(self.saves / "_lastexit_.dsv", tick=5000)
         os.utime(self.saves / "_lastexit_.dsv")
-        new, err = quiet(bk.restore, bk.Config(), name[: -len(".tar.zst")])
+        self.priority.clear()
+        real, order = bk.backup_set, []
+        with mock.patch.object(bk, "backup_set", lambda *a, **k: order.append(len(self.priority)) or real(*a, **k)):
+            new, err = quiet(bk.restore, bk.Config(), name[: -len(".tar.zst")])
+        self.assertEqual(order, [1])  # the backup before the restore runs at the lowest priority
         self.assertRegex(new, r"^restored-\d{4}-\d\d-\d\d_\d{4}$")
         self.assertEqual((self.saves / f"{new}.dsv").read_bytes(), original)
         self.assertEqual((self.saves / f"{new}.server").read_bytes(), b"side.server")
@@ -907,13 +931,29 @@ class Threads(Base):
                                      capture_output=True, text=True, check=True).stdout.split()
                 a, h = bk.cpus_allowed(env), bk.cpus_host(env)
                 self.assertEqual([str(a), str(h), str(bk.workers_auto(a, h))], out)
+                # A quota counts as the limit only when it is smaller than the cpu set.
+                self.assertEqual(bk.cpu_quota_limits(env), "250000 100000\n" in files.values() or "300000" in files.values())
 
     def test_how_many(self):
         auto = {1: 1, 2: 1, 4: 1, 7: 1, 8: 2, 12: 3, 16: 4, 24: 6, 32: 8, 128: 8}
         self.assertEqual({n: bk.threads_for("auto", n) for n in auto}, auto)
         self.assertEqual([bk.threads_for(s, 16) for s in ("1", "6", "64")], [1, 6, 16])
-        self.assertEqual([bk.threads_for(s, 32, 4) for s in ("auto", "2", "32")], [bk.THREADS_AT_STEP[4], 2,
-                                                                                    bk.THREADS_AT_STEP[4]])
+        # The memory limits: 4 threads at the strongest level, 16 at the one below, none under that.
+        self.assertEqual([bk.threads_for(s, 32, 4) for s in ("auto", "2", "32")], [4, 2, 4])
+        self.assertEqual([bk.threads_for(s, 64, 3) for s in ("auto", "12", "64")], [8, 12, 16])
+        self.assertEqual(bk.threads_for("64", 64, 2), 64)
+
+    def test_one_thread_under_a_cpu_quota(self):
+        """Threads at idle priority still spend the container's quota, so auto uses one; a number stays as it is."""
+        self.assertEqual([bk.threads_for("auto", n, quota=True) for n in (1, 8, 32)], [1, 1, 1])
+        self.assertEqual(bk.threads_for("6", 8, quota=True), 6)
+        quota = Path(os.environ["DSP_CGROUP_ROOT"]) / "cpu.max"
+        for text, auto in (("1600000 100000\n", 1), ("max 100000\n", 8), ("3200000 100000\n", 8)):
+            quota.write_text(text)
+            with self.subTest(quota=text):
+                self.assertEqual(self.cfg(BACKUP_THREADS="auto").threads, auto)
+                cpus = bk.Settings(Path(self.tmp.name) / "data").show()["cpus"]
+                self.assertEqual((cpus["quota"], cpus["backup_threads_auto"]), (auto == 1, auto))
 
     @needs_zstd
     def test_read_limit_and_log_lines(self):
@@ -923,7 +963,7 @@ class Threads(Base):
         self.assertNotIn("thread", bk.status_line(cfg))  # plain copies
         self.assertIn("compression 2 (zstd 3), 1 thread", bk.status_line(self.cfg(BACKUP_THREADS=1, BACKUP_COMPRESSION=2)))
         self.assertIn("compression 2 (zstd 3), 8 threads", bk.status_line(self.cfg(BACKUP_THREADS="auto")))
-        # The worker and "Back up now" use that limit.
+        # The worker and "Back up save now" use that limit.
         seen = []
         with mock.patch.object(bk, "backup_set", lambda *a, **k: seen.append(k["rate"]) or "x"), \
                 mock.patch.object(bk, "lower_priority", lambda: None), mock.patch.object(bk.signal, "signal"):
@@ -1064,14 +1104,17 @@ class Threads(Base):
 
             def wait(self, timeout=None):
                 calls.append("wait")
-                if timeout:
+                if timeout is None:
+                    raise AssertionError("waits without a limit")
+                else:
                     raise subprocess.TimeoutExpired("x", timeout)
 
             terminate = lambda self: calls.append("terminate")
             kill = lambda self: calls.append("kill")
         k.worker = Stuck()
-        k.stop_worker()
+        k.stop_worker()  # it does not end after the kill either (a disk that hangs): not waited for
         self.assertEqual((calls, list(self.backups.iterdir())), (["terminate", "wait", "kill", "wait"], []))
+        self.assertIsNone(k.worker)
 
 
 class FakeProc:
@@ -2518,7 +2561,7 @@ class ServerSettings(Base):
         (cg / "cpuset.cpus.effective").write_text("0-15\n")
         (Path(self.tmp.name) / "online").write_text("0-31\n")
         os.environ.update(DSP_CGROUP_ROOT=str(cg), DSP_CPU_ONLINE=str(Path(self.tmp.name) / "online"))
-        self.assertEqual(self.s().show()["cpus"], {"allowed": 16, "host": 32, "workers_auto": 15,
+        self.assertEqual(self.s().show()["cpus"], {"allowed": 16, "host": 32, "quota": False, "workers_auto": 15,
                                                    "backup_threads_auto": 4})
         self.assertNotIn("backup_threads", self.s().show()["ranges"])
 

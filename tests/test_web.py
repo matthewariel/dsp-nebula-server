@@ -254,6 +254,8 @@ class State(Web):
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
         self.assertEqual(s["versions"]["image"], "1.1.0")
         self.assertIn("free", s["disk"]["saves"])
+        # What the server keeps free on the backups disk (the same disk as the Save folder here): 5 GB at least.
+        self.assertGreaterEqual(s["disk"]["backups"]["reserve"], 5e9)
         self.set_status("waiting-for-sign-in", world="main")
         s = self.req("GET", "/api/state")[2]
         self.assertEqual((s["status"]["state"], s["vnc"]), ("waiting-for-sign-in", True))
@@ -275,7 +277,7 @@ class State(Web):
                          {"count": 0, "source": "log", "log": {"playing": 1, "joining": 1}})
         self.assertEqual([(r["name"], r["status"]) for r in p["list"]], [("Matt", "playing")])
         self.assertTrue(all(isinstance(r["since"], int) for r in p["list"]))
-        # Not set: players join on the game's own port. Set (Settings > Game, Join port): that port, at once.
+        # Not set: players join on the game's own port. Set (Settings > Game, Game port): that port, at once.
         self.assertEqual(s["join_port"], 8471)
         p = subprocess.run([sys.executable, "-I", str(BACKUP), "settings", "set", "--json"],
                            input=json.dumps({"set": {"join_port": 8460}}), env=dict(self.env, DSP_DATA=str(self.data)),
@@ -609,11 +611,15 @@ class Actions(Web):
         self.post("/api/job/dismiss", {"id": jid})
         (self.worlds / "import" / "x.dsv").write_bytes(b"x")
         self.replies({"match": "world import", "sleep": 1.0, "out": {"ok": True, "id": "x"}})
-        st, _, out = self.post("/api/import", {"name": "x"})
+        rev = self.req("GET", "/api/state")[2]["rev"]
+        st, _, out = self.post("/api/import", {"name": "x", "id": "my-x"})
         self.assertEqual(st, 202, out)
+        # Which save it is and its new id, for the row on the Saves tab; the lists are read again after it (rev).
+        self.assertEqual([out["job"][k] for k in ("label", "source", "save")], ["x", "import", "my-x"])
         st, _, out = self.post("/api/job/cancel", {"id": out["job"]["id"]})
         self.assertEqual((st, out["error"]), (409, "refused"))
         Actions.wait_job(self, jid + 1)
+        self.assertNotEqual(self.req("GET", "/api/state")[2]["rev"], rev)
         # One quick action at a time.
         self.replies({"match": "world cancel", "sleep": 1.0, "out": {"ok": True}})
         results = []
@@ -707,7 +713,7 @@ class RealBackend(Web):
             st, _, out = self.req("GET", "/api/settings")
             self.assertEqual((out["values"]["mods"], out["values"]["backup_every"]), (["A-B", "C-D-1.0.0"], 60))
             # The CPU threads here, and what the two "auto" settings give with them (bin/lib.sh's rules).
-            self.assertEqual(set(out["cpus"]), {"allowed", "host", "workers_auto", "backup_threads_auto"})
+            self.assertEqual(set(out["cpus"]), {"allowed", "host", "quota", "workers_auto", "backup_threads_auto"})
             self.assertTrue(all(isinstance(n, int) for n in out["cpus"].values()) and out["cpus"]["allowed"] >= 1)
             self.assertEqual(out["values"]["backup_threads"], "auto")
             st, _, out = self.post("/api/settings", {"set": {"backup_threads": "65"}})

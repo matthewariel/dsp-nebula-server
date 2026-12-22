@@ -183,6 +183,7 @@
   .card.state { border-left: 3px solid var(--wait); }
   .card.ok, .card.state.ok { border-left: 3px solid var(--ok); }
   .card.bad, .card.state.bad { border-left: 3px solid var(--bad); }
+  .card.job.warn { border-left: 3px solid var(--wait); }
   .card.state.warn, .card.state.busy { border-left: 3px solid var(--wait); }
   .card.state h2 { font-size: 19px; letter-spacing: .01em; text-transform: none; color: var(--bright); margin-bottom: 4px; }
   .card.world.running { border-color: var(--ok-line); }
@@ -213,6 +214,24 @@
   /* A save that waits for a name and a press on Import: amber, with bigger buttons. */
   .import-row.ask { border: 1px solid var(--wait); border-left-width: 4px; border-radius: var(--r); padding: 16px 18px; background: var(--wait-bg); }
   .import-row.ask .muted { color: var(--soft); }
+  .import-row .hint-line { margin: 6px 0; color: var(--soft); }
+  .row-error { margin: 8px 0 0; font-weight: 600; color: var(--bad); }
+  .name-row input[aria-invalid=true] { border-color: var(--bad); }
+  /* The import that runs, and how it ended, where the save's row was. */
+  .import-now { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 12px 0; padding: 16px 18px; border: 1px solid var(--wait);
+                border-left-width: 4px; border-radius: var(--r); background: var(--wait-bg); overflow-wrap: anywhere; }
+  .import-now[hidden] { display: none; }
+  .import-now:focus { outline: none; }
+  .import-now .now-text { flex: 1 1 12em; min-width: 0; }
+  .import-now p { margin: 0; }
+  .import-now p[role=status] { font: 600 16px/1.4 var(--body); color: var(--wait); }
+  .import-now .muted { color: var(--soft); }
+  .import-now .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--wait); animation: pulse 1.4s ease-in-out infinite; }
+  .import-now:not(.busy) .dot { display: none; }
+  .import-now.ok { border-color: var(--ok); background: var(--ok-bg); }
+  .import-now.ok p[role=status] { color: var(--ok-text); }
+  .import-now.bad { border-color: var(--bad); background: var(--bad-bg); }
+  .import-now.bad p[role=status] { color: var(--bad); }
   .import-row b { font-family: var(--head); font-size: 18px; color: var(--bright); }
   .ask-line { margin: 6px 0; font: 600 16px/1.4 var(--body); color: var(--wait); }
   .name-row { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-top: 12px; }

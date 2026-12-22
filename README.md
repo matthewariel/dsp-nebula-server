@@ -275,7 +275,7 @@ Every setting is set in the WebUI:
 - *Settings > Advanced*: stop wait, save load time-out, how long deleted saves are kept, Steam wait, extra game
   arguments.
 - *Settings > Access*: the PIN (see [PIN](#pin)).
-- *Backups > Backup settings*: on or off, how often, how many, compression (see [Backups](#backups)).
+- *Backups > Backup settings*: on or off, how often, how many, compression and its threads (see [Backups](#backups)).
 
 Each setting shows where its value comes from: *default*, *seeded from template* (a variable gave the first
 value) or *set here*. Settings marked *Applies at the next restart* are read when the server starts; after a
@@ -313,7 +313,7 @@ is not valid is ignored with a line in the log, and the default applies.
 | `BACKUP_KEEP` | First value only (*Backups > Backup settings*). Backups to keep per save, default `12`. `0`: no backups. See [Backups](#backups). |
 | `BACKUP_EVERY` | First value only. Minutes between backups while the server runs, default `60`. `0`: only at start and before updates. |
 | `BACKUP_COMPRESSION` | First value only. `0` to `4`, default `2`. See [Backups](#backups). |
-| `BACKUP_THREADS` | First value only. CPU threads that compress a backup: `auto` (default), a quarter of those the container may use (1 to 8), or a number from 1 to 64. See [Backups](#backups). |
+| `BACKUP_THREADS` | First value only. CPU threads that compress a backup: `auto` (default), a quarter of those the container may use (1 to 8; 1 with a CPU limit), or a number from 1 to 64. See [Backups](#backups). |
 | `BACKUP_ACTIVITY` | First value only. `on` (default): an extra backup after big changes, between the timed ones. `off`: only the timed ones. See [Backups](#backups). |
 | `STOP_WAIT` | First value only (*Settings > Advanced*). Seconds a stop waits for the exit save, default `90`; keep it at least 45 below the container's stop timeout. See [Stopping](#stopping-and-unraids-time-outs). |
 | `WORLD_LOAD_TIMEOUT_MIN` | First value only. Minutes a save may take to load after a switch before the server switches back to the save before, default `30`. `0`: no limit. |
@@ -434,7 +434,13 @@ saves/
   4. Each save in the import folder shows its in-game name, seed, stars, play time, size and any check it failed.
      A `.server` file that does not belong to the save needs the tick box first.
   5. The save is not imported yet: its row is amber until you do this. Type a *Save name* (its id: lowercase letters,
-     digits, `-` and `_`; it is filled in from the in-game name), then press *Import* or *Import and load*.
+     digits, `-` and `_`; it is filled in from the in-game name), then press *Import* or *Import and load*. The same
+     place then says that it is being imported, and how it ended. A save written less than a minute ago is first
+     checked to be complete; the page does that by itself. A name you typed is also the name the save is shown under.
+- **Your character in an imported save:** Nebula knows a returning player by the file `player.key` in the PC's
+  `Documents/Dyson Sphere Program` folder, not by the Steam account. On another PC, after a reinstall, or on the other
+  system of a dual-boot PC you are a new player (star picker, fresh mecha) unless you copy that file over. Never share
+  it: whoever has it plays as you.
 - **The same by hand (no WebUI):** copy the files into `saves/import/` and restart the container: each good save
   becomes a save of its own and the log names it. If there was none yet, the new one runs. Refused files go to
   `import/rejected/` with a `.why.txt`.
@@ -533,10 +539,12 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   again. At most one every 15 minutes, and none while timed backups are off (`0`). It costs nothing you would
   notice: the check only reads the first 64 bytes of the autosave the game just wrote (its play time) and its
   size, once per autosave; it never watches the game itself. A paused or empty server does not count as play.
-- **Compression threads.** *Auto* uses a quarter of the CPU threads the container may use (CPU pinning and limits
-  count), at least 1 and at most 8: 2 of 8, 4 of 16, 8 of 32. All of them run at the lowest priority, so the game goes
-  first. More threads finish a big save sooner. A fixed number works too, up to the threads the container has. At
-  compression `4` at most 4 threads run, because each needs a lot of memory there. A backup reads at most 100 MB/s per
+- **Compression threads.** *Auto* uses a quarter of the CPU threads the container may use (CPU pinning counts), at
+  least 1 and at most 8: 2 of 8, 4 of 16, 8 of 32. All of them run at the lowest priority, so the game goes first. That
+  does not hold with a CPU limit (`--cpus`, `cpus:` in Compose): the game and the backup share the limit, and once it is
+  used up both wait. So *Auto* uses 1 thread there; pin the container to CPUs instead if you can. More threads finish a
+  big save sooner. A fixed number works too, up to the threads the container has. Each thread needs a lot of memory at
+  the strong levels, so at most 16 run at compression `3` and 4 at `4`. A backup reads at most 100 MB/s per
   thread, 400 MB/s in all (plain copies, compression `0`: 100 MB/s). A change applies from the next backup.
 - **What it costs the game.** Measured with a 760 MB save and one compression thread: with 16 threads the game kept
   its 60 ticks per second while a backup ran, at `2` and at `4` (each tick took about 1 ms longer while compressing).
@@ -552,22 +560,22 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   | `1` fast | 35-75 % | about 2 s | about 30 MB |
   | `2` balanced (default) | 40-80 % | about 5 s | 30-60 MB |
   | `3` strong | 1-2 % more than `2` | about 15 s | up to 160 MB |
-  | `4` max | 45-82 % | 3-8 minutes | about 250 MB |
+  | `4` max | 45-82 % | 3-8 minutes | about 250 MB (one thread) |
 
   Big late-game saves shrink least: an 860 MB save became about 530 MB at `2`, so 12 backups of it take about
   6.5 GB. Next to a running game, a 760 MB save took about 30 s at `2` (434 MB, 51 % smaller) and about 8 minutes
   at `4` (374 MB, 58 % smaller).
 
   More compression threads, measured on five saves of 0.3-0.86 GB on a desktop CPU with 6 cores (12 threads), with no
-  game running, so a busy server takes longer. Seconds per GB of save, and the most memory a backup used
-  (`4` on the 0.31 GB save only):
+  game running, so a busy server takes longer. Seconds per GB of save, and the most memory a backup used (`4` with 1
+  and 2 threads on the 0.31 GB save only, which compresses well; with 4 threads also on a 0.86 GB one, the higher figures):
 
   | `BACKUP_COMPRESSION` | 1 thread | 2 threads | 4 threads | 8 threads |
   |---|---|---|---|---|
   | `1` | 10 s, 50 MB | 5.1 s, 90 MB | 2.7 s, 90 MB | 2.8 s, 130 MB |
   | `2` | 10 s, 50 MB | 5.2 s, 120 MB | 3.2 s, 160 MB | 3.1 s, 230 MB |
   | `3` | 21 s, 60 MB | 12 s, 230 MB | 9.6 s, 310 MB | 9.1 s, 560 MB |
-  | `4` | 148 s, 140 MB | 100 s, 410 MB | 76 s, 710 MB | (4 threads) |
+  | `4` | 148 s, 140 MB | 100 s, 410 MB | 76-113 s, 710-870 MB | (4 threads) |
 
   Several threads make a backup about as small as one does (within 1-2 %).
 
@@ -580,8 +588,10 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   would not fit on the disk. A backup is skipped rather than fill the disk the game saves to.
 - **How many fit:** under *Backups to keep* the page shows what the shown save's backups take now and about what the
   number you type would take, at the size of the newest ones (and their growth, once four timed backups of different
-  sizes exist), with the 3 extra ones and the one before an update counted, and the free space on that disk. It turns
-  amber when that does not fit.
+  sizes exist), with the 3 extra ones and the one before an update counted, and the free space on that disk. The server
+  never fills that disk: it keeps a tenth of it free (1 to 10 GB), and on the disk the game saves to at least 5 GB or
+  twice the save, and skips a backup that would leave less. The line names that room, and turns amber when the backups
+  would leave too little. A save that is not running gets no new backups, so it only shows what its backups take now.
 - To open one outside the server: `tar --zstd -xf NAME.tar.zst` on Linux or macOS, 7-Zip or PeaZip on Windows.
 
 ### Restore

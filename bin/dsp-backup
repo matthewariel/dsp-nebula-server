@@ -4,7 +4,7 @@
   dsp-backup keeper             run by server.sh once the game process runs (see keeper()): backups while it
                                 runs, the update check, and the restart for an update once nobody is connected
   dsp-backup now REASON [--json]  back up the newest save at once (server.sh, while the game is not running; the
-                                WebUI's "Back up now" is `now manual --json`, see cmd_now)
+                                WebUI's "Back up save now" is `now manual --json`, see cmd_now)
   dsp-backup settings ...       the WebUI's settings (data/settings.json): show, get, set, pin, reset, seed; see
                                 SETTINGS_USAGE and the Settings section below
   dsp-backup multiplayer ...    Nebula's own settings in nebula.cfg (join password, player commands, ...): show, set,
@@ -29,7 +29,7 @@ any other <name>.<something> a mod adds. Links are skipped (the lab links its se
 A backup is <time>_<reason>_<name>.tar.zst (zstd in a tar, with backup.json inside), or a plain folder of the same
 name at compression 0. Reasons: start (the save the server loaded), hourly (the game's newest autosave, every
 BACKUP_EVERY minutes), activity (an extra one between those after big changes, see big_change), update (before an
-update), restore (before a restore), manual (`now manual`, "Back up now").
+update), restore (before a restore), manual (`now manual`, "Back up save now").
 Only names of that form are ever deleted from the backups folder; the newest BACKUP_KEEP of start/hourly/restore/
 manual are kept, plus the newest update one and the newest ACTIVITY_KEEP activity ones (on top of BACKUP_KEEP), per world: with worlds, each world's backups are in backups/<world>/
 (the 1.0 ones, in the folder itself, count as the world made from the 1.0 saves, main).
@@ -44,7 +44,8 @@ A backup opens all files of a set at once and reads them through those open file
 game does not change what it reads. Before and after reading, the size and time of each file are compared; a file
 that changed (_lastexit_ is rewritten in place at a stop, or by a save command) discards that backup.
 The worker runs with nice 19, the idle CPU class and the idle disk class, all its threads too. It compresses on
-backup_threads threads (auto: a quarter of the CPU threads this container may use, see threads_for), reads at most
+backup_threads threads (auto: a quarter of the CPU threads this container may use, 1 when a CPU quota limits it, see
+threads_for), reads at most
 READ_MB_S MB/s per thread (READ_MAX_MB_S in all), drops what it read from the page cache, and pauses while the game
 writes a save.
 
@@ -91,11 +92,12 @@ CHUNK = 4 << 20
 SYNC_EVERY = 64 << 20
 READ_MB_S = 100
 # Compression threads (backup_threads): auto is a quarter of the CPU threads this container may use, 1 to
-# THREADS_AUTO_MAX. A backup reads READ_MB_S per thread, READ_MAX_MB_S at most: 100 MB/s would hold several threads
-# back at the fast levels. At the strongest level each thread needs much more memory, so fewer run there (THREADS_AT_STEP).
+# THREADS_AUTO_MAX, and 1 when a CPU quota is what limits the container (threads_for). A backup reads READ_MB_S per
+# thread, READ_MAX_MB_S at most: 100 MB/s would hold several threads back at the fast levels. At the strong levels each
+# thread needs much more memory, so fewer run there (THREADS_AT_STEP keeps a backup under about 1 GB).
 THREADS_MAX = 64
 THREADS_AUTO_MAX = 8
-THREADS_AT_STEP = {4: 4}
+THREADS_AT_STEP = {3: 16, 4: 4}
 READ_MAX_MB_S = 400
 GB = 1e9
 # The game's own saves need room: a backup is skipped when it would leave less than this on the save disk.
@@ -227,7 +229,8 @@ class Config:
         if LEVELS[step] is not None and zstd is None:
             step = 0
         self.step, self.level = step, LEVELS[step]
-        self.threads = threads_for(self.settings.effective("backup_threads", d, warn)[0], cpus_allowed(self.env), step)
+        self.threads = threads_for(self.settings.effective("backup_threads", d, warn)[0], cpus_allowed(self.env), step,
+                                   cpu_quota_limits(self.env))
 
     @property
     def rate(self):
@@ -263,8 +266,8 @@ def read_text(path):
         return None
 
 
-def cpus_allowed(env=None):
-    """The smaller of the container's cpu set and its cpu quota (rounded up). Cgroup v2, then v1."""
+def cpu_limits(env=None):
+    """(the size of the container's cpu set, its cpu quota rounded up or None). Cgroup v2, then v1."""
     root = Path((os.environ if env is None else env).get("DSP_CGROUP_ROOT") or "/sys/fs/cgroup")
     cpus = 0
     for f in ("cpuset.cpus.effective", "cpuset/cpuset.effective_cpus"):
@@ -277,7 +280,19 @@ def cpus_allowed(env=None):
     if text is None:
         text = f"{read_text(root / 'cpu/cpu.cfs_quota_us') or ''} {read_text(root / 'cpu/cpu.cfs_period_us') or ''}"
     m = re.match(r"\s*([1-9]\d*)\s+([1-9]\d*)\s*$", text)
-    return min(cpus, -(-int(m[1]) // int(m[2]))) if m else cpus
+    return cpus, -(-int(m[1]) // int(m[2])) if m else None
+
+
+def cpus_allowed(env=None):
+    """The smaller of the container's cpu set and its cpu quota."""
+    cpus, quota = cpu_limits(env)
+    return cpus if quota is None else min(cpus, quota)
+
+
+def cpu_quota_limits(env=None):
+    """Whether the cpu quota, not the cpu set, is what limits this container."""
+    cpus, quota = cpu_limits(env)
+    return quota is not None and quota < cpus
 
 
 def cpus_host(env=None):
@@ -291,9 +306,11 @@ def workers_auto(cpus, host):
     return min(cpus - 1 if cpus >= 3 else 2 if cpus == 2 else 1, host - 1 if host > 1 else 0)
 
 
-def threads_for(setting, cpus, step=DEFAULT_STEP):
-    """The compression threads of a backup for the setting backup_threads ("auto" or a number as text)."""
-    n = min(cpus // 4, THREADS_AUTO_MAX) if setting == "auto" else min(int(setting), cpus)
+def threads_for(setting, cpus, step=DEFAULT_STEP, quota=False):
+    """The compression threads of a backup for the setting backup_threads ("auto" or a number as text). QUOTA: a CPU
+    quota limits the container. The idle priority does not protect the game there: every thread spends the quota the
+    game needs too, and once it is used up the kernel stops the whole container for a moment. So auto uses one."""
+    n = (1 if quota else min(cpus // 4, THREADS_AUTO_MAX)) if setting == "auto" else min(int(setting), cpus)
     return max(1, min(n, THREADS_AT_STEP.get(step, THREADS_MAX)))
 
 
@@ -739,9 +756,10 @@ class Settings:
         pending = [k for k in SETTINGS_RESTART if k in started and started[k] != values[k]]
         restart = read_json(self.data / ".restart-request.json") or None
         # The CPU threads this container may use and the host has, and what the two "auto" settings give with them.
-        allowed, host = cpus_allowed(self.env), cpus_host(self.env)
-        cpus = {"allowed": allowed, "host": host, "workers_auto": workers_auto(allowed, host),
-                "backup_threads_auto": threads_for("auto", allowed, values["backup_compression"])}
+        # quota: a CPU quota (docker --cpus) is what limits it, not the cpu set.
+        allowed, host, quota = cpus_allowed(self.env), cpus_host(self.env), cpu_quota_limits(self.env)
+        cpus = {"allowed": allowed, "host": host, "quota": quota, "workers_auto": workers_auto(allowed, host),
+                "backup_threads_auto": threads_for("auto", allowed, values["backup_compression"], quota)}
         return {"values": values, "origin": origin, "env": env,
                 "defaults": {k: (list(v) if isinstance(v, list) else v) for k, v in SETTINGS_DEFAULTS.items()},
                 "ranges": {k: list(v) for k, v in SETTINGS_RANGE.items()}, "cpus": cpus, "pin": pin,
@@ -1257,6 +1275,25 @@ def space_warning(cfg, dsv_size, free=None):
             f"{human(free)} free. Keep fewer, or point Backups at a bigger disk.")
 
 
+def backups_floor(total):
+    """The free room a backups disk of TOTAL bytes always keeps: a tenth of it, at least 1 GB, at most 10 GB."""
+    return min(WARN_FREE, max(BACKUP_DISK_MIN, (total or 0) / 10))
+
+
+def saves_floor(dsv_size):
+    """The free room the disk the game saves to always keeps: 5 GB, or twice the save."""
+    return max(SAVE_DISK_MIN, 2 * dsv_size)
+
+
+def backup_reserve(cfg, total):
+    """What room_for keeps free on the backups disk (TOTAL bytes) for the running save, for the WebUI's estimate."""
+    if not same_disk(cfg.backup_root, cfg.saves):
+        return int(backups_floor(total))
+    stem = newest_save(cfg.saves)
+    header = read_header(cfg.saves / f"{stem}.dsv") if stem else None
+    return int(max(backups_floor(total), saves_floor(header["size"] if header else 0)))
+
+
 def room_for(cfg, size, dsv_size, free_saves=None, free_backups=None, disk_backups=None):
     """'' when a backup of SIZE bytes may be written, else why not. The disk the game saves to always keeps
     max(5 GB, twice the save) free: a full disk would make the game's own save fail. The backups disk always keeps
@@ -1265,12 +1302,11 @@ def room_for(cfg, size, dsv_size, free_saves=None, free_backups=None, disk_backu
         free_b, disk_backups = free_bytes(cfg.backups), disk_bytes(cfg.backups)
     else:
         free_b = free_backups
-    floor = min(WARN_FREE, max(BACKUP_DISK_MIN, (disk_backups or 0) / 10))
-    if free_b - size < floor:
+    if free_b - size < backups_floor(disk_backups):
         return f"the backups disk has only {human(free_b)} free"
     if free_saves is not None or same_disk(cfg.backups, cfg.saves):
         free_s = free_b if free_saves is None else free_saves
-        need = max(SAVE_DISK_MIN, 2 * dsv_size)
+        need = saves_floor(dsv_size)
         if free_s - size < need:
             return f"it would leave less than {human(need)} free on the disk the game saves to"
     return ""
@@ -1795,6 +1831,7 @@ def restore(cfg, name):
                          f"older version). `dsp-backup world restore {entry[0]} --new` makes it a save of its own.")
     newest = newest_save(cfg.saves)
     if newest and cfg.on:
+        lower_priority()  # several compression threads: from the console the game may be running
         try:
             backup_set(cfg, "restore", newest)
         except Stop:
@@ -1844,7 +1881,7 @@ def lower_priority():
 
 def backup_lock(cfg):
     """data/.backup.lock, held by whatever writes a backup while the game runs (the keeper's worker and "Back up
-    now"), so two never run at once. Returns the open lock (kept until the process ends), or None when it is held."""
+    save now"), so two never run at once. Returns the open lock (kept until the process ends), or None when it is held."""
     try:
         cfg.data.mkdir(parents=True, exist_ok=True)
         fd = os.open(cfg.data / ".backup.lock", os.O_RDWR | os.O_CREAT, 0o644)
@@ -1862,7 +1899,7 @@ def worker(cfg, job_path):
     job = json.loads(Path(job_path).read_text())
     Path(job_path).unlink(missing_ok=True)
     if backup_lock(cfg) is None:
-        log("Backups: another backup is being written (Back up now); this one is skipped")
+        log("Backups: another backup is being written (Back up save now); this one is skipped")
         return 0
     lower_priority()
 
@@ -2101,7 +2138,10 @@ class Keeper:
                 self.worker.wait(5)
             except subprocess.TimeoutExpired:
                 self.worker.kill()
-                self.worker.wait()
+                try:
+                    self.worker.wait(5)
+                except subprocess.TimeoutExpired:
+                    pass  # stuck in a disk that does not answer: the stop's time is the game's
                 self.clear_partials()
         self.worker = None
 
@@ -4097,7 +4137,7 @@ def cmd_pick(saves, name):
 
 
 def cmd_now(cfg, reason, as_json=False):
-    """dsp-backup now REASON [--json]: a backup of the newest save at once. With --json (the WebUI's "Back up now"):
+    """dsp-backup now REASON [--json]: a backup of the newest save at once. With --json (the WebUI's "Back up save now"):
     {"ok": true, "backup": NAME or null, "skipped": WHY}; {"ok": false, "error": "busy"} (exit 5) while another
     backup is written."""
     def out(code=0, **fields):
@@ -4130,7 +4170,7 @@ def cmd_now(cfg, reason, as_json=False):
         raise Stop("cancelled")
     signal.signal(signal.SIGTERM, term)  # Cancel in the WebUI: the partial file is removed (write_backup)
     try:
-        if reason == "manual":  # "Back up now" while the game may run: read as the keeper's worker does
+        if reason == "manual":  # "Back up save now" while the game may run: read as the keeper's worker does
             name = backup_set(cfg, "manual", stem, rate=cfg.rate, pause=lambda: saving_now(cfg.saves),
                               stage=stem in IN_PLACE)
         else:

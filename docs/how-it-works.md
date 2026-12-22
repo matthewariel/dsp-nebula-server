@@ -390,7 +390,7 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world dismiss` | `dismissed`: closes the `switch_failed` note |
 | `world retry` | `signalled`: with `needs_attention` or a journal, SIGHUP to `server.sh` (the switch resumes, or the world loads again); otherwise `refused` |
 | `now manual --json` | `backup` (its name as `world backups` lists it, or null) and `skipped` (why not); `busy` (exit 5) while another backup is written: it and the keeper's worker share the non-blocking `flock` `data/.backup.lock` |
-| `settings show` | `values`, `origin` {key: {`from`: webui, template or default, `stored`}}, `env` {key: {`var`, `raw`, `valid`, `value`, `differs`}}, `defaults`, `ranges`, `cpus` {`allowed`: the CPU threads this container may use, `host`: the host's, `workers_auto`: the game's worker threads with `workers` on `auto`, `backup_threads_auto`: the compression threads with `backup_threads` on `auto` at the compression set now}, `pin` {`state`, `from`}, `mods_installed`, `restart_needed` (the mods), `restart_keys` (the settings read only at a start), `pending_restart` (those that changed since the server started), `restart` (the restart asked for, `data/.restart-request.json`, or null) |
+| `settings show` | `values`, `origin` {key: {`from`: webui, template or default, `stored`}}, `env` {key: {`var`, `raw`, `valid`, `value`, `differs`}}, `defaults`, `ranges`, `cpus` {`allowed`: the CPU threads this container may use, `host`: the host's, `quota`: a CPU quota and not the cpu set is what limits it, `workers_auto`: the game's worker threads with `workers` on `auto`, `backup_threads_auto`: the compression threads with `backup_threads` on `auto` at the compression set now}, `pin` {`state`, `from`}, `mods_installed`, `restart_needed` (the mods), `restart_keys` (the settings read only at a start), `pending_restart` (those that changed since the server started), `restart` (the restart asked for, `data/.restart-request.json`, or null) |
 | `settings set` | stdin `{"set": {...}, "reset": [...]}`, all or nothing; the answer is `settings show`'s |
 | `settings pin` | stdin `{"new": PIN}` or `{"remove": true}`: `pin` {`state`} |
 
@@ -419,7 +419,10 @@ Internal (server.sh and the keeper): `world init`, `world apply`, `world save-va
 The last line comes from the keeper (`step_loaded`, which looks at the game's log every 3 s until then), also with
 backups off and for a new game (`Creating the new game B`). A restore over the running save says *Saving before the
 restore* and *Restoring the backup*. A restart and an update are the same with `server-starting` and *Saving before the
-restart* or *the update*, without the switch itself (an update adds its own states). A stop of the container has the
+restart* or *the update*, without the switch itself (an update adds its own states). When the save had not finished
+loading (`game_loaded`: the game's log lacks its line), there is nothing to save: *Stopping the load*, and `Saves: A had
+not finished loading; nothing to save`. A game that ends by itself during the load gives `server-starting` with *Closing
+Steam*, then the switch back. A stop of the container has the
 log lines (`Saves: saving A before the stop...`), but status.json stays at `server-running`.
 
 status.json (`login_status`, `bin/lib.sh`) also carries `world`, `switching` (the world a switch goes to while it
@@ -581,7 +584,8 @@ line's bytes are read again). Reads import `dsp-backup` as a
 module and call the same functions as its JSON commands; every change runs `dsp-backup` as a process (argv a list,
 never a shell). Quick actions (load, cancel, new, rename, delete, dismiss, retry, settings, PIN) run one at a time
 with a 30 s limit; long ones (import, restore, back up save now, verify) run in a single job slot, answer 202 at once,
-and a thread that only waits for the process records the result in `/api/state`'s `job`. The page polls
+and a thread that only waits for the process records the result in `/api/state`'s `job` (an import's also has `source`
+and `save`, the id asked for). The page polls
 `/api/state` every 2 s while something changes and every 10 s otherwise, not while its tab is hidden, and reads the
 lists again only when `rev` changes. The Server tab also asks for `/api/log` every 5 s while it is open and visible.
 
@@ -717,22 +721,31 @@ uploads above. Phones get the file picker only.
 
 **The Saves tab's import card**, top to bottom: the drop area (tiles for `.dsv` and `.server`; *Choose save folder*, *Choose
 files*), the saves in `saves/import/` (`GET /api/import`), the saves found in a chosen folder, the uploads, the path
-help. A row that can be imported is amber until *Import* is pressed. When `POST /api/import` is accepted, the page takes
-the row and that save's finished uploads away (`importStarted`), and reads the folder again if the job fails.
+help. The folder is read when the tab opens, when `rev` changes, when an import ends, and every 10 s while a save in it is
+`copying` (its files are less than a minute old). A row that can be imported is amber until *Import* is pressed (an old
+named save in the Save folder is not: it may stay there). A name that is not valid, or a refused request, is told next to
+the name. When `POST /api/import` is accepted, the page takes that save's finished uploads away (`importStarted`), and a
+line stands where the row was (`importNow`, from `job` in `/api/state`): that it is being imported, then the result.
+While it runs, that save has no row although the folder still holds it; when it failed, its row comes back first and says
+why. The tab has no other card for an import.
 
 **Notes and finished actions.** The note under the tabs goes after 8 s or with a change of tab; an error stays until the
 next action. A finished job that went well shows only on its own tab (import: Saves; backup, restore, verify:
-Backups); running and failed ones show on Server, Saves and Backups.
+Backups); running and failed ones, and a backup that was skipped, show on Server, Saves and Backups. A backup asked for
+on the Server tab also gives a note there once it is made.
 
 **The live line** at the end of the Server log card (`liveLine` in `views.js`) comes from `status` in `/api/state` while the
 state is not `server-running`: `detail` (or the state in words) and the time since `since` (since `step_since` for a
-percentage, which is written again and again). States that wait for somebody show no clock and no pulse.
+percentage, which is written again and again). The time on the state card above is the same one. States that wait for
+somebody show no clock and no pulse.
 
 **The size estimate** under *Backups to keep* (`keepEstimate`): the kept number, plus 3 `activity` backups while they are
 on and one `update`, times the middle size of the newest three stored like the newest one (compressed or not). With 4 or more `hourly`
 backups of different sizes, the median step between them (never below 0) is added for each backup still to come. It is
-amber when that is more than the free space plus what they take now. With *All saves* only the running save is
-estimated; the others count as they are.
+amber as the server decides: when all of them, and the one written before the oldest goes, would leave less than
+`disk.backups.reserve` free (`backup_reserve`, the floors of `room_for`: a tenth of the disk, 1 to 10 GB, and on the game's
+disk 5 GB or twice the save), when the next one would already be skipped, or when `space_warning` would warn. With *All
+saves* only the running save is estimated; the others count as they are. A save that does not run gets no estimate.
 
 **Security.** Every answer carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer` and a Content-Security-Policy without inline script (`script-src 'self'`); `/api/*`
@@ -831,30 +844,36 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
   being written over (changed in the last minute, header incomplete). A file that changes stops the read at the
   next chunk. `_autosave_errored` at compression 1-4 is first copied the same way into `.stage-<name>.partial` in
   the backups folder (room for the copy and the backup is checked) and compressed from that copy, so the game's next
-  autosave over it cannot spoil a long compression. The keeper ends it first at every stop; its `.partial` files
-  are removed. A finished backup is renamed into place. Measured with a 760 MB save (3 runs per arm): with 16
-  threads UPS stayed at 60 at levels 2 and 4 (tick p50 12.4 ms, 13.7 ms while compressing at 2, 13.3 ms at 4);
+  autosave over it cannot spoil a long compression. The keeper ends it first at every stop (5 s, then a kill, and 5 s
+  more at most: a disk that hangs must not eat the game's stop time); its `.partial` files are removed. A finished
+  backup is renamed into place. Measured with a 760 MB save (3 runs per arm): with 16 threads UPS stayed at 60 at levels 2 and 4 (tick p50 12.4 ms, 13.7 ms while compressing at 2, 13.3 ms at 4);
   with 4 cores the game was already CPU-bound and ran 6 % slower while compressing at 2 (34.2 to 32.0 UPS, 0.7 %
   over the whole run). Level 2 took 20-35 s (51 % smaller), level 4 (zstd 19) about 500 s (58 % smaller). That was
   with one compression thread; what several cost a running game is not measured.
 - **Compression threads.** `threads_for`: `auto` is the allowed CPU threads / 4, 1 to 8; a number is capped at the
-  allowed threads (`cpus_allowed`, the rules of `bin/lib.sh`: the smaller of the cpu set and the quota). Above 1 they
-  are zstd's `nb_workers`; the reading and hashing stays on the main thread. At level 4 at most 4 run
-  (`THREADS_AT_STEP`): zstd 19 peaked at 710 MB with 4 threads and 1.1 GB with 8. The 100 MB/s for one thread is what
+  allowed threads (`cpus_allowed`, the rules of `bin/lib.sh`: the smaller of the cpu set and the quota). When the quota is
+  the smaller one (`cpu_quota_limits`), `auto` is 1: `SCHED_IDLE` threads spend the container's quota like any other, and
+  once it is used up the kernel throttles the whole container. Measured with busy processes in place of the game and a
+  backup that never stops: a quota of 8 CPUs, level 2: 12 % less work done with one thread, 24 % with two; 4 CPUs, level
+  3: 23 % and 43 %. Pinned to 4 or 8 CPUs without a quota: within the noise of no backup. Above 1 they
+  are zstd's `nb_workers`; the reading and hashing stays on the main thread. At level 4 at most 4 run and
+  at level 3 at most 16 (`THREADS_AT_STEP`): zstd 19 peaked at 710-870 MB with 4 threads and 1.1 GB with 8, zstd 9 at
+  870 MB with 16 and 1.2 GB with 32. The 100 MB/s for one thread is what
   held level 2 back, so the read limit grows with the threads; verify, import and restore keep 100 MB/s, and so do
   plain copies. zstd's calls run on a thread of their own (`Packer`): with several workers one call can take many
   seconds, and Python handles a stop only between calls. A stop removes the partial file and ends the process without
   waiting for the pieces still being compressed (`finish`). While the game saves, nothing is read or written; the
   workers may still finish the pieces they have. The log's `Backups:` line at the start names the threads. Measured
   (Ryzen 5 5500, 6 cores, 12 threads, no game, nice 19, reads limited as above; five saves of 0.3-0.86 GB, level 4 on
-  the 0.31 GB one only): seconds per GB of save, CPU seconds per GB, highest memory:
+  the 0.31 GB one only, with 4 threads also on the 0.86 GB one, which compresses less): seconds per GB of
+  save, CPU seconds per GB, highest memory:
 
   | Level | 1 thread | 2 threads | 4 threads | 8 threads |
   |---|---|---|---|---|
   | 1 (zstd 1) | 10, 4.2, 50 MB | 5.1, 4.4, 90 MB | 2.7, 4.4, 90 MB | 2.8, 4.6, 130 MB |
   | 2 (zstd 3) | 10, 7.6, 50 MB | 5.2, 7.2, 120 MB | 3.2, 8.4, 160 MB | 3.1, 8.9, 230 MB |
   | 3 (zstd 9) | 21, 20, 60 MB | 12, 25, 230 MB | 9.6, 37, 310 MB | 9.1, 56, 560 MB |
-  | 4 (zstd 19) | 148, 145, 140 MB | 100, 182, 410 MB | 76, 204, 710 MB | 51, 205, 1.1 GB (not used) |
+  | 4 (zstd 19) | 148, 145, 140 MB | 100, 182, 410 MB | 76-113, 204-432, 710-870 MB | 51, 205, 1.1 GB (not used) |
 
 - **Format.** `<YYYY-MM-DD_HH-MM-SS>_<reason>_<name>.tar.zst` (zstd content checksum on) with `backup.json` last
   (sha256 and size per file, the game version, tick and save time from the header, the compression); at
@@ -868,8 +887,8 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
   disk the game saves to, or less than a tenth of the backups disk's size (at least 1 GB, at most 10 GB) free there:
   on Unraid that disk is often a pool other containers write to as well. A Backups folder that does not exist yet is
   made; one that cannot be written gives one log line, not a traceback.
-- **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`), checks
-  the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
+- **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`, at the
+  lowest priority like every backup), checks the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
   `restored-<YYYY-MM-DD_HHMM>.<ext>` (never over a file); `server.sh` loads it with `-load` and writes the name to
   `/data/.restored`, so the same `RESTORE` is not applied again. `dsp-backup list`, `verify NAME`, `extract NAME DIR`
   work in the container's console.

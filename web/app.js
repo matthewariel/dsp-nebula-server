@@ -7,7 +7,7 @@ import {
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
   headerView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
-  liveLine, importStarted, keepEstimate,
+  liveLine, importStarted, importNow, keepEstimate,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -43,8 +43,10 @@ function svg(tag, attrs, ...kids) {
 let state = null;          // the last /api/state
 let misses = 0;
 let clockSkew = 0;         // container clock minus this browser's, in seconds (from the Date header)
-const lists = { worlds: null, backups: null, settings: null, scan: null };
-const listRev = { worlds: -1, backups: -1, settings: -1 };
+const lists = { worlds: null, backups: null, settings: null, scan: null };   // scan: GET /api/import
+const listRev = {};        // the rev each list was read at
+const readAgain = () => { for (const name of ['worlds', 'backups', 'settings', 'import']) listRev[name] = -1; };
+readAgain();
 
 async function getJSON(path) {
   const res = await fetch(path, { cache: 'no-store', credentials: 'same-origin' });
@@ -80,6 +82,7 @@ async function poll() {
     misses = 0;
     state = s;
     importEnded();
+    backupEnded();
   } catch (err) {
     misses++;
   }
@@ -248,7 +251,8 @@ function showTab(t) {
   tab = t;
   try { localStorage.setItem('dsp-tab', t); } catch (err) { /* no storage */ }
   history.replaceState(null, '', `#${t}`);
-  listRev.worlds = listRev.backups = listRev.settings = -1;  // a tab opened is read again
+  readAgain();               // a tab opened is read again
+  followed = false;
   logJump = true;
   render();
   logPoll();
@@ -256,14 +260,15 @@ function showTab(t) {
 
 async function refreshLists() {
   const rev = state ? state.rev : 0;
-  const want = { server: ['worlds'], saves: ['worlds'], backups: ['backups', 'worlds', 'settings'], settings: ['settings'] }[tab];
+  const want = { server: ['worlds'], saves: ['worlds', 'import'], backups: ['backups', 'worlds', 'settings'], settings: ['settings'] }[tab];
   const names = want.filter((name) => listRev[name] !== rev);
   for (const name of names) listRev[name] = rev;
   // Asked at the same time: the tab draws once, when all of them are in.
   const got = await Promise.all(names.map((name) => getJSON(`/api/${name}`).catch(() => null)));
   let any = false;
-  got.forEach((r, i) => { if (r && r.ok) { lists[names[i]] = r; any = true; } });
+  got.forEach((r, i) => { if (r && r.ok) { lists[names[i] === 'import' ? 'scan' : names[i]] = r; any = true; } });
   if (any) drawTab();
+  if (names.includes('import')) settle();
 }
 
 // The header: hostname · port · up · next backup on the left; the versions and the status badge on the right.
@@ -309,19 +314,30 @@ function drawBanner(b) {
 }
 
 // Redraws the open tab when what it shows changed, unless an input in it has the focus (the next poll does it then).
-// The save finder's tick boxes do not count: their state is kept in `finder`.
-// A button or link that had the focus gets it back after the redraw.
+// The save finder's tick boxes do not count: their state is kept in `finder`. Nor do the fields of a save to import
+// (kept in `importDrafts`) when the import list or the import itself has news.
+// What had the focus gets it back after the redraw, a text field with its cursor.
+let lastImports = '';
 function drawTab() {
   const box = $(`tab-${tab}`);
   const act = document.activeElement;
-  if (box.contains(act) && act.matches('input:not([type=file]), textarea, select') && !act.closest('.found-list')) return;
+  const imports = tab === 'saves' ? JSON.stringify([lists.scan, state && state.job]) : '';
+  if (box.contains(act) && act.matches('input:not([type=file]), textarea, select') && !act.closest('.found-list')
+    && !(act.closest('.import-row') && imports !== lastImports)) return;
   const key = tabKey(tab, state, lists[{ server: 'worlds', saves: 'worlds' }[tab] || tab],
     tab === 'backups' ? [lists.worlds, lists.settings] : 0, tab === 'saves' ? lists.scan : 0, backupFilter);
   if (key === lastTabsKey) return;
   lastTabsKey = key;
-  const had = box.contains(document.activeElement) ? focusSig(box, document.activeElement) : null;
+  lastImports = imports;
+  const had = box.contains(act) ? focusSig(box, act) : null;
+  const atNow = act === nowEl, sawNow = followed && onScreen(importPlace());
   box.replaceChildren(...{ server: drawServer, saves: drawWorlds, backups: drawBackups, settings: drawSettings }[tab]());
-  if (had) refocus(box, had);
+  if (had && !atNow) refocus(box, had);
+  // The line of an import started here, or its row when it failed, stays on the screen when the page above it grows
+  // (the new save's card), and keeps the focus.
+  const place = importPlace();
+  if (sawNow && place) place.scrollIntoView({ block: 'nearest' });
+  if (atNow && place) (place === nowEl ? nowEl : place.querySelector('input:not([type=checkbox])') || place).focus({ preventScroll: true });
   const row = jumpTo && tab === 'settings' ? document.getElementById(`setting-${jumpTo}`) : null;
   if (row) {
     jumpTo = null;
@@ -334,15 +350,20 @@ function refocus(box, had) {
   const again = [...box.querySelectorAll(had.tag)].filter((el) => focusSig(box, el).text === had.text)[had.nth];
   if (!again || again.disabled) return false;
   again.focus({ preventScroll: true });
+  if (had.at) again.setSelectionRange(...had.at);
   return true;
 }
+const onScreen = (el) => {
+  const r = el && el.getBoundingClientRect();
+  return !!r && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+};
 // What finds a focused element again after a redraw: its tag, id or text, and which of those it was.
 function focusSig(box, el) {
   const tag = el.tagName.toLowerCase();
   const text = `${el.id}|${el.getAttribute('aria-label') || ''}|${el.textContent.trim().slice(0, 80)}`;
   const nth = [...box.querySelectorAll(tag)].filter((x) => x === el
     || `${x.id}|${x.getAttribute('aria-label') || ''}|${x.textContent.trim().slice(0, 80)}` === text).indexOf(el);
-  return { tag, text, nth };
+  return { tag, text, nth, at: el.matches('input[type=text], input:not([type])') ? [el.selectionStart, el.selectionEnd] : null };
 }
 
 // An action: shows its error (or OK note) under the tabs, then reads the state again. An error stays until the next
@@ -350,10 +371,25 @@ function focusSig(box, el) {
 async function run(fn, okText) {
   const r = await fn();
   note(r && r.ok ? (okText || '') : errorText(r && r.error, r && r.message), r && r.ok ? 'ok' : 'bad');
-  listRev.worlds = listRev.backups = listRev.settings = -1;
+  readAgain();
   lastTabsKey = '';
   await poll();
   return r;
+}
+// Back up save now, on the Server and the Backups tab. What came of it is told where the button was pressed too: the
+// job's card shows one that went well on the Backups tab only.
+let backupAsked = null;    // the job's id
+const backUpNow = () => run(async () => {
+  const a = await post('/api/backups/now', {});
+  if (a.ok && a.job) backupAsked = a.job.id;
+  return a;
+}, 'Backup started.');
+function backupEnded() {
+  const job = state && state.job;
+  if (backupAsked === null || !job || job.id < backupAsked || (job.id === backupAsked && job.running)) return;
+  const mine = job.id === backupAsked;
+  backupAsked = null;
+  if (mine) note(jobView(job).tone === 'ok' && tab !== 'backups' ? `Backup made: ${job.result.backup}.` : '', 'ok');
 }
 let noteTimer = null;
 function note(text, tone) {
@@ -381,12 +417,13 @@ function jobCard() {
 function drawServer() {
   const v = serverView(state, now(), lists.worlds);
   const t = view((state && state.status) || { state: 'server-starting' }, now());
+  const time = (liveLine(state, now()) || {}).time;     // the same clock as the live line under the log (drawLive)
   const out = [];
   // Not running yet (or stopped): what the server does, with its steps, above the cards.
   if (!v.running) {
     out.push(h('div', { class: `card state ${v.tone}` },
-      h('h2', {}, v.title), h('p', {}, v.text), v.elapsed ? h('p', { class: 'muted' }, v.elapsed) : null,
-      v.rows.length ? h('ol', { id: 'track-tabs', class: 'track' }, trackRows(t, v.elapsed)) : null));
+      h('h2', {}, v.title), h('p', {}, v.text), time ? h('p', { class: 'muted live-clock' }, time) : null,
+      v.rows.length ? h('ol', { id: 'track-tabs', class: 'track' }, trackRows(t, time)) : null));
   }
   if (v.pending) {
     out.push(h('div', { class: 'card pending' }, h('p', {}, v.pending.text),
@@ -495,7 +532,7 @@ function logCard() {
       if (!logPaused) drawLog(true);
     } }, 'Pause');
     backupBtn = h('button', { type: 'button', class: 'primary',
-      onclick: () => run(() => post('/api/backups/now', {}), 'Backup started.') }, 'Back up save now');
+      onclick: backUpNow }, 'Back up save now');
     dlBtn = h('button', { type: 'button', onclick: downloadLogs }, 'Download logs');
     logPre = h('pre', { class: 'log', tabindex: '0', 'aria-label': 'Server log', 'aria-live': 'off' });
     logEmpty = h('p', { class: 'muted' }, 'Loading…');
@@ -527,6 +564,7 @@ function drawLive() {
   logLive.classList.toggle('still', v.still);
   if (text.textContent !== v.text) text.textContent = v.text;
   time.textContent = v.time;
+  for (const el of document.querySelectorAll('#tab-server .live-clock, #track-tabs .t-time')) el.textContent = v.time;
 }
 function drawLog(jump, force) {
   if (!logPre || (logPaused && !force && logPre.textContent)) return;
@@ -610,7 +648,8 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) logP
 // -- Saves (each is a world folder in saves/worlds; ids and the API keep the word world)
 
 function drawWorlds() {
-  const out = [jobCard()];
+  // An import is told in the import card, where the save's row was.
+  const out = [state && state.job && state.job.kind === 'import' ? null : jobCard()];
   out.push(h('div', { class: 'row-head' }, h('h2', {}, 'Saves'),
     disabledBtn('New save', can(state, 'new'), newWorld)));
   const cards = worldCards(lists.worlds, state);
@@ -668,35 +707,71 @@ async function deleteWorld(c) {
   if (v) run(() => post('/api/worlds/delete', { id: c.id, confirm: v.confirm }), `${c.id} moved to the trash.`);
 }
 
+// The import folder is read again: when the Saves tab opens and when something changed (refreshLists), when an import
+// ends, and every 10 s while a save in it is still settling (dsp-backup waits until its files are a minute old).
 // REVEAL: bring the first row into view, as it may be drawn above what is on the screen.
+let settling = null;
+function settle() {
+  clearTimeout(settling);
+  if (importRows(lists.scan).some((r) => r.status === 'copying')) {
+    settling = setTimeout(() => { if (tab !== 'saves') return; if (document.hidden) settle(); else checkImport(); }, 10000);
+  }
+}
 async function checkImport(reveal) {
   const r = await getJSON('/api/import').catch(() => null);
-  lists.scan = r && r.ok ? r : { sets: [], error: r && r.message };
+  if (r && r.ok) lists.scan = r;
+  else if (reveal || !lists.scan) lists.scan = { sets: [], error: r && r.message };
   lastTabsKey = '';
   drawTab();
+  settle();
   const row = reveal && tab === 'saves' ? $('tab-saves').querySelector('.import-row') : null;
   if (row) row.scrollIntoView({ block: 'nearest' });
 }
 
-// What was typed for a save that waits for its import, by source and name: { id, tick }. A redraw keeps it.
+// What was typed for a save that waits for its import, by source and name: { id, tick, error }. A redraw keeps it.
+// ERROR: what is wrong with the name, or why the import did not start; '' hides what the last import said.
 const importDrafts = {};
-let importing = null;      // the import started from this page: { job, key }
-// Its job is over: when it failed the save is still in the import folder, so the list is read again.
+let importing = null;      // the id of the import that runs
+let followed = false;      // it was started here, and the tab was not left since
+// Once it is over the import folder is read again: the save has left it, or is still there when the import failed.
 function importEnded() {
   const job = state && state.job;
+  if (job && job.kind === 'import' && job.running) importing = job.id;
   // An answer asked for before the import started still has an older job, or none.
-  if (!importing || !job || job.id < importing.job || (job.id === importing.job && job.running)) return;
-  const { job: id, key } = importing;
+  if (importing === null || !job || job.id < importing || (job.id === importing && job.running)) return;
+  if (job.id === importing && jobView(job).tone === 'ok') {
+    delete importDrafts[`${job.source}/${job.label}`];
+    lists.scan = importStarted([], lists.scan, job.label, job.source).scan;
+  }
   importing = null;
-  if (job.id === id && job.exit === 0 && (job.result || {}).ok !== false) delete importDrafts[key];
-  else checkImport();
+  if (tab === 'saves') checkImport();
+}
+
+// The import that runs and how it ended, above the rows: one element kept across redraws, so its text is read out.
+let nowEl = null;
+const importPlace = () => (nowEl && !nowEl.hidden ? nowEl : $('tab-saves').querySelector('.import-row.failed'));
+function importNowEl() {
+  if (!nowEl) {
+    nowEl = h('div', { id: 'import-now', tabindex: '-1' }, h('span', { class: 'dot', 'aria-hidden': 'true' }),
+      h('div', { class: 'now-text' }, h('p', { role: 'status' }), h('p', { class: 'muted small' }, 'A large save takes a few minutes. You can leave this page.')),
+      h('button', { type: 'button', onclick: () => run(() => post('/api/job/dismiss', { id: state.job && state.job.id })) }, 'Dismiss'));
+  }
+  const n = importNow(state && state.job, lists.scan);
+  const [, words, btn] = nowEl.children;
+  nowEl.hidden = !n;
+  nowEl.className = `import-now ${n ? n.tone : ''}`;
+  words.firstChild.textContent = n ? n.text : '';
+  words.lastChild.hidden = !n || n.tone !== 'busy';
+  btn.hidden = !n || n.id === null;
+  return nowEl;
 }
 
 function drawImport() {
   const s = lists.scan;
-  const rows = s ? importRows(s) : [];
+  const rows = s ? importRows(s, state && state.job) : [];
   return h('div', { class: 'card import' }, h('h2', {}, 'Import a save from your PC'),
     dropZone(),
+    importNowEl(),
     rows.map(importRow),
     finder.os === 'phone' ? null : finderBox(),
     uploadList(),
@@ -1009,10 +1084,13 @@ async function runUploads() {
   } finally {
     uploadsBusy = false;
   }
+  if (any) await checkImport(true);
   const left = uploadLeftovers(uploads);
   if (left) note(left, 'bad');
-  else if (any) note('Uploaded, not imported yet. Choose a name for it, then press Import.', 'ok');
-  if (any) checkImport(true);
+  else if (any) {
+    note(importRows(lists.scan).some((r) => r.ask) ? 'Uploaded, not imported yet. Choose a name for it, then press Import.'
+      : 'Uploaded, not imported yet. The page checks that it is complete; then choose a name and press Import.', 'ok');
+  }
 }
 
 function sendUpload(u) {
@@ -1066,13 +1144,25 @@ function importRow(r) {
   const d = importDrafts[key] || {};
   const at = encodeURIComponent(key);        // for ids: a save's name may hold spaces
   const idIn = h('input', { id: `import-id-${at}`, value: d.id !== undefined ? d.id : r.suggestedId, pattern: '[a-z0-9][a-z0-9_\\-]{0,39}',
-    size: 24, maxlength: 40, autocomplete: 'off', spellcheck: 'false', 'aria-describedby': `import-hint-${at}` });
+    size: 24, maxlength: 40, autocomplete: 'off', spellcheck: 'false', 'aria-describedby': `import-hint-${at} import-error-${at}` });
   const tick = r.needsConfirm ? h('input', { type: 'checkbox', id: `mm-${at}`, checked: d.tick }) : null;
-  const keep = () => { importDrafts[key] = { id: idIn.value, tick: !!(tick && tick.checked) }; };
-  idIn.addEventListener('input', keep);
-  if (tick) tick.addEventListener('change', keep);
+  const err = h('p', { class: 'row-error', id: `import-error-${at}`, role: 'alert' });
+  // What went wrong stands next to the name, until something else is typed.
+  const say = (text) => {
+    err.textContent = text;
+    err.hidden = !text;
+    idIn.setAttribute('aria-invalid', String(!!text));
+  };
+  const keep = (error) => {
+    importDrafts[key] = { id: idIn.value, tick: !!(tick && tick.checked), error };
+    say(error);
+  };
+  const refuse = (text) => { keep(text); idIn.focus(); };
+  say(d.error !== undefined ? d.error : r.error);
+  idIn.addEventListener('input', () => keep(''));
+  if (tick) tick.addEventListener('change', () => keep(''));
   const go = async (load) => {
-    if (!validId(idIn.value)) return note(ID_RULE, 'bad');
+    if (!validId(idIn.value)) return refuse(ID_RULE);
     let when = 'no';
     if (load) {
       const v = await dialog({ title: `Import and load ${idIn.value}`, choice: { name: 'when',
@@ -1080,22 +1170,30 @@ function importRow(r) {
       if (!v) return;
       when = v.when;
     }
-    run(async () => {
-      const a = await post('/api/import', { name: r.name, source: r.source, id: idIn.value, load: when,
-        ...(tick && tick.checked ? { allow_server_mismatch: true } : {}) });
-      if (a.ok) {
-        const left = importStarted(uploads, lists.scan, r.name, r.source);
-        uploads = left.uploads;
-        lists.scan = left.scan;
-        importing = { job: a.job && a.job.id, key };
-      }
-      return a;
-    }, `Importing ${idIn.value}.`);
+    const a = await post('/api/import', { name: r.name, source: r.source, id: idIn.value, load: when,
+      ...(tick && tick.checked ? { allow_server_mismatch: true } : {}) });
+    if (!a.ok) return refuse(errorText(a.error, a.message));
+    note('');
+    // The row makes way for the line that says it is being imported; a redraw of an import that failed says why.
+    importDrafts[key] = { id: idIn.value, tick: !!(tick && tick.checked) };
+    const left = importStarted(uploads, lists.scan, r.name, r.source);
+    uploads = left.uploads;
+    lists.scan = left.scan;
+    importing = a.job.id;
+    followed = true;
+    state.job = a.job;
+    lastTabsKey = '';
+    drawTab();
+    nowEl.scrollIntoView({ block: 'nearest' });
+    nowEl.focus({ preventScroll: true });
+    readAgain();
+    poll();
   };
   const c = can(state, 'import');
-  return h('div', { class: `import-row ${r.tone}${r.ask ? ' ask' : ''}` },
+  return h('div', { class: `import-row ${r.tone}${r.ask ? ' ask' : ''}${r.error ? ' failed' : ''}` },
     h('div', {}, h('b', {}, r.title), ' ', h('code', {}, r.name), ' ', h('span', { class: `badge ${r.tone}` }, r.statusText)),
     r.ask ? h('p', { class: 'ask-line' }, r.ask) : null,
+    r.hint ? h('p', { class: 'hint-line' }, r.hint) : null,
     h('p', { class: 'muted' }, [`From ${r.from}`, ...r.facts].join(' · ')),
     r.refused.length ? h('ul', { class: 'bad-list' }, r.refused.map((x) => h('li', {}, x))) : null,
     r.warnings.length ? h('ul', { class: 'warn-list' }, r.warnings.map((x) => h('li', {}, x))) : null,
@@ -1103,9 +1201,10 @@ function importRow(r) {
       tick ? h('label', { class: 'tick', for: tick.id }, tick, ' Import anyway (the .server file does not match)') : null,
       h('div', { class: 'name-row' }, h('label', { for: idIn.id }, 'Save name'), idIn,
         h('span', { class: 'small', id: `import-hint-${at}` }, 'Lowercase letters, digits, - and _.')),
+      err,
       h('div', { class: 'actions' }, disabledBtn('Import', c, () => go(false), { class: 'go' }),
         disabledBtn('Import and load', c, () => go(true), { class: 'go2' })),
-    ] : null);
+    ] : r.error ? err : null);
 }
 
 // -- Backups
@@ -1113,10 +1212,17 @@ function importRow(r) {
 let backupFilter = '';
 function drawBackups() {
   const g = backupGroups(lists.backups, lists.worlds, backupFilter);
-  const sel = h('select', { 'aria-label': 'Save', onchange: (ev) => { backupFilter = ev.target.value; lastTabsKey = ''; drawTab(); } },
+  // Without the focus the tab is redrawn at once (drawTab waits for a field that has it); the new list then gets it.
+  const sel = h('select', { id: 'backup-filter', 'aria-label': 'Save', onchange: (ev) => {
+    backupFilter = ev.target.value;
+    lastTabsKey = '';
+    ev.target.blur();
+    drawTab();
+    $('backup-filter').focus({ preventScroll: true });
+  } },
     g.options.map((o) => h('option', { value: o.id, selected: o.id === g.filter ? true : null }, o.label)));
   const out = [jobCard(), h('div', { class: 'row-head' }, h('h2', {}, 'Backups'), sel,
-    disabledBtn('Back up save now', can(state, 'backup'), () => run(() => post('/api/backups/now', {}), 'Backup started.')))];
+    disabledBtn('Back up save now', can(state, 'backup'), backUpNow))];
   if (!lists.backups) out.push(h('p', { class: 'muted' }, 'Loading…'));
   else if (!g.rows.length) out.push(h('p', { class: 'muted' }, 'No backups of this save yet.'));
   if (g.rows.length) {
@@ -1158,12 +1264,13 @@ function backupSettings(g) {
   const id = g.filter === 'all' ? lists.worlds && lists.worlds.active : g.filter;
   const known = ((lists.worlds && lists.worlds.worlds) || []).find((x) => x.id === id);
   const keepRow = v.backups.find((r) => r.key === 'backup_keep');
+  const disk = (state && state.disk && state.disk.backups) || {};
   const estimate = () => {
     const keep = String(gets.backup_keep()).trim();
     const e = keepEstimate({ list: lists.backups && lists.backups.backups, world: g.filter, active: lists.worlds && lists.worlds.active,
       name: (known && known.name) || id, keep: /^\d+$/.test(keep) && Number(keep) <= (keepRow.max || 1000) ? Number(keep) : NaN, extras: gets.backup_activity() && Number(gets.backup_every()) > 0,
       compressed: Number(gets.backup_compression()) > 0,
-      free: state && state.disk && state.disk.backups ? state.disk.backups.free : undefined });
+      free: disk.free, reserve: disk.reserve });
     size.textContent = lists.backups ? e.text : '';
     size.className = e.low ? 'warn-text' : 'muted';
   };
