@@ -824,6 +824,10 @@ renames it (`_autosave_0` to `_3`); a renamed file is never written again. `_las
 every stop (and by Nebula's save command); the one before is kept as `_lastexit_prev` (see Stop time-outs). Once the game has shown an error (`GameMain.errored`: any exception it
 reports, such as the UI minimap's on some saves on a headless server), it writes every autosave over
 `_autosave_errored` in place instead (`GameSave.AutoSaveAfterErrored`: no `_autosave_tmp`, no rename).
+It writes it once more when it closes (`GameMain.End`), just after Nebula's exit save, and then without a `.server`
+file, since Nebula's session has ended: loaded, every player would be new. So when `_autosave_errored` is the newest
+save, the save of the same moment (3600 ticks and 15 minutes at most apart) with a newer `.server` file is taken in its
+place (`with_players`): at a start, when a switch files the save away, and for backups. 1.0 and 1.1.0 did not do this.
 
 - **Triggers.** The keeper, started by `server.sh` once the game process runs: after `==== Game load completed ====`
   the save that was loaded (when its header identity, the save time and game tick, is not backed up yet); then,
