@@ -874,8 +874,8 @@ While it runs, that save has no row although the folder still holds it; when it 
 why. With `load_error` in the result ({`error`, `message`}, in place of `load`) the save is imported and only its load was
 refused: the line says so, in amber. The tab has no other card for an import.
 
-**Notes and finished actions.** The note under the tabs goes after 8 s or with a change of tab; an error stays until the
-next action. A finished job that went well shows only on its own tab (import: Saves; backup, restore, verify:
+**Notes and finished actions.** The note under the tabs stays in view while the page scrolls. It goes after 8 s or with a change of tab; an error stays until
+the next action. A finished job that went well shows only on its own tab (import: Saves; backup, restore, verify:
 Backups); running and failed ones, and a backup that was skipped, show on Server, Saves and Backups. A backup asked for
 on the Server tab also gives a note there once it is made.
 
