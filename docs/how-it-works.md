@@ -934,7 +934,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   Only names of that form are deleted. The newest is not the one with the latest name: names have the container's local
   time, which goes back with another `TZ`, at the end of summer time and with a clock that was wrong at boot, and the
   new backup would be deleted as the oldest. So each has an `order` in its `backup.json` and its `.<name>.meta.json`: the
-  time in seconds since 1970, and always at least one more than any other backup of the save (`next_backup`). Without it (1.1.0 and older)
+  time in seconds since 1970, and always at least one more than any other backup of the save (`next_backup`). The
+  small record is written before the backup and again after it, so a full disk or a kill leaves none without. Without it (1.1.0 and older)
   `created` counts (UTC, in the same records), and for the archives of 1.0, which have no record next to them, the
   file's own time (for a plain backup whose record is damaged, its oldest file's), unless it is more than 27 hours from
   the name's. A name that is taken gets the next free second.

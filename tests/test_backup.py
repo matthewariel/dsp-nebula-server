@@ -675,8 +675,15 @@ class Clock(Base):
         first = self.backup(1, t, BACKUP_COMPRESSION="1" if HAVE_ZSTD else "0")
         self.backup(2, t)  # the same second again: a name of its own, also next to an archive
         self.assertEqual(len(bk.entries(self.backups)), 2)
-        with mock.patch.object(bk, "write_json", side_effect=OSError(28, "No space left on device")):
-            last = self.backup(3, t - 36000)
+        real, calls = bk.write_json, []
+
+        def full(*a, **k):  # the disk is full at the end of the backup
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError(28, "No space left on device")
+            return real(*a, **k)
+        with mock.patch.object(bk, "write_json", full):
+            last = self.backup(3, t - 5 * 365 * 86400)
         self.assertNotIn(first, [p.name for p in self.backups.iterdir()])
         self.backup(4, t - 36000)
         self.assertIn(last, [p.name for p in self.backups.iterdir()])

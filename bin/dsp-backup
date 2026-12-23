@@ -1694,6 +1694,15 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
         dsv_st = next((st for n, _, st in opened if n == f"{stem}.dsv"), None)
         if server and dsv_st and not (dsv_st.st_mtime - 600 <= server.st_mtime <= dsv_st.st_mtime + 5):
             meta["note"] = "the .server file may belong to another save than the .dsv"
+
+        def record(**more):
+            try:
+                write_json(meta_path(final), {**{k: v for k, v in meta.items() if k != "files"}, **more})
+            except OSError:
+                pass
+        # The small record is there before the backup is: without its order (a disk that is full at the end, a kill) it
+        # could be taken for an old one (prune).
+        record()
         if cfg.level is None:
             shutil.rmtree(partial, ignore_errors=True)
             partial.mkdir()
@@ -1734,17 +1743,8 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
                             z.given_up = True
                             raise
                 sink.sync()
-        try:
-            os.utime(partial, (order, order))  # entry_order goes by it when the small record below is missing
-        except OSError:
-            pass
         os.replace(partial, final)
-        try:
-            small = {k: v for k, v in meta.items() if k != "files"}
-            small["size"] = size_of(final)
-            write_json(meta_path(final), small)
-        except OSError:
-            pass
+        record(size=size_of(final))
         try:
             fd = os.open(cfg.backups, os.O_RDONLY)
             os.fsync(fd)
@@ -1757,6 +1757,8 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
             shutil.rmtree(partial, ignore_errors=True)
         else:
             partial.unlink(missing_ok=True)
+        if not final.exists():
+            meta_path(final).unlink(missing_ok=True)
         raise
     finally:
         for _, f, _ in opened:
@@ -2379,6 +2381,9 @@ class Keeper:
         for p in [*root.glob(".*.partial"), *root.glob("*/.*.partial")] if root.is_dir() else []:
             if p.parent == root or WORLD_ID.fullmatch(p.parent.name):
                 shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+                backup = p.with_name(p.name[1:-len(".partial")])
+                if not backup.exists():
+                    meta_path(backup).unlink(missing_ok=True)
 
     def step_backup(self):
         if not self.cfg.on or self.busy():
