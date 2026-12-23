@@ -2715,8 +2715,20 @@ class EnvWins(Base):
         quiet(self.mp(**off).apply)
         quiet(self.mp(**off).change, {"set": {"commands_password": ""}})
         quiet(self.mp(**off).apply)
-        quiet(self.mp().apply)
+        _, err = quiet(self.mp().apply)
         self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["commands_password"]), ("false", ""))
+        self.assertIn("player commands were turned on, but there is no password for them", err)
+
+    def test_variables_that_go_leave_no_warning(self):
+        """On by the variables only: without them the WebUI's own "off" is back, which is no problem to warn about."""
+        self.path.write_text(NEBULA_CFG)
+        env = {"ENV_WINS": "on", "PLAYER_COMMANDS": "on", "COMMANDS_PASSWORD": "from-env", "AUTO_PAUSE": "off"}
+        quiet(self.mp(**env).apply)
+        self.assertEqual(self.cfg_now()["commands_on"], "true")
+        _, err = quiet(self.mp().apply)
+        self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["auto_pause"]), ("false", "true"))
+        self.assertIn("Multiplayer: applied commands_on off", err)
+        self.assertNotIn("WARNING", err)
 
     def test_commands_on_waits_for_apply_with_a_fixed_password(self):
         self.path.write_text(NEBULA_CFG)
