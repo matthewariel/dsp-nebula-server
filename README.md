@@ -89,7 +89,8 @@ docker compose logs -f      # open http://localhost:8479/ when the log asks for 
 
 Everything is kept in `./dsp-nebula/`. The compose file sets only what Docker needs; the settings are in the
 WebUI, and the compose file lists the variables that can give them a first value as comments (see
-[Environment variables](#environment-variables-compose--docker-run)).
+[Environment variables](#environment-variables-compose--docker-run)). To run it from the compose file alone, with
+no WebUI: see [Without the WebUI](#without-the-webui).
 
 ### docker run
 
@@ -221,12 +222,62 @@ done in the container's console (`dsp-backup world ...`, `dsp-backup settings ..
 work as in 1.0 (see [Environment variables](#environment-variables-compose--docker-run)). *WebUI* is
 read at a start only: changing it in the template restarts the server (it saves first), also to turn the WebUI back on.
 
-A variable only gives a setting its first value, so to change one later use the console (Unraid: container icon >
-*Console*), then restart the container:
+Settings then come from your variables (*[Without the WebUI](#without-the-webui)*, the easier way) or from the
+console. Without `ENV_WINS=on` a variable only gives a setting its first value, so to change one later use the console
+(Unraid: container icon > *Console*), then restart the container:
 
 - `dsp-backup settings show` lists every setting, its value and where it comes from.
 - `echo '{"set":{"workers":"8"}}' | dsp-backup settings set` sets one (the names are the ones `show` lists).
 - `dsp-backup settings reset workers` goes back to the variable's value (or the default).
+
+### Without the WebUI
+
+For Docker Compose or `docker run` users who want everything in one file:
+[docker-compose.headless.yml](docker-compose.headless.yml) runs the server with `WEBUI=off` and `ENV_WINS=on`.
+
+```
+curl -O https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/docker-compose.headless.yml
+printf '%s' 'your join password' > join_password.txt && chmod 600 join_password.txt
+docker compose -f docker-compose.headless.yml up -d
+docker compose -f docker-compose.headless.yml logs -f
+```
+
+The user in `PUID` must be able to read `join_password.txt`. If you made it as root, give it to that user
+(`chown 1000 join_password.txt` with the example's `PUID`), or the server does not start.
+
+- **The Steam sign-in needs a browser once,** at the first start, and again if Steam asks for a new sign-in. The log
+  says when, with the address. The page closes by itself afterwards.
+- **`ENV_WINS=on`:** every settings variable with a value wins over the WebUI, at every start. To change a setting,
+  edit the file and run `up -d` again: the server saves, stops and starts with the new value. A variable that is empty
+  or left out leaves its setting alone. `WEBUI=off` does not turn this on by itself.
+- **Already have a server?** Check your variables before you turn `ENV_WINS` on, `BACKUP_KEEP` first: the 1.0 template
+  set it to `12`. If you raised the number in the WebUI since then, the variable's lower one counts again, and the next
+  backup deletes the older backups over it. The log names each value that replaces another one.
+- A value that came from a variable at an earlier start without `ENV_WINS` stays when you take the variable away. The
+  log says so at each start. To go back to the default: `dsp-backup settings reset mods` in the console (or
+  `extra_args`, `nebula_version`, ...), then restart.
+- One log line at each start names the variables in use. A value that is not valid is named in the log and sets
+  nothing.
+- **It works with the WebUI too.** The settings your variables set are greyed out there, with a badge such as *set by
+  BACKUP_KEEP*; the others can be changed as usual. The value set in the WebUI is kept and is used again when the
+  variable is gone.
+- **Passwords:** `JOIN_PASSWORD` and `COMMANDS_PASSWORD`, or better `JOIN_PASSWORD_FILE` and `COMMANDS_PASSWORD_FILE`
+  with the path of a file that holds the password (a Docker secret, as in the example; the user `PUID` must be able to
+  read it). A password in a plain variable can be read with `docker inspect`. Neither is written to the log or to
+  *Download logs*, and Steam and the game do not get the variables. In a Compose file, put a plain password in quotes
+  and write each `$` as `$$`, or Compose changes it; a file is taken exactly as written.
+- **To change the password in the file,** edit it, then run
+  `docker compose -f docker-compose.headless.yml up -d --force-recreate`. A plain `up -d` does not notice the change,
+  and the old password goes on working.
+- **If the join password cannot be used** (no such file, not readable, longer than 64 characters, a space at either
+  end) and no other one is set, the server does not start, and the log says why. If you remove a password variable, the
+  last password stays. With no join password anywhere the server is open to anyone; the log warns when the variable is
+  there but empty. To really remove a password, take the variable away first, then use *Settings > Multiplayer* in the
+  WebUI, or in the console
+  `echo '{"set":{"join_password":""}}' | dsp-backup multiplayer set` (or `commands_password`), and restart.
+- **Updates:** with `AUTO_UPDATE=on` the game, Nebula and the mods update by themselves (see [Updating](#updating)). The
+  image itself updates with `docker compose -f docker-compose.headless.yml pull`, then `up -d`. A tool that does this
+  for you must give the container its 150 seconds to stop.
 
 ## Folders
 
@@ -285,40 +336,57 @@ Every setting is set in the WebUI:
 - *Backups > Backup settings*: on or off, how often, how many, compression and its threads (see [Backups](#backups)).
 
 Each setting shows where its value comes from: *default*, *seeded from template* (a variable gave the first
-value) or *set here*. Settings marked *Applies at the next restart* are read when the server starts; after a
-change the card offers *Restart when nobody is on* and *Restart now*. *Steam wait* is used at the next start of
+value), *set here*, or *set by* a variable (only with `ENV_WINS=on`; see
+[Without the WebUI](#without-the-webui)). Settings marked *Applies at the next restart* are read when the server
+starts; after a change the card offers *Restart when nobody is on* and *Restart now*. *Steam wait* is used at the next start of
 the server (it only matters then) and needs no restart of its own. The others apply at once (within 15 seconds).
 The values are kept in `data/settings.json`.
 
 The Unraid template only has what Docker itself needs: the game port, the WebUI port, *Appdata* and *Backups*,
 and under *Show more settings* *WebUI* (on or off), `PUID` and `PGID`. An older template's variables (from 1.0 or a
 1.1 test build) stay in your container until you remove them (*Edit*, then *Remove* next to each); they do no harm,
-since they only seed a first value.
+since they only seed a first value (as long as `ENV_WINS` is not `on`).
 
 ### Environment variables (Compose / docker run)
 
-With Compose or `docker run` you can still give a setting its first value with a variable. **The WebUI wins:** a
-variable only sets the first value (the first start, or the first start after an update to 1.1), which is stored
-and shown as *seeded from template*. Change it in the WebUI afterwards (*set here*); a later change of the variable
+With Compose or `docker run` you can still give a setting its first value with a variable. **The WebUI wins** (unless
+`ENV_WINS` is `on`, see [Without the WebUI](#without-the-webui)): a variable only sets the first value (the first
+start, or the first start after an update to 1.1), which is stored and shown as *seeded from template*. Change it in the WebUI afterwards (*set here*); a later change of the variable
 is then ignored, and the log says so at the next start. To take the variable's value again, press *Use template
 value* next to the setting (the WebUI shows *Template says ... (ignored)* there). A number out of range is moved
 into it (a value above 0 never becomes 0) and a fraction is rounded, with a line in the log. Any other value that
 is not valid is ignored with a line in the log, and the default applies.
+
+*First value only* below: with `ENV_WINS=on` it is the value at every start instead.
+
+**Core variables**
 
 | Variable | What it does |
 |---|---|
 | `PUID`, `PGID` | Owner of the files. Unraid: `99` and `100`; most Linux systems: your own user, `1000`. Read at every start. |
 | `WEBUI` | `on` (default): the WebUI runs all the time. `off`: only the setup page, when a sign-in needs it. See [WEBUI=off](#webuioff). Read at every start. |
 | `LOGIN_URL` | The WebUI's address, only for the log line that asks for the sign-in. |
+| `ENV_WINS` | `off` (default): a settings variable gives a first value only. `on`: every settings variable with a value wins over the WebUI, at every start. See [Without the WebUI](#without-the-webui). |
+| `JOIN_PASSWORD` | Only with `ENV_WINS=on`. The password players type to join, up to 64 characters. Or `JOIN_PASSWORD_FILE`: the path of a file that holds it. |
 | `AUTO_UPDATE` | First value only (*Settings > Updates*). `on` (default): the game, Nebula and the mods update by themselves. `off`: never look. See [Updating](#updating). |
 | `UPDATE_CHECK_HOURS` | First value only. How often a running server looks for updates, default `6`. `0`: only at a start. |
-| `NEBULA_VERSION` | First value only. Empty (default): the newest Nebula, kept up to date. A version number such as `0.9.27` pins it; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
 | `MODS` | First value only (*Settings > Game > Extra mods*). More mods from Thunderstore, as `Author-Name` (kept at the newest version) or `Author-Name-1.2.3` (that version), separated by spaces. Their dependencies are added too. |
-| `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
-| `WORKERS` | First value only. Simulation worker threads: `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or a number from 0 to 999. See [CPU](#cpu-worker-threads-and-pinning). |
-| `STEAM_OFFLINE` | First value only. `1` (default) runs Steam offline, which is meant to leave your account free for your own PC. `0`: online, only for a server with its own Steam account. |
 | `BACKUP_KEEP` | First value only (*Backups > Backup settings*). Backups to keep per save, default `12`. `0`: no backups. See [Backups](#backups). |
 | `BACKUP_EVERY` | First value only. Minutes between backups while the server runs, default `60`. `0`: only at start and before updates. |
+| `AUTO_PAUSE` | Only with `ENV_WINS=on`. `on` (Nebula's default): the game stops while no player is connected. `off`: it goes on. |
+| `SAVE` | Not a setting: a one-shot action. A save's id to switch to (see [Saves](#saves)), or the name of a save file in the running save's Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. A switch already under way finishes first. In the WebUI: *Saves* > *Load*. |
+| `RESTORE` | Not a setting: a one-shot action. The name of a backup to restore once at the next start. In the WebUI: *Backups* > *Restore*. See [Restore](#restore). |
+
+**Rarely needed**
+
+| Variable | What it does |
+|---|---|
+| `PLAYER_COMMANDS` | Only with `ENV_WINS=on`. `on`: the `/server` commands in the game chat (see [Player commands and passwords](#player-commands-and-passwords)). They stay off without a password for them. Nebula's default is `off`. |
+| `COMMANDS_PASSWORD` | Only with `ENV_WINS=on`. The password for player commands. Or `COMMANDS_PASSWORD_FILE`, as above. |
+| `INVINCIBLE` | Only with `ENV_WINS=on`. `on`: players can't be hurt. Nebula's default is `off`. |
+| `NEBULA_VERSION` | First value only. Empty (default): the newest Nebula, kept up to date. A version number such as `0.9.27` pins it; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
+| `WORKERS` | First value only. Simulation worker threads: `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or a number from 0 to 999. See [CPU](#cpu-worker-threads-and-pinning). |
+| `STEAM_OFFLINE` | First value only. `1` (default) runs Steam offline, which is meant to leave your account free for your own PC. `0`: online, only for a server with its own Steam account. |
 | `BACKUP_COMPRESSION` | First value only. `0` to `4`, default `2`. See [Backups](#backups). |
 | `BACKUP_THREADS` | First value only. CPU threads that compress a backup: `auto` (default), a quarter of those the container may use (1 to 8; 1 with a CPU limit), or a number from 1 to 64. See [Backups](#backups). |
 | `BACKUP_ACTIVITY` | First value only. `on` (default): an extra backup after big changes, between the timed ones. `off`: only the timed ones. See [Backups](#backups). |
@@ -327,8 +395,7 @@ is not valid is ignored with a line in the log, and the default applies.
 | `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`. |
 | `STEAM_WAIT` | First value only. Seconds a start waits for Steam before giving up, default `180`. |
 | `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
-| `SAVE` | Not a setting: a one-shot action. A save's id to switch to (see [Saves](#saves)), or the name of a save file in the running save's Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. A switch already under way finishes first. In the WebUI: *Saves* > *Load*. |
-| `RESTORE` | Not a setting: a one-shot action. The name of a backup to restore once at the next start. In the WebUI: *Backups* > *Restore*. See [Restore](#restore). |
+| `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
 
 `SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Restore*
 buttons do the same without a restart, so they are not in the Unraid template or on the Settings tab. The advanced
@@ -366,6 +433,9 @@ Multiplayer*):
     `load`, `list` and `info`. Keep player commands off and use the WebUI as the admin panel. Per-player admins
     are planned.
 - **Pause when nobody is on** (on by default) and **Players can't be hurt** (off by default).
+
+With `ENV_WINS=on` variables can set all five (`JOIN_PASSWORD`, `PLAYER_COMMANDS`, `COMMANDS_PASSWORD`, `AUTO_PAUSE`,
+`INVINCIBLE`): see [Without the WebUI](#without-the-webui).
 
 The game reads these when it starts, so a change applies at the next restart: the card offers *Restart when
 nobody is on* (after 5 minutes with nobody connected) and *Restart now* (only while nobody is connected).
@@ -567,6 +637,17 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   With only 4 cores, which the game already kept busy, it ran about 6 % slower while a backup compressed at `2` (34.2
   to 32.0 ticks per second; 0.7 % over the whole run). At `4` each backup keeps a core busy about 15 times as long as
   at `2`.
+  With several threads, measured on a 2 GB save that keeps the server busy all the time (median of 3 runs, nobody connected):
+
+  | CPU threads for the container | Compression, threads | Game slower during a backup | For | Game time lost per backup |
+  |---|---|---|---|---|
+  | 16 | `2`, 1 thread | 3.6 % | 31 s | 1.1 s |
+  | 16 | `2`, *Auto* (4) | 11 % | 11 s | 1.2 s |
+  | 32 | `2`, *Auto* (8) | 5.7 % | 12 s | 0.6 s |
+  | 16 | `3`, *Auto* (4) | 20 % | 20 s | 4.0 s |
+
+  So *Auto* costs about the same in all as one thread, only shorter and a little stronger, and `3` costs the game three times as
+  much for a file about 2 % smaller. A server with time to spare (60 ticks per second and idle cores) was not part of this.
 - **Size:** how much smaller a backup is depends far more on the save than on the setting. Measured on five
   saves of 0.3-0.86 GB, one core of a recent desktop CPU (older or low-power CPUs take 2-3 times longer):
 
