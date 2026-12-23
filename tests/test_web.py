@@ -9,6 +9,7 @@ wake-ups, memory, nice 19, too many connections, a connection that never sends).
 Each test starts dsp-web on a free port with its own folders. A stand-in dsp-backup records what it was asked.
 Usage: python3 tests/test_web.py"""
 import base64
+import fcntl
 import hashlib
 import hmac
 import importlib.machinery
@@ -1114,12 +1115,20 @@ class MoveBackups(RealBackend):
         self.assertEqual(d["count"] + job["result"]["moved"], 3)
         # dsp-web ends during a move: the move stops as well, with nothing half done.
         self.post("/api/backups/move")
-        deadline = time.time() + 60
-        while time.time() < deadline and not list(self.backups.glob("main/.*.moving")):
+        deadline, seen = time.time() + 60, []
+        while time.time() < deadline and not seen:
+            seen = list(self.backups.glob("main/.*.moving"))
             time.sleep(0.02)
+        self.assertTrue(seen, "no move was under way")
         self.stop()
-        while time.time() < deadline and list(self.backups.glob("main/.*.moving")):
-            time.sleep(0.05)
+        with open(self.data / ".move.lock") as lock:  # the move has it until it has ended, at its next safe point
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.time(), deadline, "the move goes on")
+                    time.sleep(0.02)
         have = [p.name for d in (self.old, self.backups) for p in (d / "main").iterdir()]
         self.assertEqual(sorted(have), sorted(f"2026-12-20_{h:02}-00-00_hourly__autosave_0.tar.zst" for h in range(3)))
 
