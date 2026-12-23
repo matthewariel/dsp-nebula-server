@@ -8,6 +8,7 @@ import {
   headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
   liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, setClock, stopDialog,
+  rollBackText,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -1393,10 +1394,7 @@ async function restoreNew(b) {
 async function rollBack(b) {
   const running = b.running;
   const name = b.worldName || b.world;
-  const text = `This puts ${name} back to ${b.when}. What came after is replaced; a copy of it is kept in the save's `
-    + 'previous/ folder' + (running ? ', and the newest save is backed up first.' + (state && state.status
-      && state.status.state === 'stopped' ? '' : ' This save is running: the server restarts for it.') : '.') + ' To keep playing the newer save, use Restore as a copy instead.';
-  const v = await dialog({ title: `Roll back ${name}`, text,
+  const v = await dialog({ title: `Roll back ${name}`, text: rollBackText(b, state, lists.backups && lists.backups.keep),
     choice: running ? { name: 'when', options: loadDialog({ id: b.world }, state).options } : null,
     ok: 'Roll back', danger: true });
   if (!v) return;

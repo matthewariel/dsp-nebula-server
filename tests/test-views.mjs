@@ -240,6 +240,15 @@ eq('load: now names the players', 'Now (3 players will be disconnected)', ld.opt
 eq('load: large save note', true, ld.text.includes('large save'));
 eq('load: confirm text', '1 player is connected and will be disconnected. Load now anyway?', ld.confirmNow(1));
 eq('load: nobody on', 'Now', V.loadDialog(list.worlds[2], ok).options[1].label);
+{ // what the Roll back dialog promises is what dsp-backup does: previous/ only for a save that is not running, a backup only with backups on
+  const b = { world: 'two', worldName: 'Two', when: 'yesterday 10:00' }, end = ' To keep playing the newer save, use Restore as a copy instead.';
+  eq('roll back: a save that is not running', "This puts Two back to yesterday 10:00. What came after is replaced; a copy of it is kept in the save's previous/ folder." + end, V.rollBackText(b, ok, 12));
+  eq('roll back: the same with backups off', V.rollBackText(b, ok, 12), V.rollBackText(b, ok, 0));
+  const run = { ...b, running: true };
+  eq('roll back: the running save', 'This puts Two back to yesterday 10:00. What came after is replaced; the newest save is backed up first. This save is running: the server restarts for it.' + end, V.rollBackText(run, ok, 12));
+  eq('roll back: the running save, backups off', 'This puts Two back to yesterday 10:00. What came after is replaced. Backups are off, so the newest save is not backed up first. This save is running: the server restarts for it.' + end, V.rollBackText(run, ok, 0));
+  eq('roll back: the server is stopped, no restart is promised', 'This puts Two back to yesterday 10:00. What came after is replaced; the newest save is backed up first.' + end, V.rollBackText(run, S('stopped'), 12));
+}
 
 // --- import rows
 const scan = { sets: [

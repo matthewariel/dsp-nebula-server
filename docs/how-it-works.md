@@ -445,7 +445,7 @@ carries it out. An update restart pending at the same time is done by the same r
 `==== Game load completed ====` (`world loaded`; status.json then says `server-running`). The game ending before
 that (`server.sh` greps the log) or `WORLD_LOAD_TIMEOUT_MIN` (30) passing (the keeper) runs `world failed`: a
 request back to the world before (`back: true`), `switch_failed` with the log's last error line. When the world gone
-back to fails too, or there was none: `needs_attention`, and `server.sh` waits (no cpu, no restart loop) for a new
+back to fails too, or there was none: `needs_attention`, and once the game has ended (after a time-out it is left running) `server.sh` waits (no cpu, no restart loop) for a new
 request (SIGHUP) or a stop; a restart or reboot keeps it waiting (`world apply --final`), and *Try again* (`world
 retry`) gives the world one more go. The health check stays healthy while it waits (an autoheal restart would only
 land there again).
@@ -458,8 +458,8 @@ is replaced, or SAVE is emptied (which clears the record).
 
 **Backups per world.** `Config.world` is `DSP_WORLD` (set by `server.sh`) or the state's `active`; backups go to
 `backups/<world>/`, `backup.json` and the small `.<name>.meta.json` next to each backup carry `world`. Prune keeps
-`BACKUP_KEEP` per world (plus the 1.0 ones for `main`); other worlds get no new backups, and the disk-fit warning
-counts what their backups take. `RESTORE` takes the running world's backups (and 1.0 ones); `world restore` the rest.
+`BACKUP_KEEP` per world (for `main` the 1.0 ones count too and are deleted like the others); other worlds get no new backups, and the disk-fit warning
+counts what their backups take. `RESTORE` takes the running world's backups (for `main` the 1.0 ones too); `world restore` the rest.
 
 ### Interface for the WebUI (stable)
 
@@ -470,7 +470,7 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 
 | Command | Result fields |
 |---|---|
-| `world list` | `active`, `since`, `worlds_folder`, `save_override` (SAVE as set), `request`, `pending_load`, `switch_failed`, `needs_attention`, `ignored` [{`name`, `why`}], `worlds` [{`id`, `name`, `running`, `created`, `source`, `last_played`, `size`, `large` (>= 1 GB), `has_save`, `has_server`, `mod_files`, `backups` (count), `save`: {`file`, `game_name`, `saved_with`, `game_tick`, `play_time_h`, `save_time_utc`, `galaxy_seed`, `star_count`, `dark_fog`, `resource_multiplier`, `length_ok`} or null}] |
+| `world list` | `active`, `since`, `worlds_folder`, `save_override` (SAVE as set), `request`, `pending_load`, `switch_failed`, `needs_attention`, `ignored` [{`name`, `why`}], `worlds` [{`id`, `name`, `running`, `created`, `source`, `last_played`, `size`, `large` (>= 1 GB), `has_save`, `has_server`, `mod_files`, `galaxy_seed` and `star_count` (without a save: from `world.json`), `backups` (count), `save`: {`file`, `game_name`, `saved_with`, `game_tick`, `play_time_h`, `save_time_utc`, `galaxy_seed`, `star_count`, `dark_fog`, `resource_multiplier`, `length_ok`} or null}] |
 | `world status` | `active`, `since`, `previous`, `request`, `pending_load`, `switch_failed` {`world`, `back_to`, `error`, `at`}, `needs_attention` {`world`, `error`, `at`}, `save_override`, `server_running` |
 | `world scan` | `folder`, `installed_game`, `ignored`, `sets` [{`name`, `source` (import or save-folder), `files`, `size`, `save` {header fields}, `status` (ok, warn, needs-confirm, copying, refused), `refused` [text], `warnings` [{`code` (older, no-server, server-mismatch, mods), `text`}], `mod_files`, `suggested_id`}] |
 | `world import NAME [--id ID] [--name TEXT] [--source import\|save-folder] [--allow-server-mismatch] [--load [--now [--force]]]` | `id`, `name`, `warnings`, `load` (as `world load`). The display name: TEXT, else ID when it is given and is not the `suggested_id`, else the in-game name (which stays in `save.game_name`) |
@@ -483,7 +483,7 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world backups` | `folder`, `keep`, `backups` [{`name`, `world`, `legacy`, `reason`, `time`, `size`, `compressed`, `game_version`, `stem`, `play_time_h`}] |
 | `world restore BACKUP --over ... [--by web]` | also `world`: the world it restores over (the backup's own, not always the running one) |
 | `world verify BACKUP` | `backup`, `world`, `legacy`, `files`, `stem`, `game_version`; at the lowest priority and 100 MB/s |
-| `world move-backups` | `moved`, `bytes`, `left` [{`name`, `why`}], `stopped` (why it ended early, or ""), `cancelled`, `over` and `over_later` (moved ones over Backups to keep: of the running save, of the others); `refused` with `same` when both folders are one; `busy` while another move runs. See Backups, Moving old backups |
+| `world move-backups` | `moved`, `bytes`, `left` [{`name`, `why`}], `stopped` (why it ended early, or ""), `cancelled`, `over` and `over_later` (moved ones over Backups to keep: of the running save, of the others); `refused` when both folders are one (with `same`, unless the paths already show it); `busy` while another move runs. See Backups, Moving old backups |
 | `world dismiss` | `dismissed`: closes the `switch_failed` note |
 | `world retry` | `signalled`: with `needs_attention` or a journal, SIGHUP to `server.sh` (the switch resumes, or the world loads again); otherwise `refused` |
 | `now manual --json` | `backup` (its name as `world backups` lists it, or null) and `skipped` (why not); `busy` (exit 5) while another backup is written or moved: it and the keeper's worker share the non-blocking `flock` `data/.backup.lock` |
@@ -612,7 +612,7 @@ environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook'
   (`SETTINGS_RETIRED`) and never read; a `UPS` still set gets one line at each start from `server.sh`
   (`Settings: UPS=... is ignored: ...`), and the game gets no `-ups`.
 - `SAVE` and `RESTORE` stay variables only (one-shot actions, applied once per value); they are not settings, not in
-  the template, and the WebUI's *Load* and *Restore* do the same.
+  the template, and the WebUI's *Load* and *Roll back* do the same.
 - The PIN: pbkdf2-sha256, 200 000 rounds, 16-byte salt. It is set in the WebUI only (*Settings > Access*, `settings
   pin`); no template variable gives one. A removed PIN is `{"state": "off"}`. `ver` goes up at every change.
   `settings reset pin` (the console recovery) sets it to off, so the WebUI is open on the home network until a new
@@ -1017,8 +1017,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   are zstd's `nb_workers`; the reading and hashing stays on the main thread. At level 4 at most 4 run and
   at level 3 at most 16 (`THREADS_AT_STEP`): zstd 19 peaked at 710-870 MB with 4 threads and 1.1 GB with 8, zstd 9 at
   870 MB with 16 and 1.2 GB with 32. The 100 MB/s for one thread is what
-  held level 2 back, so the read limit grows with the threads; verify, import and restore keep 100 MB/s, and so do
-  plain copies. zstd's calls run on a thread of their own (`Packer`): with several workers one call can take many
+  held level 2 back, so the read limit grows with the threads; `world verify`, `world import` and, while the server runs,
+  `world restore` keep 100 MB/s, and so do plain copies. zstd's calls run on a thread of their own (`Packer`): with several workers one call can take many
   seconds, and Python handles a stop only between calls. A stop removes the partial file and ends the process without
   waiting for the pieces still being compressed (`finish`). While the game saves, nothing is read or written; the
   workers may still finish the pieces they have. The log's `Backups:` line at the start names the threads. Measured
@@ -1092,8 +1092,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   - *What cannot be moved* (another backup with that name, something in it that is not a plain file, one folder in both
     places) is kept in that file as well (`stay`), with the time of the old backup and whether the name is in the new folder.
     While neither changes, the page names it with the reason and does not offer it again. Every move tries it again.
-- **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`, at the
-  lowest priority like every backup), checks the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
+- **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`, at
+  normal priority, as the start waits for it), checks the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
   `restored-<YYYY-MM-DD_HHMM>.<ext>` (never over a file); `server.sh` loads it with `-load` and writes the name to
   `/data/.restored`, so the same `RESTORE` is not applied again. `dsp-backup list`, `verify NAME`, `extract NAME DIR`
   work in the container's console.

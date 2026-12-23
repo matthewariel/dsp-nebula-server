@@ -905,6 +905,17 @@ export function loadDialog(world, state) {
   };
 }
 
+// What rolling a save back to backup B does, for its dialog. KEEP: Backups to keep (0: backups are off). Only a save that
+// is not running gets a copy in previous/ (dsp-backup, restore_over); for the running one its newest save is backed up.
+export function rollBackText(b, state, keep) {
+  const before = b.running
+    ? (keep === 0 ? 'What came after is replaced. Backups are off, so the newest save is not backed up first.'
+      : 'What came after is replaced; the newest save is backed up first.')
+      + (st(state) === 'stopped' ? '' : ' This save is running: the server restarts for it.')
+    : "What came after is replaced; a copy of it is kept in the save's previous/ folder.";
+  return `This puts ${b.worldName || b.world} back to ${b.when}. ${before} To keep playing the newer save, use Restore as a copy instead.`;
+}
+
 const STATUS_TEXT = { ok: 'Ready', warn: 'Ready, with warnings', 'needs-confirm': 'Needs a tick',
   copying: 'Checking', refused: 'Refused' };
 

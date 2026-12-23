@@ -409,7 +409,7 @@ with a line in the log, and the default applies: also a number out of range for 
 | `BACKUP_EVERY` | First value only. Minutes between backups while the server runs, default `60`. `0`: only at start and before updates. |
 | `AUTO_PAUSE` | Only with `ENV_WINS=on`. `on` (Nebula's default): the game stops while no player is connected. `off`: it goes on. |
 | `SAVE` | Not a setting: a one-shot action. A save's id to switch to (see [Saves](#saves)), or the name of a save file in the running save's Save folder, without `.dsv`. Applied **once** per value: later starts, update restarts too, carry on from the newest progress. A switch already under way finishes first. In the WebUI: *Saves* > *Load*. |
-| `RESTORE` | Not a setting: a one-shot action. The name of a backup to restore once at the next start. In the WebUI: *Backups* > *Restore*. See [Restore](#restore). |
+| `RESTORE` | Not a setting: a one-shot action. The name of a backup to restore once at the next start. In the WebUI: *Backups* > *Roll back*. See [Restore](#restore). |
 
 **Rarely needed**
 
@@ -432,7 +432,7 @@ with a line in the log, and the default applies: also a number out of range for 
 | `UPDATE_NOTICES` | First value only (*Settings > Updates*). `on` (default): the WebUI and the log say when an important release of this image is out. `off`, or a word it does not know: never asks. See [Important updates](#important-updates). |
 | `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
 
-`SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Restore*
+`SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Roll back*
 buttons do the same without restarting the container (only the game restarts), so they are not in the Unraid template
 or on the Settings tab. The advanced
 variables for special cases (`SETUP`, `STEAM_ARGS`, `NEW_GAME`, ...) are in
@@ -652,8 +652,8 @@ The exit save itself cannot take your game with it:
 ## Backups
 
 The server backs up the save it loaded when it starts, then the game's newest autosave every hour while it
-runs, and the newest save before every update and every restore. The newest 12 of each save are kept, plus
-the newest one made before an update. *Backup settings* on the WebUI's *Backups* tab changes all of this (the
+runs, and the newest save before every update and before you roll the running save back. The newest 12 of each save
+are kept, plus the newest one made before an update. *Backup settings* on the WebUI's *Backups* tab changes all of this (the
 `BACKUP_*` variables only give the first values, see [Settings](#settings)); *Back up save now* on the
 *Server* or *Backups* tab makes one at once.
 
@@ -774,10 +774,10 @@ the clock):
 - *Restore as a copy* (safe): the backup becomes a separate save next to the current one, under the name you type or
   `<id>-restored-<time>`; nothing running changes. Good for looking at an old state, or for taking back one mistake
   without losing newer play. Load it from *Saves* when you like.
-- *Roll back*: puts that save back to that moment. What came after is replaced (a copy of it goes to the save's
-  `previous/` folder). For the running save the newest progress is backed up first, and the server restarts for it, when nobody
-  is connected or now, as you choose (*Now* asks again when players would be disconnected). The backup you go back to is
-  not deleted for the new one, so there can be one more than *Backups to keep* until the next backup.
+- *Roll back*: puts that save back to that moment. What came after is replaced. For the running save the newest
+  progress is backed up first (unless backups are off), and the server restarts for it, when nobody is connected or now,
+  as you choose (*Now* asks again when players would be disconnected). For another save a copy of what it had goes to its
+  `previous/` folder. The backup you go back to is not deleted for the new one, so there can be one more than *Backups to keep* until the next backup.
 - *Check file* reads a backup through to see that it is whole. A backup, a check or a move of old backups that runs can be stopped (*Stop*).
 - Restores and imports run at the lowest priority while the game runs, at most 100 MB/s, and pause while the game
   saves.
@@ -790,7 +790,7 @@ By hand, with `RESTORE` (Compose or `docker run`; the Unraid template does not h
 3. The server first backs up the current save, then puts the backup in the Save folder as a new save named
    `restored-<date>_<time>`, and loads it. Nothing is overwritten.
 4. Clear `RESTORE` again. While it stays set, later starts do not restore again, but setting it to another
-   name does. `RESTORE` takes backups of the running save (and those from 1.0).
+   name does. `RESTORE` takes only backups of the running save (those from 1.0 only while `main` runs).
 
 Backups are kept per save, in `backups/<id>/`; those from 1.0 stay where they are and count as `main`'s
 (only those made before the move to 1.1; see *Going back to 1.0.0* above).

@@ -42,7 +42,7 @@ services:
       # TRASH_DAYS: "14"           # days a deleted save stays in saves/trash
       # UPDATE_NOTICES: "on"       # on = says when an important release of this image is out; off = never asks
       # EXTRA_ARGS: ""             # more command line arguments for the game
-      # One-shot actions, not settings (the WebUI's Load and Restore buttons do the same):
+      # One-shot actions, not settings (the WebUI's Load and Roll back buttons do the same):
       # SAVE: ""                   # a save's id: switched to once (README, Saves)
       # RESTORE: ""                # a backup's name: restored once at the next start (README, Restore)
     volumes:
