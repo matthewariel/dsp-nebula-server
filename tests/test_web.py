@@ -984,6 +984,19 @@ class UpdateNotice(Web):
         (self.data / ".notice.json").write_text("[" * 100000)
         self.assertIsNone(self.notice())
 
+    def test_env_wins(self):
+        self.put()
+        (self.data / "settings.json").write_text(json.dumps({"version": 1, "values": {"update_notices": True}}))
+        self.start(ENV_WINS="on", UPDATE_NOTICES="off")
+        self.assertIsNone(self.notice())
+        self.assertEqual(self.req("GET", "/api/settings")[2]["fixed"], {"update_notices": "UPDATE_NOTICES"})
+        st, _, r = self.post("/api/settings", {"set": {"update_notices": True}})
+        self.assertEqual((st, r["error"]), (409, "fixed"))
+        self.stop()
+        (self.data / "settings.json").write_text(json.dumps({"version": 1, "values": {"update_notices": False}}))
+        self.start(ENV_WINS="on", UPDATE_NOTICES="on")
+        self.assertEqual(self.notice(), self.WANT)
+
     def test_dev_build_variable_off_and_missing_program(self):
         self.put()
         for env in ({"DSP_IMAGE_VERSION": "dev-abc1234"}, {"DSP_IMAGE_VERSION": "1.1.1"},

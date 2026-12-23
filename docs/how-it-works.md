@@ -296,8 +296,8 @@ right are left out, so an old image can read a later file; `v` stays 1 as long a
 - **Trust:** the file is only words. A title has at most 80 characters, a text 400 (longer ones are cut), at most 5 notices;
   control and invisible characters go out; the page uses text nodes, and its link is the releases page, fixed in
   `views.js`. Nothing in the file can start an action.
-- **Setting:** `update_notices`, read through `dsp-backup settings get`. A settings file that cannot be read counts
-  as off: it may say so.
+- **Setting:** `update_notices`, read through `dsp-backup settings get` (`Settings.notices_on`). A settings file that
+  cannot be read counts as off: it may say so. With `ENV_WINS=on` and a valid `UPDATE_NOTICES` the file does not matter.
 - **On the page:** `notice` in `/api/state` (also with `--setup-only`): `{critical: [{id, title, text}], info: [...],
   latest}` for this release, or null. `noticeBanners` and `noticeLines` in `views.js` draw it. *Hide for 7 days* is kept in the
   browser (`localStorage`, by `id`); a hidden critical notice still has its quiet line on the Server tab.

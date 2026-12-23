@@ -277,7 +277,8 @@ The user in `PUID` must be able to read `join_password.txt`. If you made it as r
   `echo '{"set":{"join_password":""}}' | dsp-backup multiplayer set` (or `commands_password`), and restart.
 - **Updates:** with `AUTO_UPDATE=on` the game, Nebula and the mods update by themselves (see [Updating](#updating)). The
   image itself updates with `docker compose -f docker-compose.headless.yml pull`, then `up -d`. A tool that does this
-  for you must give the container its 150 seconds to stop.
+  for you must give the container its 150 seconds to stop. The log says when an
+  [important release](#important-updates) is out.
 
 ## Folders
 
@@ -833,10 +834,12 @@ it reads one small file, [notices.json](notices.json), from this project's page 
   update, and the log has a `WARNING: Update needed` line at every start. *Hide for 7 days* hides the banner in that
   browser; the next notice shows again.
 - **Any other newer release:** one quiet line on the *Server* tab and in *Settings > About*, and one in the log.
+- With `WEBUI=off` only the log says so (and the setup page, while a sign-in needs it).
 - **What GitHub sees:** a request for that file, with your server's IP address, as with any download. Nothing about
   you, your server or its version is sent.
 - **What it can do:** show words, nothing else. It never updates, restarts or changes anything.
-- **Turn it off:** *Settings > Updates > Tell me about important updates*, or start with `UPDATE_NOTICES=off`. Then
+- **Turn it off:** *Settings > Updates > Tell me about important updates*, or start with `UPDATE_NOTICES=off` (a
+  first value, as with the other settings; with `ENV_WINS=on` it counts at every start). Then
   nothing is asked and nothing is shown. It is separate from *Automatic updates*, which is about the game, Nebula
   and the mods.
 

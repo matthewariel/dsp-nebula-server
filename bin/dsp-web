@@ -1078,9 +1078,7 @@ class App:
         or it cannot be read."""
         def read():
             try:
-                s = self.bk.Settings(self.data)
-                d = s.read()
-                if d.get("_unreadable") or not s.effective("update_notices", d)[0]:
+                if not self.bk.Settings(self.data).notices_on():
                     return None
                 return self.notices.applying(self.notices.stored(path), E.get("DSP_IMAGE_VERSION"))
             except Exception:  # noqa: BLE001 - a notice never takes the page down

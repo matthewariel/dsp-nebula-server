@@ -692,6 +692,15 @@ class Settings:
         v = SETTINGS_DEFAULTS[key]
         return (list(v) if isinstance(v, list) else v), "default"
 
+    def notices_on(self):
+        """update_notices, but off when it cannot be told: a settings file that cannot be read may say off. A variable
+        that fixes it (ENV_WINS=on) needs no file."""
+        ok, v = self.fixed("update_notices")
+        if ok:
+            return v
+        d = self.read()
+        return not d.get("_unreadable") and self.effective("update_notices", d)[0]
+
     def values(self, d=None):
         d = self.read() if d is None else d
         return {k: self.effective(k, d)[0] for k in SETTINGS_DEFAULTS}
@@ -4879,6 +4888,9 @@ def settings_main(cfg, argv):
                        + f"\npin                      {r['pin']['state']}")
         if len(args) == 2 and args[0] == "get" and args[1] in SETTINGS_DEFAULTS:
             key = args[1]
+            if key == "update_notices":
+                print(setting_text(key, s.notices_on()))
+                return 0
             d = s.read()
             raw = (s.env.get("MODS") or "").strip()
             if key == "mods" and not s.stored(d, key)[0] and raw and mods_list(raw) is None and not env_wins(s.env):

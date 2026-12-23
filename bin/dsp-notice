@@ -99,18 +99,13 @@ def applying(data, image):
 
 
 def enabled():
-    """The setting update_notices, as dsp-backup reads it. Off when that cannot be told: a settings file that cannot be
-    read may say off."""
-    try:
-        json.loads((DATA / "settings.json").read_text())
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError, RecursionError):
-        return False
+    """The setting update_notices, as dsp-backup reads it (its variable first with ENV_WINS=on). Off when that cannot be
+    told. What dsp-backup says about a settings file it cannot read is in the server log already, from the start."""
     cmd = E.get("DSP_BACKUP_CMD") or str(Path(__file__).resolve().parent / "dsp-backup")
     try:
         p = subprocess.run([cmd, "settings", "get", "update_notices"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=60, check=False)
+                           stderr=subprocess.DEVNULL, timeout=60, check=False,
+                           env={k: v for k, v in E.items() if k != "DSP_LOG_FILE"})
     except (OSError, subprocess.TimeoutExpired):
         return False
     return p.returncode == 0 and p.stdout.strip() == b"on"

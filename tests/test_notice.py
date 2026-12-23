@@ -111,7 +111,7 @@ class Run(unittest.TestCase):
         self.addCleanup(self.web.shutdown)
         self.answer(doc(notice()))
         self.url = f"http://127.0.0.1:{self.web.server_port}/notices.json"
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("DSP_", "UPDATE_")) and not k.lower().endswith("_proxy")}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("DSP_", "UPDATE_", "ENV_WINS")) and not k.lower().endswith("_proxy")}
         self.env.update(DSP_DATA=str(self.data), DSP_IMAGE_VERSION="1.1.1", DSP_NOTICE_URL=self.url, DSP_LOG_FILE=str(self.log))
 
     def answer(self, body, *a, **kw):
@@ -200,6 +200,23 @@ class Run(unittest.TestCase):
         self.setting(True)  # the WebUI's value wins over the variable
         self.assertEqual(self.run_it("check", UPDATE_NOTICES="off"), (0, ""))
         self.assertEqual(len(self.web.seen), 1)
+
+    def test_env_wins(self):
+        self.setting(True)  # with ENV_WINS=on the variable wins over the WebUI, both ways
+        self.assertEqual(self.run_it("check", ENV_WINS="on", UPDATE_NOTICES="off"), (0, ""))
+        self.assertEqual((self.web.seen, self.store.exists()), ([], False))
+        self.store.write_text(json.dumps(doc(notice())))
+        self.assertEqual(self.run_it("log", ENV_WINS="on", UPDATE_NOTICES="off"), (0, ""))
+        self.setting(False)
+        self.assertEqual(self.run_it("check", ENV_WINS="on"), (0, ""))  # no variable: the WebUI's off
+        self.assertEqual(self.web.seen, [])
+        self.assertEqual(self.run_it("check", ENV_WINS="on", UPDATE_NOTICES="on"), (0, ""))
+        self.assertEqual(len(self.web.seen), 1)
+        self.assertIn("Update needed", self.run_it("log", ENV_WINS="on", UPDATE_NOTICES="on")[1])
+        (self.data / "settings.json").write_text("{ broken")  # the variable needs no file, and nothing new is logged
+        self.log.unlink()
+        self.assertEqual(self.run_it("check", ENV_WINS="on", UPDATE_NOTICES="on"), (0, ""))
+        self.assertEqual((len(self.web.seen), self.run_it("check"), self.log.exists()), (2, (0, ""), False))
 
     def test_log_lines(self):
         self.assertEqual(self.run_it("log"), (0, ""))

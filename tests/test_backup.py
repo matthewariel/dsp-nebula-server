@@ -2514,7 +2514,7 @@ class EnvWins(Base):
             "STEAM_OFFLINE": ("steam_offline", "0", False, True), "STOP_WAIT": ("stop_wait", "60", 60, 70),
             "WORLD_LOAD_TIMEOUT_MIN": ("world_load_timeout_min", "45", 45, 50), "TRASH_DAYS": ("trash_days", "3", 3, 5),
             "STEAM_WAIT": ("steam_wait", "200", 200, 100), "EXTRA_ARGS": ("extra_args", "-a -b", "-a -b", "-c"),
-            "BACKUP_KEEP": ("backup_keep", "5", 5, 24)}
+            "UPDATE_NOTICES": ("update_notices", "off", False, True), "BACKUP_KEEP": ("backup_keep", "5", 5, 24)}
 
     def setUp(self):
         super().setUp()
@@ -2585,6 +2585,13 @@ class EnvWins(Base):
         self.assertEqual({k: self.s(**env).effective(k)[0] for k in ("auto_update", "backup_keep", "backup_compression")},
                          {"auto_update": False, "backup_keep": 24, "backup_compression": 3})
         self.assertIn("DSP_CFG_MODS=", self.s(**env).shell())
+
+    def test_update_notices_with_a_file_that_cannot_be_read(self):
+        self.data.joinpath("settings.json").write_text("{")
+        for env, want in (({}, False), ({"UPDATE_NOTICES": "on"}, False), ({"ENV_WINS": "on"}, False),
+                          ({"ENV_WINS": "on", "UPDATE_NOTICES": "on"}, True), ({"ENV_WINS": "on", "UPDATE_NOTICES": "off"}, False),
+                          ({"ENV_WINS": "on", "UPDATE_NOTICES": "maybe"}, False)):
+            self.assertIs(quiet(self.s(**env).notices_on)[0], want, env)
 
     def test_upgrade_from_1_0_changes_nothing(self):
         # The nine variables of the 1.0 template, without ENV_WINS: seeded once, then the WebUI's.
