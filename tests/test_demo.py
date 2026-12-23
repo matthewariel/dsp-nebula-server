@@ -553,6 +553,10 @@ class SwitchStates:
         # Nobody online, and no backup yet.
         (t.data / ".backup-state.json").unlink()
         t.say("server-running", since=9000)
+        for _ in range(200):                  # dsp-web reads the game's log again after some seconds (PlayerLog.MIN_GAP)
+            if "list" not in t.req("GET", "/api/state")[2]["players"]:
+                break
+            time.sleep(0.1)
         t.look()
         return True
 
