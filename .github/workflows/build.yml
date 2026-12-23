@@ -73,6 +73,8 @@ jobs:
         run: scripts/inspect-image.sh dsp-nebula-server:ci | tee inspect.txt
       - name: Backups with the image's own Python and zstd
         run: docker run --rm --entrypoint python3 -v "$PWD:/src:ro" -w /src dsp-nebula-server:ci tests/test_backup.py
+      - name: Backups cannot be lost on an Unraid user share either (one minute of random scenarios)
+        run: scripts/test-user-share.sh dsp-nebula-server:ci 60
       - name: Summary
         run: |
           { echo '### Image (not pushed)'; echo '```'; cat inspect.txt; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
@@ -102,6 +104,8 @@ jobs:
         run: scripts/inspect-image.sh "$IMAGE:dev" | tee inspect.txt
       - name: Backups with the image's own Python and zstd
         run: docker run --rm --entrypoint python3 -v "$PWD:/src:ro" -w /src "$IMAGE:dev" tests/test_backup.py
+      - name: Backups cannot be lost on an Unraid user share either (one minute of random scenarios)
+        run: scripts/test-user-share.sh "$IMAGE:dev" 60
       - name: Log in to ghcr.io
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}

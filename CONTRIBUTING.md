@@ -119,6 +119,9 @@ python3 /test/torture_backup.py --dir /test --dsp-backup /usr/local/bin/dsp-back
 It writes only in a new folder in `--dir`, which the user it runs as must be able to write. The small disks need
 `unshare` and a mount, which Docker does not allow by default; those are left out then, and it says so.
 
+An Unraid user share treats open files in its own way (FUSE). GitHub's checks run the scenarios for a minute on such a file
+system too: `scripts/test-user-share.sh IMAGE SECONDS`.
+
 `scripts/build.sh` builds the image and `scripts/inspect-image.sh IMAGE` checks it without starting it.
 How the scripts work: [docs/how-it-works.md](docs/how-it-works.md).
 

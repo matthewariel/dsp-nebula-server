@@ -72,6 +72,9 @@ NEEDS = {"switch": "load", "import": "import", "copy": "restore", "over": "resto
 NAME = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_(start|hourly|activity|update|restore|manual)_(.+?)(\.tar\.zst)?$")
 SAVE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 RECORDS = ("world.json", "RUNNING.txt", "README.txt")
+# On a FUSE file system, such as an Unraid user share, a file that is deleted or replaced while somebody has it open stays in its
+# folder under a name like this until it is closed (libfuse, hard_remove off). It is gone already for everybody who asks for it.
+HIDDEN = ".fuse_hidden"
 ACTIVITY_KEEP = 3
 COMMAND_S = 90  # no command on these small saves takes that long: it hangs
 MAX_FAILURES = 3
@@ -790,7 +793,7 @@ class Scenario:
                 dirs[:] = [x for x in dirs if not x.startswith(".")]
                 here = {}
                 for n in names:
-                    if n in RECORDS or n.endswith((".why.txt", ".tmp")):
+                    if n in RECORDS or n.endswith((".why.txt", ".tmp")) or n.startswith(HIDDEN):
                         continue
                     p = os.path.join(d, n)
                     h, whole = self.sha_of(p)
@@ -829,7 +832,9 @@ class Scenario:
         for s, p in before.items():
             if s not in sets and not self.may_go(p, gone_from) and not {h for _, h in s} & self.dropped \
                     and not any(s < x and x in self.made for x in sets):  # finish_exit joins its files again
-                self.lost(f"the files of a save no longer belong together: {os.path.relpath(p, self.dir)}")
+                now = self.look_saves()[0]
+                self.lost(f"the files of a save no longer belong together: {os.path.relpath(p, self.dir)} (" + ", ".join(
+                    f"{ext} in {os.path.relpath(now[h], self.dir) if h in now else 'no folder'}" for ext, h in sorted(s)) + ")")
         for wid, want in list(self.current.items()):
             if wid == self.active:
                 got, where = self.newest()[1], "the running save"
