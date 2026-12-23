@@ -72,6 +72,28 @@ check "compose uses the image" 'grep -q "image: $image:latest" docker-compose.ym
 old="$(git ls-files -z --cached --others --exclude-standard 2>/dev/null | xargs -0 grep -l -E 'dsp-nebula-docker|matthewariel/dsp-server|ghcr\.io/[a-z]+/dsp-server' -- 2>/dev/null | grep -v '^tests/test-repo.sh$' || true)"
 check "no old repository or image names (${old//$'\n'/ })" '[[ -z "$old" ]]'
 
+# --- docs/screenshots (scripts/screenshots.py): a forum post shows these five files live from the main branch and keeps the
+# width and height they had when it was written. Another name leaves a hole there, another size shows them squeezed.
+shots_problem="$(python3 - <<'PY'
+import struct
+from pathlib import Path
+names, folder, out = ["backups", "saves", "server", "settings", "setup"], Path("docs/screenshots"), []
+got = sorted(p.name for p in folder.glob("*"))
+if got != [f"{n}.png" for n in names]:
+    out.append(f"the files are {', '.join(got) or 'missing'}, not {', '.join(names)} (.png)")
+for p in sorted(folder.glob("*.png")):
+    d = p.read_bytes()
+    size = struct.unpack(">II", d[16:24]) if d[:8] == b"\x89PNG\r\n\x1a\n" else "no PNG"
+    if size != (1280, 900):
+        out.append(f"{p.name} is {size}, not 1280x900")
+    if len(d) >= 300_000:
+        out.append(f"{p.name} has {len(d)} bytes, not below 300000")
+print("; ".join(out))
+PY
+)"
+check "docs/screenshots: five names, 1280x900, below 300 kB. They must never change: a forum post shows these files from main and keeps the size of its first day${shots_problem:+ ($shots_problem)}" '[[ -z "$shots_problem" ]]'
+check "README shows the five screenshots" '[[ "$(grep -oE "\(docs/screenshots/[a-z]+\.png\)" README.md | sort -u | wc -l)" == 5 ]]'
+
 # --- icon: assets/icon.png (see assets/ICON.md): a PNG, square, 256x256, small, not animated (no acTL chunk).
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 icon_size() { python3 -c 'import struct, sys; d = open(sys.argv[1], "rb").read(24); print("%dx%d" % struct.unpack(">II", d[16:24]))' "$1"; }
@@ -139,6 +161,9 @@ check "newest release: old tags still compared by number" '[[ "$(newest 0.9.27-r
 check "newest release: dates are not release tags" '[[ "$(newest v1.0.0 2026.12.20 2026.12.20.2)" == v1.0.0 ]]'
 check "newest release: --sorted lists oldest first" '[[ "$(printf "%s\n" v1.0.1 0.9.27-r2 v1.0.0 | scripts/newest-release.sh --sorted | tr "\n" " ")" == "0.9.27-r2 v1.0.0 v1.0.1 " ]]'
 check "newest release: no tags, no output" '[[ -z "$(newest)" ]]'
+demo_on="$(sed -n '/^on:/,/^permissions:/p' .github/workflows/demo.yml)"
+check "demo workflow: only by hand or at a release tag" '[[ "$demo_on" == *"workflow_dispatch:"*"push:"*"tags: ["* && ! "$demo_on" =~ branches|schedule|pull_request|workflow_run ]]'
+check "demo workflow: write access only in the publish job" '! sed "/^  publish:/,\$d" .github/workflows/demo.yml | grep -q ": write"'
 check "workflow: release tags are v-tags only" 'grep -qF "tags: ['"'"'v[0-9]+.[0-9]+.[0-9]+'"'"']" .github/workflows/build.yml && ! grep -qE "^ +tags:.*-r\[0-9\]" .github/workflows/build.yml'
 check "workflow: refuses a tag that is not vMAJOR.MINOR.PATCH" 'grep -qF "is not vMAJOR.MINOR.PATCH (like v1.0.0)" .github/workflows/build.yml'
 check "workflow: release only from main" 'grep -qF "merge-base --is-ancestor \"\$GITHUB_SHA\" origin/main" .github/workflows/build.yml'
@@ -287,6 +312,7 @@ check "Dockerfile copies the new scripts" 'grep -qE "^COPY .*bin/update\.sh.*bin
 check "Dockerfile makes dsp-web executable" 'grep -qE "^ *(RUN chmod 755 .*)?/usr/local/bin/dsp-web( |$|\\\\)" Dockerfile'
 check "inspect-image knows the new scripts" 'grep -qF "update\.sh" scripts/inspect-image.sh && grep -qF "dsp-backup" scripts/inspect-image.sh && grep -qF "dsp-web" scripts/inspect-image.sh'
 check "workflow runs the WebUI tests" 'grep -qF "python3 tests/test_web.py" .github/workflows/build.yml && grep -qF "node tests/test-views.mjs" .github/workflows/build.yml'
+check "workflow and CONTRIBUTING run the demo's tests" '[[ -z "$(for t in "node tests/test-demo.mjs" "python3 tests/test_demo.py"; do grep -LF "$t" .github/workflows/build.yml CONTRIBUTING.md; done)" ]]'
 check "CONTRIBUTING lists the WebUI tests" 'grep -qF "python3 tests/test_web.py" CONTRIBUTING.md && grep -qF "node tests/test-views.mjs" CONTRIBUTING.md'
 
 # --- storage on Unraid: the default is /mnt/user/... (works on every server; Matthew, 1.1.0); the pool path /mnt/cache/...
@@ -492,7 +518,7 @@ check "image: dsp-stop is copied, executable and looked for" 'grep -qE "^COPY .*
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup bin/dsp-web bin/dsp-notice bin/dsp-stop scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/test_notice.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web bin/dsp-notice bin/dsp-stop scripts/check-icon.py scripts/screenshots.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/test_notice.py tests/test_demo.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse

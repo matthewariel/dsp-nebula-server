@@ -81,10 +81,62 @@ node tests/test-tracker.mjs
 node tests/test-views.mjs
 python3 tests/test_web.py
 python3 tests/test_notice.py
+node tests/test-demo.mjs
+python3 tests/test_demo.py
 ```
 
 `scripts/build.sh` builds the image and `scripts/inspect-image.sh IMAGE` checks it without starting it.
 How the scripts work: [docs/how-it-works.md](docs/how-it-works.md).
+
+## The demo
+
+`scripts/build-demo.sh OUTDIR` builds a demo of the WebUI: the page from `web/`, unchanged, with a pretend server from
+`demo/` that runs in the visitor's browser. It needs no container, so it is also a quick way to see a change of the page:
+
+```
+scripts/build-demo.sh /tmp/demo
+python3 -m http.server -b 127.0.0.1 -d /tmp/demo 8000    # then open http://127.0.0.1:8000/
+```
+
+The demo is in the folder `demo/` of the result, and the page above it only sends people on to it: its public address is
+https://matthewariel.github.io/dsp-nebula-server/demo/, and GitHub Pages publishes everything below `dsp-nebula-server/`.
+It is only files with relative paths: any web server can serve it, from any folder. For another address, set `DEMO_URL`
+(with the `demo/` at its end) when building, so that links to it show their picture.
+
+The header shows the newest release in `notices.json`. When the branch has things that release does not have, build with
+`DEMO_VERSION` set to the release they will be in (`DEMO_VERSION=1.2.0 scripts/build-demo.sh /tmp/demo`), and publish the
+demo only once that release is out: otherwise visitors install less than they saw.
+
+- **A new route or a new key in an answer of `bin/dsp-web`** makes `tests/test_demo.py` or `tests/test-demo.mjs` fail until
+  `demo/server.js` has it too. The failure names what is missing.
+- **A renamed id or class** that the demo's notes are placed by (`demo/places.js`, `demo/page.css`) stops the build.
+- `demo/moments.js` holds what is in the *Other moments* menu. Everything in there is made up: no real names, addresses
+  or saves.
+- The demo never shows a place to type a Steam name, password or code.
+- `demo/preview.png` is the picture of a link to the demo. Take it again when the top of the Server tab changes:
+  `chromium --headless --hide-scrollbars --window-size=1200,630 --screenshot=demo/preview.png http://127.0.0.1:8000/demo/`.
+
+### The pictures in `docs/screenshots/`
+
+`scripts/screenshots.py` takes them from the demo, without its bar and notes, always with the same made-up evening. Run it when
+the page looks different, look at the five pictures, and commit them:
+
+```
+uv run --with playwright==1.66.1 playwright install chromium    # once
+uv run scripts/screenshots.py                                   # or only some: ... server saves
+```
+
+- **Never change their names or their size (1280x900).** A forum post shows them from the main branch and keeps the width and
+  height they had when it was written. `tests/test-repo.sh` checks it.
+- On the same PC only what changed on the page is different. Another version of the browser draws letters slightly
+  differently, which changes all five files.
+- The script stops when the edge of a picture cuts through a line of text: give that picture another window width in `PICTURES`.
+- The version in the header is `VERSION` in the script.
+
+### Publishing it
+
+`.github/workflows/demo.yml` publishes the demo to GitHub Pages, by hand or with a release. It does nothing until Pages is switched on; the
+steps are at the top of that file.
 
 ## Licence
 
