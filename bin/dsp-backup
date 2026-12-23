@@ -1952,6 +1952,18 @@ def state_write(cfg, **fields):
         pass
 
 
+def note_skip(cfg, reason, why):
+    """A backup of REASON was skipped (no room, the folder, a write error): no extra backups until one works again
+    (activity_held), and "skipped" for the WebUI (dsp-web backup_skipped): the first one since the last backup that
+    worked, the latest one and its reason. An extra backup (activity) that is skipped is no backup that was due."""
+    cfg.last_skip, more = why, {}
+    if reason != "activity":
+        now, old = time.time(), state_read(cfg).get("skipped")
+        since = good_order(old.get("since")) if isinstance(old, dict) else 0
+        more["skipped"] = {"since": since or now, "at": now, "why": why}
+    state_write(cfg, activity_held=True, **more)
+
+
 def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False, spare=None):
     """One backup of save STEM with every check: room on the disks, the archive, the record, the prune.
     STAGE (the keeper's worker, for a save the game writes over in place): at compression 1 and above the set is
@@ -1980,15 +1992,17 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False, 
         cfg.backups.mkdir(parents=True, exist_ok=True)
         extra_room = sum(p.stat().st_size for p in files) if staged else 0
         why = room_for(cfg, estimate_one(cfg, dsv_size) + extra_room, dsv_size)
+        # Backups to keep may be lower than when these were made: what is over it goes now, or it would never go.
+        if why and cfg.on and (gone := prune(cfg, (spare,))):
+            log(f"Backups: removed {len(gone)} older (keeping {cfg.keep}), as {why}")
+            why = room_for(cfg, estimate_one(cfg, dsv_size) + extra_room, dsv_size)
     except OSError as err:
         log(f"Backups: cannot use the backups folder {cfg.backups} ({err.strerror or err}); no backup of {stem}.")
-        cfg.last_skip = f"cannot use the backups folder ({err.strerror or err})"
-        state_write(cfg, activity_held=True)
+        note_skip(cfg, reason, f"cannot use the backups folder ({err.strerror or err})")
         return ""
     if why:
         log(f"Backups: skipped a backup of {stem}: {why}.")
-        cfg.last_skip = why
-        state_write(cfg, activity_held=True)
+        note_skip(cfg, reason, why)
         return ""
     t0 = time.monotonic()
     folder = cfg.backups / f".stage-{stem}.partial" if staged else None
@@ -2004,16 +2018,16 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False, 
     except OSError as err:
         # A full or read-only disk, a folder with the wrong owner: one line, not a traceback; nothing is left.
         log(f"Backups: no backup of {stem} this time: {err.strerror or err} ({cfg.backups}).")
-        cfg.last_skip = f"{err.strerror or err}"
-        state_write(cfg, activity_held=True)
+        note_skip(cfg, reason, f"{err.strerror or err}")
         return ""
     finally:
         if folder is not None:
             shutil.rmtree(folder, ignore_errors=True)
     # last_timed_at: the keeper's timed backups count from it; an activity backup does not push them back.
-    # activity_held: set when a backup was skipped (no room, the folder); no extra backups until one works again.
+    # activity_held, skipped: see note_skip.
     timed = {} if reason == "activity" else {"last_timed_at": time.time()}
-    state_write(cfg, last_identity=identity(header), last_name=name, last_at=time.time(), activity_held=False, **timed)
+    state_write(cfg, last_identity=identity(header), last_name=name, last_at=time.time(), activity_held=False, skipped=None,
+                **timed)
     gone = prune(cfg, (cfg.backups / name, spare))
     saved = f", {100 - 100 * size / max(1, sum(p.stat().st_size for p in files)):.0f}% smaller" if cfg.level is not None else ""
     log(f"Backups: {name} ({human(size)}{saved}, {time.monotonic() - t0:.0f} s)"

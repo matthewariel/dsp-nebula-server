@@ -30,13 +30,14 @@ import unittest
 from importlib.machinery import SourceFileLoader
 import urllib.parse
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "bin" / "dsp-web"
 BACKUP = ROOT / "bin" / "dsp-backup"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_backup import dsv, full_dsv  # noqa: E402  (a save with every header field)
+from test_backup import bk, dsv, full_dsv  # noqa: E402  (a save with every header field)
 
 STUB = r'''#!/usr/bin/env python3
 import json, os, sys, time
@@ -252,7 +253,8 @@ class State(Web):
         st, h, s = self.req("GET", "/api/state")
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
         self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "join_port", "disk",
-                                  "versions", "job", "auth", "vnc", "rev", "speed", "backup", "notice", "stop"})
+                                  "versions", "job", "auth", "vnc", "rev", "speed", "backup", "backup_skipped",
+                                  "notice", "stop"})
         self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["join_port"], s["job"]),
                          ("on", None, False, None, 8469, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
@@ -300,6 +302,13 @@ class State(Web):
         (self.data / ".backup-state.json").write_text(json.dumps({"last_at": 1_800_001_200,
                                                                   "last_timed_at": 1_800_000_000}))
         self.assertEqual(self.req("GET", "/api/state")[2]["backup"], {"every": 60, "due": 1_800_003_600})
+        # Backups that could not be made (dsp-backup note_skip): since when, the latest one and why.
+        self.assertIsNone(self.req("GET", "/api/state")[2]["backup_skipped"])
+        cfg = SimpleNamespace(state=self.data / ".backup-state.json", last_skip="")
+        bk.note_skip(cfg, "hourly", "no room")
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["backup_skipped"]["why"], s["backup_skipped"]["since"]), ("no room", s["backup_skipped"]["at"]))
+        self.assertLess(abs(s["backup_skipped"]["at"] - time.time()), 60)
         rev = s["rev"]
         self.post("/api/worlds/cancel")
         self.assertNotEqual(self.req("GET", "/api/state")[2]["rev"], rev)

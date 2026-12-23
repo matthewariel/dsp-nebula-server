@@ -22,7 +22,8 @@ keeper goes by the clock, and what runs next to a held command.
 
 After every command, and again after the next start, the checks (class Scenario, "The checks"):
   - every backup under a final name is whole and holds one save the scenario made, never a mix of two
-  - no backup is gone, except by "Backups to keep", counted per save, and only after a newer backup was written
+  - no backup is gone, except by "Backups to keep", counted per save, and only after a newer backup was written, or when
+    there was no room for one
   - no file of a save is gone, and after the next start every save is whole, with the files that belong to it
   - every save that is not running, and the save the server would load, is the newest one it should be
   - a restored save equals its backup byte for byte; a damaged backup is refused and changes nothing
@@ -704,9 +705,10 @@ class Scenario:
     def set_at(self, folder, stem):
         return set_of({p.name[len(stem):]: self.sha_of(p)[0] for p in folder.glob(f"{stem}.*")})
 
-    def check_backups(self, before, r, writes=False, moving=False, only=None):
+    def check_backups(self, before, r, writes=False, moving=False, only=None, no_room=False):
         """Every backup is whole; what is gone was allowed to go. WRITES: the command writes a backup, so it may
-        delete what is over the number to keep. MOVING: from old to new, never away."""
+        delete what is over the number to keep. NO_ROOM: there was none for that backup, so it deletes the same ones, all of
+        them, and writes nothing. MOVING: from old to new, never away."""
         after = self.look_backups()
         for key, b in after.items():
             if b.content is None and (b.folder, b.name) not in self.bad:
@@ -745,7 +747,7 @@ class Scenario:
                 self.lost(f"backup {b.folder}/{b.name} is gone, and nothing should have deleted it")
             if len(newer) < most:
                 self.lost(f"backup {b.folder}/{b.name} was deleted with only {len(newer)} newer ones; {most} are kept")
-            if not any(self.world_of(x.folder) == world for x in fresh):
+            if not no_room and not any(self.world_of(x.folder) == world for x in fresh):
                 self.lost(f"backup {b.folder}/{b.name} was deleted, but no new backup was written")
         for b in fresh:
             world = self.world_of(b.folder)
@@ -755,7 +757,7 @@ class Scenario:
             its = (self.current[world], self.was.get(world), *self.maybe.get(world, ()))
             if b.content not in its and b.reason != "restore":
                 self.lost(f"the new backup {b.folder}/{b.name} holds another save, not the one of that folder")
-        if r.clean and fresh and writes:
+        if r.clean and fresh and writes or no_room:
             count = Counter(b.kind for k, b in after.items()
                             if k[0] == "new" and self.world_of(b.folder) == self.active)
             for k, b in after.items():  # the one restored stays on top of the number to keep, until the next backup
@@ -1328,16 +1330,18 @@ class Scenario:
             {"DSP_BACKUPS": str(at)}
 
     def do_small(self):
-        """The backups folder on a small disk: with too little room (nothing is written or deleted), and really full
-        halfway (no more files)."""
+        """The backups folder on a small disk: with too little room (nothing is written, and only what is over the number to
+        keep is deleted), and really full halfway (no more files)."""
         r = self.rng
+        if r.random() < 0.4:  # lowered just before, what is over it is all still there
+            self.do_keep()
         kind, n = r.choice((("size", r.randint(300, 900)), ("files", r.randint(0, 8))))
         prefix, env = self.on_disk(kind, n)
         self.note(f"  a small disk: {kind} {n}")
         before, files = self.look_backups(), self.look_saves()[0]
         res = self.run_at(("now", "start"), prefix, env)
         res.clean, res.how = False, ("full", 0, None)
-        self.check_backups(before, res, writes=True)
+        self.check_backups(before, res, writes=True, no_room=kind == "size")
         self.check_files(files)
         if kind == "size" and self.fresh:
             self.lost(f"a backup was written to a disk of {n} MB; the room to keep free is more than that")

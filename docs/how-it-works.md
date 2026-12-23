@@ -995,7 +995,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   server never triggers it; an older save loaded (a smaller tick) never does either. The timed backups count from
   the last backup that was not an `activity` one (`last_timed_at`), so extra backups never push them back. After a
   backup was skipped (no room, the folder unusable, a write error) `activity_held` is set in the backup state and no
-  extra backup is tried until a backup works again (the next timed one), not every 15 minutes.
+  extra backup is tried until a backup works again (the next timed one), not every 15 minutes. `skipped` there (`since`,
+  `at`, `why`; not for an extra backup) is what the page shows until then (`note_skip`).
   `server.sh` also runs `dsp-backup now update` before an update and `restore` before a restore. Nothing at a stop:
   its time is the game's.
 - **Not slowing the game.** The worker opens all files of the set at once and reads through them, so a rename or
@@ -1074,7 +1075,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the
   page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
   disk the game saves to, or less than a tenth of the backups disk's size (at least 1 GB, at most 10 GB) free there:
-  on Unraid that disk is often a pool other containers write to as well. A Backups folder that does not exist yet is
+  on Unraid that disk is often a pool other containers write to as well. Before it is skipped, what is over
+  `BACKUP_KEEP` (it was lowered) is deleted, by the rules above, and the room is looked at once more. A Backups folder that does not exist yet is
   made; one that cannot be written gives one log line, not a traceback.
 - **Moving old backups** (`MoveBackups`, `world move-backups`). From `/appdata/backups` (`DSP_OLD_BACKUPS` in tests) to the
   folder in use: backups and their `.meta.json`, from the top folder (1.0) and the saves' folders, to the same place,

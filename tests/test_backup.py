@@ -943,6 +943,60 @@ class Disk(Base):
         self.assertIn("Backups: skipped a backup of _autosave_0: it would leave less than 5.0 GB free", err)
         self.assertEqual(list(self.backups.iterdir()), [])
 
+    def test_a_skip_is_noted_for_the_page(self):
+        """"skipped" in the state: the first skip since the last backup that worked, the latest one, its reason."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        noted = lambda: bk.state_read(cfg).get("skipped")
+        no_room = mock.patch.object(bk, "room_for", lambda *a, **kw: "no room")
+        with no_room:
+            quiet(bk.backup_set, cfg, "activity", stem)
+            self.assertIsNone(noted())  # it was not due
+            t0 = time.time()
+            quiet(bk.backup_set, cfg, "hourly", stem)
+            first = noted()
+            self.assertEqual((first["why"], first["since"]), ("no room", first["at"]))
+            self.assertTrue(t0 <= first["at"] <= time.time())
+        with mock.patch.object(bk, "write_backup", side_effect=OSError(28, "No space left on device")):
+            quiet(bk.backup_set, cfg, "manual", stem)
+        self.assertEqual((noted()["since"], noted()["why"]), (first["since"], "No space left on device"))
+        self.assertGreater(noted()["at"], first["at"])
+        with mock.patch.object(bk, "room_for", side_effect=OSError(5, "Input/output error")):
+            quiet(bk.backup_set, cfg, "start", stem)
+        self.assertEqual(noted()["why"], "cannot use the backups folder (Input/output error)")
+        # One that was stopped, or whose save changed meanwhile, is no skip and clears nothing.
+        before = noted()
+        with mock.patch.object(bk, "write_backup", side_effect=bk.Stop("the save changed")):
+            with self.assertRaises(bk.Stop):
+                quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertEqual(noted(), before)
+        self.assertTrue(quiet(bk.backup_set, cfg, "hourly", stem)[0])
+        self.assertIsNone(noted())
+
+    def test_keeping_fewer_makes_room(self):
+        """No room, and more backups than Backups to keep (it was lowered): those go, by the rules of every prune, and
+        the backup is made when that is enough."""
+        stem = self.save()
+        cfg = self.cfg(BACKUP_COMPRESSION=0, BACKUP_KEEP=6)
+        have = []
+        for n in range(6):
+            with mock.patch.object(bk.time, "time", lambda n=n: 1_800_000_000 + 60 * n):
+                have.append(quiet(bk.backup_set, cfg, "hourly", stem)[0])
+        there = lambda: sorted(p.name for p in self.backups.iterdir() if not p.name.startswith("."))
+        self.assertEqual(there(), have)
+        bk.disk_bytes = lambda path: 10 * bk.GB
+        bk.free_bytes = lambda path: 5 * bk.GB + 100_000 * (3 - len(there()))  # room for one more with two left
+        # Nothing is over the number: nothing goes.
+        name, err = quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertEqual((name, there()), ("", have))
+        # Not enough yet: the ones over it go, the ones to keep stay, and so does the one a restore is about to read.
+        name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=4), "restore", stem, spare=self.backups / have[0])
+        self.assertEqual((name, there()), ("", have[:1] + have[2:]))
+        self.assertIn("Backups: removed 1 older (keeping 4), as it would leave less than 5.0 GB free", err)
+        self.assertIn("Backups: skipped a backup of _autosave_0", err)
+        name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=2), "hourly", stem)
+        self.assertEqual(there(), sorted([have[5], name]))
+        self.assertIn("removed 3 older (keeping 2)", err)
+
 
 @needs_zstd
 class RoundTrip(Base):
