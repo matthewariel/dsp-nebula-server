@@ -1823,7 +1823,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/websockify":
             return self.relay()
         if path == "/api/state":
-            return self.send_json(200, self.app.state(self.auth()))
+            st = self.app.state(self.auth())
+            if st.get("players") and not self.readable():
+                st["players"].pop("list", None)  # names are for those who may read the lists; the count is not one
+            return self.send_json(200, st)
         if not setup_only and path.startswith("/api/"):
             self.need_readable()
             app = self.app
@@ -1956,15 +1959,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise Refuse(401, "pin-required", READONLY_TEXT["pin"])
             raise Refuse(403, why, READONLY_TEXT[why])
 
-    def need_readable(self):
+    def readable(self):
         """The lists: for a home-network Host name (as changes without a PIN), or with a session. A web site that
         resolves its own name to this server (DNS rebinding) cannot read them."""
         if host_is_local(split_host(self.headers.get("Host"))[0]):
-            return
+            return True
         a = self.auth()
-        if a["pin_set"] and a["authed"]:
-            return
-        raise Refuse(403, "host", READONLY_TEXT["host"])
+        return a["pin_set"] and a["authed"]
+
+    def need_readable(self):
+        if not self.readable():
+            raise Refuse(403, "host", READONLY_TEXT["host"])
 
     def origin_ok(self):
         origin, host = self.headers.get("Origin"), self.headers.get("Host")

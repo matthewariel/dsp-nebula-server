@@ -473,7 +473,7 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world list` | `active`, `since`, `worlds_folder`, `save_override` (SAVE as set), `request`, `pending_load`, `switch_failed`, `needs_attention`, `ignored` [{`name`, `why`}], `worlds` [{`id`, `name`, `running`, `created`, `source`, `last_played`, `size`, `large` (>= 1 GB), `has_save`, `has_server`, `mod_files`, `galaxy_seed` and `star_count` (without a save: from `world.json`), `backups` (count), `save`: {`file`, `game_name`, `saved_with`, `game_tick`, `play_time_h`, `save_time_utc`, `galaxy_seed`, `star_count`, `dark_fog`, `resource_multiplier`, `length_ok`} or null}] |
 | `world status` | `active`, `since`, `previous`, `request`, `pending_load`, `switch_failed` {`world`, `back_to`, `error`, `at`}, `needs_attention` {`world`, `error`, `at`}, `save_override`, `server_running` |
 | `world scan` | `folder`, `installed_game`, `ignored`, `sets` [{`name`, `source` (import or save-folder), `files`, `size`, `save` {header fields}, `status` (ok, warn, needs-confirm, copying, refused), `refused` [text], `warnings` [{`code` (older, no-server, server-mismatch, mods), `text`}], `mod_files`, `suggested_id`}] |
-| `world import NAME [--id ID] [--name TEXT] [--source import\|save-folder] [--allow-server-mismatch] [--load [--now [--force]]]` | `id`, `name`, `warnings`, `load` (as `world load`). The display name: TEXT, else ID when it is given and is not the `suggested_id`, else the in-game name (which stays in `save.game_name`) |
+| `world import NAME [--id ID] [--name TEXT] [--source import\|save-folder] [--allow-server-mismatch] [--load [--now [--force]]]` | `id`, `name`, `warnings`, `load` (as `world load`) or, when the import is done but the load was refused, `load_error` {`error`, `message`} (`ok` stays true). The display name: TEXT, else ID when it is given and is not the `suggested_id`, else the in-game name (which stays in `save.game_name`) |
 | `world load ID [--now [--force]] [--by web]` | `requested` (the request), `signalled` |
 | `world cancel` | `cancelled`, `request` |
 | `world new ID [--name TEXT]` / `world rename ID TEXT` | `id` (, `name`) |
@@ -902,7 +902,7 @@ accepted only for a `Host` that is an IP address, `localhost`, a single-label na
 `.lan`, `.home`, `.home.arpa`, `.internal`, `.localdomain` or `.fritz.box` (else read-only, `why_readonly: host`),
 and only from a client address on a home network: private, loopback, link-local, ULA or CGNAT `100.64.0.0/10`
 (else `why_readonly: outside`: a port forwarded from the internet). The `/api/*` lists (all but `/api/state`)
-follow the same `Host` rule, or need a session. A `settings.json` that cannot be read makes every request
+follow the same `Host` rule, or need a session. `/api/state` leaves out the player names (`players.list`) for a page that may not read those. A `settings.json` that cannot be read makes every request
 read-only (`why_readonly: settings`, 503 `settings-unreadable`), never cached. With a PIN,
 every POST but the sign-in and the relay need the session cookie `dsp_session_<port>`
 (`expiry ‖ HMAC-SHA256(key, expiry ‖ ver ‖ salt)`, key in `data/.web-secret`, `HttpOnly; SameSite=Strict`, 30 days;
@@ -999,8 +999,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   It runs with nice 19, `SCHED_IDLE`, `ionice -c3` (every thread: they are all
   started after that and inherit it), compresses in-process (`compression.zstd`) on `backup_threads` threads, reads at
   most 100 MB/s per thread and 400 MB/s in all in 4 MB chunks dropped from the page cache, writes with
-  `fdatasync` and a cache drop every 64 MB, and pauses while `_autosave_tmp.*` exists or `_autosave_errored` is
-  being written over (changed in the last minute, header incomplete). A file that changes stops the read at the
+  `fdatasync` and a cache drop every 64 MB, and pauses while `_autosave_tmp.*` (changed in the last two minutes) or `_autosave_errored` is
+  being written (changed in the last minute, header incomplete). A file that changes stops the read at the
   next chunk. `_autosave_errored` at compression 1-4 is first copied the same way into `.stage-<name>.partial` in
   the backups folder (room for the copy and the backup is checked) and compressed from that copy, so the game's next
   autosave over it cannot spoil a long compression. The keeper ends it first at every stop (5 s, then a kill, and 5 s
@@ -1102,7 +1102,7 @@ place (`with_players`): at a start, when a switch files the save away, and for b
     places) is kept in that file as well (`stay`), with the time of the old backup and whether the name is in the new folder.
     While neither changes, the page names it with the reason and does not offer it again. Every move tries it again.
 - **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`, at
-  normal priority, as the start waits for it), checks the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
+  normal priority, as the start waits for it), checks the backup (only plain files named `<name>.<ext>`, in any language, every sha256), and links the files into the Save folder as
   `restored-<YYYY-MM-DD_HHMM>.<ext>` (never over a file); `server.sh` loads it with `-load` and writes the name to
   `/data/.restored`, so the same `RESTORE` is not applied again. `dsp-backup list`, `verify NAME`, `extract NAME DIR`
   work in the container's console.

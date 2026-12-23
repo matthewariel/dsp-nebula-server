@@ -67,6 +67,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import random
 import re
@@ -1218,15 +1219,17 @@ def finish_exit(saves):
 
 
 def saving_now(saves, now=None):
-    """The game (or Nebula, or a mod) is in the middle of an autosave: its temporary files exist, or it is writing
-    _autosave_errored over in place (changed in the last minute and its header not complete yet)."""
+    """The game (or Nebula, or a mod) is in the middle of an autosave: it writes its temporary files (one that has not
+    changed for two minutes was left by a kill or a crash), or _autosave_errored over in place (changed in the last
+    minute and its header not complete yet)."""
+    now = time.time() if now is None else now
     try:
-        if any(Path(saves).glob("_autosave_tmp.*")):
+        if any(abs(now - m / 1e9) < 120 for _, _, m in signature(Path(saves).glob("_autosave_tmp.*"))):
             return True
         m = (Path(saves) / "_autosave_errored.dsv").stat().st_mtime
     except OSError:
         return False
-    if (time.time() if now is None else now) - m > 60:
+    if now - m > 60:
         return False
     header = read_header(Path(saves) / "_autosave_errored.dsv")
     return not (header and header["complete"])
@@ -2039,11 +2042,9 @@ def find(cfg, name):
     return find_entry(cfg, name)[2][1]
 
 
-SAFE_MEMBER = re.compile(r"[A-Za-z0-9 _.()+,'&!#@-]{1,200}")
-
-
 def safe_name(n):
-    return bool(SAFE_MEMBER.fullmatch(n)) and n not in (".", "..") and not n.startswith(".") and "/" not in n
+    """A plain file name, in any language: no folder, not hidden, no control characters."""
+    return 1 <= len(n) <= 200 and n.isprintable() and "/" not in n and "\\" not in n and not n.startswith(".")
 
 
 class Discard:
@@ -2890,7 +2891,8 @@ def save_details(path):
             if dv >= 10:
                 r.i32()
             r.i32()  # player proto
-            out["resource_multiplier"] = round(r.f32(), 3) if dv >= 2 else 1.0
+            many = r.f32() if dv >= 2 else 1.0
+            out["resource_multiplier"] = round(many, 3) if math.isfinite(many) else None  # NaN is not valid JSON
             if dv >= 1:
                 n = r.i32()
                 if not 0 <= n <= 4096:
@@ -3416,7 +3418,8 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         e["save"] = {k: d.get(k) for k in ("game_name", "saved_with", "game_tick", "play_time_h", "save_time_utc",
                                            "galaxy_seed", "star_count", "dark_fog", "resource_multiplier",
                                            "created_utc", "header_version") if k in d}
-        young = files and now - max(p.stat().st_mtime for p in files) < READY_AFTER_S
+        # A time ahead of the clock (a PC whose clock is wrong) says nothing; a copy under way shows in the length below.
+        young = any(-5 <= now - p.stat().st_mtime < READY_AFTER_S for p in files)
         if not d.get("magic_ok"):
             e["refused"].append("not a Dyson Sphere Program save")
         elif not d.get("length_ok"):
@@ -5181,9 +5184,15 @@ def world_main(cfg, argv):
             need(1)
             lower_priority()
             r = w.import_set(rest[0], a.source, a.id, a.name, a.allow_server_mismatch)
+            text = f"Imported as save {r['id']}"
             if a.load:
-                r["load"] = w.load(r["id"], a.now, a.force, a.by)
-            return out(r, f"Imported as save {r['id']}")
+                try:
+                    r["load"] = w.load(r["id"], a.now, a.force, a.by)
+                except (Fail, OSError) as err:  # the import is done all the same: both are said
+                    code, why = (err.code, err.message) if isinstance(err, Fail) else ("io", f"{err.strerror or err}")
+                    r["load_error"] = {"error": code, "message": why}
+                    text += f". It was not loaded: {why}"
+            return out(r, text)
         if c == "load":
             need(1)
             r = w.load(rest[0], a.now, a.force, a.by)
@@ -5217,6 +5226,10 @@ def world_main(cfg, argv):
             return out(r, "Restored" if r["done"] else "Restore requested (applied at the switch)")
         if c == "verify":
             need(1)
+
+            def term(*_):
+                raise Fail("refused", "The check was stopped.")
+            signal.signal(signal.SIGTERM, term)  # Stop in the WebUI; a check changes nothing
             lower_priority()
             r = w.verify(rest[0])
             return out(r, f"{r['backup']}: OK, {r['files']} files of save {r['stem']}")

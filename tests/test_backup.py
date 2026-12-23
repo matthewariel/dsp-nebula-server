@@ -24,7 +24,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -477,6 +477,10 @@ class Settled(Base):
         (self.saves / "_autosave_tmp.server").write_bytes(b"x")
         self.assertIsNone(s.poll(now))
         self.assertIsNone(s.poll(now))
+        # One a kill or a crash left there an hour ago is no autosave under way: a backup would wait for it for ever.
+        self.assertTrue(bk.saving_now(self.saves))
+        os.utime(self.saves / "_autosave_tmp.server", (now - 3600, now - 3600))
+        self.assertFalse(bk.saving_now(self.saves))
         (self.saves / "_autosave_tmp.server").unlink()
         s.poll(now)
         self.assertIsNotNone(s.poll(now))
@@ -961,6 +965,21 @@ class RoundTrip(Base):
             self.assertEqual((out / n).read_bytes(), (self.saves / n).read_bytes())
         self.assertEqual(json.loads(Path(self.tmp.name, "state.json").read_text())["last_name"], name)
 
+    def test_names_in_any_language(self):
+        """A save's name may hold what a file name can: its backups are restorable too, packed or plain."""
+        for step in (2, 0):
+            for stem in ("M\u00fcll", "\u6211\u7684\u5b58\u6863", "My Save [v2]"):
+                with self.subTest(step=step, stem=stem):
+                    self.save(stem)
+                    name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=step), "manual", stem)
+                    out = Path(tempfile.mkdtemp(dir=self.tmp.name))
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(bk.main(["verify", name]), 0)
+                        self.assertEqual(bk.main(["extract", name, str(out)]), 0)
+                    self.assertEqual((out / f"{stem}.dsv").read_bytes(), (self.saves / f"{stem}.dsv").read_bytes())
+                    new, _ = quiet(bk.restore, bk.Config(), name)
+                    self.assertEqual((self.saves / f"{new}.server").read_bytes(), b"side.server")
+
     def test_plain_folder_at_0(self):
         stem = self.save("mysave")
         name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "hourly", stem)
@@ -1337,6 +1356,9 @@ class Damaged(Base):
         good = {"stem": "x", "files": {"x.dsv": {"size": 3, "sha256": __import__("hashlib").sha256(b"abc").hexdigest()}}}
         self.refused(self.archive([self.file("../x.dsv")], good), "not a plain file")
         self.refused(self.archive([self.file("/etc/x.dsv")], good), "not a plain file")
+        for bad in ("", ".", "..", ".x.dsv", "a/x.dsv", "a\\x.dsv", "x\n.dsv", "x\x1b[31m.dsv", "x\x7f.dsv", "x\udcff.dsv",
+                    "x" * 201):
+            self.assertFalse(bk.safe_name(bad), bad)
         link = tarfile.TarInfo("x.dsv")
         link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
         self.refused(self.archive([(link, None)], good), "not a plain file")
@@ -2137,6 +2159,16 @@ class SaveDetails(Base):
         old = bk.save_details(full_dsv(self.saves / "c.dsv", hv=5, dv=5, version=(0, 9, 27)))
         self.assertEqual((old["saved_with"], old["created_with"], old["dark_fog"]), ("0.9.27", "build 0", False))
 
+    def test_numbers_json_cannot_hold(self):
+        """A resource multiplier that is no number would make the whole answer of /api/import and /api/worlds unreadable."""
+        good = full_dsv(self.saves / "a.dsv").read_bytes()
+        self.assertEqual(good.count(struct.pack("<f", 1.5)), 1)
+        for bad in ("nan", "inf", "-inf"):
+            (self.saves / "a.dsv").write_bytes(good.replace(struct.pack("<f", 1.5), struct.pack("<f", float(bad))))
+            d = bk.save_details(self.saves / "a.dsv")
+            self.assertEqual((d["resource_multiplier"], d["dark_fog"], "error" in d), (None, True, False))
+            json.dumps(d, allow_nan=False)
+
     def test_bad_files(self):
         (self.saves / "x.dsv").write_bytes(b"PK\3\4 nothing like a save")
         self.assertFalse(bk.save_details(self.saves / "x.dsv")["magic_ok"])
@@ -2360,6 +2392,34 @@ class Import(WBase):
         for bad in ("../x", ".hidden", "a/b", ""):
             with self.assertRaises(bk.Fail):
                 self.w_.import_set(bad)
+
+    def test_a_time_ahead_of_the_clock(self):
+        """A save from a PC whose clock is ahead is not "still being copied" until the server's clock gets there."""
+        self.set_of(self.imp, "ahead", age=-3 * 3600)
+        os.utime(self.imp / "ahead.server", (time.time() + 3 * 3600,) * 2)
+        status = lambda: self.w_.scan()["sets"][0]["status"]
+        self.assertEqual(status(), "ok")
+        os.utime(self.imp / "ahead.server")  # one of its files is being written
+        self.assertEqual(status(), "copying")
+
+    def test_load_refused_after_the_import(self):
+        """import --load: the import is done, so its answer stays, and says why the save was not loaded."""
+        for flags in (["--json"], []):
+            self.set_of(self.imp, "mine", name="Mine")
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(bk.Worlds, "players_now", lambda w: 2):
+                rc, _ = quiet(bk.main, ["world", "import", "mine", f"--id=mine-{len(flags)}", "--load", "--now", *flags])
+            self.assertEqual(rc, 0)
+            self.assertIn(f"mine-{len(flags)}", self.w_.ids())
+            why = "2 player(s) are connected; they are disconnected by a switch now"
+            if flags:
+                r = json.loads(out.getvalue())
+                self.assertEqual((r["ok"], r["id"], r["load_error"]),
+                                 (True, "mine-1", {"error": "players-connected", "message": why}))
+                self.assertNotIn("load", r)
+            else:
+                self.assertEqual(out.getvalue(), f"Imported as save mine-0. It was not loaded: {why}\n")
+        self.assertIsNone(self.w_.request())
 
     def test_old_named_save_in_save_folder(self):
         self.set_of(self.saves, "_lastexit_")
