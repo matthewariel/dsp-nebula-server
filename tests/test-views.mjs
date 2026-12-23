@@ -231,6 +231,8 @@ eq('cards: a large world says so, and the missing .server', true, cards[2].lines
 eq('cards: last played', true, cards[2].lines.includes('Last played 2 h ago'));
 eq('cards: peaceful', true, cards[2].lines[0].endsWith('peaceful'));
 eq('cards: actions', [[false, true, false], [true, true, true], [true, true, true]], cards.map((c) => [c.load.ok, c.rename.ok, c.delete.ok]));
+eq('cards: the save is running only while a game is', ['RUNNING', 'CURRENT', 'CURRENT', 'CURRENT'], ['server-running', 'stopped', 'needs-attention', 'waiting-for-nebula']
+  .map((s) => V.worldCards(list, S(s)).find((c) => c.running).badges[0]));
 eq('cards: no list', [], V.worldCards(null, ok));
 
 // --- load dialog
@@ -672,6 +674,9 @@ eq('header: badges', ['Starting', 'Switching', 'Needs attention', 'Stopped', 'St
   eq('backups skipped: the banner', [['backup-skipped', 'warn', `No backup could be made since ${hhmm}`, `The last one was skipped: the backups disk has only 3.0 GB free. ${help}`]],
     skipped({ since: now, at: now + 3600, why: 'the backups disk has only 3.0 GB free' }));
   eq('backups skipped: another day, no reason', [`No backup could be made since ${V.fmtWhen(now - 3 * 86400)}`, help], skipped({ since: now - 3 * 86400, at: now, why: '' })[0].slice(2));
+  eq('backups skipped: which advice goes with which reason', ['room', 'room', 'folder', 'folder'], ['it would leave less than 5.0 GB free on the disk the game saves to',
+    'No space left on device', 'cannot use the backups folder (Permission denied)', 'Read-only file system'].map((why) => /Check the Backups folder/
+    .test(skipped({ since: now, at: now, why })[0][3]) ? 'folder' : 'room'));
   eq('backups skipped: none', [[], []], [skipped(null), skipped(undefined)]);
 }
 { // The container gives no answer: nothing in the header says that it runs, and a banner says from when the page is.

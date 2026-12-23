@@ -272,8 +272,10 @@ export function banners(state, hidden, nowMs) {
   const skip = state.backup_skipped;
   if (skip) {
     out.push({ id: 'backup-skipped', tone: 'warn', title: `No backup could be made since ${clock(skip.since, state.now)}`,
-      text: `${skip.why ? `The last one was skipped: ${skip.why}. ` : ''}Free some room, keep fewer backups, or choose another folder for them. `
-        + 'Lowering "Backups to keep" makes room at the next backup.', actions: [{ id: 'backups', label: 'Backups' }] });
+      text: `${skip.why ? `The last one was skipped: ${skip.why}. ` : ''}${skip.why && !/\bfree\b|space|quota/i.test(skip.why)
+        ? 'Check the Backups folder: it has to be there, and the server has to be able to write to it.'
+        : 'Free some room, keep fewer backups, or choose another folder for them. Lowering "Backups to keep" makes room at the next backup.'}`,
+      actions: [{ id: 'backups', label: 'Backups' }] });
   }
   if (w.switch_failed) {
     const f = w.switch_failed;
@@ -873,7 +875,7 @@ export function worldCards(list, state) {
   const now = (state && state.now) || Date.now() / 1000;
   return worlds.map((x) => {
     const badges = [];
-    if (x.running) badges.push(st(state) === 'stopped' ? 'CURRENT' : 'RUNNING');
+    if (x.running) badges.push(st(state) === 'stopped' || waits(state) ? 'CURRENT' : 'RUNNING');
     if (x.large) badges.push('large save');
     if (!x.has_save) badges.push('new game');
     const lines = facts(x.save);
