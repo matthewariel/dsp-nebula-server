@@ -77,11 +77,19 @@ def clean(raw):
     return out
 
 
+def parse(body):
+    """json.loads of BODY (bytes), refusing (ValueError) more brackets than a notices file has: the page reads it in
+    a thread with a small stack, which deep nesting would overflow in Python before 3.14 (a crash, not an error)."""
+    if body.count(b"[") + body.count(b"{") > 200:
+        raise ValueError("too many brackets")
+    return json.loads(body)
+
+
 def stored(path=STORE):
     """The last good answer (clean), or None."""
     try:
         with open(path, "rb") as f:
-            return clean(json.loads(f.read(MAX_BYTES * 2)))
+            return clean(parse(f.read(MAX_BYTES * 2)))
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -141,7 +149,7 @@ def fetch(url=URL):
         signal.setitimer(signal.ITIMER_REAL, 0)
     if len(body) > MAX_BYTES:
         raise ValueError("too large")
-    data = clean(json.loads(body))
+    data = clean(parse(body))
     if data is None:
         raise ValueError("not a notices file")
     return data
