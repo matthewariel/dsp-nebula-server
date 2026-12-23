@@ -878,6 +878,9 @@ next action. A finished job that went well shows only on its own tab (import: Sa
 Backups); running and failed ones, and a backup that was skipped, show on Server, Saves and Backups. A backup asked for
 on the Server tab also gives a note there once it is made.
 
+**While the server waits with no game** (`needs-attention`, `waiting-for-nebula`) nobody can be connected, so Load, Roll
+back, Import and load and the restart for changed settings have one choice, sent as `now` (`loadDialog`, `restartBits`).
+
 **The live line** at the end of the Server log card (`liveLine` in `views.js`) comes from `status` in `/api/state` while the
 state is not `server-running`: `detail` (or the state in words) and the time since `since` (since `step_since` for a
 percentage, which is written again and again). The time on the state card above is the same one. States that wait for

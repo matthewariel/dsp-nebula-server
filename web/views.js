@@ -72,6 +72,8 @@ export function fmtWhen(t) {
 }
 
 const st = (state) => (state && state.status && state.status.state) || '';
+// The server waits and no game runs, so nobody can be connected: whatever is asked for is carried out at once.
+const waits = (state) => ['needs-attention', 'waiting-for-nebula'].includes(st(state));
 
 // The number of connected players, or null (the game does not run). state.players is the players contract
 // { count, list?, source } (docs/how-it-works.md); a bare number from an older dsp-web counts too.
@@ -891,6 +893,13 @@ export function loadDialog(world, state) {
       { when: 'idle', label: 'Only choose it: it loads when the server is started', checked: false }],
     confirmNow: () => '' };
   }
+  if (waits(state)) {
+    const nebula = st(state) === 'waiting-for-nebula';
+    return { title: `Load ${world.name || world.id}`, text: (nebula ? `No save is running: the server waits for Nebula. It loads ${world.id} once it starts.`
+      : `No save is running. The server starts with ${world.id} now.`) + (world.large ? ' It is a large save: loading takes a few minutes.' : ''),
+    options: [{ when: 'now', label: nebula ? 'Once the server starts (it still waits for Nebula)' : 'Start the server with it now', checked: true }],
+    confirmNow: () => '' };
+  }
   return {
     title: `Load ${world.name || world.id}`,
     text: `The server saves the game it runs now and restarts with ${world.id}.`
@@ -911,7 +920,7 @@ export function rollBackText(b, state, keep) {
   const before = b.running
     ? (keep === 0 ? 'What came after is replaced. Backups are off, so the newest save is not backed up first.'
       : 'What came after is replaced; the newest save is backed up first.')
-      + (st(state) === 'stopped' ? '' : ' This save is running: the server restarts for it.')
+      + (st(state) === 'stopped' || waits(state) ? '' : ' This save is running: the server restarts for it.')
     : "What came after is replaced; a copy of it is kept in the save's previous/ folder.";
   return `This puts ${b.worldName || b.world} back to ${b.when}. ${before} To keep playing the newer save, use Restore as a copy instead.`;
 }
@@ -1243,7 +1252,8 @@ const MP_PASSWORD_ROWS = [
 // so): NEEDED (something waits for it), REQ (the restart asked for, data/.restart-request.json, or null). The same
 // two buttons on each card: Restart when nobody is on (POST /api/restart idle) and Restart now (only with nobody on).
 // A request is shown, with Cancel, on the cards that need it; SHOW also shows it on a card that does not (when no
-// card needs a restart any more, the Game card still shows it, so it can be cancelled).
+// card needs a restart any more, the Game card still shows it, so it can be cancelled). While the server waits (waits)
+// there is only Restart now (ONLYNOW), and NOWNOTE says what it does.
 export function restartBits(needed, req, state, show = false) {
   const running = st(state) === 'server-running';
   const players = playerCount(state);
@@ -1253,7 +1263,10 @@ export function restartBits(needed, req, state, show = false) {
     restart: req ? { when: req.when, text: st(state) === 'stopped' ? 'The changes apply when the server starts.' : req.when === 'now' ? 'Restarting now.'
       : 'Restart requested: it happens once nobody has been connected for 5 minutes.' } : null,
     canRestartIdle: running && !!needed && !req,
-    canRestartNow: running && !!needed && players === 0 && !(req && req.when === 'now'),
+    canRestartNow: (waits(state) || (running && players === 0)) && !!needed && !(req && req.when === 'now'),
+    onlyNow: waits(state),
+    nowNote: st(state) === 'needs-attention' ? 'No save is running. The server starts with your changes now and tries the save again.'
+      : waits(state) ? 'No save is running. The server uses your changes now, and may still wait for Nebula.' : '',
     nowWhy: running && players ? `${players} player${players === 1 ? ' is' : 's are'} connected.` : '',
   };
 }

@@ -567,7 +567,7 @@ saves/
   run) as they were; what the failed load left behind goes to `previous/failed-<time>/`.
 - **Needs attention:** when no save can be loaded (the one switched back to fails too), the server waits, with
   the WebUI showing why, instead of restarting over and over; a container restart or reboot keeps waiting. Load
-  another save, or press *Try again*.
+  another save or roll this one back (both start the server at once), or press *Try again*.
 - **Delete a save:** WebUI (*Delete*, then type the id), or `dsp-backup world delete <id> --confirm <id>`: it moves
   to `saves/trash/`. Its backups are kept. By hand: stop the server, then delete `saves/worlds/<id>/`. Never change
   `data/` by hand.

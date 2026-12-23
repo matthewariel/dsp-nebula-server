@@ -166,6 +166,10 @@ for (const moment of Object.keys(D.MOMENTS)) {
   eq('trouble: try again', 200, (await post(ask, 'worlds/retry')).status);
   await until('trouble: starts', ask, (s) => s.status.state === 'server-loading');
   await until('trouble: and fails again', ask, (s) => s.status.state === 'needs-attention');
+  await post(ask, 'settings', { set: { workers: '6' } });
+  await post(ask, 'restart', { when: 'idle' });
+  await until('trouble: a restart for the settings tries it again, at once', ask, (s) => s.status.state === 'server-loading', 20);
+  await until('trouble: and fails again', ask, (s) => s.status.state === 'needs-attention');
   await post(ask, 'worlds/load', { id: 'amber-lyra-reach' });
   state = await until('trouble: another save loads', ask, running);
   eq('trouble: no banner then', [], V.banners(state, {}, state.now * 1000));

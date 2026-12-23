@@ -760,8 +760,9 @@ async function loadWorld(c, imported) {
     if (!(await dialog({ title: 'Players are connected', text: d.confirmNow(r.players || 0), ok: 'Load now' }))) return;
     r = await send(true);
   }
-  const later = state && state.status && state.status.state === 'stopped' ? 'when the server starts' : 'once nobody has been connected for 5 minutes';
-  run(async () => r, v.when === 'now' ? `Loading ${c.id} now.` : `${c.id} loads ${later}.`);
+  const s = state && state.status && state.status.state;
+  const later = ['stopped', 'waiting-for-nebula'].includes(s) ? 'when the server starts' : 'once nobody has been connected for 5 minutes';
+  run(async () => r, v.when === 'now' && s !== 'waiting-for-nebula' ? `Loading ${c.id} now.` : `${c.id} loads ${later}.`);
 }
 
 async function renameWorld(c) {
@@ -1561,8 +1562,9 @@ function restartPart(v, c) {
       h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok,
         onclick: () => run(() => post('/api/restart', { when: 'cancel' }), 'Restart cancelled.') }, 'Cancel restart')));
   } else if (v.restartNeeded) {
+    if (v.nowNote) out.push(h('p', { class: 'muted' }, v.nowNote));
     out.push(h('div', { class: 'actions' },
-      h('button', { type: 'button', disabled: !c.ok || !v.canRestartIdle,
+      v.onlyNow ? null : h('button', { type: 'button', disabled: !c.ok || !v.canRestartIdle,
         onclick: () => run(() => post('/api/restart', { when: 'idle' }), 'Restart requested.') }, 'Restart when nobody is on'),
       h('button', { type: 'button', disabled: !c.ok || !v.canRestartNow, title: v.nowWhy || null,
         onclick: () => run(() => post('/api/restart', { when: 'now' }), 'Restarting.') }, 'Restart now')),

@@ -443,7 +443,7 @@ export class Demo {
     const requested = this.ask({ action: 'switch', to: id }, now, force);
     this.switchFailed = null;
     this.log(`Saves: switch to ${id} requested by web, ${now ? 'now' : 'once nobody has been connected for 5 minutes'}`);
-    return { requested, signalled: now };
+    return { requested, signalled: now || !!this.attention };
   }
   cancel() {
     const request = this.request;
@@ -617,7 +617,7 @@ export class Demo {
     this.ask({ action: 'restore', backup: `${world}/${b.name}` }, now, force);
     this.restoring = b;
     this.log(`Saves: restore of ${b.name} over ${world} requested by web, ${now ? 'now' : 'once nobody has been connected for 5 minutes'}`);
-    return { id: world, world, backup: b.name, done: false, signalled: now };
+    return { id: world, world, backup: b.name, done: false, signalled: now || !!this.attention };
   }
   putBack(save, b) { Object.assign(save, { size: b.saveSize, tick: b.tick, savedAt: b.at, version: b.game_version, broken: '' }); }
   move() {
@@ -718,9 +718,10 @@ export class Demo {
     if (when === 'now' && n) fail(409, 'players-connected', `${n} player(s) are connected; restart once nobody is on.`, { players: n });
     const requested = this.settings.restart = { when, by: 'web', created: this.seconds };
     this.log(`Settings: restart requested by web, ${when === 'now' ? 'now' : 'once nobody has been connected for 5 minutes'}`);
-    if (when === 'now') this.play([[0, () => this.goRestart()]]);
+    if (this.attention) this.play([[0, () => this.boot()]]);       // no game runs: at once, and the save is tried again
+    else if (when === 'now') this.play([[0, () => this.goRestart()]]);
     else if (this.running) this.whenIdle();
-    return this.done('restart', when, { requested, signalled: when === 'now' });
+    return this.done('restart', when, { requested, signalled: when === 'now' || !!this.attention });
   }
   checkPin(pin) {
     this.wrong = this.wrong.filter((t) => this.now - t < 60);

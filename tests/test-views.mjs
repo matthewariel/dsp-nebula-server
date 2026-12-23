@@ -240,6 +240,12 @@ eq('load: now names the players', 'Now (3 players will be disconnected)', ld.opt
 eq('load: large save note', true, ld.text.includes('large save'));
 eq('load: confirm text', '1 player is connected and will be disconnected. Load now anyway?', ld.confirmNow(1));
 eq('load: nobody on', 'Now', V.loadDialog(list.worlds[2], ok).options[1].label);
+// No game runs while the server waits: nothing to wait for or to save first, so there is one choice.
+for (const [state, text, label] of [
+  ['needs-attention', 'No save is running. The server starts with two now.', 'Start the server with it now'],
+  ['waiting-for-nebula', 'No save is running: the server waits for Nebula. It loads two once it starts.', 'Once the server starts (it still waits for Nebula)']]) {
+  eq(`load: ${state}: one choice`, [text, [{ when: 'now', label, checked: true }]], ((d) => [d.text, d.options])(V.loadDialog({ id: 'two' }, S(state))));
+}
 { // what the Roll back dialog promises is what dsp-backup does: previous/ only for a save that is not running, a backup only with backups on
   const b = { world: 'two', worldName: 'Two', when: 'yesterday 10:00' }, end = ' To keep playing the newer save, use Restore as a copy instead.';
   eq('roll back: a save that is not running', "This puts Two back to yesterday 10:00. What came after is replaced; a copy of it is kept in the save's previous/ folder." + end, V.rollBackText(b, ok, 12));
@@ -247,7 +253,9 @@ eq('load: nobody on', 'Now', V.loadDialog(list.worlds[2], ok).options[1].label);
   const run = { ...b, running: true };
   eq('roll back: the running save', 'This puts Two back to yesterday 10:00. What came after is replaced; the newest save is backed up first. This save is running: the server restarts for it.' + end, V.rollBackText(run, ok, 12));
   eq('roll back: the running save, backups off', 'This puts Two back to yesterday 10:00. What came after is replaced. Backups are off, so the newest save is not backed up first. This save is running: the server restarts for it.' + end, V.rollBackText(run, ok, 0));
-  eq('roll back: the server is stopped, no restart is promised', 'This puts Two back to yesterday 10:00. What came after is replaced; the newest save is backed up first.' + end, V.rollBackText(run, S('stopped'), 12));
+  for (const s of ['stopped', 'needs-attention', 'waiting-for-nebula']) {
+    eq(`roll back: ${s}, no restart is promised`, 'This puts Two back to yesterday 10:00. What came after is replaced; the newest save is backed up first.' + end, V.rollBackText(run, S(s), 12));
+  }
 }
 
 // --- import rows
@@ -903,6 +911,11 @@ eq('server settings: changed mods wait for a restart on the Game card', [true, t
 eq('server settings: status names Extra mods', 'Changed since the server started: Extra mods. Applies at the next restart.', scards[0].status);
 scards = V.serverSettingsView(SRV({ pending: ['workers'] }), S('server-starting'));
 eq('server settings: no restart buttons while it is not running', [true, false, false], [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow]);
+for (const s of ['needs-attention', 'waiting-for-nebula']) {
+  const of = (x) => V.restartBits(true, null, S(x, { players: null }));
+  eq(`restart: ${s}: only now, and what it does`, [true, false, true, true], ((r) => [r.onlyNow, r.canRestartIdle, r.canRestartNow, r.nowNote.startsWith('No save is running.')])(of(s)));
+  eq('restart: both while it runs', [false, true, ''], ((r) => [r.onlyNow, r.canRestartIdle, r.nowNote])(of('server-running')));
+}
 // What a card saves: only what changed, checked as dsp-backup checks it.
 scards = V.serverSettingsView(SRV({ values: { workers: '8' }, extra: { fixed: { workers: 'WORKERS' } } }), S('server-running'));
 eq('server settings: fixed by a variable', ['set by WORKERS', 'WORKERS', 'default'], [scards[0].rows[0].badge, scards[0].rows[0].fixed, scards[0].rows[1].badge]);
