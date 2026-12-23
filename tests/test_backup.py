@@ -3893,6 +3893,16 @@ class MultiplayerCfg(Base):
             self.assertEqual(cm.exception.code, "players-connected")
             self.assertIs(bk.players, real)
             self.assertFalse((self.data / ".restart-request.json").exists())
+            # After Save and stop server.sh only waits: refused, as in the WebUI, and nothing stays behind.
+            status = base / "status.json"
+            os.environ["DSP_STATUS_FILE"] = str(status)
+            for state in ("stopping", "stopped"):
+                status.write_text(json.dumps({"state": state}))
+                for how in ([], ["--now"]):
+                    rc, out, _ = cli("restart", *how, "--json")
+                    self.assertEqual((rc, out["error"], out["message"]), (2, "refused", "The server is stopped; the settings apply when it starts."))
+            self.assertFalse((self.data / ".restart-request.json").exists() or mark.exists())
+            status.write_text(json.dumps({"state": "server-running"}))
             rc, out, _ = cli("restart", "--now", "--json")
             self.assertEqual((rc, out["signalled"]), (0, True))
             server.wait(10)

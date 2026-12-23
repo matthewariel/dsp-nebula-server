@@ -4744,6 +4744,11 @@ class MoveBackups:
                    if r["left"] else ""))
 
 
+def status_state(path=None):
+    """What the server does now, as status.json says it ("" when it does not say)."""
+    return str(read_json(path or os.environ.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json").get("state") or "")
+
+
 def status_reloaded(path=None, now=None):
     """A save was loaded again in the running game: status.json gets loaded_at (the game speed counts from there)."""
     path = Path(path or os.environ.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json")
@@ -5522,6 +5527,8 @@ class Multiplayer:
             return {"cancelled": bool(had)}
         if not w.server_pid():
             raise Fail("refused", "The server is not running; the settings apply when it starts.")
+        if status_state() in ("stopping", "stopped"):  # Save and stop: server.sh waits, and a restart would not start it
+            raise Fail("refused", "The server is stopped; the settings apply when it starts.")
         if when == "now":
             n = w.players_now()
             if n:
