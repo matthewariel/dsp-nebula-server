@@ -1030,7 +1030,7 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   | 4 (zstd 19) | 148, 145, 140 MB | 100, 182, 410 MB | 76-113, 204-432, 710-870 MB | 51, 205, 1.1 GB (not used) |
 
 - **Format.** `<YYYY-MM-DD_HH-MM-SS>_<reason>_<name>.tar.zst` (zstd content checksum on) with `backup.json` last
-  (`order`, `created`, sha256 and size per file, the game version, tick and save time from the header, the compression); at
+  (`order`, `clock`, `seen`, `created`, sha256 and size per file, the game version, tick and save time from the header, the compression); at
   `BACKUP_COMPRESSION=0` a plain folder of the same name. `BACKUP_COMPRESSION` 1-4 are zstd levels 1, 3, 9, 19.
 - **Keeping.** After each backup: the newest `BACKUP_KEEP` of `start`/`hourly`/`restore`/`manual`, plus the newest
   `update`, plus the newest 3 `activity` (`ACTIVITY_KEEP`, not counted in `BACKUP_KEEP`; the disk-fit warning counts
@@ -1042,8 +1042,13 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   folder included (see *Moving old backups*), and than the last one written (`last_order` in `data/.backup-state.json`;
   `next_backup`). Everything that picks the newest goes by it: keeping, the lists, the move. The small record is written before the backup and again after it, so a full disk or a kill leaves none without. Without it (1.1.0 and older)
   `created` counts (UTC, in the same records), and for the archives of 1.0, which have no record next to them, the
-  file's own time (for a plain backup whose record is damaged, its oldest file's), unless it is more than 27 hours from
-  the name's. A name that is taken, here or in the old folder, gets the next free second.
+  file's own time (for a plain backup whose record is damaged, its oldest file's), unless it is more than 27 hours before
+  the name's or more than 2 hours after it (a copy made without its times). Once a clock was ahead, all later orders are
+  ahead of the time too, and 1.1.0, run again, writes backups without one. So each backup also has `clock`, the time by the
+  clock when it was written, and `seen`, that of the latest backup without an order there was. One without an order whose
+  time is after both was written later and counts as newer, whatever the orders (`newest_first`); only `seen` counts when
+  a later backup has an earlier `clock`, as that clock was ahead then. A name that is
+  taken, here or in the old folder, gets the next free second.
   The backup just written, the one a restore reads next, and the one named in a waiting restore request are never
   deleted, so there can be one more than `BACKUP_KEEP` until the next backup. Nor is one that is being read, by any
   process: `restore`, `world restore`, `verify` and `extract` hold a shared `flock` on it (`being_read`), and only what
@@ -1075,6 +1080,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   - *Locks.* `data/.move.lock` for the whole move, the backup lock per backup. The keeper's worker, which skips its backup
     when that lock is held, waits instead while a move runs (`wait_for_move`): it holds `data/.backup.wait`, the move lets
     it go first, and it backs up the newest finished autosave there is by then. `now update` and `restore` take no lock.
+    A backup that is not done after two hours, waiting or not, gets a line in the log (`Keeper.busy`), as no other starts
+    meanwhile.
   - *Room.* Each copy must leave what `room_for` keeps free plus all that the running save's backups still grow (`to_come`):
     `BACKUP_KEEP`, the extra ones, one `update` and one more (a backup is written before older ones are pruned), less its own
     that are there already (not the one a waiting restore was asked of, which is not deleted yet), and the staging copy of `_autosave_errored`. Backups of other saves are never pruned for it, so
