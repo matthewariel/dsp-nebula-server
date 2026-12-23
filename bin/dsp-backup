@@ -5466,6 +5466,7 @@ class Multiplayer:
             fixed, names, problems = mp_fixed(self.cfg.env)
             text, pend, own = self.read_text(), self.pending(), self.own()
             before, after = self.file_values(text), self.values(text, fixed)
+            asked_on = self.wanted(text, fixed)["commands_on"]  # before the WebUI's own value is put away below
             if mp_join_asked(self.cfg.env) and not mp_password_set(after["join_password"]):
                 for x in problems:
                     if x.startswith("JOIN_PASSWORD"):
@@ -5489,7 +5490,7 @@ class Multiplayer:
                 write_json(self.webui_path, {"values": left}, mode=0o600)
             if fixed.get("commands_on") and not after["commands_on"]:
                 log("Multiplayer: WARNING: PLAYER_COMMANDS is on, but there is no password for them; they stay off")
-            elif self.wanted(text, fixed)["commands_on"] and not after["commands_on"]:
+            elif asked_on and not after["commands_on"]:
                 log("Multiplayer: WARNING: player commands were turned on, but there is no password for them; they stay off")
             empty = [n for n in MP_JOIN_NAMES if n in self.cfg.env]  # set, but empty: such as an unset ${VAR} in Compose
             if empty and env_wins(self.cfg.env) and not mp_password_set(after["join_password"]):
