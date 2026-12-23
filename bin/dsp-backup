@@ -1186,15 +1186,18 @@ def keep_exit(saves):
 def finish_exit(saves):
     """After a keep_exit that was killed halfway (at the next start, before a save is picked): _lastexit_.dsv is
     _lastexit_prev.dsv by now, and files of its set, such as the players' .server, still have the old name. They follow
-    it. A _lastexit_.* whose name _lastexit_prev has already is of a later exit save, and stays."""
+    it. A _lastexit_.* whose name _lastexit_prev has already, or that is newer than _lastexit_prev.dsv (more than a
+    mod needs to write its file after the .dsv), is of a later exit save that never got its .dsv, and stays."""
     saves = Path(saves)
     rest = save_set(saves, LAST_EXIT)
     have = {p.name[len(LAST_EXIT_PREV):] for p in save_set(saves, LAST_EXIT_PREV)}
     if (os.path.lexists(saves / f"{LAST_EXIT}.dsv") or ".dsv" not in have
             or any(p.name[len(LAST_EXIT):] in have for p in rest)):
         return
+    newest = (saves / f"{LAST_EXIT_PREV}.dsv").stat().st_mtime + 5  # as in write_backup's note
     for p in rest:
-        os.replace(p, saves / (LAST_EXIT_PREV + p.name[len(LAST_EXIT):]))
+        if p.stat().st_mtime <= newest:
+            os.replace(p, saves / (LAST_EXIT_PREV + p.name[len(LAST_EXIT):]))
 
 
 def saving_now(saves, now=None):
@@ -1647,10 +1650,21 @@ def finish(code):
     sys.exit(code)
 
 
+def same_file(st, path):
+    """PATH is the file with the stat ST: the same size, and the same file on the disk or the same time."""
+    try:
+        now = path.stat()
+    except OSError:
+        return False
+    return now.st_size == st.st_size and (os.path.samestat(now, st) or now.st_mtime_ns == st.st_mtime_ns)
+
+
 def open_set(files, live=False):
     """Opens every file of a set at once; [(name, file, stat)]. Stop when they are not one whole save: the game renamed its
     autosaves after they were listed or the first was opened (the names lead to other files now, or there is one
-    more), or, with LIVE (the game may be running), it is halfway through one (half_saved)."""
+    more), or, with LIVE (the game may be running), it is halfway through one (half_saved). The very same file with
+    another time is fine: some network disks give the time of an open file and of its name differently, and a write
+    is seen at the end (unchanged)."""
     out = []
     folder, stem = files[0].parent, next(p.name[:-len(".dsv")] for p in files if p.name.endswith(".dsv"))
     try:
@@ -1659,7 +1673,8 @@ def open_set(files, live=False):
             out.append((p.name, f, os.fstat(f.fileno())))
         sig = tuple((n, st.st_size, st.st_mtime_ns) for n, _, st in out)
         # In this order: what is renamed after the first look is seen by the second.
-        if (live and half_saved(folder, sig)) or signature(save_set(folder, stem)) != sig:
+        half, now = live and half_saved(folder, sig), {p.name: p for p in save_set(folder, stem)}
+        if half or now.keys() != {n for n, _, _ in out} or not all(same_file(st, now[n]) for n, _, st in out):
             raise Stop("the save changed before it was read")
     except (OSError, Stop):
         for _, f, _ in out:
@@ -2383,10 +2398,15 @@ class Keeper:
         self.worker = None
 
     def clear_partials(self):
-        """What a backup that was killed left behind."""
-        root = self.cfg.backup_root  # every save's folder: another one may have been running then
+        """What a backup that was killed left behind. In the folders of other saves (one of them may have been running
+        then) only what is a day old: another server with the same Backups folder may be writing there now."""
+        root = self.cfg.backup_root
         for p in [*root.glob(".*.partial"), *root.glob("*/.*.partial")] if root.is_dir() else []:
-            if p.parent == root or WORLD_ID.fullmatch(p.parent.name):
+            try:
+                left = p.parent == self.cfg.backups or time.time() - p.stat().st_mtime > 86400
+            except OSError:  # finished meanwhile
+                continue
+            if left and (p.parent == root or WORLD_ID.fullmatch(p.parent.name)):
                 shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
                 backup = p.with_name(p.name[1:-len(".partial")])
                 if not backup.exists():
@@ -4047,13 +4067,14 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         return {"id": world, "world": world, "backup": entry[0], "done": False, "signalled": signalled}
 
     def finish_restore(self, folder):
-        """previous.restore/ (the save before a restore) becomes previous/ (one generation)."""
+        """previous.restore/ (the save before a restore) becomes previous/ (one generation). Its mark goes last: until
+        the folder has its new name, a start has to know that the restore is only to be finished."""
         hold, cur, old = folder / "previous.restore", folder / "previous", folder / "previous.old"
-        (hold / HELD_ALL).unlink(missing_ok=True)
         if cur.is_dir():
             shutil.rmtree(old, ignore_errors=True)
             os.rename(cur, old)
         os.rename(hold, cur)
+        (cur / HELD_ALL).unlink(missing_ok=True)
         shutil.rmtree(old, ignore_errors=True)
 
     def interrupted(self, wid):
@@ -4070,9 +4091,12 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         for wid in self.ids():
             folder = self.dir / wid
             hold = folder / "previous.restore"
-            if wid == a or wid in busy or not hold.is_dir():
+            if wid == a or wid in busy:
                 continue
             try:
+                if not hold.is_dir():
+                    (folder / "previous" / HELD_ALL).unlink(missing_ok=True)  # cut short at its very last step
+                    continue
                 begun = (hold / HELD_ALL).exists() or (hold / f"{wid}.dsv").exists()  # else the .dsv there is the old one
                 if begun and (folder / f"{wid}.dsv").is_file() and not why_not(read_header(folder / f"{wid}.dsv")):
                     self.finish_restore(folder)

@@ -411,6 +411,20 @@ class ExitSave(Base):
         self.assertEqual((self.saves / "_lastexit_prev.server").read_bytes(), b"side.server")
         self.assertEqual((self.saves / "_lastexit_.server").read_bytes(), b"new")
 
+    def test_a_later_exit_save_without_its_dsv_gives_nothing_to_the_one_before(self):
+        """The same, and _lastexit_prev has no file of that kind: still not its players, nor its mod's file."""
+        for have, late in (((), ".server"), ((".server",), ".moddsv")):
+            for p in self.saves.iterdir():
+                p.unlink()
+            self.save("_lastexit_prev", tick=900, sidecars=have)
+            self.age("_lastexit_prev", 60)
+            (self.saves / f"_lastexit_{late}").write_bytes(b"of a later save")
+            self.assertEqual(self.pick()[1], "_lastexit_prev")
+            quiet(bk.main, ["keep-exit"])
+            self.assertEqual({p.name for p in bk.save_set(self.saves, "_lastexit_prev")},
+                             {f"_lastexit_prev{x}" for x in (".dsv", *have)})
+            self.assertEqual((self.saves / f"_lastexit_{late}").read_bytes(), b"of a later save")
+
     def test_keep_exit_leaves_a_good_prev_for_a_broken_exit_save(self):
         self.save("_lastexit_prev", tick=100)
         truncated(self.saves / "_lastexit_.dsv")
@@ -558,9 +572,27 @@ class Retention(Base):
             bk.prune(self.cfg(BACKUP_KEEP=1))
         self.assertEqual([e[0] for e in bk.entries(self.backups)], ["2026-12-02_10-00-00_hourly_x"])
         c = self.cfg(DSP_WORLD="main")  # in the root: a backup from 1.0
-        self.assertEqual(len(list(self.backups.glob(".*.partial"))), 1)
+        left = list(self.backups.glob(".*.partial"))
+        self.assertEqual(len(left), 1)
+        os.utime(left[0], (time.time() - 90000,) * 2)
         bk.Keeper(c).clear_partials()
         self.assertEqual([p.name for p in self.backups.iterdir()], ["2026-12-02_10-00-00_hourly_x"])
+
+    def test_the_backup_another_server_is_writing_stays(self):
+        """Another server with the same Backups folder: what it writes now stays, what was left a day ago goes."""
+        c = self.cfg(DSP_WORLD="main")
+        name = "2026-12-23_10-00-00_hourly_x.tar.zst"
+        for d in (self.backups / "main", self.backups / "other", self.backups):
+            d.mkdir(exist_ok=True)
+            for n, age in ((name, 0), (name.replace("23", "20"), 90000)):
+                (d / f".{n}.partial").write_bytes(b"half")
+                os.utime(d / f".{n}.partial", (time.time() - age,) * 2)
+                bk.write_json(bk.meta_path(d / n), {"order": 1})
+        bk.Keeper(c).clear_partials()
+        self.assertEqual(sorted(str(p.relative_to(self.backups)) for p in self.backups.rglob(".*.partial")),
+                         [f".{name}.partial", f"other/.{name}.partial"])
+        self.assertEqual({d.name: bk.meta_path(d / name).exists() for d in (self.backups / "main", self.backups / "other")},
+                         {"main": False, "other": True})
 
     def test_entries_match_kind(self):
         self.make("2026-12-01_10-00-00_hourly_x", kind="dir")
@@ -927,6 +959,29 @@ class RoundTrip(Base):
         with self.assertRaises(bk.Stop):
             bk.write_backup(self.cfg(), "manual", stem, files)
         self.assertEqual(bk.entries(self.backups), [])
+
+    def test_a_disk_that_gives_a_file_two_times(self):
+        """A network disk may give the time of an open file and of its name differently: it is still the same file. Another
+        one of the same size is not."""
+        stem = self.save(tick=1)
+        real = Path.stat
+
+        def rounded(p, **k):
+            st = real(p, **k)
+            if p.parent != self.saves:
+                return st
+            ns = st.st_mtime_ns - 7_000_000
+            return mock.Mock(wraps=st, st_mtime_ns=ns, st_mtime=ns / 1e9, st_size=st.st_size, st_mode=st.st_mode,
+                             st_ino=st.st_ino + other, st_dev=st.st_dev)
+        for other in (0, 1):
+            with mock.patch.object(bk.Path, "stat", rounded):
+                files = bk.save_set(self.saves, stem)
+                if other:
+                    with self.assertRaises(bk.Stop):
+                        bk.open_set(files)
+                else:
+                    self.assertEqual(len(bk.write_backup(self.cfg(BACKUP_COMPRESSION=0), "manual", stem, files)), 2)
+        self.assertEqual(len(bk.entries(self.backups)), 1)
 
     def test_an_autosave_that_is_halfway(self):
         """Nebula's .server has its final name before the game begins with the .dsv: that pair is of two saves."""
@@ -3818,6 +3873,52 @@ class RestoreOverCutShort(WBase):
             self.assertFalse((self.folder / "previous" / bk.HELD_ALL).exists())
             seen.append(got == new)
         self.assertEqual(seen, [False] * 5 + [True])
+
+    def test_killed_at_its_last_steps_it_is_finished(self):
+        """The save before had lost its .dsv, so only the mark tells that everything is in place."""
+        (self.saves / "_lastexit_.moddsv").write_bytes(b"mod of the backup")
+        name = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")[0]
+        (self.backups / "two").mkdir()
+        shutil.move(str(self.backups / "main" / name), self.backups / "two" / name)
+        files = lambda d: {p.name.split(".", 1)[1]: p.read_bytes() for p in Path(d).iterdir() if p.name != "world.json"
+                           and p.is_file()}
+        new = {p.name.split(".", 1)[1]: p.read_bytes() for p in bk.save_set(self.saves, "_lastexit_")}
+
+        class Killed(BaseException):
+            pass
+        real, ends = bk.Worlds.finish_restore, 0
+        for at in range(1, 7):
+            shutil.rmtree(self.folder)
+            self.w().make_world("two", "Two", "t")
+            (self.folder / "two.server").write_bytes(b"players of the old save")
+            (self.folder / "previous").mkdir()
+            (self.folder / "previous" / "two.dsv").write_bytes(b"older")
+            n = []
+
+            def step(do):
+                def run(*a, **k):
+                    n.append(1)
+                    if len(n) == at:
+                        raise Killed
+                    return do(*a, **k)
+                return run
+
+            def finish(w, folder):
+                with mock.patch.object(bk.os, "rename", step(os.rename)), \
+                        mock.patch.object(bk.shutil, "rmtree", step(shutil.rmtree)), \
+                        mock.patch.object(bk.Path, "unlink", step(Path.unlink)):
+                    real(w, folder)
+            with mock.patch.object(bk.Worlds, "finish_restore", finish):
+                try:
+                    quiet(self.w().restore_over, f"two/{name}")
+                    ends += 1
+                except Killed:
+                    pass
+            quiet(self.w().init)
+            self.assertEqual(files(self.folder), new, at)
+            self.assertEqual(files(self.folder / "previous"), {"server": b"players of the old save"}, at)
+            self.assertFalse((self.folder / "previous.restore").exists())
+        self.assertEqual(ends, 1)  # the last round was not killed
 
     def test_refused_while_a_switch_of_it_is_under_way(self):
         w = self.w()

@@ -174,7 +174,8 @@ does not touch them. Two guards keep a cut-short exit save from costing more tha
   the set `_lastexit_.*` (`.dsv`, `.server`, mod files; `save_set`) to `_lastexit_prev.*`: first the older set's other
   files go, then the `.dsv` is renamed (over the older one), then the rest. When it is killed halfway, `_lastexit_.dsv`
   is gone and some of its files still have the old name: the next start (`world init`, `pick`; `finish_exit`)
-  renames those too, before a save is picked. A rename: no time, no room, nothing to clean up. A
+  renames those too, before a save is picked. Only what is not more than 5 s newer than `_lastexit_prev.dsv`: a newer
+  one is of a later exit save that was killed when it had only its `.server`, and stays. A rename: no time, no room, nothing to clean up. A
   hard link would not do (the game's `FileMode.Create` truncates the shared inode), and a copy of a 12 GB save
   would eat the stop's time and need room. Only a complete `_lastexit_` is renamed; an incomplete one (an earlier
   stop cut short, its file never replaced) leaves `_lastexit_prev` as it is. The name has no dot, so it is a save
@@ -882,8 +883,9 @@ place (`with_players`): at a start, when a switch files the save away, and for b
 - **Not slowing the game.** The worker opens all files of the set at once and reads through them, so a rename or
   delete does not change what it reads (no copy, no hard link). Size and time of each file are compared before and
   after; a change discards the backup. Files of two saves never go into one backup: once all are open, the set is
-  listed again and must be the same files (the game may have renamed its autosaves in between), and the set must not be halfway
-  (`half_saved`). Nebula writes `_autosave_tmp.server` and renames it to `_autosave_0.server` before the game begins with
+  listed again and must be the same files (the game may have renamed its autosaves in between): the same names and sizes,
+  and the same file on the disk or the same time (`same_file`: a network disk may give an open file and its name
+  different times). And the set must not be halfway (`half_saved`). Nebula writes `_autosave_tmp.server` and renames it to `_autosave_0.server` before the game begins with
   the `.dsv`, so for that long the `.server` is more than 5 s newer than the `.dsv` beside it. A backup made while the
   game may run waits for that to end; after a minute without a write (a crash left it so) it takes what is there.
   It runs with nice 19, `SCHED_IDLE`, `ionice -c3` (every thread: they are all
@@ -942,7 +944,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   the name's. A name that is taken gets the next free second.
   The backup just written, the one a restore reads next, and the one named in a waiting restore request are never
   deleted, so there can be one more than `BACKUP_KEEP` until the next backup. A plain backup is renamed to
-  `.<name>.partial` before its files are deleted; what a kill leaves of it is removed at the keeper's start. At start the log has one line about the folder and, when `BACKUP_KEEP` times
+  `.<name>.partial` before its files are deleted; what a kill leaves of it is removed at the keeper's start, in the
+  folders of other saves once it is a day old (another server may use the same Backups folder). At start the log has one line about the folder and, when `BACKUP_KEEP` times
   the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the
   page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
   disk the game saves to, or less than a tenth of the backups disk's size (at least 1 GB, at most 10 GB) free there:

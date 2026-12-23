@@ -124,7 +124,7 @@ WITHOUT = [
     ("a backup is written under its final name at once",
      [('    partial = cfg.backups / f".{final.name}.partial"\n', "    partial = final\n")]),
     ("what a killed backup left is taken for a whole one",
-     [("            if p.parent == root or WORLD_ID.fullmatch(p.parent.name):\n"
+     [("            if left and (p.parent == root or WORLD_ID.fullmatch(p.parent.name)):\n"
        "                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)",
        '            if p.name.startswith(".2"):\n'
        '                os.replace(p, p.with_name(p.name[1:-len(".partial")]))')]),
@@ -144,7 +144,8 @@ WITHOUT = [
     ("a restore over a save deletes what was there",
      [("os.replace(p, hold / p.name)  # the .dsv first", "p.unlink()  # the .dsv first")]),
     ("a restore over a save that was cut short is not finished",
-     [('            if wid == a or wid in busy or not hold.is_dir():\n', "            if True:\n")]),
+     [("            if wid == a or wid in busy:\n                continue\n            try:\n                if not hold",
+       "            if True:\n                continue\n            try:\n                if not hold")]),
     ("a switch does not write down how far it got",
      [('        req["journal"]["step"] = step\n        self.put_request(req)\n', '        req["journal"]["step"] = step\n')]),
     ("a switch puts saves with names of their own with the old autosaves",
@@ -165,8 +166,11 @@ WITHOUT = [
     ("a restore deletes the backup it is about to read", [("        if path in spare or name == asked:\n", "        if False:\n")]),
     ("an exit save whose rename was cut short stays in two parts",
      [("    rest = save_set(saves, LAST_EXIT)\n", "    return\n")]),
+    ("the file of an exit save that got no .dsv goes to the exit save before",
+     [("        if p.stat().st_mtime <= newest:\n", "        if True:\n")]),
     ("files of two saves are opened for one backup",
-     [("        if (live and half_saved(folder, sig)) or signature(save_set(folder, stem)) != sig:\n", "        if False:\n")]),
+     [("        if half or now.keys() != {n for n, _, _ in out} or not all(same_file(st, now[n]) for n, _, st in out):\n",
+       "        if False:\n")]),
     ("a plain backup is deleted under its own name",
      [("            os.replace(path, half)\n            shutil.rmtree(half)\n", "            shutil.rmtree(path)\n")]),
     ("what a restore that was cut short brought in stays", [("            (hold / HELD_ALL).touch()\n", "            pass\n")]),

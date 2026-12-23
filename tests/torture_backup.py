@@ -443,7 +443,11 @@ class Scenario:
         how = how or self.rng.choices(("autosave", "errored", "exit"), (6, 2, 1))[0]
         before = self.look_saves()[0]
         if how == "cut":
-            self.put(self.saves, "_lastexit_", {".dsv": self.content(whole=False)})
+            if (self.saves / "_lastexit_.dsv").exists() or self.rng.random() < 0.5:
+                self.put(self.saves, "_lastexit_", {".dsv": self.content(whole=False)})
+            else:  # so early that only Nebula's file is there; the save before is some minutes old
+                self.older()
+                self.put(self.saves, "_lastexit_", {".server": b"players of no save " + self.rng.randbytes(100)})
         else:
             files, s = self.files()
             if how == "autosave":
@@ -662,17 +666,21 @@ class Scenario:
                 if count[kind] > most:
                     self.lost(f"{count[kind]} {kind} backups of {self.active or 'the save'} are left; {most} are kept")
         if (r.clean or r.how[0] == "full") and writes:
-            left = [p.name for d in {b.path.parent for b in after.values()} | {self.backups} for p in d.glob(".*.partial")]
-            if left and not self.partials:
-                self.lost(f"a backup that ended by itself left {left[0]} behind")
-        self.partials = self.partials or not r.clean and r.how[0] != "full"
+            left = self.partials_now() - self.partials
+            if left:
+                self.lost(f"a backup that ended by itself left {min(left).name} behind")
+        if not r.clean and r.how[0] != "full":
+            self.partials = self.partials_now()
         self.fresh = fresh
         return after
 
     next_active = None  # the save a switch goes to, while a backup is under way
     restoring = ""      # the backup being restored into the running save: it is never deleted for that
     both_write = False  # another command that writes backups ran at the same time
-    partials = False    # a killed backup may have left its partial file; the keeper's start removes it
+    partials = frozenset()  # what killed backups left; the keeper's start removes it from the running save's folder
+
+    def partials_now(self):
+        return {p for d in (self.backups, *self.backups.iterdir()) if d.is_dir() for p in d.glob(".*.partial")}
 
     def look_saves(self):
         """({sha: where} of every file of a save, {set_of: where} of every whole save)."""
@@ -982,11 +990,13 @@ class Scenario:
             return self.do_copy()
         if world == self.active:
             return self.over_running(b)
-        sets, gone = self.look_saves()[1], [self.worlds / "worlds" / world / "previous"]
-        how = self.mishap(36)
+        (files, sets), gone = self.look_saves(), [self.worlds / "worlds" / world / "previous"]
+        # Often in the few steps where the files change places.
+        how = self.mishap(36) if self.rng.random() < 0.6 else ("kill", self.rng.randint(17, 32), None)
         res = self.command("world", "restore", self.full_name(b), "--over", "--json", how=how, gone_from=gone)
         if not res.clean:
             self.maybe[world] = (b.content,)
+            self.dropped |= {h for _, h in b.content} - set(files)  # cut short: what came out of the backup goes again
             self.start(gone_from=gone)
             return self.next_backup()
         if res.code:
@@ -1129,7 +1139,7 @@ class Scenario:
             server.kill()
             server.wait()
         if end == "done":
-            self.partials = False
+            self.partials = {p for p in self.partials if p.parent != self.backups / self.active}
         self.check_backups(before, r, writes=True)
         self.check_files(files)
         if end == "done":
@@ -1336,9 +1346,7 @@ class Scenario:
         self.next_backup()
 
     def halfway(self):
-        for p in list(self.saves.iterdir()):  # the save before is some minutes old
-            t = p.stat().st_mtime_ns - 300 * 10 ** 9
-            os.utime(p, ns=(t, t))
+        self.older()
         before, files = self.look_backups(), self.look_saves()[0]
         self.note("  the game is halfway through an autosave")
         new, s = self.files()
@@ -1360,6 +1368,12 @@ class Scenario:
         self.check_backups(before, r, writes=True)
         self.check_files(files)
         self.next_backup()
+
+    def older(self):
+        """What is in the Save folder is some minutes old."""
+        for p in list(self.saves.iterdir()):
+            t = p.stat().st_mtime_ns - 300 * 10 ** 9
+            os.utime(p, ns=(t, t))
 
     def rotate(self, endings):
         """_autosave_tmp becomes _autosave_0, 0 becomes 1, ... for the files of these endings."""
