@@ -133,9 +133,10 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
 
 - **Server:** the join address (the address and port players type, big, with *Copy*), then three cards: *Game speed* (with a small trend line of this run), *Save* (the running save, its seed,
   stars, size and last autosave, free disk space) and *Players* (how many are connected). Under them the server
-  log (the newest lines, read-only, with *Pause*, *Download logs* and *Back up save now*; while the server starts, stops or switches, a live line at its end says what it does and
+  log (the newest lines, read-only, with *Pause*, *Download logs*, *Back up save now* and *Save and stop*; while the server starts, stops or switches, a live line at its end says what it does and
   for how long). A pending switch or restore shows above the
-  cards, with *Cancel*.
+  cards, with *Cancel*. *Save and stop* saves the game and stops the server, but not the container: see
+  [Save and stop](#save-and-stop).
 - **Saves:** one card per save (in-game name, seed, stars, Dark Fog, play time, size, mods with data in the save)
   with *Load*, *Rename* and *Delete*, *New save*, and the import panel for saves from your PC (drop the save on the
   page, or copy its files into the import folder).
@@ -147,7 +148,7 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
 
 The header shows the address, the game port (*Settings > Game > Game port*), how long the game has run and when the next backup is due on the
 left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game versions, and the status:
-*Running*, *Starting*, *Switching*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
+*Running*, *Starting*, *Switching*, *Stopping*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
 nothing from the internet.
 
 **Players** shows the number of connected players, and their names with *since* (when each joined), read from
@@ -169,7 +170,8 @@ token removed. It still holds player names and IP addresses: share it only with 
 During the first start, a Steam sign-in or a game download, the setup view takes the whole page as before: the
 list of steps and the Steam window.
 
-Banners above the tabs say when something needs you: a save that could not be loaded (*Try again*), a switch
+Banners above the tabs say when something needs you: a save that could not be loaded (*Try again*), a stop that was
+cut off before the game was saved (which save was loaded instead, how much play is lost, and what to set), a switch
 that did not work (the server went back to the save before; *Dismiss*), a switch under way, and the notes from
 the log (backups that would not fit, slow storage, a Steam sign-in needed for an update).
 
@@ -572,11 +574,34 @@ command line:
 - *Settings > Disk Settings > Shutdown time-out*: longer than the Docker stop timeout, plus the VM shutdown
   time-out (*Settings > VM Manager*) if you run VMs. With VMs, `240` is a good value.
 
+The WebUI helps with this on Unraid: once saving takes about 8 s or more (or the save is over 1.2 GB and was not timed
+yet), the Server tab says so. The container cannot see Unraid's setting, so press *I have set it* when it is set, and
+the note stays away.
+
+### Save and stop
+
+*Save and stop* on the WebUI's Server tab saves the game, closes it and Steam, and leaves the container running with the
+WebUI up. It always gets the full *Stop wait*, whatever Docker's stop timeout is. The page shows each step, then
+*Saved and stopped* with the save's name and time. From there:
+
+- Stop the container, shut the server down, or leave it as it is. Stopping the container takes a second then.
+- *Start server* starts the server again. Restarting the container does too.
+- Loading another save (*Saves*) or rolling back to a backup works as well: it starts the server with that save, or
+  waits until you start it. Settings can be changed. A switch or an update that was waiting happens at the next start.
+
+If the save did not work, the page says so, and which save the next start loads.
+
+### When a stop is cut off
+
 **When a time-out is too short,** the game is ended before its exit save is done, and the play since its last
 autosave is lost. While the server runs, the game autosaves every 8 minutes (its default); an idle server does
 not autosave, so it has nothing newer to lose. The autosaves (`_autosave_0` to `_autosave_3`, or
 `_autosave_errored` after the game has shown an error) and the backups are separate files that the exit save does
 not touch.
+
+The next start tells you: a banner in the WebUI (and one line in the log) names the save that was loaded instead, says
+from when it is and how much play is lost at most, and what to set. It goes away with *Dismiss*, or after a stop that
+saved the game.
 
 The exit save itself cannot take your game with it:
 
@@ -884,7 +909,8 @@ Test images (`dev`) and images you build yourself never ask.
 | The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory-ram). |
 | The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory-ram). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
-| Progress is missing after a restart | The stop was cut short: the log then has a line `Saves: skipped _lastexit_.dsv ...`; see [Stopping](#stopping-and-unraids-time-outs). |
+| Progress is missing after a restart, or the WebUI says *The last stop was cut off* | The container was ended before the game had finished saving. On Unraid set *Settings > Docker > Docker stop timeout* to `150`, elsewhere use `docker stop -t 150` or `stop_grace_period: 150s`, or press *Save and stop* in the WebUI first; see [Stopping](#stopping-and-unraids-time-outs). |
+| The container runs, but the WebUI says *Stopped* | Somebody pressed *Save and stop*. Press *Start server*, or restart the container. |
 | The log says `Saves: ERROR: SAVE names ...` or `no save in the Save folder is complete` and the server does not start | That save was cut short by a stop. Set `SAVE` to the newest complete save the line names, clear `SAVE`, or restore a backup: see [Restore](#restore). |
 
 When a setup step fails, the message is in the log and on the setup page. The container waits 5 minutes

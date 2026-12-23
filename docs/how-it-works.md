@@ -196,6 +196,61 @@ does not touch them. Two guards keep a cut-short exit save from costing more tha
   from complete saves.
 - `dsp-backup now` / `restore` / `status` use the same rule (`newest_save` passes over incomplete files).
 
+### What a stop leaves behind (`data/.last-stop.json`, `bin/dsp-stop`)
+
+`server.sh` notes how far each stop came (`stop_begin`, `stop_record`): one small JSON file, written beside and renamed,
+never synced (a kill does not lose what was written, and the stop's time is the game's). The first write is the first
+thing a stop does, before the keeper is ended and before `keep-exit`.
+
+| `stage` | When |
+|---|---|
+| `saving` | the stop was asked for; the save had loaded and the game was alive |
+| `saved` | both files of the exit save are newer than the request and the `.dsv` is whole (`exit_save_whole`: the length in its header is its size), seen by the loop that looks every second |
+| `wait-over` | `STOP_WAIT` ran out first (`saved` when the game still finished while it was being closed) |
+| `failed` | the game ended before its save was whole |
+
+`by` is who asked (`container`, `webui`, `switch`, `restore`, `restart`, `update`), `docker` whether a stop of the container
+came (also during one of the others), `requested` and `started` (the game's start) are times, `wait` is `STOP_WAIT`, `saved` the
+exit save's own time and `size` the `.dsv`'s. Nothing is written when there is nothing to save (still loading, or the
+game had crashed).
+
+The next start runs `dsp-stop judge` before any save moves (before `world init`). It takes the file away and keeps the
+outcome in `data/.stop-state.json` (under `data/.stop.lock`):
+
+- `last_save` {`took`, `size`, `at`}: from the request to the last write of the exit save.
+- `note`: play was lost, or null. Nothing was lost when the stage is `saved`, or when a whole save is newer than the
+  request (killed between the save's last byte and the next look). `why`: `docker` (`saving` with a stop of the container),
+  `wait`, `failed`, or `interrupted` (killed during a restart of its own, without a stop request: no advice about Docker).
+  `lost`: at most so many seconds of play, from the newest whole save, or this run's start when that is later, to the request.
+  Then `dsp-stop loaded STEM [SAVE|RESTORE]`, once the save is chosen, adds `loaded` {`save`, `at`, `chosen`} and logs
+  one line. A `note` goes with *Dismiss*, or with the next stop of the container or *Save and stop* that saved; a restart of the
+  server's own that saved leaves it, since it says nothing about Docker's time.
+- `time_set`: *I have set it*. A `docker` note clears it.
+
+No file (a power cut, out of memory, a kill without a stop) changes nothing.
+
+**The hint** (`hint` in `/api/state`'s `stop`, `Stops.hint`): only with `HOST_OS=Unraid`, which Unraid passes to its containers, and
+without `time_set`: `last_save.took` is 8 s or more for a save of about this size (within 1.5 times), or no such
+measurement and the newest save is over 1.2 GB. Unraid's own setting cannot be read from inside, so the page never says it is wrong.
+The stop timeout named everywhere is 150, or *Stop wait* plus 60 when that is more.
+
+### Save and stop
+
+`POST /api/stop` runs `dsp-stop save`: it checks that the state is `server-running` and no switch or restart is due now, writes
+`/tmp/dsp-save-stop` and sends SIGHUP. `server.sh` then does the usual `save_and_stop` (state `stopping`), and waits in
+`stopped()` as `needs_attention` does: a `sleep` that every signal ends, no cpu. It goes on when `/tmp/dsp-start` is there
+(*Start server*, `dsp-stop start`) or a world request with `when: now` (a load or roll back from the page); any other
+signal changes nothing. It then starts the script again as a start of the container does (a Steam sign-in may ask,
+updates are looked for). A stop of the container ends it with exit code 0.
+
+- An `idle` switch, restore or restart stays in its file and is carried out at that start, once. Save and stop wins over an
+  update or switch signalled at the same moment.
+- The two files in `/tmp` are removed at every start, so a restarted container starts the server.
+- A stop of the container that comes while any save is under way (Save and stop, a restart, a switch) lets that one
+  finish, Steam closed properly too, and then ends (`stop`, `stop_end`) instead of asking the game a second time.
+- Refused: while an import or a restore job runs (it may load a save when it is done), and a load or roll back while the
+  state is `stopping`.
+
 ## Versions
 
 Each Nebula release is made for one game build. Three sources say which: Thunderstore's changelog endpoint for that
@@ -458,7 +513,9 @@ restart* or *the update*, without the switch itself (an update adds its own stat
 loading (`game_loaded`: the game's log lacks its line), there is nothing to save: *Stopping the load*, and `Saves: A had
 not finished loading; nothing to save`. A game that ends by itself during the load gives `server-starting` with *Closing
 Steam*, then the switch back. A stop of the container has the
-log lines (`Saves: saving A before the stop...`), but status.json stays at `server-running`.
+log lines (`Saves: saving A before the stop...`), but status.json stays at `server-running`. *Save and stop* has the
+state `stopping` with *Saving before the stop*, *Closing the game* and *Closing Steam*, then `stopped` with *Saved and stopped* or
+*Stopped, but the game was not saved*.
 
 status.json (`login_status`, `bin/lib.sh`) also carries `world`, `switching` (the world a switch goes to while it
 is under way), `switch_failed` and `needs_attention` (texts, empty when none), and the states `switching` and
@@ -864,7 +921,7 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 
 | Endpoint | Body | Runs |
 |---|---|---|
-| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed}` |
+| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed, stop}`. `stop`: `{note, hint, ended, asked, timeout, unraid}` (see [Stop time-outs](#stop-time-outs)); `ended` only in the state `stopped`: `{ok, save, at, size, next}` or `{ok: false, why, wait, next}`, `next` being the save a start loads |
 | `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups` (+ `at`: each backup's time in seconds since 1970), `world scan`, `settings show`, in-process |
 | `GET /api/log` | | the server log and the game's key lines (see Server log) |
 | `GET /api/logs.tar.gz` | | the support bundle, streamed (see Support bundle) |
@@ -878,6 +935,8 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 | `POST /api/backups/restore` (job) | `{backup, mode: new\|over, id?, name?, when?, force?}` | `world restore` |
 | `POST /api/backups/verify` (job) | `{backup}` | `world verify` |
 | `POST /api/backups/move` (job) | `{}` | `world move-backups` |
+| `POST /api/stop`, `/api/start` | `{}` | `dsp-stop save` / `start`; `already: true` when it was asked for before |
+| `POST /api/stop/dismiss`, `/api/stop/time-set` | `{}` | `dsp-stop dismiss` / `time-set` |
 | `POST /api/settings` | `{set?, reset?}` | `settings set` (stdin) |
 | `POST /api/pin` | `{current?, new}` or `{current, remove: true}` | `settings pin` (stdin); `current` is checked in dsp-web |
 | `POST /api/job/dismiss` | `{id}` | clears a finished job |
@@ -1027,7 +1086,7 @@ once per start; a second failure ends with exit code 78. With `SETUP=off` it is 
 Every 60 s; failures in the first 30 min do not count. Healthy when the server listens on its port (the one
 it logged, else 8469), while the first-run setup or an update is still busy (Wine, Steam, sign-in, download, mods,
 the update check, the backup before an update), while it waits for a Nebula release (`waiting-for-nebula`: on purpose,
-nothing a restart would fix), or for 30 min after the setup finished while the server starts (counted from
+nothing a restart would fix), after *Save and stop* (`stopped`; `stopping` for 30 min), or for 30 min after the setup finished while the server starts (counted from
 `step_since`). Other modes always report healthy. The check looks the socket up with `ss` and never
 connects: a bare TCP connect makes Nebula log an error with a stack trace.
 
@@ -1064,7 +1123,8 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
   rule, the PIN (set in the WebUI only, sessions, rate limits), the server log, the game speed, uploads (names,
   limits, room, auth, one at a time, cancel, slow bodies, the idle time-out), each action's exact `dsp-backup`
   command line and answer mapping,
-  input checks, jobs, the real `dsp-backup` end to end (a switch request and SIGHUP to a stand-in `server.sh`),
+  input checks, jobs, stops: the whole `server.sh` with stand-ins for Steam and the game, killed with SIGKILL at
+  different moments of its save, *Save and stop* and what may follow it, the real `dsp-backup` end to end (a switch request and SIGHUP to a stand-in `server.sh`),
   the relay, `--setup-only`, and the cost at rest (cpu ticks, wake-ups, memory, nice 19, overload, a connection
   that never sends).
 - `python3 tests/test_notice.py`: `bin/dsp-notice` against a web server on this machine: good, huge, slow, redirecting,
@@ -1072,6 +1132,6 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
 - `scripts/inspect-image.sh IMAGE`: a built image, without starting it.
 
 Not covered by tests: a real start (it needs a Steam account that owns the game), a real game update through
-Steam, `server.sh`'s restart and rollback paths end to end, whether a backup costs the running game anything
+Steam, `server.sh`'s update and rollback paths end to end, whether a backup costs the running game anything
 (to be measured on a lab server), and the WebUI in a real browser against a real container (the relay to a real
 websockify and noVNC, a switch with a client connected).
