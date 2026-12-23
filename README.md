@@ -447,11 +447,11 @@ plain text in `data/game/BepInEx/config/nebula.cfg` (readable only by the server
 next to it keeps the ones from before the last change. Before the first start the card keeps your values and
 they apply at that start. Per-player admins are planned with a later plugin.
 
-**Game speed buttons (BulletTime).** BulletTime, a mod Nebula needs, adds speed buttons to the game. From its code
-(not tested live yet): any connected player can use them to change the server's speed (with Nebula's SyncUps option, on by default), in steps of 60 ticks per
-second up to 600 (10x), and there is no password or permission check. The speed goes back to normal (60) when a
-save is loaded. On a public server this may matter, and the game speed on the Server tab can change during a
-session because of it.
+**Game speed buttons (BulletTime).** BulletTime, a mod Nebula needs, adds speed buttons to the game. Any connected
+player can use them to speed up the server (in steps of 60 ticks per second, up to 600) or pause it for everyone.
+There is no password or permission check, and turning off Nebula's SyncUps option on the server does not stop it
+(tested with a real client). The speed goes back to normal (60) when a save is loaded. So only let in people you
+trust, with a join password. The game speed on the Server tab can change during a session because of this.
 
 ## Mods
 
