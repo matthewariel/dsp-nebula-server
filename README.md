@@ -76,9 +76,9 @@ Nebula team.**
    kept. The first start prepares Wine and installs Steam before the window appears. The page lists
    every step and marks the one under way.
 
-3. **Wait.** Steam downloads the game (about 2 GB, with its speed and the time left on the page) and the mods are fetched. The page and the
-   container log show the progress. Then the server starts, and the page turns into the WebUI's tabs once it
-   has loaded.
+3. **Wait.** Steam downloads the game (about 2 GB, with its speed and the time left on the page) and the mods are
+   fetched. The page and the container log show the progress. Then the server starts, and the page turns into the
+   WebUI's tabs once it has loaded.
 
 4. **Join.** The log says `Listening server on port 8469` when the server is ready. In the game:
    *Multiplayer* > *Join Game*, then your server's address and port `8469`. The WebUI's Server tab shows the
@@ -168,13 +168,13 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
   with *Load*, *Rename* and *Delete*, *New save*, and the import panel for saves from your PC (drop the save on the
   page, or copy its files into the import folder).
 - **Backups:** the backup settings (on or off, how often, how many, compression) with a live estimate of the disk space, and
-  the backups of each save, newest first, with *Restore as a copy*, *Roll back <save>* and *Check file*.
+  the backups of each save, newest first, with *Restore as a copy*, *Roll back* and *Check file*.
 - **Settings:** every other setting, in cards: *Game* (worker threads, game port, Steam offline mode, extra mods),
   *Multiplayer* (join password, player commands; see [Player commands and passwords](#player-commands-and-passwords)),
   *Updates*, *Advanced*, *Access* (the PIN), and the versions. See [Settings](#settings).
 
 The header shows the address, the game port (*Settings > Game > Game port*), how long the game has run and when the next backup is due on the
-left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game versions, and the status:
+left; on the right the image version (*dsp-nebula 1.2.0*), the Nebula and game versions, and the status:
 *Running*, *Starting*, *Switching*, *Stopping*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
 nothing from the internet.
 
@@ -984,9 +984,8 @@ How changes become releases: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Building it yourself
 
-`scripts/build.sh` builds the image (tag `dsp-nebula-server:local`). `tests/test-lib.sh`,
-`python3 tests/test_mods.py`, `python3 tests/test_backup.py`, `tests/test-repo.sh` and `node tests/test-tracker.mjs`
-run offline. `scripts/inspect-image.sh IMAGE` checks
+`scripts/build.sh` builds the image (tag `dsp-nebula-server:local`). The tests run offline; [CONTRIBUTING.md](CONTRIBUTING.md#checks)
+lists them. `scripts/inspect-image.sh IMAGE` checks
 a built image without starting it. Releases are built by the workflow in `.github/workflows/` from a version tag
 like `v1.0.0` on main; the Wine version of each release is in its notes, its workflow summary and in
 `/usr/share/doc/dsp-nebula-server/packages.txt` inside the image.
