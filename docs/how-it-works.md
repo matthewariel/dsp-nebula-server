@@ -989,7 +989,8 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
   asked to stop, on a full disk, or held while the game saves or another command runs; the start after that may be cut
   short too. Checked after every command: each backup is whole and only "Backups to keep" deletes one, each save is
   whole and the newest one, a restored save equals its backup, and the next backup works. A number replays a scenario
-  (only the keeper goes by the clock). CI runs one minute with new numbers every time, on a machine without compression.
+  (only the keeper, and what runs next to a held command, go by the clock). CI runs one minute with new numbers every
+  time, on a machine without compression.
   `python3 tests/torture_prove.py` checks the runner: it takes safety steps out of a copy of `dsp-backup`, one at a
   time, and each has to be caught. How to use them: [CONTRIBUTING.md](../CONTRIBUTING.md).
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.

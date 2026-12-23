@@ -53,8 +53,8 @@ with small made-up saves in a temporary folder. Commands are killed halfway, the
 two things happen at the same time; after each step it checks that every backup and every save is still there and whole.
 Each scenario has a number. When one fails, the line it prints runs that scenario again, and its folder is kept
 (`steps.txt` in it says what was done). A number from GitHub's checks needs the `--plain` of that line: there is no
-compression on that machine. Only what the keeper does goes by the clock, so a failure after `keeper:` in `steps.txt` may
-need a few tries.
+compression on that machine. Only the keeper, and what runs next to a command that is held, go by the clock, so a failure
+after `keeper:` or `is held` in `steps.txt` may need a few tries.
 
 After a change to anything that writes, moves, restores or deletes backups or saves, run a few thousand, on a real
 disk rather than a RAM disk (about 20 a minute for each of `--jobs`):

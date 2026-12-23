@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks tests/torture_backup.py itself: takes one safety step at a time out of a copy of bin/dsp-backup (WITHOUT)
 and runs scenarios until one fails. A copy that is not caught means the runner cannot see that kind of mistake.
-Run it after a change to the runner. bin/dsp-backup itself is never changed.
+Run it after a change to the runner; it takes about 20 minutes. bin/dsp-backup itself is never changed.
 
   python3 tests/torture_prove.py [--jobs 4] [--count 500] [--seed 1] [--only TEXT] [--dsp-backup PATH]
   --count N   give up on a copy after N scenarios; --only TEXT: the ones whose name holds TEXT
