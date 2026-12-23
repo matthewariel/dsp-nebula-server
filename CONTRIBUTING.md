@@ -36,21 +36,21 @@ before tagging. Then come the Wine version and the changes: the tag's message wh
 
 ### Update notices
 
-`notices.json` on main is what running servers (1.1.1 and later) read to tell their owner about a release.
+`notices.json` on main is what running servers (1.2.0 and later) read to tell their owner about a release.
 **Every change of it on main reaches all servers within about 12 hours**, so treat it like a release: a pull request, checked by
 `tests/test-repo.sh`. Make the same change on dev, so the next merge does not undo it.
 
 ```json
 {
   "v": 1,
-  "latest": "1.1.2",
+  "latest": "1.2.1",
   "notices": [
     {
       "id": "2027-01-save-loss",
       "level": "critical",
-      "below": "1.1.2",
+      "below": "1.2.1",
       "title": "saves could be lost at a stop",
-      "text": "Releases before 1.1.2 can lose the last save when the container stops. Release 1.1.2 fixes it."
+      "text": "Releases before 1.2.1 can lose the last save when the container stops. Release 1.2.1 fixes it."
     }
   ]
 }

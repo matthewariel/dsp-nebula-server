@@ -867,7 +867,7 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 
 ### Important updates
 
-The container never updates itself, so from release 1.1.1 on it tells you when it should be updated. Twice a day
+The container never updates itself, so from release 1.2.0 on it tells you when it should be updated. Twice a day
 it reads one small file, [notices.json](notices.json), from this project's page on GitHub.
 
 - **An update you need** (a critical fix): a banner on every tab and on the setup page says what it fixes and how to
