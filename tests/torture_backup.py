@@ -1110,13 +1110,25 @@ class Scenario:
             return self.do_copy()
         if world == self.active:
             return self.over_running(b)
+        # Rather one with a file (a mod's) that the save there does not have: cut short, it must not stay with that save.
+        def adds(x):
+            return {ext for ext, _ in x.content} - {ext for ext, _ in self.current[world]}
+        more = [x for k, x in sorted(self.look_backups().items()) if k[0] == "new" and self.world_of(x.folder) == world
+                and (x.folder, x.name) not in self.bad and adds(x)]
+        if more and self.rng.random() < 0.7:
+            b = self.rng.choice(more)
         (files, sets), gone = self.look_saves(), [self.worlds / "worlds" / world / "previous"]
         b2 = self.pick_backup(world)
         # Another restore over the same save: what is there goes to previous/ twice, which keeps one.
         def other():
             return self.popen(("world", "restore", self.full_name(b2), "--over", "--json"))
-        if self.rng.random() < 0.3:  # in the few steps where the files change places
-            how = "kill", f"c{self.rng.randint(5, 19)}", None
+        # Often killed in the few steps where the files change places. Before those: a copy of each file, the ones there set
+        # aside, and four more changes.
+        first = len(b.content) + len(self.current[world]) + 5  # the first file of the backup takes its place
+        if adds(b) and self.rng.random() < 0.7:
+            how = "kill", f"c{self.rng.randint(first - 2, first + len(b.content) - 1)}", None
+        elif self.rng.random() < 0.3:
+            how = "kill", f"c{self.rng.randint(first - 3, first + len(b.content) + 6)}", None
         else:
             how = self.mishap(20, 45, (other,)) or self.held_late(
                 [f"fsync_dir:{n}" for n in (1, 2, 3)] + [f"finish_restore:{n}" for n in (1, 2, 3, 4)], other)
