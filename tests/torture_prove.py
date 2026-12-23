@@ -6,8 +6,8 @@ Run it after a change to the runner. bin/dsp-backup itself is never changed.
   python3 tests/torture_prove.py [--jobs 4] [--count 500] [--seed 1] [--only TEXT] [--dsp-backup PATH]
   --count N   give up on a copy after N scenarios; --only TEXT: the ones whose name holds TEXT
 
-The same numbers run with nothing taken out first, and none may fail. So a scenario that fails on a copy fails because
-of what the copy lacks; it is run once more, to see that its number replays the failure."""
+Then the same numbers run with nothing taken out, and none may fail. So a scenario that fails on a copy fails because of
+what the copy lacks; it is also run once more, to see that its number replays the failure."""
 import argparse
 import os
 import shutil
@@ -124,7 +124,9 @@ def main(argv):
         steps += WITHOUT_MOVE
     else:
         print("This dsp-backup does not move old backups yet; the steps of the move are left out.")
-    base, missed = Path(tempfile.mkdtemp(prefix="dsp-prove-")), []
+    steps = [x for x in steps if a.only in x[0]]
+    bodies = [change(text, changes, name) for name, changes in steps]  # all of them fit, before the long part
+    base, missed, most = Path(tempfile.mkdtemp(prefix="dsp-prove-")), [], 0
 
     def run(body, seed=a.seed, count=a.count):
         path = base / "dsp-backup"
@@ -133,29 +135,25 @@ def main(argv):
         ran, failed, _ = torture.run_many(torture.Program(path), base / "scenarios", seed, count, jobs=a.jobs, max_failures=1)
         for f in failed:
             shutil.rmtree(f[2])
-            if f[1].startswith("the runner itself"):  # that is no proof of anything
-                raise SystemExit(f"number {f[0]}: {f[1]}")
         return ran, failed, time.monotonic() - t0
     try:
-        # The same scenarios with nothing taken out first: what fails there says nothing about a missing step.
-        ran, failed, s = run(text)
-        if failed:
-            raise SystemExit(f"dsp-backup as it is fails already, number {failed[0][0]}: {failed[0][1]}")
-        print(f"nothing taken out: {ran} scenarios, {s:.0f} s, nothing was lost", flush=True)
-        for name, changes in steps:
-            if a.only not in name:
-                continue
-            body = change(text, changes, name)
+        for (name, _), body in zip(steps, bodies):
             ran, failed, s = run(body)
-            if failed:
-                number, why = failed[0][:2]
-                again = run(body, number, 1)[1]
-                same = "again the same" if again and again[0][1][:12] == why[:12] else \
-                    f"again: {again[0][1][:150]}" if again else "NOT AGAIN when its number was run once more"
-                print(f"caught  {name}\n        in {ran} scenarios, {s:.0f} s; number {number}: {why[:150]}\n        {same}", flush=True)
-            else:
+            number, why = failed[0][:2] if failed else (0, "")
+            if not failed or why.startswith("the runner itself"):  # a mistake in the runner proves nothing
                 missed.append(name)
-                print(f"MISSED  {name}\n        after {ran} scenarios, {s:.0f} s", flush=True)
+                print(f"MISSED  {name}\n        after {ran} scenarios, {s:.0f} s" + (f"; number {number}: {why}" if why else ""), flush=True)
+                continue
+            most = max(most, max(f[0] for f in failed) - a.seed + 1)
+            again = run(body, number, 1)[1]
+            same = "again the same" if again and again[0][1][:12] == why[:12] else \
+                f"again: {again[0][1][:150]}" if again else "NOT AGAIN when its number was run once more"
+            print(f"caught  {name}\n        in {ran} scenarios, {s:.0f} s; number {number}: {why[:150]}\n        {same}", flush=True)
+        ran, failed, s = run(text, count=most)
+        if failed:
+            print(f"With nothing taken out number {failed[0][0]} fails too, so this proves nothing: {failed[0][1]}")
+            return 1
+        print(f"nothing taken out: the same {ran} scenarios, {s:.0f} s, nothing was lost")
     finally:
         shutil.rmtree(base)
     print(f"{len(missed)} not noticed." if missed else "Every step that was taken out was noticed.")

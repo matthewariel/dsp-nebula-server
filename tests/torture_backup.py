@@ -509,6 +509,10 @@ class Scenario:
             return kind, r.randint(1, steps), r.choice(during)
         return kind and (kind, f"c{r.randint(1, changes)}", None)
 
+    def held_late(self, first, last, during):
+        """Now and then: held where it has the lock of the saves, and the other one has to wait."""
+        return ("stop", self.rng.randint(first, last), during) if self.rng.random() < 0.3 else None
+
     def popen(self, args, how=None, env=None, prefix=()):
         e = dict(self.env, DSP_BACKUPS=str(self.backups), TZ=self.tz(), **(env or {}))
         if COUNT_TO and how is None:
@@ -717,8 +721,12 @@ class Scenario:
         return after
 
     def known_mix(self, b):
-        """The open bug "mixed": files of two saves, each whole, and the game saved by renames meanwhile."""
-        if "mixed" in self.only or self.played != "autosave" or not {h for _, h in b.content} <= self.game_files:
+        """The open bug "mixed": files of two saves, each whole, and the game saved by renames meanwhile. Or, saved in
+        place, the new save without a file the old one did not have: it came after the files were listed."""
+        if "mixed" in self.only:
+            return False
+        if not (self.played == "autosave" and {h for _, h in b.content} <= self.game_files
+                or self.played == "errored" and b.content < self.current[self.active]):
             return False
         self.note(f"  (backup {b.name} is a mix of two saves: the known bug mixed)")
         self.done["known"] += 1
@@ -1069,13 +1077,18 @@ class Scenario:
         sets, gone = self.look_saves()[1], [self.worlds / "worlds" / world / "previous"]
         b2 = self.pick_backup(world)
         # Another restore over the same save: what is there goes to previous/ twice, which keeps one.
-        how = self.mishap(17, 36, (lambda: self.popen(("world", "restore", self.full_name(b2), "--over", "--json")),))
+        def other():
+            return self.popen(("world", "restore", self.full_name(b2), "--over", "--json"))
+        how = self.mishap(17, 36, (other,)) or self.held_late(18, 34, other)
         if how and how[0] == "stop":
             gone = [self.worlds / "worlds" / world]
         res = self.command("world", "restore", self.full_name(b), "--over", "--json", how=how, gone_from=gone)
         if not res.clean:
             self.maybe[world] = (b.content, b2.content) if res.other else (b.content,)
-            self.start(how=self.cut_again(), gone_from=gone)
+            how = self.cut_again()
+            if (self.worlds / "worlds" / world / "previous.restore").exists() and self.rng.random() < 0.6:
+                how = (("kill", f"c{self.rng.randint(1, 10)}", None), None)  # while it puts the save back
+            self.start(how=how, gone_from=gone)
             return self.next_backup()
         if res.code:
             self.lost(f"the restore was refused: {res.json.get('message')}")
@@ -1112,6 +1125,7 @@ class Scenario:
         was, sets = self.current[self.active], self.look_saves()[1]
         how = self.mishap(17, 36, (self.play, self.backup_now) if self.p.manual else (self.play,))
         self.both_write = bool(how) and how[2] == self.backup_now
+        self.maybe[self.active] = (b.content,)  # a backup made meanwhile may be of either
         res = self.command("restore", self.full_name(b), how=how, writes=True)
         self.both_write = False
         if res.clean:
@@ -1120,7 +1134,6 @@ class Scenario:
             self.check_kept_first(was)
             self.current[self.active] = b.content
             return self.check_saves(sets)
-        self.maybe[self.active] = (b.content,)
         self.after(res)
 
     def do_delete(self):
@@ -1129,7 +1142,10 @@ class Scenario:
             return self.do_import()
         wid, sets = self.rng.choice(others), self.look_saves()[1]
         want = self.current.pop(wid)
-        how = self.mishap(2, 14, (lambda: self.popen(("world", "load", wid, "--now", "--json")),))
+
+        def other():
+            return self.popen(("world", "load", wid, "--now", "--json"))
+        how = self.mishap(2, 14, (other,)) or self.held_late(9, 14, other)
         res = self.command("world", "delete", wid, "--confirm", wid, "--json", how=how)
         if res.clean and res.code:
             self.lost(f"the save was not deleted: {res.json.get('message')}")
@@ -1195,9 +1211,13 @@ class Scenario:
             p.how = None if end == "done" else (end, 0, None)
             t0 = time.monotonic()
             while time.monotonic() - t0 < (30 if end == "done" else after) and p.poll() is None:
-                if end == "done" and any(b.content == want and b.reason == "start" for b in self.look_backups().values()):
-                    time.sleep(0.3)  # the prune and the record
-                    break
+                try:
+                    have = self.look_backups().values() if end == "done" else ()
+                    if any(b.content == want and b.reason == "start" for b in have):
+                        time.sleep(0.3)  # the prune and the record
+                        break
+                except FileNotFoundError:  # deleted while it was looked at
+                    pass
                 time.sleep(0.05)
             if end == "all":
                 os.killpg(p.pid, signal.SIGKILL)
