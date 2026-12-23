@@ -125,6 +125,19 @@ class Routes(unittest.TestCase):
             self.assertEqual(mine, json.loads(json.dumps(bk.setting_check(key, value))), (key, value))
 
 
+class Download(unittest.TestCase):
+    def test_text_of_the_download(self):
+        """First start: "34% of 1.9 GB · 240 Mbps · about 40 s left", worded as game_speed and game_progress (bin/lib.sh) word it."""
+        steps = [{"path": "/api/state", "wait": 0.5}] * 160
+        texts = {a["json"]["status"]["detail"] for a in fake({"moment": "first-start", "steps": steps})["runs"][0] if a["json"]["status"]["state"] == "game-download"}
+        # The first reading, one in the middle and one near the end of the real thing, 5 GB on disk from a download of 1.9 GB.
+        code = (f'source "{ROOT}/bin/lib.sh"; game_totals() {{ echo "1900000000 5000000000"; }}; game_speed 0 0; '
+                'for x in "0 0" "1500000 15000" "4700000 47000"; do set -- $x; game_speed "$1" "$2"; echo "$(game_progress "$1")$SPEED_TEXT"; done')
+        real = subprocess.run(["bash", "-c", code], capture_output=True, text=True, check=True).stdout.splitlines()
+        plain = lambda t: re.sub(r"\d+(\.\d+)?", "N", t)
+        self.assertEqual({plain(t) for t in texts - {"Starting Steam"}}, {plain(t) for t in real}, (texts, real))
+
+
 class Answers(T.RealBackend):
     """The real server and the fake one are brought to the same moments and asked the same things."""
     test_switch_request_players_cancel_rename_delete_settings = None  # RealBackend's own
@@ -184,6 +197,8 @@ class Answers(T.RealBackend):
         with open(self.glog, "a") as f:
             f.write(f"{p}Client connected ID: cc\n")
         now = time.time()
+        for f in self.saves.glob("_lastexit_.*"):       # the save this run began with
+            os.utime(f, (now - 5000, now - 5000))
         for name, tick, when in (("_autosave_1", 1_100_000, now - 900), ("_autosave_0", 1_100_000 + 300 * 60, now - 600)):
             full_dsv(self.saves / f"{name}.dsv", tick=tick)
             (self.saves / f"{name}.server").write_bytes(b"x")
@@ -206,9 +221,11 @@ class Answers(T.RealBackend):
             self.assertEqual(st, 200, path)
             self.found.setdefault(path, []).append(out)
 
-    def job(self, jid):
-        job = T.Actions.wait_job(self, jid)
-        self.found["/api/state"].append(self.req("GET", "/api/state")[2])
+    def job(self, begun):
+        """BEGUN: the job as its 202 answer tells it, which is how the state shows it while it runs."""
+        job = T.Actions.wait_job(self, begun["id"])
+        state = self.req("GET", "/api/state")[2]
+        self.found["/api/state"] += [state, {**state, "job": begun}]
         return job
 
     # -- the same requests to both
@@ -219,8 +236,14 @@ class Answers(T.RealBackend):
         full_dsv(self.b / "old.dsv", name="Sample", seed=5, version=(0, 10, 35, 29000))
         full_dsv(self.b / "good.dsv", name="Other", seed=6)
         (self.b / "good.server").write_bytes(b"x")
-        self.start(DSP_LOG_FILE=self.b / "server.log")
+        # As on Unraid: /appdata on a pool, /backups on a share of the array (BackupsPlace in test_web.py has more of these).
+        mounts = self.b / "mountinfo"
+        mounts.write_text(f"700 600 0:40 /appdata/dsp-nebula {self.data} rw - btrfs /dev/nvme0n1p1 rw\n"
+                          f"701 600 0:52 /backups/dsp-nebula {self.backups} rw - fuse.shfs shfs rw\n")
+        self.start(DSP_LOG_FILE=self.b / "server.log", DSP_MOUNTINFO=mounts)
         self.look()
+        with open(self.glog, "a") as f:                 # from now on dsp-web knows since when somebody plays
+            f.write("[Info   :NebulaMultiplayerMod] Client4 - Three joined\n")
         fake_file = {}
         for name, src in (("Sample.dsv", "old.dsv"), ("Other.dsv", "good.dsv"), ("Other.server", "good.server")):
             st, body = T.Upload.up(self, name, (self.b / src).read_bytes(), mtime=1_700_000_000_000)
@@ -228,7 +251,7 @@ class Answers(T.RealBackend):
             fake_file[name] = (self.b / src, body)
         self.look()
         st, _, out = self.post("/api/backups/now")
-        backup = self.job(out["job"]["id"])["result"]["backup"]
+        backup = self.job(out["job"])["result"]["backup"]
         self.look()
         # In the demo the running save is amber-lyra-reach, here main; fog-frontier stands in for a second one.
         other = "fog-frontier"
@@ -263,7 +286,7 @@ class Answers(T.RealBackend):
         for path, body in steps:
             st, h, out = self.post(f"/api/{path}", put(body, run="main", b=backup))
             if st == 202:
-                out = [out, {k: v for k, v in self.job(out["job"]["id"]).items() if k != "id"}]
+                out = [out, {k: v for k, v in self.job(out["job"]).items() if k != "id"}]
             if path == "pin" and st == 200:
                 cookie = {"Cookie": h["set-cookie"].split(";")[0]}
             elif path in ("settings", "multiplayer", "restart", "worlds/load", "import") and st < 300:
@@ -316,9 +339,9 @@ class Answers(T.RealBackend):
         # The PIN: wrong, needed, needed for the log, changed without the old one, no such page.
         self.assertEqual([(w[0], w[2]) for w in (wrong[0], wrong[1], wrong[2], wrong[5], wrong[3], wrong[6])],
                          [(t["status"], t["json"]) for t in (tail[0], tail[2], tail[3], tail[4], tail[5], tail[6])])
-        self.compare_lists()
+        self.compare_lists(uploads)
 
-    def compare_lists(self):
+    def compare_lists(self, uploads):
         """The GET answers: the real ones collected above (and in test_switches), the demo's of every moment over some minutes."""
         for path, values in self.found.items():
             values[:] = [v for v in values if v.get("ok") is not False]
@@ -331,14 +354,23 @@ class Answers(T.RealBackend):
         runs = [{"moment": m, "steps": steps} for m in ("evening", "first-start", "empty", "trouble")]
         runs += [{"moment": "evening", "steps": [change, idle, *steps[:6], load_now, *steps]},
                  {"moment": "trouble", "steps": [{**load_now, "body": {"id": "amber-lyra-reach"}}, *steps[:30], load_now, *steps]}]
+        # Every second of a switch that goes back, and of a roll back.
+        watch = [{"path": "/api/state", "wait": 1}] * 40
+        listing = {"moment": "trouble", "steps": [{"path": "/api/backups"}]}
+        name = next(b["name"] for b in fake(listing)["runs"][0][0]["json"]["backups"] if b["world"] == "amber-lyra-reach")
+        roll = {"method": "POST", "path": "/api/backups/restore", "body": {"backup": f"amber-lyra-reach/{name}", "mode": "over", "when": "now", "force": True}}
+        take = {"method": "POST", "path": "/api/import", "body": {"name": "Sample", "load": "idle"}}
+        runs += [{"moment": "trouble", "steps": [{**load_now, "body": {"id": "amber-lyra-reach"}}, *watch, load_now, *watch, *watch, roll, *watch]},
+                 {"moment": "evening", "steps": [*uploads, take, *watch[:10]]}]
         found = {p: Shape() for p in self.LISTS}
         for run, answers in zip(runs, fake(*runs)["runs"], strict=True):
             for step, a in zip(run["steps"], answers, strict=True):
-                if step["path"] in found:
+                if step["path"] in found and step.get("method") != "POST":
                     self.assertEqual(a["status"], 200)
                     found[step["path"]].add(a["json"])
         self.assertTrue(w)
         optional = {
+            "/api/state.job.result",              # its keys go by the kind of job: compared action by action above
             "/api/state.job.progress",            # a move of old backups; tests/test-demo.mjs looks at it
             "/api/state.disk.backups.old",        # the same: here there are none
             "/api/state.status.step_since",
@@ -442,8 +474,8 @@ class Site(unittest.TestCase):
             text = (ROOT / "demo" / part).read_text()
             self.assertIn(text, rest)
             rest = rest.replace(text, "")
-        head = rest[rest.index("<!-- The demo site"):rest.index('<link rel="icon"')]
-        rest = rest.replace(head, "<title>DSP server</title>\n").replace('<script type="module" src="demo/page.js"></script>\n', "")
+        head = rest[rest.index("<!-- The demo site"):rest.index('<link id="tab-icon" rel="icon"')]
+        rest = rest.replace(head, "<title>DSP Nebula server</title>\n").replace('<script type="module" src="demo/page.js"></script>\n', "")
         self.assertEqual(rest, (ROOT / "web" / "index.html").read_text())
         self.assertLess(page.index('src="demo/page.js"'), page.index('src="app.js"'))
 
