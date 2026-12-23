@@ -1,13 +1,14 @@
 # dsp-nebula icon colours
 
-One icon, one shape. The colour of the ring and its three "player" dots says what kind of dsp-nebula container
-it is, so they can be told apart at a glance in the Docker tab. All are 256x256 PNGs with transparent rounded
-corners, made from Matthew's Nano Banana artwork (see ../ICON.md).
+One icon, one shape. The colour says what kind of dsp-nebula container it is, so they can be told apart at a glance
+in the Docker tab: the star, the ring and its three "player" dots carry it, and the shell stays blue. Two differ:
+the release keeps the original picture (orange star, thin blue ring), and the dev icon is gold all over. All are
+256x256 PNGs with transparent rounded corners, made from Matthew's Nano Banana artwork (see ../ICON.md).
 
-| File | Ring colour | For |
+| File | Colour | For |
 |---|---|---|
 | `dsp-nebula-blue-release.png` | blue | The public release (`:latest`, version tags). Same as `../icon.png`, the one the template and Community Apps use. |
-| `dsp-nebula-gold-dev.png` | gold | Development builds (`:dev`, `:dev-<commit>`): the newest code and release candidates, for testing. |
+| `dsp-nebula-gold-dev.png` | gold, the shell too | Development builds (`:dev`, `:dev-<commit>`): the newest code and release candidates, for testing. |
 | `dsp-nebula-white-lab.png` | white | The private test lab's containers (dsp-lab benchmarks and test runs). |
 | `dsp-nebula-magenta-pr-research.png` | magenta | Lab containers testing a fix, a pull request, a forked build, or researching an issue. |
 | `dsp-nebula-red-reserved.png` | red | Reserved: made and ready, not used yet. |
