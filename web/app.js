@@ -8,7 +8,7 @@ import {
   headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
   liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, setClock, stopDialog,
-  rollBackText, lostBanner,
+  rollBackText, lostBanner, deleteText,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -790,9 +790,8 @@ async function renameWorld(c) {
 }
 
 async function deleteWorld(c) {
-  const v = await dialog({ title: `Delete ${c.name}`, text: `The save moves to saves/trash and is removed for good after `
-    + `${(lists.worlds && lists.worlds.trash_days) || 14} days. Its backups are kept. Type ${c.id} to confirm.`,
-  fields: [{ name: 'confirm', label: 'Save id', required: true }], ok: 'Delete', danger: true });
+  const v = await dialog({ title: `Delete ${c.name}`, text: deleteText(c.id, lists.worlds && lists.worlds.trash_days),
+    fields: [{ name: 'confirm', label: 'Save id', required: true }], ok: 'Delete', danger: true });
   if (v) run(() => post('/api/worlds/delete', { id: c.id, confirm: v.confirm }), `${c.id} moved to the trash.`);
 }
 

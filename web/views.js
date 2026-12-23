@@ -933,6 +933,13 @@ export function rollBackText(b, state, keep) {
   return `This puts ${b.worldName || b.world} back to ${b.when}. ${before} To keep playing the newer save, use Restore as a copy instead.`;
 }
 
+// What the Delete dialog says. DAYS: Deleted saves kept (0: the next start empties the trash).
+export function deleteText(id, days) {
+  const n = finite(days) ? days : 14;
+  return `The save moves to saves/trash and is removed for good ${n ? `after ${n} day${n === 1 ? '' : 's'}` : 'at the next start'}. `
+    + `Its backups are kept. Type ${id} to confirm.`;
+}
+
 const STATUS_TEXT = { ok: 'Ready', warn: 'Ready, with warnings', 'needs-confirm': 'Needs a tick',
   copying: 'Checking', refused: 'Refused' };
 
@@ -1330,7 +1337,7 @@ const SERVER_CARDS = [
     ['world_load_timeout_min', 'Save load time-out (minutes)', 'number', 'A save that has not loaded this long '
       + 'after a switch counts as failed; the server switches back to the save before. 0: no limit.'],
     ['trash_days', 'Deleted saves kept (days)', 'number', 'A save deleted here waits this many days in '
-      + 'saves/trash before it is removed for good.'],
+      + 'saves/trash before it is removed for good. 0: until the next start.'],
     ['steam_wait', 'Steam wait (seconds)', 'number', 'How long a start waits for Steam before giving up. Used at '
       + 'the next start.'],
     ['extra_args', 'Extra game arguments', 'text', 'More command line arguments for the game, separated by spaces. '

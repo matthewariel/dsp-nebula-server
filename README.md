@@ -426,7 +426,7 @@ with a line in the log, and the default applies: also a number out of range for 
 | `BACKUP_ACTIVITY` | First value only. `on` (default): an extra backup after big changes, between the timed ones. `off`: only the timed ones. See [Backups](#backups). |
 | `STOP_WAIT` | First value only (*Settings > Advanced*). Seconds a stop waits for the exit save, default `90`; keep it at least 45 below the container's stop timeout. See [Stopping](#stopping-and-unraids-time-outs). |
 | `WORLD_LOAD_TIMEOUT_MIN` | First value only. Minutes a save may take to load after a switch before the server switches back to the save before, default `30`. `0`: no limit. |
-| `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`. |
+| `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`; `0`: until the next start. |
 | `STEAM_WAIT` | First value only. Seconds a start waits for Steam before giving up, default `180`. |
 | `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
 | `UPDATE_NOTICES` | First value only (*Settings > Updates*). `on` (default): the WebUI and the log say when an important release of this image is out. `off`, or a word it does not know: never asks. See [Important updates](#important-updates). |

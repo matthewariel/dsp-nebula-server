@@ -258,6 +258,9 @@ for (const [state, text, label] of [
   }
 }
 
+eq('delete: how long the trash keeps it', ['after 14 days', 'after 14 days', 'after 1 day', 'at the next start'].map((x) =>
+  `The save moves to saves/trash and is removed for good ${x}. Its backups are kept. Type two to confirm.`), [undefined, 14, 1, 0].map((n) => V.deleteText('two', n)));
+
 // --- import rows
 const scan = { sets: [
   { name: 'mysave', source: 'import', status: 'ok', refused: [], warnings: [], size: 3e8, suggested_id: 'iron-belt', save: { game_name: 'Iron Belt', play_time_h: 3, galaxy_seed: 1, star_count: 64, dark_fog: true } },
