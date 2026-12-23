@@ -1317,8 +1317,8 @@ def entry_meta(entry):
 def entry_time(entry):
     """When a backup was written, in seconds since 1970. Not from its name when there is better: that has the
     container's local time, which another time zone or the end of summer time puts hours off. "created" in its
-    record; 1.0 has no record next to an archive: the file's own time, as long as it can be the name's in some time
-    zone (a copy made without its times is newer than that). A folder without a record is damaged: its name."""
+    record; 1.0 has no record next to an archive: the file's own time (of a folder whose record is damaged, its oldest
+    file's), as long as it can be the name's in some time zone (a copy made without its times is newer than that)."""
     try:
         return datetime.datetime.strptime(entry_meta(entry)["created"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
     except (KeyError, TypeError, ValueError):
@@ -1328,7 +1328,8 @@ def entry_time(entry):
     except (ValueError, OverflowError):
         named = 0.0
     try:
-        written = named if entry[1].is_dir() else entry[1].stat().st_mtime
+        files = list(entry[1].iterdir()) if entry[1].is_dir() else [entry[1]]
+        written = min((p.stat().st_mtime for p in files), default=named)
     except OSError:
         return named
     return written if abs(written - named) < ZONES_S else named

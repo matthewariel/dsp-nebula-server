@@ -658,6 +658,13 @@ class Clock(Base):
         make(a, now - 7200)  # written in another time zone: its name is the later one
         make(b, now - 3600)
         self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=1)), [a])
+        # A folder whose record is damaged: its oldest file's time, not the name's and not the folder's.
+        d = self.backups / named(now - 3700, 3)
+        d.mkdir()
+        for f, t in (("x.dsv", now - 3700), ("backup.json", now)):
+            (d / f).write_bytes(b"{")
+            os.utime(d / f, (t, t))
+        self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=1)), [d.name])
         # Copied without their times: the names say more.
         make("2026-01-02_10-00-00_hourly_x", now - 20)
         make("2026-01-01_10-00-00_hourly_x", now - 10)

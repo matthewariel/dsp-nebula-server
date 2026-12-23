@@ -385,6 +385,8 @@ class Scenario:
                 meta.pop("order", None)
                 meta["created"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
                 (p / "backup.json").write_text(json.dumps(meta))
+                for f in p.iterdir():
+                    os.utime(f, (t, t))
             os.utime(p, (t, t))
 
     # -- the made-up game
@@ -651,12 +653,10 @@ class Scenario:
             if world != self.active and (world != self.next_active or b.content != self.current[world]):
                 self.lost(f"the new backup {b.folder}/{b.name} is not in the running save's folder ({self.active})")
         if r.clean and fresh and writes:
-            # Without its list a backup from 1.0 may count as no known save's: it stays then.
-            count = Counter(b.kind for k, b in after.items() if k[0] == "new" and self.world_of(b.folder) == self.active
-                            and (b.folder or ("", b.name) not in self.bad))
+            count = Counter(b.kind for k, b in after.items()
+                            if k[0] == "new" and self.world_of(b.folder) == self.active)
             for k, b in after.items():  # the one restored stays on top of the number to keep, until the next backup
-                if k[0] == "new" and self.world_of(b.folder) == self.active and b.name == self.restoring \
-                        and (b.folder or ("", b.name) not in self.bad):
+                if k[0] == "new" and self.world_of(b.folder) == self.active and b.name == self.restoring:
                     count[b.kind] -= 1
             for kind, most in (("timed", self.keep), ("update", 1), ("activity", ACTIVITY_KEEP)):
                 if count[kind] > most:

@@ -936,7 +936,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   new backup would be deleted as the oldest. So each has an `order` in its `backup.json` and its `.<name>.meta.json`: the
   time in seconds since 1970, and always at least one more than any other backup of the save (`next_backup`). Without it (1.1.0 and older)
   `created` counts (UTC, in the same records), and for the archives of 1.0, which have no record next to them, the
-  file's own time, unless it is more than 27 hours from the name's. A name that is taken gets the next free second.
+  file's own time (for a plain backup whose record is damaged, its oldest file's), unless it is more than 27 hours from
+  the name's. A name that is taken gets the next free second.
   The backup just written, the one a restore reads next, and the one named in a waiting restore request are never
   deleted, so there can be one more than `BACKUP_KEEP` until the next backup. A plain backup is renamed to
   `.<name>.partial` before its files are deleted; what a kill leaves of it is removed at the keeper's start. At start the log has one line about the folder and, when `BACKUP_KEEP` times
