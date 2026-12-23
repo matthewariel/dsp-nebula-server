@@ -657,6 +657,8 @@ class RealBackend(Web):
         super().setUp()
         full_dsv(self.saves / "_lastexit_.dsv")
         (self.saves / "_lastexit_.server").write_bytes(b"server")
+        # As the game leaves them: a .server that is much newer than its .dsv is a save halfway, and a backup waits.
+        shutil.copystat(self.saves / "_lastexit_.dsv", self.saves / "_lastexit_.server")
         env = dict(self.env)
         subprocess.run([sys.executable, "-I", str(BACKUP), "world", "init"], env=env, check=True,
                        stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)

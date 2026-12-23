@@ -41,6 +41,9 @@ jobs:
         run: python3 tests/test_mods.py
       - name: Backups (compression is checked in the image, below)
         run: python3 tests/test_backup.py
+      # Other scenarios in every run; the log names the first number, and the one of a scenario that failed.
+      - name: Backups cannot be lost (one minute of random scenarios)
+        run: python3 tests/torture_backup.py --seconds 60
       - name: Setup page steps
         run: node tests/test-tracker.mjs
       - name: WebUI views

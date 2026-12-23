@@ -177,6 +177,9 @@ check "release notes: a non-empty line follows \"## Changes\"" '[[ -n "$(sed -n 
 game_pin="$(sed -n "s/^ARG DSP_GAME_VERSION=//p" Dockerfile)"; nebula_pin="$(sed -n "s/^ARG NEBULA_VERSION=//p" Dockerfile)"
 check "release notes: first line names the pinned game and Nebula" '[[ "$(head -n 1 <<<"$notes")" == "**For Dyson Sphere Program $game_pin and Nebula $nebula_pin** (tested together; the container keeps both up to date by itself)" ]]'
 check "release notes: then the Wine version" '[[ "$(sed -n 3p <<<"$notes")" == "Wine 9.99" ]]'
+check "workflow runs the backup scenarios, with new numbers every time" 'grep -qE "run: python3 tests/torture_backup.py --seconds 60$" .github/workflows/build.yml'
+# An action is left out when dsp-backup lacks its command, so a changed help text must not switch actions off unseen.
+check "the backup scenarios leave no action out for a command that is there" '! python3 tests/torture_backup.py --list | sed -n "s/.*has no .world \([a-z-]*\).*/\1/p" | grep -qFf - bin/dsp-backup'
 check "workflow runs the backup tests in the image" 'grep -qF "dsp-nebula-server:ci tests/test_backup.py" .github/workflows/build.yml'
 
 # --- notices.json: what running servers read from main (CONTRIBUTING, Update notices). Every entry must be one that
@@ -518,7 +521,7 @@ check "image: dsp-stop is copied, executable and looked for" 'grep -qE "^COPY .*
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup bin/dsp-web bin/dsp-notice bin/dsp-stop scripts/check-icon.py scripts/screenshots.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/test_notice.py tests/test_demo.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web bin/dsp-notice bin/dsp-stop scripts/check-icon.py scripts/screenshots.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/test_notice.py tests/test_demo.py tests/torture_backup.py tests/torture_prove.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse

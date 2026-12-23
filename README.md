@@ -682,7 +682,8 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
 
   When the old *Backups* path was another folder, the container cannot see it any more. Then stop the container and move
   what is in the old folder (the folders named after your saves, and any backup files next to them) into the new one
-  yourself. Copy first, and delete the old folder once the WebUI shows the backups.
+  yourself, whole folders and with their times (`cp -a`), as the server keeps the newest. Copy first, and delete the old
+  folder once the WebUI shows the backups.
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
   made (`start`, `hourly`, `activity`, `update`, `restore`, `manual`) and the save's name. It holds the save, Nebula's `.server` file
   for the players, and any file a mod keeps next to the save.
@@ -775,7 +776,8 @@ the clock):
   without losing newer play. Load it from *Saves* when you like.
 - *Roll back*: puts that save back to that moment. What came after is replaced (a copy of it goes to the save's
   `previous/` folder). For the running save the newest progress is backed up first, and the server restarts for it, when nobody
-  is connected or now, as you choose (*Now* asks again when players would be disconnected).
+  is connected or now, as you choose (*Now* asks again when players would be disconnected). The backup you go back to is
+  not deleted for the new one, so there can be one more than *Backups to keep* until the next backup.
 - *Check file* reads a backup through to see that it is whole. A backup, a check or a move of old backups that runs can be stopped (*Stop*).
 - Restores and imports run at the lowest priority while the game runs, at most 100 MB/s, and pause while the game
   saves.
