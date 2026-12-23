@@ -1026,6 +1026,67 @@ out="$(update_case "$(plan_json none "x" 1.0.0.0 0.9.27 0.9.27 true)" 'update_on
 eq "rollback: nothing changed, so it waits" "Nebula 0.9.27 did not load with game 1.0.0.1. The server waits for a Nebula release that supports it." "$(grep -v '^CALL' <<<"$out")"
 out="$(update_case "$(plan_json mods "x" 1.0.0.1 0.9.28 0.9.27 true)" 'update_on_start >/dev/null; update_loaded; [[ -e "$DSP_UPDATE_PENDING" ]] || echo gone')"
 eq "loaded: remembered as good" "Update done: game 1.0.0.1, Nebula 0.9.28|gone|1.0.0.1/0.9.28" "$(grep -v '^CALL' <<<"$out" | paste -sd'|')|$(python -c 'import json, sys; d = json.load(open(sys.argv[1]))["good"][0]; print(d["game"] + "/" + d["nebula"])' "$U/record.json")"
+# A mod the user added ends the game while it loads. first_run builds the mods with it, that first load is watched, the
+# rollback puts the old mods back, and the next starts run with those until the list changes. The real plan().
+am="$tmp/addmod"
+add_case() {  # add_case MODS NEEDS CODE: CODE after first_run and update_on_start; prints the log and the calls
+  mkdir -p "$am/bin" "$am/steam/config" "$am/game"; mkgame "$am/game" 1.0.0.2; : >"$am/steam/config/loginusers.vdf"
+  cat >"$am/bin/dsp-mods" <<'SH'
+#!/usr/bin/env bash
+m="$am/mods"
+echo "CALL $1" >&2
+case "$1" in
+  build) shift 2; rm -rf "$m/.previous"; mkdir "$m/.previous"; mv "$m/managed.txt" "$m/profile.lock" "$m/.previous/"
+    echo "$*" >"$m/managed.txt"; for x in "$@"; do echo "$x-1.0.0"; done >"$m/profile.lock" ;;
+  rollback) mv "$m/.previous/"* "$m/"; rmdir "$m/.previous" ;;
+esac
+[[ "$1" == check ]] || exit 0
+python - "$real" "$@" <<'PY' | tail -n 1 >"$am/plan"
+import importlib.machinery, importlib.util, json, sys
+sys.dont_write_bytecode = True
+path, _, root, game, record, nebula, *extra = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader("dsp_mods", path)
+mods = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_mods", loader))
+loader.exec_module(mods)
+have, needs = mods.lock_versions(root + "/profile.lock"), open(root + "/needs").read().strip()
+others = [f"{x} {have.get(x, 'none')} -> 1.0.0" for x in extra if x not in have]
+print(json.dumps(mods.plan(game, "1.0.0", needs, have[mods.NEBULA], needs, others, mods.read_json(record))))
+PY
+echo "PLAN $(cat "$am/plan")" >&2; exec cat "$am/plan"
+SH
+  chmod +x "$am/bin/dsp-mods"; echo "$2" >"$am/mods/needs"
+  am="$am" real="$(cd "$here/.." && pwd)/bin/dsp-mods" PATH="$am/bin:$PATH" DSP_CFG_MODS="$1" DSP_MODS_DIR="$am/mods" DSP_GAME_DIR="$am/game" \
+    DSP_UPDATE_RECORD="$am/record.json" DSP_UPDATE_PENDING="$am/pending" bash -c '
+    set -euo pipefail; source "$1"; source "$3"; source <(sed "s#/mods\\b#$am/mods#g" "$2")
+    LOGIN_STATUS_FILE="$am/status.json"; STEAM_DIR="$am/steam"; SIGN_IN_MARK="$am/none"; backups=off; DSP_WAIT_ONCE=1
+    steam_exe() { echo steam.exe; }; game_present() { return 0; }; setup_page_start() { :; }
+    first_run; update_on_start; eval "$4"' _ "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" "${3:-}" 2>&1 \
+    | sed 's/^\[[0-9:]*\] //' | grep -v '^PLAN' || true
+}
+for needs in 1.0.0.2 1.0.0.1; do  # Nebula made for this game, and for the one before it
+  rm -rf "$am"; mkdir -p "$am/mods/BepInEx/core"
+  echo nebula-NebulaMultiplayerMod >"$am/mods/managed.txt"; echo nebula-NebulaMultiplayerMod-1.0.0 >"$am/mods/profile.lock"
+  out="$(add_case a-B "$needs" 'update_rollback crash')"
+  eq "a mod added that crashes ($needs): built, and gone after the rollback" "1 1 The server did not load with the changed mods (game 1.0.0.2, Nebula 1.0.0); went back to the mods from before. nebula-NebulaMultiplayerMod-1.0.0" \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c '^CALL rollback' <<<"$out") $(tail -n 1 <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
+  out="$(add_case a-B "$needs" 'echo starts')"
+  eq "a mod added that crashes ($needs): the next start has the old mods and says what is held back" "0 1 1 starts nebula-NebulaMultiplayerMod-1.0.0" \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c '^Mods: the server did not load with the mods set now' <<<"$out") $(grep -c 'Held back: a-B none -> 1.0.0$' <<<"$out") $(tail -n 1 <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
+  out="$(add_case "" "$needs" 'echo starts; update_loaded')"
+  eq "a mod added that crashes ($needs): taken out again, as before" "0 0 starts" \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c 'Held back\|did not load' <<<"$out") $(tail -n 1 <<<"$out")"
+  out="$(add_case "c-D" "$needs" 'echo starts; cat "$UPDATE_PENDING"')"
+  eq "a mod added that crashes ($needs): another one in its place is built, and watched" '1 "mods_changed":true nebula-NebulaMultiplayerMod-1.0.0 c-D-1.0.0' \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -o '"mods_changed":true' <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
+done
+# A crash may have been a one-off: held for a day. Nebula's own words: until the list changes.
+held() { DSP_CFG_MODS="$1" UPDATE_RECORD="$am/held.json" mods_held && echo held || echo no; }
+printf '{"bad": [{"game": "1.0.0.2", "nebula": "1", "why": "crash", "at": %s, "mods": "nebula-NebulaMultiplayerMod a-B"}]}' "$(($(date +%s) - 3600))" >"$am/held.json"
+eq "mods held: that list, not another" "held no" "$(held a-B) $(held "a-B c-D")"
+sed -i 's/"at": [0-9]*/"at": 1000/' "$am/held.json"
+eq "mods held: a day after a crash" no "$(held a-B)"
+sed -i 's/"why": "crash", //' "$am/held.json"
+eq "mods held: Nebula's own words" held "$(held a-B)"
 # The watch: Nebula's words for a failed patch send SIGUSR2 to the server script.
 wl="$tmp/watch.log"; : >"$wl"
 sleep 30 & gpid=$!

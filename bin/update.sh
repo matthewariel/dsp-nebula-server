@@ -37,8 +37,10 @@ updates_on() {
 }
 
 # update_record EVENT ...: adds to /data/.updates.json.
-#   bad GAME NEBULA [crash]  this pair did not load: never tried again when Nebula said so; "crash" (the game ended
-#                            before it had loaded, which can also be a one-off) is tried again after 24 hours
+#   bad GAME NEBULA [crash] [MODS]
+#                            this pair did not load: never tried again when Nebula said so; "crash" (the game ended
+#                            before it had loaded, which can also be a one-off) is tried again after 24 hours.
+#                            MODS: the list of mods it did not load with, when that had changed (mods_held)
 #   good GAME NEBULA         this pair loaded
 #   steam WANTED HAD [WHY]   the game update to WANTED did not happen: Steam delivered build HAD, or WHY (no room,
 #                            a sign-in needed, no download); not tried again for 24 hours on its own
@@ -46,8 +48,8 @@ updates_on() {
 update_record() {
   python - "$UPDATE_RECORD" "$@" <<'PY'
 import json, os, sys, time
-args = sys.argv[1:] + ["", "", ""]
-path, event, a, b, why = args[:5]
+args = sys.argv[1:] + ["", "", "", ""]
+path, event, a, b, why, mods = args[:6]
 try:
     data = json.load(open(path))
     if not isinstance(data, dict):
@@ -59,6 +61,8 @@ if event in ("bad", "good"):
     entry = {"game": a, "nebula": b, "at": int(time.time())}
     if why:
         entry["why"] = why
+    if mods:
+        entry["mods"] = mods
     data[event] = (pairs + [entry])[-20:]
     other = "good" if event == "bad" else "bad"
     data[other] = [p for p in data.get(other) or [] if isinstance(p, dict) and (p.get("game"), p.get("nebula")) != (a, b)]
@@ -160,6 +164,20 @@ try:
 except Exception:
     bad = []
 sys.exit(0 if any(isinstance(p, dict) and (p.get("game"), p.get("nebula")) == (sys.argv[2], sys.argv[3]) for p in bad) else 1)
+PY
+}
+# mods_held: the list of mods in the settings is one that did not load (for 24 hours after a crash, as in dsp-mods plan()).
+# first_run then leaves the profile the rollback put back, or the server would never start again; plan() says when that
+# list is tried once more, such as with a newer Nebula.
+mods_held() {
+  python - "$UPDATE_RECORD" "$(mods_spec)" <<'PY'
+import json, sys, time
+try:
+    bad = json.load(open(sys.argv[1])).get("bad") or []
+except Exception:
+    bad = []
+sys.exit(0 if any(isinstance(p, dict) and p.get("mods") == sys.argv[2]
+                  and not (p.get("why") == "crash" and time.time() - p.get("at", 0) >= 24 * 3600) for p in bad) else 1)
 PY
 }
 # version_newer A B: build A is newer than build B.
@@ -266,7 +284,8 @@ update_on_start() {
   done
   want="$(json_get needs_game <<<"$plan")"; nebula="$(json_get nebula <<<"$plan")"
   from_nebula="$(json_get from_nebula <<<"$plan")"; from_game="$game"
-  game_changed=false; mods_changed=false
+  # first_run built the mods anew for a changed list: watched and rolled back like an update.
+  game_changed=false; mods_changed="${mods_rebuilt:-false}"
   log "$text"
   case "$action" in
     mods)
@@ -277,7 +296,8 @@ update_on_start() {
       if update_game "$want" "$nebula"; then
         game_changed=true
         game="$(game_version "$GAME_DIR")"
-        if update_mods; then mods_changed=true; fi
+        # Built just now by first_run: a second time would put that profile in the place of the one to go back to.
+        if [[ "$mods_changed" == true ]] || update_mods; then mods_changed=true; fi
       else
         nebula="$from_nebula"
       fi ;;
@@ -323,13 +343,17 @@ update_loaded() {
 # game and mods. Prints the message (also for the page).
 update_rollback() {
   [[ -f "$UPDATE_PENDING" ]] || return 1
-  local p game nebula; p="$(<"$UPDATE_PENDING")"
+  local p game nebula mods=""; p="$(<"$UPDATE_PENDING")"
   game="$(json_get game <<<"$p")"; nebula="$(json_get nebula <<<"$p")"
-  update_record bad "$game" "$nebula" "${1:-}"
-  if [[ "$(json_get mods_changed <<<"$p")" == true ]]; then dsp-mods rollback "$MODS_DIR" >&2 || true; fi
+  if [[ "$(json_get mods_changed <<<"$p")" == true ]]; then mods="$(mods_spec)"; fi
+  update_record bad "$game" "$nebula" "${1:-}" "$mods"
+  if [[ -n "$mods" ]]; then dsp-mods rollback "$MODS_DIR" >&2 || true; fi
   if [[ "$(json_get game_changed <<<"$p")" == true ]]; then game_swap_back "$GAME_DIR" >&2 || true; fi
   rm -f "$UPDATE_PENDING"
-  if [[ "$(json_get mods_changed <<<"$p")" == true || "$(json_get game_changed <<<"$p")" == true ]]; then
+  if [[ -n "$mods" && "$(json_get game_changed <<<"$p")" != true \
+        && "$(nebula_version "$MODS_DIR/profile.lock")" == "$nebula" ]]; then
+    echo "The server did not load with the changed mods (game $game, Nebula $nebula); went back to the mods from before."
+  elif [[ -n "$mods" || "$(json_get game_changed <<<"$p")" == true ]]; then
     echo "Nebula $nebula did not load with game $game; went back to game $(game_version "$GAME_DIR") with Nebula $(nebula_version "$MODS_DIR/profile.lock"). The next Nebula release is tried by itself."
   else
     echo "Nebula $nebula did not load with game $game. The server waits for a Nebula release that supports it."

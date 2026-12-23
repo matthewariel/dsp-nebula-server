@@ -422,7 +422,8 @@ def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
       needs      B, the game build N was made for ("" unknown)
       cur        P, the Nebula in the profile; cur_needs: the build P was made for ("" unknown)
       others     the other mods that change, as texts "Author-Name 1.0.0 -> 1.1.0"
-      record     /data/.updates.json: "bad" pairs that did not load, "good" pairs that did, the last "steam" try
+      record     /data/.updates.json: "bad" pairs that did not load (with "mods" when the other mods had changed too),
+                 "good" pairs that did, the last "steam" try
     Returns {"action": none|keep|mods|game|wait, "text": one line for the log and the page, "watch": bool}.
       none/keep  start what is installed (keep: something newer exists but is held back; the text says why)
       mods       rebuild the mods (Nebula N and the other mods), then start and watch the first load
@@ -433,12 +434,16 @@ def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
     record = record if isinstance(record, dict) else {}
     bad, good = record.get("bad") or [], record.get("good") or []
     is_bad = lambda g, n: pair_in(bad, g, n, now)
+    # The installed Nebula did not load with this game after a change of the other mods (update_rollback notes them): the
+    # pair itself may be fine, and without that change it is tried.
+    others_failed = nebula == cur and any(isinstance(p, dict) and p.get("mods") and pair_in([p], game, cur) for p in bad)
     change = nebula != cur or bool(others)
     what = []
     if nebula != cur:
         what.append(f"Nebula {cur or 'none'} \u2192 {nebula}")
     what += others
     what = ", ".join(what)
+    held = f"The last change of the mods did not load; staying with the ones installed. Held back: {what}"
 
     def out(action, text, watch=None):
         if watch is None:
@@ -457,7 +462,8 @@ def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
         if not change:
             return out("none", f"Updates: nothing new (Nebula {cur}; which game build it is made for is unknown)")
         if is_bad(game, nebula):
-            return out("keep", f"Nebula {nebula} did not load with game {game} before; staying on Nebula {cur}.")
+            return out("keep", held if nebula == cur else
+                       f"Nebula {nebula} did not load with game {game} before; staying on Nebula {cur}.")
         return out("mods", f"Could not tell which game build Nebula {nebula} needs; trying it. Updating the mods: {what}")
     c = (vkey(needs) > vkey(game)) - (vkey(needs) < vkey(game))
     if c == 0:
@@ -465,7 +471,8 @@ def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
             if nebula != cur:
                 return out("keep", f"Nebula {nebula} did not load with game {game} before; staying on Nebula {cur} "
                                    f"until a newer Nebula is out.")
-            return out("wait", waiting_text(game, nebula, needs))
+            if change:
+                return out("keep", held)
         if not change:
             return out("none", f"Updates: up to date (game {game}, Nebula {cur})")
         return out("mods", f"Updating {what} (made for game {game})")
@@ -487,7 +494,10 @@ def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
         if nebula != cur and cur and cur_needs == game and not is_bad(game, cur):
             return out("keep", f"Nebula {nebula} is made for game {needs}, older than this server's game {game}. "
                                f"Staying on Nebula {cur}.")
-        return out("wait", waiting_text(game, nebula, needs))
+        if not others_failed:
+            return out("wait", waiting_text(game, nebula, needs))
+        if change:
+            return out("keep", held)
     if nebula != cur and cur and cur_needs == game:
         return out("keep", f"Nebula {nebula} is made for game {needs}, older than this server's game {game}. "
                            f"Staying on Nebula {cur}.")

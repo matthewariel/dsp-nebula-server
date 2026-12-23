@@ -296,6 +296,7 @@ for from `/mods/state.json`.
    | the same, after N did not load with A | `wait` | `The game was updated to A, and Nebula does not support it yet (newest: N, made for B). ...` |
    | B unknown | `mods`, watched | `Could not tell which game build Nebula N needs; trying it.` |
    | a pair that did not load before | `keep` | `Nebula N did not load with game A before; staying on Nebula P ...` |
+   | the same with N = P: another mod is newer or was added, and with it the server did not load | `keep` | `The last change of the mods did not load; staying with the ones installed. Held back: ...` |
    | Thunderstore not reachable | `offline` | `Updates: could not reach Thunderstore (...); starting with what is installed.` |
 
 3. `mods`: a backup (`dsp-backup now update`), then `dsp-mods build`. `game`: a backup; Steam downloads the newest
@@ -317,7 +318,10 @@ for from `/mods/state.json`.
    ====`, roll back (`dsp-mods rollback`, the game from `/game/.previous` when it changed), record the pair as `bad`,
    and run `server.sh` once more (`DSP_ROLLED_BACK=1`; a second failure ends as usual). A load that completes records
    the pair as `good`. A game that ended before the load without Nebula's words is recorded with `why: crash` and
-   counts as bad for 24 h only (it may have been memory or another one-off).
+   counts as bad for 24 h only (it may have been memory or another one-off). When the mods had changed, the record also has
+   the list of them (`mods`). A list changed in the settings is built earlier, by `first_run`; that build is watched and
+   rolled back the same way, and `first_run` leaves the old mods in place while the list is still the one that did not load
+   (`mods_held`).
 
 While the server runs, the keeper (`dsp-backup keeper`) runs the same check every `UPDATE_CHECK_HOURS` (the first one
 hour after the start; `UPDATE_CHECK_SECONDS` overrides it for tests). When it would update, it downloads the new mods

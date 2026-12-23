@@ -885,7 +885,8 @@ game or Nebula is updated.
 - **When an update does not load:** the previous game and mods come back by themselves (`game/.previous`,
   `mods/.previous`), the log says `Nebula ... did not load with game ...; went back to ...`, and that pair is not
   tried again (when the game just stopped while loading, without Nebula's own error, it is tried again after 24
-  hours: that can be a one-off). The next Nebula release is tried by itself.
+  hours: that can be a one-off). The next Nebula release is tried by itself. The same goes for a mod you added or
+  its new version: the server starts with the mods from before, and the log says which change is held back.
 - **Pinning:** *Settings > Updates > Nebula version*: *Pinned* and a version to stay on it; the game then stays on
   the version that Nebula is made for. *Automatic updates* off turns all of this off (the server then never looks,
   as in older releases).
@@ -933,6 +934,7 @@ Test images (`dev`) and images you build yourself never ask.
 | `Waiting for Nebula` / `Nebula does not support it yet` | The game was updated and no Nebula release supports it yet. Nothing to do: the server starts by itself once one is out. |
 | `Steam needs a new sign-in before the game can be updated` | Restart the container and open the WebUI to sign in. Until then the server runs the game it has. |
 | `Nebula ... did not load with game ...; went back to ...` | An update did not load. The previous game and mods are back; the next Nebula release is tried by itself. |
+| `The server did not load with the changed mods ...; went back to the mods from before` | A mod you added, or a new version of one, ended the game while it loaded. The server runs with the mods from before. Take that mod out again, or set another version of it (*Settings > Game > Extra mods*). |
 | `Backups: 12 backups ... need about ...` | The kept backups would not fit on the disk. Lower *Backups to keep* (WebUI, *Backups*), or point *Backups* at a bigger disk. |
 | `Settings: BACKUP_KEEP=24 in the template is ignored` (or another variable) | The WebUI's value wins. Change it there, or press *Use template value* next to it. See [Environment variables](#environment-variables-compose--docker-run). |
 | The WebUI says *Read-only* | Opened by a name that is not a home-network name, or a PIN is set and this browser has not entered it. See [WebUI](#webui). |
