@@ -940,6 +940,8 @@ eq('server settings: no restart buttons while it is not running', [true, false, 
 for (const s of ['needs-attention', 'waiting-for-nebula']) {
   const of = (x) => V.restartBits(true, null, S(x, { players: null }));
   eq(`restart: ${s}: only now, and what it does`, [true, false, true, true], ((r) => [r.onlyNow, r.canRestartIdle, r.canRestartNow, r.nowNote.startsWith('Restart now ')])(of(s)));
+  // A request from before the wait is still there: a new one takes its place.
+  eq(`restart: ${s}: an old request does not hide it`, [false, true], ((r) => [r.showRequest, r.canRestartNow])(V.restartBits(true, { when: 'now' }, S(s, { players: null }), true)));
   eq('restart: both while it runs', [false, true, ''], ((r) => [r.onlyNow, r.canRestartIdle, r.nowNote])(of('server-running')));
 }
 // What a card saves: only what changed, checked as dsp-backup checks it.

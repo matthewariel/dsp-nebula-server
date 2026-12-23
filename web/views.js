@@ -1276,6 +1276,8 @@ const MP_PASSWORD_ROWS = [
 // card needs a restart any more, the Game card still shows it, so it can be cancelled). While the server waits (waits)
 // there is only Restart now (ONLYNOW), and NOWNOTE says what it does.
 export function restartBits(needed, req, state, show = false) {
+  // One from before the wait asks for the restart that led here, so it does not count: Restart now asks anew.
+  if (waits(state)) req = null;
   const running = st(state) === 'server-running';
   const players = playerCount(state);
   return {
