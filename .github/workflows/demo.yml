@@ -1,4 +1,5 @@
-# The public demo of the WebUI (demo/, CONTRIBUTING "The demo"): static files on GitHub Pages.
+# The public demo of the WebUI (demo/, CONTRIBUTING "The demo"): static files on GitHub Pages, at
+# https://matthewariel.github.io/dsp-nebula-server/demo/ (the folder above it only sends people on to it).
 #   by hand (Actions > demo > Run workflow, on main): builds main and publishes it.
 #   tag vMAJOR.MINOR.PATCH, once GitHub Pages is on: the same for that release, when it is the newest one.
 # Run it by hand only while main is what the newest release has: the page shows that release's number, and main may be
@@ -49,7 +50,7 @@ jobs:
         run: node tests/test-demo.mjs && python3 tests/test_demo.py
       - name: Build
         env:
-          DEMO_URL: ${{ vars.DEMO_URL }}  # only for an address of its own; else scripts/build-demo.sh knows it
+          DEMO_URL: ${{ vars.DEMO_URL }}  # only for an address of its own, with its demo/; else scripts/build-demo.sh knows it
         run: scripts/build-demo.sh "$RUNNER_TEMP/demo-site"
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf  # v5.0.1
         with:
@@ -65,7 +66,7 @@ jobs:
       id-token: write  # GitHub Pages checks with it where the site comes from
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url }}demo/
     steps:
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346  # v5.0.1
         id: deploy

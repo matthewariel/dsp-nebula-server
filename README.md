@@ -12,7 +12,7 @@ Docker hosts (see [Other Docker hosts](#other-docker-hosts)).
 ![The WebUI's Server tab with made-up data: the join address, the game speed, the running save, two players and the server log](assets/webui.png)
 
 <!-- When the demo is online (.github/workflows/demo.yml), put its link here:
-**[Try the WebUI in your browser](https://matthewariel.github.io/dsp-nebula-server/)**: a demo with a pretend server, nothing to install.
+**[Try the WebUI in your browser](https://matthewariel.github.io/dsp-nebula-server/demo/)**: a demo with a pretend server, nothing to install.
 -->
 
 Image: `ghcr.io/matthewariel/dsp-nebula-server` (tag `latest`; each release also has a version tag like `1.0.0`,

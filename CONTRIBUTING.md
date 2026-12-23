@@ -98,8 +98,10 @@ scripts/build-demo.sh /tmp/demo
 python3 -m http.server -b 127.0.0.1 -d /tmp/demo 8000    # then open http://127.0.0.1:8000/
 ```
 
-The result is only files with relative paths: any web server can serve it, from any folder. For another address than the
-GitHub Pages one, set `DEMO_URL` when building, so that links to it show their picture.
+The demo is in the folder `demo/` of the result, and the page above it only sends people on to it: its public address is
+https://matthewariel.github.io/dsp-nebula-server/demo/, and GitHub Pages publishes everything below `dsp-nebula-server/`.
+It is only files with relative paths: any web server can serve it, from any folder. For another address, set `DEMO_URL`
+(with the `demo/` at its end) when building, so that links to it show their picture.
 
 The header shows the newest release in `notices.json`. When the branch has things that release does not have, build with
 `DEMO_VERSION` set to the release they will be in (`DEMO_VERSION=1.2.0 scripts/build-demo.sh /tmp/demo`), and publish the
@@ -112,7 +114,7 @@ demo only once that release is out: otherwise visitors install less than they sa
   or saves.
 - The demo never shows a place to type a Steam name, password or code.
 - `demo/preview.png` is the picture of a link to the demo, `assets/webui.png` the one in the README. Take them again when
-  the Server tab changes: `chromium --headless --hide-scrollbars --window-size=1200,630 --screenshot=demo/preview.png http://127.0.0.1:8000/`.
+  the Server tab changes: `chromium --headless --hide-scrollbars --window-size=1200,630 --screenshot=demo/preview.png http://127.0.0.1:8000/demo/`.
 
 `.github/workflows/demo.yml` publishes it to GitHub Pages, by hand or with a release. It does nothing until Pages is switched on; the
 steps are at the top of that file.

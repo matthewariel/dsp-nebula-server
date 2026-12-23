@@ -589,15 +589,16 @@ class Site(unittest.TestCase):
     """The built site: only its own files, by relative paths."""
     LINKS = {"https://github.com/matthewariel/dsp-nebula-server", "https://github.com/matthewariel/dsp-nebula-server/releases",
              "https://github.com/matthewariel/dsp-nebula-server#readme", "https://thunderstore.io/c/dyson-sphere-program/"}
-    URL = "https://demo.example/some/folder/"
+    URL = "https://example.test/some/folder/demo/"
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.out = Path(self.tmp.name) / "site"
+        self.top = Path(self.tmp.name) / "site"     # what GitHub Pages publishes
+        self.out = self.top / "demo"
 
     def build(self, out=None, **env):
-        return subprocess.run([str(ROOT / "scripts" / "build-demo.sh"), str(out or self.out)], capture_output=True, text=True, env={**os.environ, **env})
+        return subprocess.run([str(ROOT / "scripts" / "build-demo.sh"), str(out or self.top)], capture_output=True, text=True, env={**os.environ, **env})
 
     def test_site(self):
         p = self.build(DEMO_URL=self.URL, DEMO_VERSION="9.9.9")
@@ -612,9 +613,9 @@ class Site(unittest.TestCase):
             self.assertIn(text, rest)
             rest = rest.replace(text, "")
         head = rest[rest.index("<!-- The demo site"):rest.index('<link id="tab-icon" rel="icon"')]
-        rest = rest.replace(head, "<title>DSP Nebula server</title>\n").replace('<script type="module" src="demo/page.js"></script>\n', "")
+        rest = rest.replace(head, "<title>DSP Nebula server</title>\n").replace('<script type="module" src="parts/page.js"></script>\n', "")
         self.assertEqual(rest, (ROOT / "web" / "index.html").read_text())
-        self.assertLess(page.index('src="demo/page.js"'), page.index('src="app.js"'))
+        self.assertLess(page.index('src="parts/page.js"'), page.index('src="app.js"'))
 
         found = set()
         for f in self.out.rglob("*"):
@@ -629,26 +630,43 @@ class Site(unittest.TestCase):
                     self.assertTrue(a.startswith("/api/"), f"{f.name}: {a}")
             else:
                 self.assertEqual(re.findall(r"""(?:src|href)\s*=\s*["']?/[^"'\s>]*|url\(\s*["']?/[^)]*""", text), [], f.name)
-        mine = {self.URL, f"{self.URL}demo/preview.png"}
+        mine = {self.URL, f"{self.URL}parts/preview.png"}
         self.assertTrue(mine <= found, found)
         # The rest: text on the page (an address to type) and names of XML, never loaded.
         texts = {a for a in found if re.match(r"http://(192\.168\.1\.10:8479|www\.w3\.org/2000/svg)", a)}
         self.assertEqual(found - mine - texts - self.LINKS, set())
         # Every file index.html and the scripts load is there.
-        for a in re.findall(r'(?:src|href)="([^":#?]+)"', page) + [f"demo/{x}" for f in (self.out / "demo").glob("*.js") for x in re.findall(r"from '\./([^']+)'", f.read_text())]:
+        for a in re.findall(r'(?:src|href)="([^":#?]+)"', page) + [f"parts/{x}" for f in (self.out / "parts").glob("*.js") for x in re.findall(r"from '\./([^']+)'", f.read_text())]:
             self.assertTrue((self.out / a).is_file(), a)
         csp = re.search(r'http-equiv="Content-Security-Policy" content="([^"]+)"', page).group(1)
         rules = dict(x.strip().split(" ", 1) for x in csp.split(";"))
         self.assertEqual((rules["default-src"], rules["connect-src"], rules["script-src"]), ("'none'", "'none'", "'self'"))
         self.assertLess(page.index("Content-Security-Policy"), page.index("<style>"))
         self.assertIn(f'<meta name="demo-versions" content="9.9.9 {GAME} {NEBULA}">', page)
-        png = (self.out / "demo" / "preview.png").read_bytes()
+        png = (self.out / "parts" / "preview.png").read_bytes()
         self.assertEqual((png[:8], int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")), (b"\x89PNG\r\n\x1a\n", 1200, 630))
+        # Without DEMO_URL the link's picture has the public address.
+        self.assertEqual(self.build().returncode, 0)
+        self.assertIn('property="og:image" content="https://matthewariel.github.io/dsp-nebula-server/demo/parts/preview.png"', (self.out / "index.html").read_text())
         # Again into the same folder; never over somebody's files.
         self.assertEqual(self.build().returncode, 0)
         (Path(self.tmp.name) / "mine").mkdir()
         (Path(self.tmp.name) / "mine" / "x").write_text("x")
         self.assertEqual(self.build(Path(self.tmp.name) / "mine").returncode, 1)
+
+    def test_the_folder_above(self):
+        """OUTDIR/index.html only sends people on to demo/: without a script, by a relative address, and not in a circle."""
+        self.assertEqual(self.build().returncode, 0)
+        self.assertEqual(sorted(x.name for x in self.top.iterdir()), ["demo", "index.html"])
+        page = (self.top / "index.html").read_text()
+        self.assertEqual(re.findall(r'http-equiv="refresh" content="([^"]+)"', page), ["0; url=demo/"])
+        self.assertEqual(re.findall(r'href="([^"]+)"', page), ["demo/"])     # for a browser that does not follow it
+        self.assertNotIn("<script", page)
+        self.assertIn('<meta name="robots" content="noindex">', page)
+        self.assertRegex(page, r"<title>[^<]*demo[^<]*</title>")
+        demo = (self.out / "index.html").read_text()
+        self.assertNotIn('http-equiv="refresh"', demo)
+        self.assertNotIn("noindex", demo)
 
     def test_places_of_the_page(self):
         """page.js finds the page's elements by demo/places.js only, and a renamed one stops the build."""
@@ -660,7 +678,7 @@ class Site(unittest.TestCase):
             shutil.copytree(ROOT / name, copy / name)
         for name in ("Dockerfile", "notices.json"):
             shutil.copy(ROOT / name, copy)
-        build = lambda: subprocess.run([str(copy / "scripts" / "build-demo.sh"), str(self.out)], capture_output=True, text=True)
+        build = lambda: subprocess.run([str(copy / "scripts" / "build-demo.sh"), str(self.top)], capture_output=True, text=True)
         self.assertEqual(build().returncode, 0)
         for old, new, gone in (("screen", "steam-screen", "#screen"), ("upload-input", "upload-pick-input", "#upload-input"), ("pin-fields", "pins", ".pin-fields"),
                                ("steps", "how-to", ".steps"), ("drop", "dropzone", ".drop")):
