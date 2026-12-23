@@ -985,13 +985,13 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
   injected at every file operation and a stop after every journal step (then resumed), the switch back, SAVE once,
   per-world prune, trash, the JSON commands and the SIGHUP to a stand-in `server.sh`; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
 - `python3 tests/torture_backup.py`: random scenarios, several at once, that try to make `dsp-backup` lose a backup or
-  a save: the real program in real processes, killed at any of its file operations, asked to stop, on a full disk,
-  or held while the game saves or another backup runs. Checked after every command: each backup is whole and only
-  "Backups to keep" deletes one, each save is whole and the newest one, a restored save equals its backup, and the
-  next backup works. A number replays a scenario; CI runs one minute with new numbers every time (without compression
-  and small disks, which its machine does not have). `python3 tests/torture_prove.py` checks the runner: it takes
-  safety steps out of a copy of `dsp-backup`, and each has to be caught. How to use them:
-  [CONTRIBUTING.md](../CONTRIBUTING.md).
+  a save: the real program in real processes, killed at any change it makes to the files or in the middle of a write,
+  asked to stop, on a full disk, or held while the game saves or another command runs; the start after that may be cut
+  short too. Checked after every command: each backup is whole and only "Backups to keep" deletes one, each save is
+  whole and the newest one, a restored save equals its backup, and the next backup works. A number replays a scenario
+  (only the keeper goes by the clock). CI runs one minute with new numbers every time, on a machine without compression.
+  `python3 tests/torture_prove.py` checks the runner: it takes safety steps out of a copy of `dsp-backup`, one at a
+  time, and each has to be caught. How to use them: [CONTRIBUTING.md](../CONTRIBUTING.md).
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
 - `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.
 - `node tests/test-views.mjs`: the WebUI's view module (which view, polling, banners, the tabs' contents, what may be

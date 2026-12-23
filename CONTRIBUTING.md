@@ -52,17 +52,24 @@ The last one tries for one minute to make `bin/dsp-backup` lose a backup or a sa
 with small made-up saves in a temporary folder. Commands are killed halfway, the disk fills up, files are damaged and
 two things happen at the same time; after each step it checks that every backup and every save is still there and whole.
 Each scenario has a number. When one fails, the line it prints runs that scenario again, and its folder is kept
-(`steps.txt` in it says what was done).
+(`steps.txt` in it says what was done). A number from GitHub's checks needs the `--plain` of that line: there is no
+compression on that machine. Only what the keeper does goes by the clock, so a failure after `keeper:` in `steps.txt` may
+need a few tries.
 
 After a change to anything that writes, moves, restores or deletes backups or saves, run a few thousand, on a real
-disk rather than a RAM disk:
+disk rather than a RAM disk (about 20 a minute for each of `--jobs`):
 
 ```
 TMPDIR=/some/disk nice -n 19 python3 tests/torture_backup.py --count 5000 --jobs 8
 python3 tests/torture_backup.py --only restore,over --seconds 300    # only these actions (--list names them)
 python3 tests/torture_backup.py --seed 12345 --count 1               # scenario 12345 again
+python3 tests/torture_backup.py --count 500 --reached                # and what was killed or held where, how often
 python3 tests/torture_prove.py                                       # after a change to the runner itself
 ```
+
+The last one takes one safety step at a time out of a copy of `dsp-backup` and runs scenarios until one fails; a copy
+that gets through means the runner is blind there. When it says that a step "does not fit this dsp-backup any more",
+the code it takes out was changed: correct the text in `WITHOUT`.
 
 Bugs it found that are not fixed yet are in `OPEN_BUGS` at the top of the file, each with an action that shows it.
 Those run only when named with `--only`. Fix the bug, then move its action up to `ACTIONS`.

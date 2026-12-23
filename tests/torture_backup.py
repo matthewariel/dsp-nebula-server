@@ -8,13 +8,17 @@ with the real program in real processes and small made-up saves. No game, no con
   --dsp-backup PATH   another dsp-backup (default: bin/dsp-backup of this checkout)
   --seconds S         start no new scenario after S seconds (with --count: whichever comes first)
   --only A,B          only these actions (--list names them), for one part of the program
-  --dir DIR           where the scenario folders go (default: a new folder in TMPDIR); use a real disk
+  --dir DIR           where the folder of the scenarios goes (default: TMPDIR); use a real disk
+  --plain             without compression and small disks, as on a machine that has neither (GitHub's): a number from
+                      such a machine is another scenario without it
+  --reached           at the end, how often each command was killed, held and so on, and in which function
 
 A scenario is a number: it decides the saves, the settings, 4 to 12 actions, and what goes wrong with each. What goes
 wrong is set by the program's own steps, not by a clock, so a number replays: a small hook (HOOK) runs dsp-backup as
 it is and counts its steps (every file it opens, renames, links or deletes in the scenario's folder). At step N it is
-killed (as a container that dies), asked to stop, finds the disk full from there on, or is held while something else
-happens (the game saves, another backup, a second move) and then goes on. Only the action keeper goes by the clock.
+killed (as a container that dies; also in the middle of a write), asked to stop, finds the disk full from there on, or
+is held while something else happens (the game saves, another backup, a second move) and then goes on. Only the action
+keeper goes by the clock, and what runs next to a held command.
 
 After every command, and again after the next start, the checks (class Scenario, "The checks"):
   - every backup under a final name is whole and holds one save the scenario made, never a mix of two
@@ -64,7 +68,7 @@ OPEN_BUGS = {
     "mixed": "an autosave between the opening of a save's files gives a backup of the .dsv and a newer .server",
     "halfprune": "a kill while an old plain backup is deleted leaves half of it, still listed as a backup",
     "badlist": "a plain backup with a damaged backup.json gives a crash message instead of a plain refusal"}
-WEIGHT = {"play": 3, "backup": 6, "switch": 3, "over": 2, "restore": 2, "copy": 2, "move": 3, "import": 2}
+WEIGHT = {"play": 3, "backup": 6, "restart": 2, "switch": 3, "over": 4, "restore": 2, "copy": 2, "move": 3, "import": 2}
 NEEDS = {"switch": "load", "import": "import", "copy": "restore", "over": "restore", "delete": "delete",
          "move": "move-backups"}
 
@@ -77,7 +81,9 @@ MAX_FAILURES = 3
 
 # Runs dsp-backup unchanged (argv: its code, compiled once for all scenarios, its path, its arguments), with an audit
 # hook: Python calls it before every file operation. TORTURE_HOOK: "kind N folder" (see the top), or empty for no
-# hook; kind count writes the number of steps to N.
+# hook; N is a step, or cN: the Nth step that changes something (not a read). kind count writes the number of both to N.
+# When it strikes, it writes to folder/struck in which function that was; without that file nothing was done to the
+# command. tear: from there on the kernel kills it when a file it writes passes a few kB, so that file is half written.
 HOOK = r"""
 import marshal, os, sys, signal
 kind, at, root = (os.environ.pop("TORTURE_HOOK") or "  ").split(" ", 2)
@@ -86,10 +92,14 @@ with open(sys.argv[1], "rb") as f:
 sys.argv = sys.argv[2:]
 WATCH = ("open", "os.rename", "os.remove", "os.mkdir", "os.rmdir", "os.link", "os.symlink", "os.truncate", "os.utime")
 MAKES = ("os.mkdir", "os.link", "os.symlink")
-CREATE = os.O_CREAT
-n, full = 0, False
+CREATE, WRITE = os.O_CREAT, os.O_WRONLY | os.O_RDWR | os.O_CREAT
+n, m, full = 0, 0, False
+def changes(event, args, p):
+    if event == "open":
+        return isinstance(args[2], int) and args[2] & WRITE and not p.endswith(".lock")
+    return event != "os.mkdir" or not os.path.isdir(p)
 def hook(event, args):
-    global n, full
+    global n, m, full
     if event not in WATCH:
         return
     p = args[0]
@@ -99,11 +109,26 @@ def hook(event, args):
     if p.startswith("/") and not p.startswith(root) or p.endswith("server.log"):
         return
     n += 1
+    change = changes(event, args, p)
+    m += bool(change)
     if full:
         if event in MAKES or event == "open" and isinstance(args[2], int) and args[2] & CREATE:
             raise OSError(28, "No space left on device", p)
         return
-    if kind == "count" or n != int(at):
+    if kind == "count" or (not change or m != int(at[1:]) if at[0] == "c" else n != int(at)):
+        return
+    f, where = sys._getframe(1), []
+    while f:
+        if f.f_code.co_filename == sys.argv[0]:
+            where.insert(0, f.f_code.co_name)
+        f = f.f_back
+    with open(root + "/struck", "w") as f:
+        f.write(" > ".join(x for x in where if x not in ("<module>", "main", "world_main", "<genexpr>", "<lambda>")))
+    if kind == "tear":
+        import ctypes, resource
+        ctypes.CDLL(None).prctl(4, 0)  # no core dump
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (m * 997 % 9973, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
         return
     if kind == "full":
         import resource
@@ -114,7 +139,7 @@ def hook(event, args):
 if kind == "count":
     import atexit
     fd = os.open(at, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-    atexit.register(lambda: os.write(fd, (str(n) + " " + " ".join(sys.argv[1:3]) + "\n").encode()))
+    atexit.register(lambda: os.write(fd, (f"{n} {m} " + " ".join(sys.argv[1:3]) + "\n").encode()))
 if kind:
     sys.addaudithook(hook)
 exec(code, {"__name__": "__main__", "__file__": sys.argv[0], "__builtins__": __builtins__})
@@ -129,15 +154,12 @@ DISK = r"""
 import os, shutil, subprocess, sys
 kind, n, folder, at, cmd = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]
 def mount(*a):
-    if subprocess.run(["mount", *a], stderr=subprocess.DEVNULL).returncode:
+    if subprocess.run(["mount", *a]).returncode:
         sys.exit(77)
 if kind in ("size", "files"):
-    size = f"size={n}m" if kind == "size" else "size=20g"
-    mount("-t", "tmpfs", "-o", size, "tmpfs", at)
+    have = 1 + sum(len(d) + len(f) for _, d, f in os.walk(folder))
+    mount("-t", "tmpfs", "-o", f"size={n}m" if kind == "size" else f"size=20g,nr_inodes={have + n}", "tmpfs", at)
     subprocess.run(["cp", "-a", folder + "/.", at], check=True)
-    if kind == "files":
-        st = os.statvfs(at)
-        mount("-o", f"remount,{size},nr_inodes={st.f_files - st.f_ffree + n}", at)
     code = subprocess.run(cmd).returncode
     for e in os.scandir(folder):
         shutil.rmtree(e.path) if e.is_dir(follow_symlinks=False) else os.unlink(e.path)
@@ -164,7 +186,7 @@ class Lost(Exception):
 class Result:
     def __init__(self, code, out, err, how):
         self.code, self.out, self.err, self.how = code, out, err, how
-        self.clean = how is None  # nothing was done to it: it has to work
+        self.clean = how is None  # nothing was done to it, or its end came first: it has to work
         try:
             self.json = json.loads(out.strip().splitlines()[-1])
         except (ValueError, IndexError):
@@ -176,8 +198,9 @@ class Result:
 class Program:
     """The dsp-backup under test and what it can do."""
 
-    def __init__(self, path):
+    def __init__(self, path, plain=False):
         self.path = str(Path(path).resolve())
+        self.zstd = zstd is not None and not plain
         fd, self.code = tempfile.mkstemp(prefix="torture-code-")
         atexit.register(lambda: os.path.exists(self.code) and os.unlink(self.code))
         with os.fdopen(fd, "wb") as f:
@@ -199,8 +222,8 @@ class Program:
                          if re.search(rf"^\s*(internal.*)?{c}\b", usage, re.M)}
         self.settings = "dsp-backup settings" in top
         self.manual = "`now manual" in top
-        self.disk = subprocess.run(["unshare", "-Urm", "true"], capture_output=True).returncode == 0 \
-            if shutil.which("unshare") else False
+        self.disk = not plain and shutil.which("unshare") is not None and subprocess.run(
+            ["unshare", "-Urm", "mount", "-t", "tmpfs", "tmpfs", "/mnt"], capture_output=True).returncode == 0
 
     def missing(self, action):
         """Why ACTION cannot run with this program, or ""."""
@@ -208,15 +231,21 @@ class Program:
         if c and c not in self.commands:
             return f"this dsp-backup has no `world {c}`"
         if action == "small" and not self.disk:
-            return "a small disk needs `unshare -Urm`, which is not allowed here"
+            return "a small disk needs `unshare -Urm` and a mount in it, which is not allowed here"
         return ""
 
 
 LIVE = set()  # process groups under way, ended when the runner is
 LIVE_LOCK = threading.Lock()
+ENDING = threading.Event()
+
+
+class Ended(BaseException):
+    """The runner was stopped (Ctrl+C)."""
 
 
 def end_all():
+    ENDING.set()
     with LIVE_LOCK:
         for pg in LIVE:
             try:
@@ -303,7 +332,7 @@ class Scenario:
         self.dir = Path(base) / f"scenario-{number}"
         self.done = Counter()
         self.log_lines = []
-        self.minute, self.saved, self.last_ns = 0, 0, 0
+        self.minute, self.saved, self.last_ns, self.game_tick = 0, 0, 0, 60_000
         self.made = set()        # every save this scenario made (set_of): what a backup may hold
         self.game_files = set()  # sha of every file of those
         self.current = {}        # save id -> what it has to be now (set_of); "" is the save when there are no ids
@@ -313,6 +342,9 @@ class Scenario:
         self.bad = set()         # (folder, name) of backups the scenario damaged
         self.dropped = set()     # sha of the files the game itself wrote over or deleted (its autosaves rotate)
         self.forever = set()     # sha of the files nothing may ever delete: what the user brought in or named
+        self.mixes = set()       # those that are a mix of two, let through as a known bug
+        self.was = {}            # self.current before the last command
+        self.closing = set()     # sha of the .dsv files the game wrote while closing: newer, but without the players
         self.imports = {}        # what lies in the import folder: name -> set_of
         self.seen = {}           # what was read already
 
@@ -343,7 +375,7 @@ class Scenario:
         self.game_log.write_text("")
         self.backups = self.old  # the default place; the action move points it at self.new
         self.keep = r.randint(1, 5)
-        self.step = r.choice((0, 1, 2)) if zstd else 0
+        self.step = r.choice((0, 1, 2)) if self.p.zstd else 0
         self.env = {"PATH": os.environ["PATH"], "HOME": str(self.dir), "LANG": "C.UTF-8", "DSP_SAVES": str(self.saves),
                     "DSP_DATA": str(self.data), "DSP_WORLDS": str(self.worlds), "DSP_OLD_BACKUPS": str(self.old),
                     "DSP_GAME_DIR": str(self.dir / "game"), "DSP_MODS_DIR": str(self.dir / "mods"),
@@ -369,14 +401,15 @@ class Scenario:
 
     # -- the made-up game
 
-    def content(self, whole=True):
+    def content(self, whole=True, later=True):
         """A small save with the game's header, never the same twice; now and then one longer than a read of
-        dsp-backup (4 MB)."""
+        dsp-backup (4 MB). Its time in the game is 10 minutes after the last one's, or, without LATER, the same."""
         r = self.rng
         self.saved += 1
         text = lambda s: bytes([len(s)]) + s.encode()
         account = struct.pack("<iiQ", 0, 0, 7) + text("player")
-        tick = 60_000 + self.saved * 3600
+        self.game_tick += 36_000 if later else 0
+        tick = self.game_tick
         head = (b"\0\0" + struct.pack("<4iqqi", 0, 10, 35, 29659, tick, 638_000_000_000_000_000 + self.saved, 0)
                 + account + struct.pack("<Qii", 0, 4, 0) + account + text(f"Cluster {self.number % 1000}-{self.saved}")
                 + struct.pack("<iq4i", 10, 638_000_000_000_000_000, 0, 10, 35, 29659)
@@ -387,11 +420,12 @@ class Scenario:
         data = struct.pack("<i", 7) + head + body
         return b"VFSAVE" + struct.pack("<q", len(data) + 14 if whole else 0) + data
 
-    def files(self):
-        """The files of one save, as {ending: bytes}: the .dsv, nearly always .server, sometimes a mod's."""
+    def files(self, server=False):
+        """The files of one save, as {ending: bytes}: the .dsv, nearly always (SERVER: always) .server, sometimes a
+        mod's."""
         r, tag = self.rng, f"{self.number}-{self.saved + 1}-".encode()
         out = {".dsv": self.content()}
-        if r.random() < 0.9:
+        if r.random() < 0.9 or server:
             out[".server"] = b"players " + tag + r.randbytes(r.randint(10, 3000))
         if r.random() < 0.3:
             out[".moddsv"] = b"mod " + tag + r.randbytes(r.randint(10, 3000))
@@ -417,13 +451,14 @@ class Scenario:
 
     def play(self, how=None):
         """The game saves the running save. HOW: autosave (written beside, then renamed), errored (written over in
-        place), exit (at a stop), cut (an exit save cut short: the save before it stays the newest)."""
+        place), exit (at a stop), cut (an exit save cut short: the save before it stays the newest), closing (an exit
+        save, then, after an error, one more without the players: the exit save stays the one to load)."""
         how = how or self.rng.choices(("autosave", "errored", "exit"), (6, 2, 1))[0]
         before = self.look_saves()[0]
         if how == "cut":
             self.put(self.saves, "_lastexit_", {".dsv": self.content(whole=False)})
         else:
-            files, s = self.files()
+            files, s = self.files(server=how == "closing")
             if how == "autosave":
                 self.put(self.saves, "_autosave_tmp", files)
                 for i in (2, 1, 0):
@@ -435,12 +470,18 @@ class Scenario:
                 for p in list(self.saves.glob("_autosave_tmp.*")):
                     p.rename(p.with_name(f"_autosave_0{p.name[len('_autosave_tmp'):]}"))
             else:
-                stem = {"errored": "_autosave_errored", "exit": "_lastexit_"}[how]
+                stem = "_autosave_errored" if how == "errored" else "_lastexit_"
                 for p in self.saves.glob(f"{stem}.*"):
                     if p.name[len(stem):] not in files:
                         p.unlink()
                 self.put(self.saves, stem, files)
             self.current[self.active] = s
+        if how == "closing":
+            data = self.content(later=False)
+            self.closing.add(sha(data))
+            if self.rng.random() < 0.5:  # else it keeps the .server of an older one, if there is any
+                self.drop(self.saves, "_autosave_errored")
+            self.put(self.saves, "_autosave_errored", {".dsv": data})
         self.dropped |= set(before) - set(self.look_saves()[0])
         self.played = how
         self.note(f"  the game saves ({how})")
@@ -456,23 +497,30 @@ class Scenario:
 
     # -- running dsp-backup
 
-    def mishap(self, steps, during=()):
-        """What happens to the next command (None: nothing), at one of its first STEPS steps."""
+    def mishap(self, changes, steps=0, during=()):
+        """What happens to the next command (None: nothing). A kill, a stop request and a full disk come at one of its
+        first CHANGES changes: between two of them the files are the same. It is held (DURING: what runs then) at one of
+        its first STEPS steps, reads too. The numbers are what the commands take on these small saves (--steps FILE
+        writes them down); many take less, as they find less to do."""
         r = self.rng
-        kind = r.choices((None, "kill", "term", "full", "stop"), (50, 25, 8, 10, 12 if during else 0))[0]
-        if kind is None:
-            return None
-        # The numbers for STEPS are what the commands take on these small saves (--steps FILE writes them down).
-        return (kind, 1 + int(steps * r.random() ** 1.2), r.choice(during) if kind == "stop" else None)
+        changes = r.choice((changes, changes // 3 + 1))
+        kind = r.choices((None, "kill", "tear", "term", "full", "stop"), (45, 25, 8, 8, 10, 14 if during else 0))[0]
+        if kind == "stop":
+            return kind, r.randint(1, steps), r.choice(during)
+        return kind and (kind, f"c{r.randint(1, changes)}", None)
 
     def popen(self, args, how=None, env=None, prefix=()):
         e = dict(self.env, DSP_BACKUPS=str(self.backups), TZ=self.tz(), **(env or {}))
         if COUNT_TO and how is None:
             how = ("count", COUNT_TO, None)
         e["TORTURE_HOOK"] = f"{how[0]} {how[1]} {self.dir}" if how else ""
+        if how and how[0] == "tear":
+            e["DSP_LOG_FILE"] = os.devnull  # the log is longer than that already
         cmd = [sys.executable, "-I", "-c", HOOK, self.p.code, self.p.path, *args]
         out, err = tempfile.TemporaryFile("w+"), tempfile.TemporaryFile("w+")
         with LIVE_LOCK:
+            if ENDING.is_set():
+                raise Ended
             p = subprocess.Popen([*prefix, *cmd], env=e, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                  cwd=self.dir, start_new_session=True)
             LIVE.add(p.pid)
@@ -498,9 +546,21 @@ class Scenario:
             f.close()
         how = p.how if p.how and p.how[0] != "count" else None
         self.done["commands"] += 1
+        at = ""
+        if how and how[1]:  # 0: the keeper, by the clock
+            struck = self.dir / "struck"
+            name = " ".join(p.args_text.split()[:2 if p.args_text.startswith("world") else 1])
+            if struck.exists():
+                at = f", in {struck.read_text()}"
+                self.done[f"{how[0]:<5} {name}: {struck.read_text()}"] += 1
+                struck.unlink()
+            if not at or how[0] == "tear" and p.returncode != -signal.SIGXFSZ:
+                self.note(f"  (it ended before step {how[1]}: {how[0]})")
+                self.done["too late"] += 1
+                how = None
         if how:
             self.done[how[0]] += 1
-        self.note(f"  {p.args_text}" + (f"   [{how[0]} at step {how[1]}]" if how else "") + f" -> {p.returncode}"
+        self.note(f"  {p.args_text}" + (f"   [{how[0]} at step {how[1]}{at}]" if how else "") + f" -> {p.returncode}"
                   + "".join(f"\n      {x[:400]}" for t in text for x in t.strip().splitlines()[-12:]))
         if hung:
             self.lost(f"`{p.args_text}` did not end")
@@ -511,21 +571,27 @@ class Scenario:
         p = self.popen(args, how, env, prefix)
         other = None
         if how and how[0] == "stop":
-            state = Path(f"/proc/{p.pid}/stat")
+            state, held = Path(f"/proc/{p.pid}/stat"), False
             while p.poll() is None:
                 try:
                     if state.read_text().rsplit(")", 1)[1].split()[0] == "T":
-                        self.note(f"  {args[0]} {args[-1]} is held at step {how[1]}:")
+                        self.note(f"  {p.args_text} is held at step {how[1]}:")
+                        held = True
                         other = how[2]()
                         break
                 except (OSError, IndexError):
                     pass
                 time.sleep(0.002)
+            what = "the game saves" if held else ""
             if other is not None:
+                what = other.args_text
                 try:
                     ended(other, 1.0)  # it may have to wait for a lock the held one has
                 except subprocess.TimeoutExpired:
-                    pass
+                    what += ", which waits"
+            if held:
+                what = re.sub(r"\S*\d\S*", "X", what)
+                self.done[f"held  {' '.join(args[:2] if args[0] == 'world' else args[:1])} and: {what}"] += 1
             if p.poll() is None:
                 os.kill(p.pid, signal.SIGCONT)
         r = self.reap(p)
@@ -534,7 +600,7 @@ class Scenario:
 
     def command(self, *args, how=None, env=None, prefix=(), gone_from=(), **kw):
         """run, then the checks that hold after every single command."""
-        before, files, self.played = self.look_backups(), self.look_saves()[0], ""
+        before, files, self.played, self.was = self.look_backups(), self.look_saves()[0], "", dict(self.current)
         r = self.run(*args, how=how, env=env, prefix=prefix)
         self.check_backups(before, r, **kw)
         self.check_files(files, gone_from)
@@ -593,6 +659,7 @@ class Scenario:
         for key in half:  # the open bug "halfprune": taken as deleted, so it still has to be one that may go
             self.bad.add(key[1:])
             self.note(f"  (half of backup {key[2]} is left: the known bug halfprune)")
+            self.done["known"] += 1
         for key, b in after.items():
             if b.content is None and (b.folder, b.name) not in self.bad:
                 self.lost(f"backup {b.folder}/{b.name} has its final name but is not whole: {b.why}")
@@ -630,19 +697,22 @@ class Scenario:
                 self.lost(f"backup {b.folder}/{b.name} was deleted, but no new backup was written")
         for b in fresh:
             world = self.world_of(b.folder)
-            if world != self.active and (world != self.next_active or b.content != self.current[world]):
+            if world not in (self.active, self.next_active):
                 self.lost(f"the new backup {b.folder}/{b.name} is not in the running save's folder ({self.active})")
+            # What that save is, or was before the game saved meanwhile. A restore makes its own of the save before it.
+            its = (self.current[world], self.was.get(world), *self.maybe.get(world, ()))
+            if b.content not in its and b.reason != "restore" and b.content not in self.mixes:
+                self.lost(f"the new backup {b.folder}/{b.name} holds another save, not the one of that folder")
         if r.clean and fresh and writes:
             count = Counter(b.kind for k, b in after.items()
                             if k[0] == "new" and self.world_of(b.folder) == self.active)
             for kind, most in (("timed", self.keep), ("update", 1), ("activity", ACTIVITY_KEEP)):
                 if count[kind] > most:
                     self.lost(f"{count[kind]} {kind} backups of {self.active or 'the save'} are left; {most} are kept")
-        if (r.clean or r.how[0] == "full") and writes:
-            left = [p.name for d in {b.path.parent for b in after.values()} | {self.backups} for p in d.glob(".*.partial")]
-            if left and not self.partials:
-                self.lost(f"a backup that ended by itself left {left[0]} behind")
-        self.partials = self.partials or not r.clean and r.how[0] != "full"
+        left = {p for d in {self.backups, self.old} for x in (".*.partial", "*/.*.partial") for p in d.glob(x)}
+        if (r.clean or r.how[0] == "full") and writes and left - self.partials:
+            self.lost(f"a backup that ended by itself left {min(left - self.partials).name} behind")
+        self.partials = left
         self.fresh = fresh
         return after
 
@@ -651,13 +721,15 @@ class Scenario:
         if "mixed" in self.only or self.played != "autosave" or not {h for _, h in b.content} <= self.game_files:
             return False
         self.note(f"  (backup {b.name} is a mix of two saves: the known bug mixed)")
+        self.done["known"] += 1
         self.made.add(b.content)
+        self.mixes.add(b.content)
         return True
 
     played = ""         # how the game saved while the last command was held
     next_active = None  # the save a switch goes to, while a backup is under way
     both_write = False  # another command that writes backups ran at the same time
-    partials = False    # a killed backup may have left its partial file; the keeper's start removes it
+    partials = frozenset()  # what killed backups left half written; the keeper of that save removes it
 
     def look_saves(self):
         """({sha: where} of every file of a save, {set_of: where} of every whole save)."""
@@ -694,9 +766,10 @@ class Scenario:
                 self.lost(f"a file of a save is gone: {os.path.relpath(p, self.dir)}")
 
     def newest(self):
-        """The save the server would load: the newest whole .dsv in the Save folder, as set_of."""
+        """The save the server would load, as (its name, set_of): the newest whole .dsv in the Save folder."""
         for p in sorted(self.saves.glob("*.dsv"), key=lambda p: p.stat().st_mtime_ns, reverse=True):
-            if self.sha_of(p)[1]:
+            h, whole = self.sha_of(p)
+            if whole and h not in self.closing:
                 return p.name[:-4], self.set_at(self.saves, p.name[:-4])
         return "", None
 
@@ -734,14 +807,15 @@ class Scenario:
             return {}
 
     def stop(self):
-        """A stop of the server: the exit save kept, then the game writes a new one (or is cut short)."""
-        self.command("keep-exit", gone_from=[self.saves / "_lastexit_prev."])
-        self.play(self.rng.choices(("exit", "cut"), (4, 1))[0])
+        """A stop of the server: the exit save kept, then the game writes a new one (whole, cut short, or two)."""
+        p = self.saves / "_lastexit_.dsv"  # only a whole one takes the place of the one before
+        self.command("keep-exit", gone_from=[self.saves / "_lastexit_prev."] if p.exists() and self.sha_of(p)[1] else [])
+        self.play(self.rng.choices(("exit", "cut", "closing"), (4, 2, 2))[0])
 
     def start(self, how=(None, None), gone_from=(), may_fail=True):
         """The start of server.sh: the folders and the import folder, a pending switch or restore, the save to load.
-        HOW: what happens to the first two; a start cut short is followed by another one. MAY_FAIL: a
-        save just switched to may not load. Then the checks of every save."""
+        HOW: what happens to the first two; a start cut short is followed by another one, which is now and then cut
+        short too. MAY_FAIL: a save just switched to may not load. Then the checks of every save."""
         if not self.p.saves:
             r = self.command("pick")
             stem, s = self.newest()
@@ -755,9 +829,14 @@ class Scenario:
         waiting = dict(self.imports)
         gone = list(gone_from) + ([self.worlds / "worlds" / frm / "previous"] if req.get("to") else [])
         restoring = req.get("action") == "restore"
-        for how_init, how_apply in ((None, None),) if how == (None, None) else (how, (None, None)):
+        cut = [how] if how != (None, None) else []
+        if cut and self.rng.random() < 0.3:
+            cut.append((self.mishap(22), self.mishap(35)))
+        for how_init, how_apply in (*cut, (None, None)):
             a = self.command("world", "init", how=how_init, gone_from=gone)
-            if how_init and a.code != 0 and how_init[0] != "full":
+            if a.clean and a.code:
+                self.lost(f"the server does not start: {a.err.strip()[-200:]}")
+            if a.code != 0 and how_init[0] != "full":
                 continue
             b = self.command("world", "apply", "--final", "--json", how=how_apply, gone_from=gone, writes=restoring)
             if b.clean and b.code:
@@ -804,8 +883,12 @@ class Scenario:
         """After a command that was cut short: the container starts again, and the next backup works."""
         if r.clean:
             return
-        self.start()
+        self.start(how=self.cut_again())
         self.next_backup()
+
+    def cut_again(self):
+        """The start that has to put things right after a command was cut short may be cut short itself."""
+        return (self.mishap(12), None) if self.p.saves and self.rng.random() < 0.4 else (None, None)
 
     def next_backup(self):
         self.tick()
@@ -854,12 +937,17 @@ class Scenario:
         if not self.p.manual:
             kinds = ["start", "update", "hourly"]
         reason = r.choice(kinds)
-        args = self.job(reason) if reason in ("hourly", "activity") else \
-            ("now", "manual", "--json") if reason == "manual" else ("now", reason)
 
         def second():
             return self.popen(("now", "start" if reason != "start" else "update"))
-        how = self.mishap(32, (self.play, second) if self.p.saves else (self.play,))
+
+        def over_it():  # the save that is read is written over in place
+            self.play("errored")
+        how = self.mishap(15, 32, (self.play, over_it, second) if self.p.saves else (self.play, over_it))
+        if how and how[2] is over_it:
+            self.play("errored")
+        args = self.job(reason) if reason in ("hourly", "activity") else \
+            ("now", "manual", "--json") if reason == "manual" else ("now", reason)
         self.both_write = bool(how) and how[2] is second
         res = self.command(*args, how=how, writes=True)
         self.both_write = False
@@ -873,7 +961,7 @@ class Scenario:
     def do_keep(self):
         r = self.rng
         self.keep = r.randint(1, 5)
-        step = r.choice((0, 1, 2)) if zstd else 0
+        step = r.choice((0, 1, 2)) if self.p.zstd else 0
         self.note(f"  keeping {self.keep}, compression {step}")
         if not self.p.settings:
             self.env.update(BACKUP_KEEP=str(self.keep), BACKUP_COMPRESSION=str(step))
@@ -886,9 +974,10 @@ class Scenario:
             self.lost(f"the settings were refused: {p.stdout}")
 
     def do_restart(self):
-        if self.rng.random() < 0.7:
-            self.stop()
-        self.start(how=(self.mishap(40), None) if self.p.saves else (None, None))
+        for _ in range(self.rng.randint(1, 3)):  # a stop with too little time is often followed by another one
+            if self.rng.random() < 0.7:
+                self.stop()
+            self.start(how=(self.mishap(22), None) if self.p.saves else (None, None))
 
     def do_switch(self):
         others = sorted(set(self.current) - {self.active})
@@ -901,16 +990,22 @@ class Scenario:
         if self.rng.random() < 0.7:
             self.stop()
 
-        how = self.mishap(75)
+        how = self.mishap(35, 75, (self.backup_now,) if self.p.manual else ())
         if how is None and self.p.manual and self.rng.random() < 0.3:
             self.held_backup()
+        self.both_write, self.next_active = bool(how) and how[0] == "stop", to
         self.start(how=(None, how))
+        self.both_write, self.next_active = False, None
         if how:
             self.next_backup()
 
+    def backup_now(self):
+        """"Back up save now", while another command is held."""
+        return self.popen(("now", "manual", "--json"))
+
     def held_backup(self):
         """"Back up save now" is held halfway while the switch begins, which has to wait for it."""
-        n = self.rng.randint(1, 35)
+        n = self.rng.randint(1, self.rng.choice((8, 35)))  # it has the lock after about 8
         self.next_active = self.request()["to"]
         res = self.command("now", "manual", "--json", how=("stop", n, lambda: self.popen(("world", "apply", "--json"))),
                            writes=True, gone_from=[self.worlds / "worlds" / self.active / "previous"])
@@ -925,7 +1020,8 @@ class Scenario:
             return
         want, wid = self.imports[name], f"save-{self.saved}"
         ids, sets = set(self.current), self.look_saves()[1]
-        how = self.mishap(45)
+        # The server starts again while the WebUI imports: the start imports what lies in the folder too.
+        how = self.mishap(13, 40, (lambda: self.popen(("world", "init")),))
         res = self.command("world", "import", name, "--id", wid, "--json", how=how)
         if not res.clean:
             return self.after(res)
@@ -943,11 +1039,14 @@ class Scenario:
         if b is None:
             return self.do_backup()
         wid, sets = f"copy-{self.minute}", self.look_saves()[1]
-        how = self.mishap(32)
+        # A backup made meanwhile may delete the one that is read.
+        how = self.mishap(12, 28, (self.play, self.backup_now) if self.p.manual else (self.play,))
+        self.both_write = bool(how) and how[2] == self.backup_now
         res = self.command("world", "restore", self.full_name(b), "--new", "--id", wid, "--json", how=how)
+        self.both_write = False
         if not res.clean:
             self.maybe[wid] = ()
-            self.start()
+            self.start(how=self.cut_again())
             if wid in self.current and self.current[wid] != b.content:
                 self.lost(f"the restored save {wid} is not what the backup holds")
             return self.next_backup()
@@ -958,18 +1057,25 @@ class Scenario:
 
     def do_over(self):
         """Restore over a save: one that is not running (done at once), or the running one (at the next start)."""
-        b = self.pick_backup()
+        others = {self.world_of(b.folder) for b in self.look_backups().values()} & set(self.current) - {self.active}
+        if not others and self.rng.random() < 0.5:
+            return self.do_switch()  # so a save that is not running has backups later
+        b = self.pick_backup(self.rng.choice(sorted(others)) if others and self.rng.random() < 0.7 else None)
         world = self.world_of(b.folder) if b else ""
         if b is None or world not in self.current or world == self.active and self.goes_next(b):
             return self.do_copy()
         if world == self.active:
             return self.over_running(b)
         sets, gone = self.look_saves()[1], [self.worlds / "worlds" / world / "previous"]
-        how = self.mishap(36)
+        b2 = self.pick_backup(world)
+        # Another restore over the same save: what is there goes to previous/ twice, which keeps one.
+        how = self.mishap(17, 36, (lambda: self.popen(("world", "restore", self.full_name(b2), "--over", "--json")),))
+        if how and how[0] == "stop":
+            gone = [self.worlds / "worlds" / world]
         res = self.command("world", "restore", self.full_name(b), "--over", "--json", how=how, gone_from=gone)
         if not res.clean:
-            self.maybe[world] = (b.content,)
-            self.start(gone_from=gone)
+            self.maybe[world] = (b.content, b2.content) if res.other else (b.content,)
+            self.start(how=self.cut_again(), gone_from=gone)
             return self.next_backup()
         if res.code:
             self.lost(f"the restore was refused: {res.json.get('message')}")
@@ -982,7 +1088,7 @@ class Scenario:
             self.lost(f"the restore was refused: {res.json.get('message')}")
         if self.rng.random() < 0.7:
             self.stop()
-        was, how = self.current[self.active], self.mishap(45)
+        was, how = self.current[self.active], self.mishap(20)
         self.maybe[self.active] = (b.content,)
         if how is None:
             self.maybe[self.active], self.current[self.active] = (), b.content
@@ -1004,8 +1110,10 @@ class Scenario:
             if b is None or self.goes_next(b):
                 return self.do_backup()
         was, sets = self.current[self.active], self.look_saves()[1]
-        how = self.mishap(42, (self.play,))
+        how = self.mishap(17, 36, (self.play, self.backup_now) if self.p.manual else (self.play,))
+        self.both_write = bool(how) and how[2] == self.backup_now
         res = self.command("restore", self.full_name(b), how=how, writes=True)
+        self.both_write = False
         if res.clean:
             if res.code:
                 self.lost(f"the restore failed: {res.err.strip().splitlines()[-1]}")
@@ -1021,7 +1129,7 @@ class Scenario:
             return self.do_import()
         wid, sets = self.rng.choice(others), self.look_saves()[1]
         want = self.current.pop(wid)
-        how = self.mishap(16)
+        how = self.mishap(2, 14, (lambda: self.popen(("world", "load", wid, "--now", "--json")),))
         res = self.command("world", "delete", wid, "--confirm", wid, "--json", how=how)
         if res.clean and res.code:
             self.lost(f"the save was not deleted: {res.json.get('message')}")
@@ -1099,11 +1207,11 @@ class Scenario:
         finally:
             server.kill()
             server.wait()
-        if end == "done":
-            self.partials = False
         self.check_backups(before, r, writes=True)
         self.check_files(files)
         if end == "done":
+            if any(p.parent == self.backups / self.active for p in self.partials):
+                self.lost(f"the keeper left {min(self.partials).name} there, half a backup")
             self.check_new(r, "start")
         else:
             self.next_backup()
@@ -1124,8 +1232,6 @@ class Scenario:
         self.note(f"  a small disk: {kind} {n}")
         before, files = self.look_backups(), self.look_saves()[0]
         res = self.run_at(("now", "start"), prefix, env)
-        if res.code == 77:
-            return
         res.clean, res.how = False, ("full", 0, None)
         self.check_backups(before, res, writes=True)
         self.check_files(files)
@@ -1136,9 +1242,12 @@ class Scenario:
     def run_at(self, args, prefix, env):
         keep, self.backups = self.backups, Path(env["DSP_BACKUPS"])
         try:
-            return self.run(*args, prefix=prefix)
+            res = self.run(*args, prefix=prefix)
         finally:
             self.backups = keep
+        if res.code == 77:
+            raise RuntimeError(f"the disk could not be mounted: {res.err}")
+        return res
 
     # The move of old backups to the new folder (`world move-backups --json`: {"moved", "bytes", "left": [{"name",
     # "why"}]}). Its spec: a copy is checked and in place before the old one goes, an equal one that is there counts as
@@ -1159,14 +1268,24 @@ class Scenario:
                 self.same_place()
             if r.random() < 0.5:
                 self.next_backup()
+        elif r.random() < 0.7:
+            self.note("  the backups folder is the old one again for a while")
+            self.backups = self.old
+            (self.old / "2020-01-01_00-00-00_manual_link").unlink()  # prune cannot delete a link
+            for _ in range(r.randint(1, 3)):
+                self.play()
+                self.next_backup()
+            (self.old / "2020-01-01_00-00-00_manual_link").symlink_to(self.saves)
+            self.backups = self.new
         self.plant()
+        self.tick()  # a backup made while it is held gets a name of its own
 
         def twice():
             return self.popen(("world", "move-backups", "--json"))
 
         def backup():
             return self.popen(("now", "manual", "--json"))
-        how = self.mishap(110, (twice, backup, self.play))
+        how = self.mishap(50, 110, (twice, backup, self.play))
         self.both_write = bool(how) and how[2] is backup
         if how is None and self.p.disk and r.random() < 0.3:
             self.move_to_small()
@@ -1227,8 +1346,6 @@ class Scenario:
             new = Path(env["DSP_BACKUPS"])
         before = {k: v for k, v in self.look_backups().items()}
         res = self.run_at(("world", "move-backups", "--json"), prefix, {"DSP_BACKUPS": str(new)})
-        if res.code == 77:
-            return
         after = self.look_backups()
         for k, b in before.items():
             if k not in after or after[k].content != b.content:
@@ -1246,9 +1363,8 @@ class Scenario:
         self.note(f"  the new folder is on a small disk: {kind} {n}")
         before = self.look_backups()
         res = self.run_at(("world", "move-backups", "--json"), prefix, env)
-        if res.code != 77:
-            res.clean, res.how = False, ("full", 0, None)
-            self.check_backups(before, res, moving=True)
+        res.clean, res.how = False, ("full", 0, None)
+        self.check_backups(before, res, moving=True)
 
     # -- the actions of OPEN_BUGS
 
@@ -1332,10 +1448,15 @@ def run_one(program, number, base, only):
         why = ""
     except Lost as err:
         why = str(err)
+    except Ended:
+        why = "ended"
     except Exception as err:  # noqa: BLE001 - a mistake in this runner must not pass as a good scenario
         import traceback
         why = f"the runner itself failed: {type(err).__name__}: {err}"
         s.note(traceback.format_exc())
+    if ENDING.is_set():  # its commands were ended with the runner: that says nothing
+        shutil.rmtree(s.dir, ignore_errors=True)
+        raise Ended
     if why:
         (s.dir / "steps.txt").write_text(f"scenario {number}\n" + "\n".join(s.log_lines) + f"\nLOST: {why}\n")
     else:
@@ -1383,9 +1504,11 @@ def main(argv):
     ap.add_argument("--only", default="", metavar="ACTIONS", help="only these actions, with commas between")
     ap.add_argument("--dir", help="where the scenario folders go")
     ap.add_argument("--list", action="store_true", help="the actions")
+    ap.add_argument("--plain", action="store_true", help="without compression and small disks, as on GitHub's machines")
+    ap.add_argument("--reached", action="store_true", help="at the end, what was killed or held where, and how often")
     ap.add_argument("--steps", metavar="FILE", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
-    program = Program(a.dsp_backup)
+    program = Program(a.dsp_backup, a.plain)
     if a.list:
         for x in (*ACTIONS, *OPEN_BUGS):
             why = program.missing(x) or (OPEN_BUGS[x] and f"only when named: {OPEN_BUGS[x]}" if x in OPEN_BUGS else "")
@@ -1400,34 +1523,50 @@ def main(argv):
             print(f"Skipped: {x} ({program.missing(x)})")
     if all(program.missing(x) for x in only):
         ap.error("nothing is left to run")
-    if zstd is None:
-        print("Skipped: compressed backups (this Python has no compression.zstd; 3.14 has)")
+    if not program.zstd:
+        print("Skipped: compressed backups" + ("" if a.plain else " (this Python has no compression.zstd; 3.14 has)"))
     if not a.only and OPEN_BUGS:
         print("Not run, they show known bugs: " + "; ".join(f"{k} ({v})" for k, v in OPEN_BUGS.items()))
     COUNT_TO = os.path.abspath(a.steps) if a.steps else ""
     seed = a.seed if a.seed is not None else random.SystemRandom().randrange(1, 10 ** 9)
     seconds = a.seconds if a.seconds is not None else None if a.count else 60
-    base = Path(a.dir or tempfile.mkdtemp(prefix="dsp-torture-")).resolve()
-    base.mkdir(parents=True, exist_ok=True)
+    if a.dir:
+        Path(a.dir).mkdir(parents=True, exist_ok=True)
+    base = Path(tempfile.mkdtemp(prefix="dsp-torture-", dir=a.dir)).resolve()
     print(f"Scenarios from number {seed}, {a.jobs} at once, in {base}", flush=True)
     t0 = time.monotonic()
 
     def tell(r):
         again = f"python3 tests/torture_backup.py --seed {r[0]} --count 1" + (f" --only {','.join(only)}" if a.only else "") \
+            + (" --plain" if not program.zstd and not program.disk else "") \
             + (f" --dsp-backup {a.dsp_backup}" if program.path != str(here / "bin" / "dsp-backup") else "")
         print(f"FAIL scenario {r[0]}: {r[1]}\n  again:  {again}\n  folder: {r[2]} (steps.txt says what was done)",
               flush=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    ran, failed, done = run_many(program, base, seed, a.count, seconds, max(1, a.jobs), only, tell=tell)
+    try:
+        ran, failed, done = run_many(program, base, seed, a.count, seconds, max(1, a.jobs), only, tell=tell)
+    except KeyboardInterrupt:
+        print("Stopped.")
+        return 130
+    finally:
+        if not any(base.iterdir()):
+            base.rmdir()
     acts = ", ".join(f"{done[x]} {x}" for x in (*ACTIONS, *OPEN_BUGS) if done[x])
     print(f"{ran} scenarios in {time.monotonic() - t0:.0f} s: {done['commands']} commands ({acts}); of these "
-          f"{done['kill'] + done['all']} killed, {done['term']} asked to stop, {done['full']} with a full disk, "
-          f"{done['stop']} with something else in between")
+          f"{done['kill'] + done['tear'] + done['all']} killed, {done['term']} asked to stop, "
+          f"{done['full']} with a full disk, {done['stop']} with something else in between")
+    if done["known"]:
+        print(f"{done['known']} times it was one of the known bugs; those do not count.")
+    if a.reached:
+        for x in sorted(x for x in done if ": " in x):
+            print(f"{done[x]:>6}  {x}")
+        print(f"{done['too late']:>6}  commands ended before the step where something was to happen")
     if failed:
         print(f"{len(failed)} of them lost something (the numbers are above).")
         return 1
-    if not a.dir:
-        base.rmdir()
+    if not ran:
+        print("No scenario was run.")
+        return 1
     print("Nothing was lost.")
     return 0
 
