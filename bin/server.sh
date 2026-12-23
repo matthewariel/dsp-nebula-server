@@ -51,8 +51,9 @@ script_args=("$@")
 switch_early() {
   [[ "$restart_for" == switch ]] || return 0
   log "A switch or restart was requested; starting again to carry it out"
-  # save-var noted SAVE's save as loaded, and it was not yet: the next run loads it (unless another one was asked for).
-  if [[ -n "$save_stem" && ! -f /data/.world-request.json ]]; then rm -f /data/.save-applied; fi
+  # save-var noted SAVE's save as loaded, and it was not yet: the next run loads it (unless another one was asked for, or
+  # RESTORE was carried out in this run: its save goes first, and is the newest one then).
+  if [[ -n "$save_stem" && -z "${restored:-}" && ! -f /data/.world-request.json ]]; then rm -f /data/.save-applied; fi
   rm -f /data/.restart-request.json  # done with this; the next run may wait again before `multiplayer apply` drops it
   DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
     restart_self "${script_args[@]}"
