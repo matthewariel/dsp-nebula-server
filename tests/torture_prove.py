@@ -21,6 +21,9 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import torture_backup as torture  # noqa: E402
 
+# A backup that is being read is deleted all the same.
+NO_LOCK = ("    except BlockingIOError:\n        os.close(fd)\n        return None\n    except OSError:\n        pass\n    return fd\n",
+           "    except OSError:\n        pass\n    return fd\n")
 # (what is missing, [(text of dsp-backup, what takes its place)]); each text is there exactly once.
 WITHOUT = [
     ("a backup is written under its final name at once",
@@ -65,10 +68,11 @@ WITHOUT = [
     ("a deleted save does not go to the trash", [("            os.rename(src, dst)\n        log(f\"Saves: moved the save",
                                                   "            shutil.rmtree(src)\n        log(f\"Saves: moved the save")]),
     ("the newest backup is the one with the latest name",
-     [("    return sorted(have, key=lambda e: (entry_order(e), e[0]), reverse=True)\n",
-       "    return sorted(have, key=lambda e: (e[3], e[0]), reverse=True)\n")]),
+     [("    ranked = sorted(have, key=lambda e: (entry_order(e), e[0]), reverse=True)\n",
+       "    ranked = sorted(have, key=lambda e: (e[3], e[0]), reverse=True)\n")]),
     ("a restore deletes the backup it is about to read",
-     [("        if path in spare or name == asked:\n", "        if False:\n")]),
+     [("        if path in spare or name == asked:\n", "        if False:\n"), NO_LOCK]),
+    ("a backup made meanwhile deletes the one a restore reads", [NO_LOCK]),
     ("a backup deletes the one a waiting restore was asked of", [("        if path in spare or name == asked:\n",
                                                                 "        if path in spare:\n")]),
     ("an exit save whose rename was cut short stays in two parts",
@@ -79,7 +83,7 @@ WITHOUT = [
      [("        if half or now.keys() != {n for n, _, _ in out} or not all(same_file(st, now[n]) for n, _, st in out):\n",
        "        if False:\n")]),
     ("a plain backup is deleted under its own name",
-     [("            os.replace(path, half)\n            shutil.rmtree(half)\n", "            shutil.rmtree(path)\n")]),
+     [("                os.replace(path, half)\n                shutil.rmtree(half)\n", "                shutil.rmtree(path)\n")]),
     ("what a restore that was cut short brought in stays", [("            (hold / HELD_ALL).touch()\n", "            pass\n")]),
     ("the save the game writes while closing, without the players, is loaded",
      [('    if newest.name != "_autosave_errored.dsv":\n        return newest\n', "    return newest\n")]),

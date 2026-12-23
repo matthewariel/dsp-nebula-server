@@ -1045,7 +1045,9 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   file's own time (for a plain backup whose record is damaged, its oldest file's), unless it is more than 27 hours from
   the name's. A name that is taken, here or in the old folder, gets the next free second.
   The backup just written, the one a restore reads next, and the one named in a waiting restore request are never
-  deleted, so there can be one more than `BACKUP_KEEP` until the next backup. A plain backup is renamed to
+  deleted, so there can be one more than `BACKUP_KEEP` until the next backup. Nor is one that is being read, by any
+  process: `restore`, `world restore`, `verify` and `extract` hold a shared `flock` on it (`being_read`), and only what
+  can be locked exclusively is deleted (`delete_lock`; a file system without locks goes without). A plain backup is renamed to
   `.<name>.partial` before its files are deleted; what a kill leaves of it is removed at the keeper's start, in the
   folders of other saves and in the old folder once it is a day old (another server may use the same folder). At start the log has one line about the folder and, when `BACKUP_KEEP` times
   the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the

@@ -708,6 +708,23 @@ class Clock(Base):
         make("2026-01-01_10-00-00_hourly_x", now - 10)
         self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=2)), ["2026-01-01_10-00-00_hourly_x"])
 
+    def test_two_delete_at_once(self):
+        """One that the other process deleted after it was listed, before its time was read, takes no other one's place."""
+        now = time.time()
+        for h in (4, 3, 2, 1):  # 1.0, in another time zone: only the file's own time is right
+            p = self.backups / (time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(now + (9 - h) * 60 + (4 == h) * 3600)) + "_hourly_x.tar.zst")
+            p.write_bytes(b"x")
+            os.utime(p, (now - h * 3600,) * 2)
+        left = sorted(self.backups.iterdir(), key=lambda p: p.stat().st_mtime)
+        real = bk.entry_order
+
+        def order(e):
+            left[0].unlink(missing_ok=True)
+            return real(e)
+        with mock.patch.object(bk, "entry_order", order):
+            self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=3)), [])
+        self.assertEqual(sorted(self.backups.iterdir()), sorted(left[1:]))
+
     def test_without_its_record_and_a_name_that_is_taken(self):
         t = time.time()
         first = self.backup(1, t, BACKUP_COMPRESSION="1" if HAVE_ZSTD else "0")
@@ -1126,6 +1143,67 @@ class RoundTrip(Base):
         stem = self.save()
         quiet(bk.backup_set, cfg, "hourly", stem)
         self.assertEqual(len(bk.entries(self.backups)), 2)
+
+
+class BeingRead(Base):
+    """A backup that is read (a restore, a check) is not deleted by another one that is written meanwhile."""
+
+    def oldest(self, step):
+        """The path of a new backup, and a newer save to back up."""
+        self.save(tick=1)
+        c = self.cfg(BACKUP_COMPRESSION=step)
+        path = bk.find(c, quiet(bk.backup_set, c, "hourly", "_autosave_0")[0])
+        self.save(tick=9)
+        return path
+
+    def test_stays_until_it_was_read(self):
+        for step in (0, 2) if HAVE_ZSTD else (0,):
+            path = self.oldest(step)
+            with bk.being_read(path):
+                # By another process, as the keeper's worker is.
+                p = subprocess.run([sys.executable, "-I", PATH, "now", "start"], env=dict(os.environ, BACKUP_KEEP="1"),
+                                   capture_output=True, text=True)
+                self.assertEqual((p.returncode, path.exists()), (0, True), p.stderr)
+                self.assertTrue(quiet(bk.unpack, self.cfg(), path, None)[0])
+                self.assertEqual(quiet(bk.prune, self.cfg(BACKUP_KEEP=1))[0], [])
+            self.assertEqual(quiet(bk.prune, self.cfg(BACKUP_KEEP=1))[0], [path.name.removesuffix(".tar.zst")])
+
+    def test_a_backup_during_a_restore(self):
+        real = bk.Throttled.read
+
+        def read(f, n=-1):
+            with mock.patch.object(bk.Throttled, "read", real):
+                quiet(bk.backup_set, self.cfg(BACKUP_KEEP=1), "hourly", "_autosave_0")
+            return real(f, n)
+        for step in (0, 2) if HAVE_ZSTD else (0,):
+            path = self.oldest(step)
+            with mock.patch.object(bk.Throttled, "read", read):
+                quiet(bk.restore, self.cfg(BACKUP_KEEP=1), path.name)
+            self.assertTrue(path.exists())
+
+    def test_deleted_just_before(self):
+        path = self.oldest(0)
+        real = bk.fcntl.flock
+
+        def flock(fd, how):  # the other one had the lock until now
+            if how == bk.fcntl.LOCK_SH:
+                shutil.rmtree(path)
+            return real(fd, how)
+        with mock.patch.object(bk.fcntl, "flock", flock), self.assertRaisesRegex(SystemExit, "was deleted meanwhile"):
+            bk.unpack(self.cfg(), path, None)
+        with self.assertRaisesRegex(SystemExit, "was deleted meanwhile"):
+            bk.unpack(self.cfg(), path, None)
+
+    def test_without_locks(self):
+        """A file system that has none, or a file only root may read: deleted as ever."""
+        path = self.oldest(0)
+        for where, name, err in ((bk.fcntl, "flock", OSError(bk.errno.ENOLCK, "no")), (bk.os, "open", PermissionError(13, "no"))):
+            with mock.patch.object(where, name, mock.Mock(side_effect=err)):
+                lock = bk.delete_lock(path)
+            self.assertIsNotNone(lock)
+            if lock >= 0:
+                os.close(lock)
+        self.assertIsNone(bk.delete_lock(self.backups / "gone"))
 
 
 @needs_zstd

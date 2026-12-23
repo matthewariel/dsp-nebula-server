@@ -198,7 +198,9 @@ class Result:
     def __init__(self, code, out, err, how):
         self.code, self.out, self.err, self.how = code, out, err, how
         self.clean = how is None  # nothing was done to it, or its end came first: it has to work
+        self.at = ""       # where in dsp-backup it was held and so on
         self.other = None  # what ran while it was held
+        self.during = False  # that one ended before this one went on
         try:
             self.json = json.loads(out.strip().splitlines()[-1])
         except (ValueError, IndexError):
@@ -602,12 +604,14 @@ class Scenario:
                   + "".join(f"\n      {x[:400]}" for t in text for x in t.strip().splitlines()[-12:]))
         if hung:
             self.lost(f"`{p.args_text}` did not end")
-        return Result(p.returncode, *text, how)
+        r = Result(p.returncode, *text, how)
+        r.at = at
+        return r
 
     def run(self, *args, how=None, env=None, prefix=()):
         """One command to its end. HOW: see mishap; for stop, its third part runs while the command is held."""
         p = self.popen(args, how, env, prefix)
-        other = None
+        other, during = None, False
         if how and how[0] == "stop":
             state, held = Path(f"/proc/{p.pid}/stat"), False
             while p.poll() is None:
@@ -625,6 +629,7 @@ class Scenario:
                 what = other.args_text
                 try:
                     ended(other, 1.0)  # it may have to wait for a lock the held one has
+                    during = True
                 except subprocess.TimeoutExpired:
                     what += ", which waits"
             if held:
@@ -633,7 +638,7 @@ class Scenario:
             if p.poll() is None:
                 os.kill(p.pid, signal.SIGCONT)
         r = self.reap(p)
-        r.other = self.reap(other) if other is not None else None
+        r.other, r.during = self.reap(other) if other is not None else None, during
         return r
 
     def command(self, *args, how=None, env=None, prefix=(), gone_from=(), **kw):
@@ -1077,12 +1082,12 @@ class Scenario:
         if b is None:
             return self.do_backup()
         wid, sets = f"copy-{self.minute}", self.look_saves()[1]
-        # A backup made meanwhile may delete the one that is read.
-        how = self.mishap(12, 36, (self.play, self.backup_now) if self.p.manual else (self.play,))
+        # A backup made meanwhile deletes older ones, but not the one that is read (check_read).
+        how = self.while_read() or self.mishap(12, 36, (self.play, self.backup_now) if self.p.manual else (self.play,))
         self.both_write = bool(how) and how[2] == self.backup_now
         res = self.command("world", "restore", self.full_name(b), "--new", "--id", wid, "--json", how=how)
         self.both_write = False
-        self.check_read(b, res)
+        self.check_read(b, res, "unpack_it")
         if not res.clean:
             self.maybe[wid] = ()
             self.start(how=self.cut_again())
@@ -1159,10 +1164,17 @@ class Scenario:
         if not any(b.reason == "restore" and b.content == was for b in self.look_backups().values()):
             self.lost("the running save was not backed up before the restore")
 
-    def check_read(self, b, res):
-        """The backup B a restore reads is still there. (One made at the same time may delete it.)"""
-        if (b.folder, b.name) not in self.nth and res.other is None:
-            self.lost(f"the backup {b.name} was deleted by its own restore")
+    def while_read(self):
+        """Now and then: another backup is made while a restore reads this one."""
+        if self.p.manual and self.rng.random() < 0.15:
+            return "stop", f"unpack_it:{self.rng.randint(1, 4)}", self.backup_now
+        return None
+
+    def check_read(self, b, res, where):
+        """The backup B a restore reads is still there: neither its own backup deleted it, nor one that was made while
+        it was held in the function WHERE or later. (Before that, and once it has ended, another one may.)"""
+        if (b.folder, b.name) not in self.nth and (res.other is None or res.during and where in res.at):
+            self.lost(f"the backup {b.name} was deleted while it was restored")
 
     def do_restore(self, b=None):
         """The console's `restore NAME`: into the running save."""
@@ -1171,13 +1183,13 @@ class Scenario:
             if b is None:
                 return self.do_backup()
         was, sets = self.current[self.active], self.look_saves()[1]
-        how = self.mishap(24, 90, (self.play, self.backup_now) if self.p.manual else (self.play,))
+        how = self.while_read() or self.mishap(24, 90, (self.play, self.backup_now) if self.p.manual else (self.play,))
         self.both_write = bool(how) and how[2] == self.backup_now
         self.maybe[self.active] = (b.content,)  # a backup made meanwhile may be of either
         self.restoring = b.name
         res = self.command("restore", self.full_name(b), how=how, writes=True)
         self.restoring, self.both_write = "", False
-        self.check_read(b, res)
+        self.check_read(b, res, "restore_it")
         if res.clean:
             if res.code:
                 self.lost(f"the restore failed: {res.err.strip().splitlines()[-1]}")

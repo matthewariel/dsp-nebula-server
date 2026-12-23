@@ -58,6 +58,7 @@ Environment: BACKUP_KEEP (12; 0 = no backups), BACKUP_EVERY (minutes, 60; 0 = on
   DSP_LOAD_STARTED (when the game was started), DSP_UPDATE_SPEC, DSP_UPDATE_RECORD, DSP_GAME_DIR, WORLD_LOAD_TIMEOUT_MIN (30).
 """
 import concurrent.futures
+import contextlib
 import copy
 import ctypes
 import datetime
@@ -1364,8 +1365,10 @@ def entry_order(entry):
 
 
 def newest_first(have):
-    """The backups HAVE (entries), by entry_order."""
-    return sorted(have, key=lambda e: (entry_order(e), e[0]), reverse=True)
+    """The backups HAVE (entries), by entry_order. Without those that are gone by now (another process deletes too): their
+    record could not be read, so they would take the place of one that is there (prune)."""
+    ranked = sorted(have, key=lambda e: (entry_order(e), e[0]), reverse=True)
+    return [e for e in ranked if os.path.lexists(e[1])]
 
 
 def good_order(order):
@@ -1444,10 +1447,50 @@ def asked_for(cfg):
     return str(req.get("backup") or "").split("/")[-1] if req.get("action") == "restore" else ""
 
 
+@contextlib.contextmanager
+def being_read(path):
+    """While the backup PATH is read: a backup that is written meanwhile, by whatever process, does not delete it
+    (delete_lock). SystemExit when one just did. A file system without locks goes without."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        raise SystemExit(f"Backups: {path.name} was deleted meanwhile (Backups to keep)")
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        except OSError:
+            pass
+        if not os.path.lexists(path):
+            raise SystemExit(f"Backups: {path.name} was deleted meanwhile (Backups to keep)")
+        yield
+    finally:
+        os.close(fd)
+
+
+def delete_lock(path):
+    """The open lock of a backup that is to be deleted (-1: it cannot be locked), or None when it is being read
+    (being_read) or gone already."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return -1
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError:
+        pass
+    return fd
+
+
 def prune(cfg, spare=()):
     """Keeps the newest BACKUP_KEEP of start/hourly/restore/manual, the newest update backup and the newest
     ACTIVITY_KEEP activity ones (not counted in BACKUP_KEEP); deletes the rest of ours. SPARE (paths), and the backup
-    a restore was asked of that waits for its turn, stay this time even when they are over the number."""
+    a restore was asked of that waits for its turn, stay this time even when they are over the number, and so does one that
+    is being read."""
     asked = asked_for(cfg)
     kept, update_kept, activity_kept, gone = 0, False, 0, []
     # Per world: one world's hourly backups never push out another's.
@@ -1464,13 +1507,20 @@ def prune(cfg, spare=()):
             continue
         if path in spare or name == asked:
             continue
-        if path.is_dir():  # renamed first: a delete that is cut short leaves no half backup that looks like a whole one
-            half = path.with_name(f".{path.name}.partial")
-            shutil.rmtree(half, ignore_errors=True)
-            os.replace(path, half)
-            shutil.rmtree(half)
-        else:
-            path.unlink()
+        lock = delete_lock(path)
+        if lock is None:
+            continue
+        try:
+            if path.is_dir():  # renamed first: a delete that is cut short leaves no half backup that looks like a whole one
+                half = path.with_name(f".{path.name}.partial")
+                shutil.rmtree(half, ignore_errors=True)
+                os.replace(path, half)
+                shutil.rmtree(half)
+            else:
+                path.unlink()
+        finally:
+            if lock >= 0:
+                os.close(lock)
         meta_path(path).unlink(missing_ok=True)
         gone.append(name)
     return gone
@@ -2017,6 +2067,12 @@ class Throttled:
 
 
 def unpack(cfg, path, dest, rate=0, pause=None):
+    """unpack_it, with the backup safe from being deleted meanwhile."""
+    with being_read(path):
+        return unpack_it(cfg, path, dest, rate, pause)
+
+
+def unpack_it(cfg, path, dest, rate, pause):
     """Unpacks a backup into DEST (a new, empty folder) and checks it; with DEST None it only checks. Returns its
     backup.json. Refuses anything but plain files with plain names; every file must match its size and sha256.
     RATE: read at most that many bytes/s (verify, and restores while the game runs); PAUSE(): wait while it is true
@@ -2099,6 +2155,12 @@ def status_line(cfg):
 
 
 def restore(cfg, name):
+    """restore_it, with the backup safe from being deleted by the one that is made first, or by any other."""
+    with being_read(find(cfg, name)):
+        return restore_it(cfg, name)
+
+
+def restore_it(cfg, name):
     """Puts backup NAME into the Save folder as restored-<time>.<ext>. Backs up the newest save first.
     Only a backup of the running world (or a 1.0 one): another world's backup goes through `world restore`."""
     world, legacy, entry = find_entry(cfg, name)
