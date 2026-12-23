@@ -46,7 +46,7 @@ services:
       # SAVE: ""                   # a save's id: switched to once (README, Saves)
       # RESTORE: ""                # a backup's name: restored once at the next start (README, Restore)
     volumes:
-      - ./dsp-nebula:/appdata      # steam/, game/, mods/, data/ and backups/ are created in it
+      - ./dsp-nebula:/appdata      # steam/, game/, mods/, saves/, data/ and backups/ are created in it
       # Backups on another disk: uncomment and point at a folder there.
       # - /mnt/otherdisk/dsp-backups:/backups
     # Memory: plan for 12 GB for a new or small game, about 18 GB for a save file up to about 2 GB, 40-45 GB for

@@ -144,7 +144,8 @@ apps of NAS systems ask for the same things in their own forms: the image, the t
   `ssh -L 8479:localhost:8479 yourserver` on your PC first, then open the same address there. To open it to your
   home network instead, change the port to `8479:6080/tcp` and set a PIN (see [PIN](#pin)).
 - **Who owns the files.** `PUID` and `PGID` are the user and group that own the data folder. Unraid uses 99 and
-  100; on most Linux systems your own user is 1000 (`id -u` and `id -g` show it).
+  100; on most Linux systems your own user is 1000 (`id -u` and `id -g` show it). 0 (root) is refused: if you run the
+  command above as root, put in another user's numbers, such as 1000.
 - **Time to stop.** The server saves the game when it stops, and a big save takes a minute or more. The compose
   file (`stop_grace_period: 150s`) and `--stop-timeout 150` above give it that time for `docker stop` and
   `docker compose down`. Without them, Docker waits only 10 seconds and the exit save can be cut short (the
@@ -220,8 +221,8 @@ status and the lists) never needs the PIN.
   moves the broken file aside and starts again from the template's values.
 - Every change is logged in the container log with the address it came from (never the PIN).
 
-**What it costs.** Nothing while nobody looks: the web server waits without waking up, runs at the lowest CPU and
-disk priority, and only reads small files the server writes anyway. An open page asks for the status every 10
+**What it costs.** Almost nothing while nobody looks: the web server takes a short look at the autosaves and the
+game's log every 30 seconds, and runs at the lowest CPU and disk priority. An open page asks for the status every 10
 seconds (every 2 seconds while something changes), and the Server tab its log every 5 seconds; both stop while
 the browser tab is hidden.
 
@@ -232,7 +233,7 @@ WebUI is on your network already, so a short PIN is enough.
 
 - **Set it:** *Settings > Access > New PIN > Set PIN*. The PIN lives in the WebUI only; there is no template
   variable for it.
-- **Use it:** the page asks for it the first time you change something (*Enter PIN* at the top), then remembers
+- **Use it:** the page is read-only until you press *Enter PIN* at the top and type it; then it remembers
   this browser for 30 days. Five wrong PINs from one address make it wait a minute; ten in all within 10 minutes
   lock new sign-ins for 10 minutes for the addresses that got it wrong (any other address still has 3 tries).
 - **Why:** without a PIN anyone who can open the WebUI can change any setting, including *Extra mods* and *Extra
@@ -364,7 +365,8 @@ Every setting is set in the WebUI:
 - *Settings > Advanced*: stop wait, save load time-out, how long deleted saves are kept, Steam wait, extra game
   arguments.
 - *Settings > Access*: the PIN (see [PIN](#pin)).
-- *Backups > Backup settings*: on or off, how often, how many, compression and its threads (see [Backups](#backups)).
+- *Backups > Backup settings*: on or off, how often, how many, an extra one after big changes, compression and its
+  threads (see [Backups](#backups)).
 
 Each setting shows where its value comes from: *default*, *seeded from template* (a variable gave the first
 value), *set here*, or *set by* a variable (only with `ENV_WINS=on`; see
@@ -384,9 +386,10 @@ With Compose or `docker run` you can still give a setting its first value with a
 `ENV_WINS` is `on`, see [Without the WebUI](#without-the-webui)): a variable only sets the first value (the first
 start, or the first start after an update to 1.1), which is stored and shown as *seeded from template*. Change it in the WebUI afterwards (*set here*); a later change of the variable
 is then ignored, and the log says so at the next start. To take the variable's value again, press *Use template
-value* next to the setting (the WebUI shows *Template says ... (ignored)* there). A number out of range is moved
-into it (a value above 0 never becomes 0) and a fraction is rounded, with a line in the log. Any other value that
-is not valid is ignored with a line in the log, and the default applies (for `UPDATE_NOTICES`: `off`).
+value* next to the setting (the WebUI shows *Template says ... (ignored)* there). Most numbers out of range are
+moved into it (a value above 0 never becomes 0), with a line in the log. Any other value that is not valid is ignored
+with a line in the log, and the default applies: also a number out of range for `WORKERS`, `BACKUP_THREADS` or
+`BACKUP_COMPRESSION` (for `UPDATE_NOTICES`: `off`).
 
 *First value only* below: with `ENV_WINS=on` it is the value at every start instead.
 
@@ -430,7 +433,8 @@ is not valid is ignored with a line in the log, and the default applies (for `UP
 | `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
 
 `SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Restore*
-buttons do the same without a restart, so they are not in the Unraid template or on the Settings tab. The advanced
+buttons do the same without restarting the container (only the game restarts), so they are not in the Unraid template
+or on the Settings tab. The advanced
 variables for special cases (`SETUP`, `STEAM_ARGS`, `NEW_GAME`, ...) are in
 [docs/how-it-works.md](docs/how-it-works.md#server-settings).
 
@@ -452,7 +456,7 @@ Multiplayer*):
 
 - **Join password.** Players type it when they join. Without one, anyone who can reach the game port can join.
 - **Player server commands** (`/server login`, `list`, `save`, `load`, `info` in the game chat). Off by default.
-  Turn them on only with a **password for commands** (the WebUI refuses one without the other). Anyone who knows
+  Turn them on only with a **password for commands** (the WebUI refuses to turn them on without one). Anyone who knows
   that password gets the commands; a player types `/server login <password>` first. Nebula does not lock anyone
   out after wrong tries, so use a long password.
   - `load` can only rewind the running save to one of its own saves (its autosaves, the last exit save, or a save
@@ -518,8 +522,8 @@ saves/
   that folder. Copy one into `saves/import/` to make a save of its own from it.
 - **Going back to 1.0.0 after switching saves:** 1.0 sees only the save that is in the Save folder (the running
   one). Clear `SAVE` first if it holds a save's id: 1.0 does not know ids and would not start. Backups 1.0 makes
-  then land in the top of `backups/`; back on 1.1 they belong to no known save (*save unknown*): listed under
-  *All saves*, never pruned, and they can only be restored as a copy.
+  then land in the top of `backups/`; back on 1.1 they belong to no known save (no save name, only the badge *from
+  1.0*): listed under *All saves*, never pruned, and they can only be restored as a copy.
 - **Bring in a save from your PC, with the WebUI:**
   1. On the PC, open the WebUI > *Saves* > *Import a save from your PC*. The big box takes two kinds of files: `.dsv` is the game
      (required: galaxy, factories, research, Dyson spheres), `.server` is the players (from multiplayer saves: mechas,
@@ -639,10 +643,11 @@ The exit save itself cannot take your game with it:
   _autosave_0 instead`), and loads the newest complete save: the newest autosave, or `_lastexit_prev` when the
   server had not autosaved since (idle). The incomplete file is left where it is, so you can look at it; the next
   exit save writes over it.
-- When `SAVE` names a save that is incomplete, the server does not start, and says which complete save is the
-  newest. It never loads a different save than the one you named. Set `SAVE` to that one, clear `SAVE`, or
-  restore a backup (see [Restore](#restore)). The same when no save in the folder is complete: it does not start
-  a new game over them.
+- When `SAVE` is the id of a save whose file is incomplete, the server does not switch to it and starts the save that
+  ran before. When it names an incomplete file in the Save folder, the server does not start, and the log says so; it
+  never loads another one in its place. Clear `SAVE`: the newest complete save then loads, and you can restore a
+  backup (see [Restore](#restore)).
+- When no save in the folder is complete, the server does not start either: it never starts a new game over them.
 
 ## Backups
 
@@ -926,7 +931,7 @@ Test images (`dev`) and images you build yourself never ask.
 | `Waiting for Nebula` / `Nebula does not support it yet` | The game was updated and no Nebula release supports it yet. Nothing to do: the server starts by itself once one is out. |
 | `Steam needs a new sign-in before the game can be updated` | Restart the container and open the WebUI to sign in. Until then the server runs the game it has. |
 | `Nebula ... did not load with game ...; went back to ...` | An update did not load. The previous game and mods are back; the next Nebula release is tried by itself. |
-| `Backups: 12 backups of about ... need about ...` | The kept backups would not fit on the disk. Lower *Backups to keep* (WebUI, *Backups*), or point *Backups* at a bigger disk. |
+| `Backups: 12 backups ... need about ...` | The kept backups would not fit on the disk. Lower *Backups to keep* (WebUI, *Backups*), or point *Backups* at a bigger disk. |
 | `Settings: BACKUP_KEEP=24 in the template is ignored` (or another variable) | The WebUI's value wins. Change it there, or press *Use template value* next to it. See [Environment variables](#environment-variables-compose--docker-run). |
 | The WebUI says *Read-only* | Opened by a name that is not a home-network name, or a PIN is set and this browser has not entered it. See [WebUI](#webui). |
 | The WebUI shows *No save could be loaded* | The save did not load and there was none to go back to. *Try again*, or load another save on *Saves*. |
@@ -938,7 +943,7 @@ Test images (`dev`) and images you build yourself never ask.
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
 | Progress is missing after a restart, or the WebUI says *The last stop was cut off* | The container was ended before the game had finished saving. On Unraid set *Settings > Docker > Docker stop timeout* to `150`, elsewhere use `docker stop -t 150` or `stop_grace_period: 150s`, or press *Save and stop* in the WebUI first; see [Stopping](#stopping-and-unraids-time-outs). |
 | The container runs, but the WebUI says *Stopped* | Somebody pressed *Save and stop*. Press *Start server*, or restart the container. |
-| The log says `Saves: ERROR: SAVE names ...` or `no save in the Save folder is complete` and the server does not start | That save was cut short by a stop. Set `SAVE` to the newest complete save the line names, clear `SAVE`, or restore a backup: see [Restore](#restore). |
+| The log says `Saves: ERROR: SAVE names ...` or `no save in the Save folder is complete` and the server does not start | That save was cut short by a stop. If `SAVE` is set, clear it: the newest complete save then loads. If none is complete, restore a backup with `RESTORE`: see [Restore](#restore). |
 
 When a setup step fails, the message is in the log and on the setup page. The container waits 5 minutes
 before it stops (with Compose it then tries again).

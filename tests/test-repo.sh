@@ -281,7 +281,7 @@ check "the template names no game speed setting" '! grep -qi "the game.s speed" 
 check "how-it-works: says why there is no ticks per second setting" 'grep -qF "Ticks per second: not a setting" docs/how-it-works.md && grep -qF "a later stats plugin" docs/how-it-works.md && ! grep -qF "| \`ups\` | \`UPS\` |" docs/how-it-works.md'
 check "code: no ups setting" '! grep -qE "\"ups\": (\"UPS\"|\()|\"nebula_version\": \"\", \"ups\"|key == \"ups\"" bin/dsp-backup && grep -qF "SETTINGS_RETIRED = (\"ups\",)" bin/dsp-backup'
 for var in SAVE RESTORE; do check "README: $var is a one-shot action, not a setting" 'grep -qE "^\| \`$var\` \| Not a setting: a one-shot action" README.md'; done
-check "README: SAVE and RESTORE are covered by the WebUI's buttons" 'grep -qF "\`SAVE\` and \`RESTORE\` are for Compose and \`docker run\`" README.md && grep -qF "buttons do the same without a restart" README.md'
+check "README: SAVE and RESTORE are covered by the WebUI's buttons" 'grep -qF "\`SAVE\` and \`RESTORE\` are for Compose and \`docker run\`" README.md && grep -qF "buttons do the same without restarting the container" README.md'
 check "README: Environment variables (Compose / docker run)" 'grep -qF "### Environment variables (Compose / docker run)" README.md'
 check "README: Settings are set in the WebUI" 'grep -qF "Every setting is set in the WebUI" README.md'
 check "compose: points to the README's variables table" 'grep -qF "README, \"Environment variables" docker-compose.yml'
@@ -390,7 +390,7 @@ for what in "## WebUI" "dsp-web --setup-only" "127.0.0.1:6081" "settings.json" "
 done
 # 1.1.0 review: what happens to other named saves, a rollback to 1.0, a world that keeps failing, and the WebUI's
 # limits are written down where users and maintainers look.
-for what in "saves/worlds/main/kept/" "Going back to 1.0.0 after switching saves" "save unknown" "**Needs attention:**" "previous/failed-<time>/" "only from your home network"; do
+for what in "saves/worlds/main/kept/" "Going back to 1.0.0 after switching saves" "no save name, only the badge" "**Needs attention:**" "previous/failed-<time>/" "only from your home network"; do
   check "README names '$what'" 'grep -qF -- "$what" README.md'
 done
 for what in "migrated_at" "previous.restore/" "ionice -c2 -n7" "world apply --final" "settings-unreadable" "100.64.0.0/10"; do
