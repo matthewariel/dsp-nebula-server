@@ -26,7 +26,10 @@
 # load` or the keeper) saves and stops the game, then starts this script again, which carries it out before Steam.
 #   All of them are described in README.md and docs/how-it-works.md.
 # Stop it with a grace period of at least 150 s (docker run --stop-timeout 150), or a save can be cut short:
-# STOP_WAIT (90) for the save, then up to 45 s to close the game and Steam (end_game).
+# STOP_WAIT (90) for the save, then up to 45 s to close the game and Steam (end_game). How far each stop came is kept
+# in data/.last-stop.json (stop_record); the next start reads it (dsp-stop judge) and says when play was lost.
+# Save and stop (the WebUI, `dsp-stop save`: /tmp/dsp-save-stop and SIGHUP): the same stop, then this script waits with
+# the game closed (stopped) until Start server (/tmp/dsp-start and SIGHUP), a save loaded "now", or the container's stop.
 #
 # Hooks, for an image built on this one: DSP_MODE (set by entrypoint.sh, default server) names a file
 # /usr/local/lib/dsp-nebula-server/hooks/<mode>.sh, sourced here when it exists. It may
@@ -67,6 +70,14 @@ game=/data/game
 docs="/data/docs/Dyson Sphere Program"
 saves="$docs/Save"
 mkdir -p /data/logs "$game" "$saves"
+# Requests of the WebUI's Save and stop and Start server (bin/dsp-stop). One left from before this start is not carried
+# out: the container was started, or the server restarted for something else at that moment.
+save_stop_request=/tmp/dsp-save-stop
+start_request=/tmp/dsp-start
+if [[ -f "$save_stop_request" && -n "${DSP_RESTART:-}" ]]; then
+  log "Stop: Save and stop was not carried out: the server was restarting already. Ask again once it runs."
+fi
+rm -f "$save_stop_request" "$start_request"
 
 # needs_attention TEXT: no world can be loaded until somebody picks another one. Waits without using the cpu for a
 # new request (SIGHUP: this script starts again and carries it out) or a stop; the WebUI shows TEXT meanwhile.
@@ -76,15 +87,17 @@ needs_attention() {
   log "Saves: waiting. Load another save (WebUI, or \`dsp-backup world load <id> --now\` in the console), or stop the container."
   DSP_NEEDS_ATTENTION="$1"; export DSP_NEEDS_ATTENTION
   login_status needs-attention "$1"
-  restart_for=""
   sleep infinity &
   pid=$!
+  # `|| true`: after another signal the sleep is gone already, and a failed kill would end this script (set -e).
   # shellcheck disable=SC2064  # the pid is meant to be filled in now
-  trap "kill $pid 2>/dev/null; exit 0" TERM INT
+  trap "kill $pid 2>/dev/null || true; exit 0" TERM INT
   # shellcheck disable=SC2064
-  trap "restart_for=switch; kill $pid 2>/dev/null" HUP
+  trap "restart_for=switch; kill $pid 2>/dev/null || true" HUP
+  # A request that came before this trap (the trap at the top noted it) is not waited past: it would be lost.
+  if [[ "${restart_for:-}" == switch ]]; then kill "$pid" 2>/dev/null || true; fi
   wait "$pid" 2>/dev/null || true
-  if [[ "$restart_for" == switch ]]; then
+  if [[ "${restart_for:-}" == switch ]]; then
     DSP_NEEDS_ATTENTION="" DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "${script_args[@]}"
   fi
@@ -135,6 +148,8 @@ fi
 unset WEBUI_PIN
 # A release that matters is out (bin/dsp-notice): said at every start.
 if [[ "$mode" == server ]]; then dsp-notice log || true; fi
+# What the last stop left behind, before any save moves: whether it was cut off, and how long its exit save took.
+if [[ "$mode" == server && -f /data/.last-stop.json ]]; then dsp-stop judge || log "WARNING: Stop: could not read how the last stop ended"; fi
 if [[ "$worlds" != off ]]; then
   printf '%s\n' "$$" >/tmp/dsp-server.pid
   dsp-backup world init >/dev/null || log "WARNING: Saves: could not set up the saves folder (see the line above)"
@@ -215,6 +230,13 @@ elif compgen -G "$saves/*.dsv" >/dev/null; then
   loaded_stem="$(dsp-backup pick)" || die "Not starting: no save in $saves can be loaded (see the line above)"
   args+=(-load "$loaded_stem")
 else log "No save yet: creating a new game from nebulaGameDescSettings.cfg"; args+=(-newgame-cfg)
+fi
+# After a stop that was cut off, the banner and one log line name the save that loads instead.
+if [[ "$mode" == server && -f /data/.stop-state.json ]]; then
+  chosen=""
+  if [[ -n "$restored" ]]; then chosen=RESTORE; elif [[ -n "$save_stem" ]]; then chosen=SAVE
+  elif [[ -z "$loaded_stem" ]] && compgen -G "$saves/*.dsv" >/dev/null; then chosen=NEW; fi  # NEW_GAME_FORCE
+  dsp-stop loaded "$loaded_stem" "$chosen" || true
 fi
 read -ra extra <<<"${DSP_CFG_EXTRA_ARGS-${EXTRA_ARGS:-}}"; args+=("${extra[@]}")
 
@@ -405,18 +427,59 @@ keeper_end() {
   keeper_pid=""; watch_pid=""
 }
 
+# How far a stop came, in data/.last-stop.json (mode server only; the format is at the top of bin/dsp-stop): one small
+# file, written beside and renamed, so a kill at any moment leaves a whole one. No sync: a kill does not lose what was
+# written, and the stop's time is the game's.
+#   stop_begin BY   the moment the stop was asked for (container, webui, switch, restore, restart, update), before
+#                   anything else is done for it. Nothing is written when there is nothing to save: the save has not
+#                   loaded, or the game had ended by itself.
+#   stop_record STAGE   saving, saved, wait-over (Stop wait ran out) or failed (the game ended first).
+stop_by=""          # who asked; set while a stop is under way
+stop_docker=""      # a stop of the container was asked for
+stop_requested=""
+stop_stage=""       # the last stage written
+stop_wait=""
+# shellcheck disable=SC2329  # called from the stop trap and save_and_stop
+stop_begin() {
+  stop_by="$1"
+  stop_requested="${EPOCHREALTIME/,/.}"; stop_stage=""; stop_wait=""
+  if game_loaded && { [[ "$1" == webui ]] || kill -0 "$game_pid" 2>/dev/null; }; then stop_record saving; fi
+}
+# shellcheck disable=SC2329  # called from stop_begin and save_and_stop
+stop_record() {
+  local file=/data/.last-stop.json saved=""
+  stop_stage="$1"
+  [[ "$mode" == server ]] || return 0
+  if [[ "$1" == saved ]]; then saved="$(stat -c ',"saved":%.3Y,"size":%s' "$saves/_lastexit_.dsv" 2>/dev/null)" || saved=""; fi
+  { printf '{"v":1,"by":"%s","docker":%s,"requested":%s,"started":%s,"wait":%s,"stage":"%s"%s}\n' "$stop_by" \
+      "$([[ -n "$stop_docker" ]] && echo true || echo false)" "$stop_requested" "${load_started:-0}" "${stop_wait:-null}" \
+      "$1" "$saved" >"$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null || true
+}
+# exit_save_whole MARKER: both files of the exit save are newer than MARKER, and the .dsv is whole: the length the game
+# writes into its header last (offset 6) is the file's size (read_header in dsp-backup).
+# shellcheck disable=SC2329  # called from save_and_stop
+exit_save_whole() {
+  local dsv="$saves/_lastexit_.dsv" size length
+  [[ "$dsv" -nt "$1" && "$saves/_lastexit_.server" -nt "$1" ]] || return 1
+  size="$(stat -c %s "$dsv" 2>/dev/null)" || return 1
+  length="$(od -An -t u8 -j 6 -N 8 --endian=little "$dsv" 2>/dev/null)" || return 1
+  [[ "$size" -gt 0 && "${length//[[:space:]]/}" == "$size" ]]
+}
 # Stop: Nebula saves to _lastexit_ on Ctrl+C, which Wine delivers for SIGINT. Wine can then hang in its
-# console handler, so wait until both save files are newer than the stop request and no longer changing.
-# Returns 0 when both save files were written after the request.
+# console handler, so wait until both save files are newer than the stop request, whole, and no longer changing.
+# Returns 0 when the exit save is whole.
 # save_and_stop [WHY]: WHY ("before the switch to x") is for the log line. A game that had not loaded its save yet has
 # nothing to save: it is asked to stop the same way, but the log says so, and it is not a failed save (0).
+# A stop of the container that comes while this runs does not start it again (see stop).
 # shellcheck disable=SC2329  # called from the traps below and from hooks
 save_and_stop() {
   local marker=/data/.stop-request prev="" stable=0 sig loaded=""
+  if [[ -z "$stop_by" ]]; then stop_docker=1; stop_begin container; fi
   if game_loaded; then
     loaded=1
     log "Saves: saving ${DSP_WORLD:-the save} ${1:-before the stop}..."
-    log "Stop requested: asking the server to save and exit"
+    if [[ "$stop_by" == webui ]]; then log "Stop requested: asking the game to save"
+    else log "Stop requested: asking the server to save and exit"; fi
   else
     log "Saves: ${DSP_WORLD:-the save} had not finished loading; nothing to save"
     log "Stop requested: asking the server to exit"
@@ -426,17 +489,27 @@ save_and_stop() {
   dsp-backup keep-exit || true
   : >"$marker"
   kill -INT "$game_pid" 2>/dev/null || true
-  for _ in $(seq "$(stop_wait_now)"); do
+  stop_wait="$(stop_wait_now)"; stop_wait=$((10#$stop_wait))
+  for _ in $(seq "$stop_wait"); do
     kill -0 "$game_pid" 2>/dev/null || break
-    if [[ "$saves/_lastexit_.dsv" -nt "$marker" && "$saves/_lastexit_.server" -nt "$marker" ]]; then
+    if exit_save_whole "$marker"; then
+      # Noted at once: from here on a kill (while the game or Steam closes) loses nothing.
+      if [[ "$stop_stage" == saving ]]; then stop_record saved; fi
       sig="$(stat -c '%s:%Y' "$saves/_lastexit_.dsv" "$saves/_lastexit_.server" | tr '\n' '|')"
       if [[ "$sig" == "$prev" ]]; then ((++stable)); else stable=0; prev="$sig"; fi
       if ((stable >= 2)); then log "Shutdown save is complete"; break; fi
     fi
     sleep 1
   done
+  if [[ "$stop_stage" == saving ]]; then
+    if exit_save_whole "$marker"; then stop_record saved
+    elif kill -0 "$game_pid" 2>/dev/null; then stop_record wait-over; log "Stop: Stop wait ($stop_wait s) ran out before the save was finished"
+    else stop_record failed; fi
+  fi
   end_game
-  [[ -z "$loaded" ]] || [[ "$saves/_lastexit_.dsv" -nt "$marker" && "$saves/_lastexit_.server" -nt "$marker" ]]
+  # The game may still have finished it while it was asked to close.
+  if [[ "$stop_stage" == wait-over ]] && exit_save_whole "$marker"; then stop_record saved; fi
+  [[ -z "$loaded" ]] || exit_save_whole "$marker"
 }
 # game_loaded: the game of this start has loaded its save (its log is emptied before it starts).
 game_loaded() { grep -q '==== Game load completed ====' "$game/BepInEx/LogOutput.log" 2>/dev/null; }
@@ -471,9 +544,50 @@ end_game() {
 
 if declare -F hook_run >/dev/null; then hook_run; fi
 
+# The container's stop. While a save is under way already (a second stop, or one that comes during Save and stop, a
+# restart or a switch), that one goes on to its end, Steam closed properly too, and then the container ends (stop_end).
 # shellcheck disable=SC2329  # called from the trap
-stop() { keeper_end; follow_end; save_and_stop || true; exit 0; }
+stop() {
+  stop_docker=1
+  if [[ -n "$stop_by" ]]; then
+    log "Stop requested: the server is saving and closing already"
+    if [[ -n "$stop_stage" ]]; then stop_record "$stop_stage"; fi
+    return 0
+  fi
+  stop_begin container
+  keeper_end; follow_end; save_and_stop || true
+  exit 0
+}
+# stop_end: after the save of Save and stop, a restart or a switch. Ends the container when its stop came meanwhile; one
+# that comes from here on (just before the script starts again) ends it too, so the trap goes first.
+stop_end() { trap 'log "Stop requested: not starting again"; exit 0' TERM INT; if [[ -n "$stop_docker" ]]; then log "Stop requested: not starting again"; exit 0; fi; }
 trap stop TERM INT
+
+# stopped TEXT: the end of Save and stop. The game and Steam are closed; the container stays, without using the cpu,
+# until Start server or a save loaded "now" (then this script starts again), or a stop of the container (it ends at
+# once, exit code 0; also when that came during the save: stop_end). Any other signal changes nothing. Nothing of it is
+# kept: a restarted container starts the server.
+stopped() {
+  local pid
+  stop_end
+  login_status stopped "$1"
+  log "Stop: $1. The container and the WebUI stay up: press Start server there, or stop the container now or later."
+  while :; do
+    sleep infinity &
+    pid=$!
+    # Every signal ends this sleep, so one that comes before the wait below is not missed. None is ignored: an ignored
+    # signal stays ignored in the run after Start server (see restart_self). `|| true`: see needs_attention.
+    # shellcheck disable=SC2064  # the pid is meant to be filled in now
+    trap "kill $pid 2>/dev/null || true; log 'Stop requested: the server had stopped already'; exit 0" TERM INT
+    # shellcheck disable=SC2064
+    trap "kill $pid 2>/dev/null || true" HUP USR1 USR2
+    if [[ -f "$start_request" ]] || { [[ -f /data/.world-request.json ]] && [[ "$(json_get when </data/.world-request.json)" == now ]]; }; then
+      kill "$pid" 2>/dev/null || true
+      return 0
+    fi
+    wait "$pid" 2>/dev/null || true
+  done
+}
 
 # rollback_restart: the first load after an update failed. Back to the previous game and mods, then this script
 # once more (a second failure ends as usual).
@@ -495,11 +609,30 @@ while [[ -z "$restart_for" ]]; do
   [[ -z "$restart_for" ]] || break
   kill -0 "$game_pid" 2>/dev/null || break
 done
-case "$restart_for" in
+# Save and stop wins over an update or a switch that is waiting: both are carried out at the next start. Kept in its own
+# variable: a HUP that comes right now sets restart_for again, and Save and stop would become a restart.
+next_step="$restart_for"
+if [[ -n "$next_step" && "$next_step" != rollback && -f "$save_stop_request" ]]; then next_step=save-stop; fi
+case "$next_step" in
+  save-stop)
+    stop_begin webui
+    # A Start server from before this stop (pressed twice at the last start) must not undo it.
+    rm -f "$save_stop_request" "$start_request"
+    stop_state=stopping; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the stop")"
+    keeper_end
+    if save_and_stop; then stop_text="Saved and stopped"; else stop_text="Stopped, but the game was not saved"; fi
+    stopped "$stop_text"
+    log "Starting the server again"
+    # As a start of the container: somebody is at the page (a Steam sign-in may ask), and step_since starts anew.
+    rm -f "$LOGIN_STATUS_FILE"; login_status server-starting "Getting ready to start"
+    DSP_UNATTENDED="" DSP_SIGNED_IN_AGAIN="" DSP_RESTART=start DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
+      SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@" ;;
   update)
+    stop_begin update
     keeper_end
     stop_state=server-starting; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the update")"
     save_and_stop "before the update" || log "WARNING: the save before the restart did not complete"
+    stop_end
     log "Restarting the server to apply the update"
     DSP_UNATTENDED=1 DSP_RESTART=update DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@" ;;
@@ -507,6 +640,9 @@ case "$restart_for" in
     # A switch of worlds (or a restore over the running one): the usual stop with its exit save, then this script
     # again, which files this world away and moves the next one in before Steam starts (world_apply). With no
     # switch request it is a plain restart (the WebUI's restart for new settings, data/.restart-request.json).
+    if [[ ! -f /data/.world-request.json ]]; then stop_begin restart
+    elif [[ "$(json_get action </data/.world-request.json)" == restore ]]; then stop_begin restore
+    else stop_begin switch; fi
     keeper_end
     DSP_SWITCHING=""
     if [[ -f /data/.world-request.json ]]; then DSP_SWITCHING="$(json_get to </data/.world-request.json)"; fi
@@ -514,6 +650,7 @@ case "$restart_for" in
     if [[ ! -f /data/.world-request.json ]]; then
       stop_state=server-starting; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the restart")"
       save_and_stop "before the restart" || log "WARNING: the save before the restart did not complete"
+      stop_end
       log "Restarting the server for the new settings"
       DSP_UNATTENDED=1 DSP_RESTART=restart DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
         SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@"
@@ -522,6 +659,7 @@ case "$restart_for" in
     if [[ "$(json_get action </data/.world-request.json)" == restore ]]; then stop_for=restore; fi
     stop_state=switching; rm -f "$LOGIN_STATUS_FILE"; login_status switching "$(stop_saving "before the $stop_for")"
     save_and_stop "before the $stop_for${DSP_SWITCHING:+ to $DSP_SWITCHING}" || log "Saves: the save before the switch did not complete; the newest complete save goes along"
+    stop_end
     log "Restarting the server to switch saves"
     DSP_UNATTENDED=1 DSP_RESTART=switch DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@" ;;

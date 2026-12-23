@@ -5700,10 +5700,10 @@ def settings_main(cfg, argv):
         return 2
 
 
-def drop_root(argv):
+def drop_root(argv, program=__file__):
     """Run as root (the Unraid console, docker exec), dsp-backup would leave files the server (PUID:PGID) cannot
     read or write: settings.json, world and backup folders. It starts itself again as PUID:PGID, as entrypoint.sh
-    does for everything else."""
+    does for everything else. PROGRAM: dsp-stop does the same with itself."""
     if os.geteuid() != 0 or os.environ.get("DSP_BACKUP_AS_ROOT") == "1":
         return
     uid, gid = os.environ.get("PUID") or "1000", os.environ.get("PGID") or "1000"
@@ -5711,7 +5711,7 @@ def drop_root(argv):
         return
     try:
         os.execvp("setpriv", ["setpriv", "--reuid", uid, "--regid", gid, "--init-groups", sys.executable, "-I",
-                              os.path.abspath(__file__), *argv])
+                              os.path.abspath(program), *argv])
     except OSError as err:
         log(f"WARNING: running as root (could not switch to {uid}:{gid}: {err.strerror or err}); files written now "
             "may not be readable by the server")

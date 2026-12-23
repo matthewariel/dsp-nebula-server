@@ -108,6 +108,70 @@ const notes = V.banners(S('server-running', { status: { state: 'server-running',
 eq('banners: tracker notices (storage first, unknown dropped)', ['Slower on /mnt/user', 'Backups need more room', 'Steam needs a new sign-in'], notes.map((b) => b.title));
 eq('banners: order', ['needs-attention', 'switch-failed', 'readonly'], ids(V.banners(S('needs-attention', { world: { active: 'a', needs_attention: { error: 'x' }, switch_failed: { error: 'y' } }, auth: auth({ writable: false, why_readonly: 'host' }) }))));
 
+// --- stops: Save and stop, the banner after a stop that was cut off, the hint (state.stop, bin/dsp-stop)
+{
+  const stop = (x) => ({ note: null, hint: null, ended: null, asked: false, timeout: 150, unraid: true, ...x });
+  const note = (x = {}) => ({ requested: now - 100, by: 'container', why: 'docker', wait: null, world: 'main', save: '_autosave_0', save_at: now - 820,
+    lost: 720, loaded: { save: '_autosave_0', at: now - 820, chosen: '' }, ...x });
+  const ban = (n, x = {}) => V.banners(S('server-running', { stop: stop({ note: n, ...x }) })).find((b) => b.id === 'stop-cut') || null;
+  const at = V.fmtWhen(now - 820).slice(11);
+  let b = ban(note());
+  eq('cut off: amber, with Dismiss', ['warn', 'The last stop was cut off', ['dismiss-stop']], [b.tone, b.title, b.actions.map((a) => a.id)]);
+  eq('cut off: which save, from when, how much', `The container was ended before the game had finished saving. The server loaded _autosave_0 from ${at} instead; up to 12 min of play is lost.`, b.text);
+  eq('cut off: on Unraid only its own setting', [true, false], [b.how.some((x) => x.text.includes('Docker stop timeout to 150')), b.how.some((x) => x.code)]);
+  b = ban(note(), { unraid: false, timeout: 260 });
+  eq('cut off: elsewhere both ways, and a longer Stop wait counts', ['docker stop -t 260 <container>', 'stop_grace_period: 260s'], b.how.filter((x) => x.code).map((x) => x.code));
+  eq('cut off: nothing before the start has chosen its save', null, ban(note({ loaded: null })));
+  eq('cut off: an idle server lost less', true, ban(note({ lost: 90000 })).text.endsWith('up to 1 day 1 h of play is lost. Less if nobody was playing: the game is paused then.'));
+  eq('cut off: no number when it is not known', true, ban(note({ lost: null })).text.endsWith(`from ${at} instead.`));
+  eq('cut off: SAVE named another', true, ban(note({ loaded: { save: 'mine', at: 5, chosen: 'SAVE' } })).text
+    .endsWith(`The server loaded mine, as the SAVE variable asks. The newest complete save from before is _autosave_0 from ${at}.`));
+  eq('cut off: another save runs now', true, ban(note({ loaded: { save: 'two', at: 5, chosen: 'switch' } })).text.endsWith(`Another save runs now. The newest complete save of main is _autosave_0 from ${at}.`));
+  eq('cut off: no save at all', true, ban(note({ save: '', loaded: { save: '', at: null, chosen: '' } })).text.endsWith('There was no complete save, so a new game was started.'));
+  eq('cut off: a new game was asked for', true, ban(note({ loaded: { save: '', at: null, chosen: 'NEW' } })).text
+    .endsWith(`A new game was started, as the NEW_GAME variable asks. The newest complete save from before is _autosave_0 from ${at}.`));
+  for (const [why, by, word] of [['wait', 'container', 'Stop wait (90 s)'], ['failed', 'restart', 'at the last restart'], ['interrupted', 'update', 'at the last update']]) {
+    b = ban(note({ why, by, wait: 90 }));
+    eq(`not saved (${why}): says so, no advice to change Docker`, [true, false], [b.text.includes(word), JSON.stringify(b.how || '').includes('Docker stop timeout')]);
+  }
+  const hint = (h, x = {}) => V.stopHint(S('server-running', { stop: stop({ hint: h, ...x }) }));
+  eq('hint: measured', 'Saving takes about 12 s. Unraid gives a container 10 s to stop unless you change it: set Settings > Docker > Docker stop timeout to 150, or use Save and stop here first.', hint({ took: 12, size: 2e9 }));
+  eq('hint: by its size', true, hint({ took: null, size: 2.1e9 }).startsWith('This save is 2.1 GB, so saving it may take 10 s or more.'));
+  eq('hint: none', ['', '', ''], [hint(null), V.stopHint(S('server-running')), V.stopHint(null)]);
+  const during = (detail) => V.stopView(S('stopping', { status: { state: 'stopping', detail } }), now).steps.map((x) => x.mark[0]).join('');
+  eq('stopping: its steps', ['cww', 'dcw', 'ddc'], ['Saving before the stop', 'Closing the game', 'Closing Steam'].map(during));
+  const ended = (e, x = {}) => V.serverView(S('stopped', { stop: stop({ ended: e }), ...x }), now, null).stop;
+  let v = ended({ ok: true, save: '_lastexit_', at: now - 60, size: 8.6e8 });
+  eq('stopped: saved, as what and when, with Start server', ['Saved and stopped', 'ok', true, `main was saved at ${V.fmtWhen(now - 60).slice(11)} as _lastexit_ (860 MB).`], [v.title, v.tone, v.start, v.lines[0]]);
+  eq('stopped: the container can be stopped or left', true, v.lines[1].startsWith('You can stop the container now, or leave it as it is.'));
+  eq('stopped: not while an action runs', true, ended({ ok: true, save: 'x', at: now }, { job: { running: true, kind: 'backup' } }).lines[1].startsWith('Wait until the action below is done'));
+  for (const [why, word] of [['wait', 'Stop wait (90 s)'], ['failed', 'The game ended before']]) {
+    v = ended({ ok: false, why, wait: 90, next: { save: '_autosave_0', at: now - 820 } });
+    eq(`stopped, not saved (${why}): never "saved"`, ['Stopped, but the game was not saved', 'bad', true, true, false], [v.title, v.tone, v.lines[0].includes(word),
+      v.lines[1].startsWith(`The next start loads _autosave_0 from ${at}`), v.lines.some((x) => /was saved|is saved/.test(x))]);
+  }
+  eq('stopped: how it ended is not known: not called saved', [true, false], ((x) => [x.start, /[Ss]aved/.test(x.title)])(ended(null)));
+  const why = (s, x) => V.can(S(s, x), 'save-stop');
+  eq('save and stop: offered while it runs', { ok: true, why: '' }, why('server-running'));
+  eq('save and stop: not otherwise, with the reason', ['No save is loaded, so there is nothing to save.', 'No save is loaded, so there is nothing to save.', 'No save is loaded, so there is nothing to save.',
+    'A switch is under way; wait until the save has loaded.', 'The server is stopping already.', 'The server is stopped.'],
+  ['game-download', 'waiting-for-sign-in', 'server-loading', 'switching', 'stopping', 'stopped'].map((s) => why(s).why));
+  eq('save and stop: a restart that is saving right now says so', ['The server is restarting; try again once it runs.', 'The server is restarting; try again once it runs.', 'No save is loaded, so there is nothing to save.'],
+    ['Saving before the update', 'Closing Steam', 'Starting Steam'].map((detail) => why('server-starting', { status: { state: 'server-starting', detail } }).why));
+  eq('save and stop: not twice, not during a switch or an import', [false, false, false, true], [why('server-running', { stop: stop({ asked: true }) }).ok,
+    why('server-running', { world: { active: 'a', request: { to: 'b', when: 'now' } } }).ok, why('server-running', { job: { running: true, kind: 'import' } }).ok,
+    why('server-running', { job: { running: true, kind: 'backup' }, world: { active: 'a', request: { to: 'b', when: 'idle' } } }).ok]);
+  eq('save and stop: names who is connected', [1, '2 players are connected and will be disconnected.'], [V.stopDialog(S('server-running')).text.length, V.stopDialog(S('server-running', { players: 2 })).text[1]]);
+  const wait = S('stopped', { world: { active: 'main', request: { action: 'switch', to: 'two', when: 'idle' } } });
+  eq('stopped: a pending switch waits for the start, and can be cancelled', ['Switch to two: when the server starts.', true], [V.serverView(wait, now, null).pending.text, V.can(wait, 'cancel').ok]);
+  eq('stopped: loading another save starts the server or waits', ['now', 'idle'], V.loadDialog({ id: 'two' }, S('stopped')).options.map((o) => o.when));
+  eq('stopping: no load, no roll back', [false, false], [V.can(S('stopping'), 'load', { id: 'two' }).ok, V.can(S('stopping'), 'restore').ok]);
+  eq('stopped: no restart is promised', 'The changes apply when the server starts.', V.restartBits(true, { when: 'idle' }, S('stopped'), true).restart.text);
+  eq('stop: polls fast while it stops, slowly once stopped', [2000, 10000, 2000], [V.pollDelay(S('stopping'), false), V.pollDelay(S('stopped'), false), V.pollDelay(S('server-running', { stop: stop({ asked: true }) }), false)]);
+  eq('stop: the badge', ['Stopping', 'Stopped'], ['stopping', 'stopped'].map((s) => V.headerView(S(s), now, 'h', false).badge.label));
+  eq('stop: the live line', { text: 'Saved and stopped', time: '', still: true }, V.liveLine(S('stopped', { status: { state: 'stopped', detail: 'Saved and stopped', since: now } }), now));
+}
+
 // --- the Server tab
 const list = { active: 'main', worlds: [
   { id: 'main', name: 'Main world', running: true, large: false, has_save: true, has_server: true, size: 2.5e8, mod_files: [], backups: 3,
