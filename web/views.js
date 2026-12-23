@@ -1286,8 +1286,8 @@ export function restartBits(needed, req, state, show = false) {
     canRestartIdle: running && !!needed && !req,
     canRestartNow: (waits(state) || (running && players === 0)) && !!needed && !(req && req.when === 'now'),
     onlyNow: waits(state),
-    nowNote: st(state) === 'needs-attention' ? 'No save is running. The server starts with your changes now and tries the save again.'
-      : waits(state) ? 'No save is running. The server uses your changes now, and may still wait for Nebula.' : '',
+    nowNote: st(state) === 'needs-attention' ? 'Restart now tries the save again with your changes.'
+      : waits(state) ? 'Restart now uses your changes. The server may still wait for Nebula after it.' : '',
     nowWhy: running && players ? `${players} player${players === 1 ? ' is' : 's are'} connected.` : '',
   };
 }

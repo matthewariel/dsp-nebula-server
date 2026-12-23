@@ -939,7 +939,7 @@ scards = V.serverSettingsView(SRV({ pending: ['workers'] }), S('server-starting'
 eq('server settings: no restart buttons while it is not running', [true, false, false], [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow]);
 for (const s of ['needs-attention', 'waiting-for-nebula']) {
   const of = (x) => V.restartBits(true, null, S(x, { players: null }));
-  eq(`restart: ${s}: only now, and what it does`, [true, false, true, true], ((r) => [r.onlyNow, r.canRestartIdle, r.canRestartNow, r.nowNote.startsWith('No save is running.')])(of(s)));
+  eq(`restart: ${s}: only now, and what it does`, [true, false, true, true], ((r) => [r.onlyNow, r.canRestartIdle, r.canRestartNow, r.nowNote.startsWith('Restart now ')])(of(s)));
   eq('restart: both while it runs', [false, true, ''], ((r) => [r.onlyNow, r.canRestartIdle, r.nowNote])(of('server-running')));
 }
 // What a card saves: only what changed, checked as dsp-backup checks it.

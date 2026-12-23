@@ -411,6 +411,19 @@ for (const [moment, seconds] of [['first-start', 120], ['empty', 60]]) {
   eq('after a sleep: goes on', ['Running', ''], [badge(), banner()]);
   page.close();
 }
+{ // The setup page of a container without the WebUI closes by itself once the setup is done: its last message stays.
+  const page = await openPage(D, 'evening'), handle = page.demo.handle.bind(page.demo);
+  page.demo.handle = async (...x) => {
+    const got = await handle(...x);
+    if (x[1] === '/api/state') got.json = { ...got.json, webui: 'setup-only' };
+    return got;
+  };
+  await page.run(12);
+  page.net.down = true;
+  await page.run(60);
+  eq('setup only: "you can close this page" stays', [false, true], [page.$('setup-view').hidden, page.$('status').textContent.endsWith('You can close this page.')]);
+  page.close();
+}
 { // While the state changes the page asks every 2 seconds: three misses are only 4 seconds then.
   const page = await openPage(D, 'trouble'), badge = () => page.$('hdr-badge-text').textContent;
   await page.demo.handle('POST', '/api/worlds/retry', SENT.post, '{}');
