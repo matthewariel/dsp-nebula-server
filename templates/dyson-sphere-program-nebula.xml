@@ -11,11 +11,6 @@
   <ReadMe>https://github.com/matthewariel/dsp-nebula-server#readme</ReadMe>
   <TemplateURL>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/templates/dyson-sphere-program-nebula.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/assets/icon.png</Icon>
-  <Screenshot>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/docs/screenshots/server.png</Screenshot>
-  <Screenshot>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/docs/screenshots/saves.png</Screenshot>
-  <Screenshot>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/docs/screenshots/backups.png</Screenshot>
-  <Screenshot>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/docs/screenshots/settings.png</Screenshot>
-  <Screenshot>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/docs/screenshots/setup.png</Screenshot>
   <License>GPL-3.0-or-later</License>
   <Category>GameServers:</Category>
   <ExtraSearchTerms>dyson sphere program dsp nebula multiplayer dedicated server</ExtraSearchTerms>

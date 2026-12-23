@@ -40,9 +40,6 @@ for f in files:
          "Support is neither this repository's issues nor an Unraid forum thread")
     need(t("Project") == repo, "Project is not this repository")
     need(t("Icon") == f"{raw}/assets/icon.png", "Icon is not assets/icon.png of this repository")
-    # Shown small below the description on Unraid's Apps page, in this order.
-    need([s.text for s in r.findall("Screenshot")] == [f"{raw}/docs/screenshots/{n}.png" for n in ("server", "saves", "backups", "settings", "setup")],
-         "Screenshot: not the five pictures of docs/screenshots on main")
     need(t("Category") in ("GameServers:",), "Category is not GameServers:")
     need(t("Overview").startswith("Dyson Sphere Program (DSP)"), "Overview does not open with Dyson Sphere Program (DSP)")
     # Short and sweet: details live in the README and the settings' help texts.
