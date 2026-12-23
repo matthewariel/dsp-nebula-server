@@ -361,6 +361,7 @@ function drawBanner(b) {
     retry: () => run(() => post('/api/worlds/retry', {})),
     dismiss: () => run(() => post('/api/worlds/dismiss', {})),
     worlds: () => showTab('saves'),
+    backups: () => showTab('backups'),
     login: askPin,
     'hide-notice': (x) => hideUpdate(x.notice),
     'dismiss-stop': () => run(() => post('/api/stop/dismiss', {})),

@@ -938,7 +938,7 @@ Test images (`dev`) and images you build yourself never ask.
 | The WebUI says *Read-only* | Opened by a name that is not a home-network name, or a PIN is set and this browser has not entered it. See [WebUI](#webui). |
 | The WebUI shows *No save could be loaded* | The save did not load and there was none to go back to. *Try again*, or load another save on *Saves*. |
 | An upload on the *Saves* tab stops with *the connection broke off* | The container log says why (often: not enough free disk space, or a file that is not a save). Large saves can also be copied into `saves/import/` over the network share. |
-| `Backups: skipped a backup ...` | The disk is nearly full. Free some space; the game's own saves need it. |
+| `Backups: skipped a backup ...`, or the WebUI says *No backup could be made since ...* | The disk is nearly full. Free some space (the game's own saves need it), lower *Backups to keep*, or point *Backups* at a bigger disk. |
 | `No game in /game` or `No mods in /mods`, with `read-only` | The folder must be writable for the first start. |
 | The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory-ram). |
 | The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory-ram). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |

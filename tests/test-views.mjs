@@ -666,6 +666,14 @@ eq('join: note says Join Game', true, /Join Game/.test(V.joinView(null, '10.0.0.
 eq('header: backup due', 'next backup at the next autosave', V.headerView(S('server-running', { backup: { every: 60, due: null } }), now, 'h').facts.split(' · ').pop());
 eq('header: badges', ['Starting', 'Switching', 'Needs attention', 'Stopped', 'Stopped', 'Needs attention'],
   [S('server-loading'), S('switching'), S('needs-attention'), S('waiting-for-nebula'), null, S('failed')].map((x) => V.headerView(x, now, 'h').badge.label));
+{ // Backups that were due could not be made: since when, why, and what helps.
+  const skipped = (x) => V.banners(S('server-running', { backup_skipped: x })).map((b) => [b.id, b.tone, b.title, b.text]);
+  const help = 'Free some room, keep fewer backups, or choose another folder for them. Lowering "Backups to keep" makes room at the next backup.';
+  eq('backups skipped: the banner', [['backup-skipped', 'warn', `No backup could be made since ${hhmm}`, `The last one was skipped: the backups disk has only 3.0 GB free. ${help}`]],
+    skipped({ since: now, at: now + 3600, why: 'the backups disk has only 3.0 GB free' }));
+  eq('backups skipped: another day, no reason', [`No backup could be made since ${V.fmtWhen(now - 3 * 86400)}`, help], skipped({ since: now - 3 * 86400, at: now, why: '' })[0].slice(2));
+  eq('backups skipped: none', [[], []], [skipped(null), skipped(undefined)]);
+}
 { // The container gives no answer: nothing in the header says that it runs, and a banner says from when the page is.
   const s = S('server-running', { speed: { running_since: now - 7200 }, backup: { every: 60, due: now + 600 } });
   eq('header: no answer', ['h · port 8469', { label: 'No answer', tone: 'warn' }], ((x) => [x.facts, x.badge])(V.headerView(s, now, 'h', true)));

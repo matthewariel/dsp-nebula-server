@@ -269,6 +269,12 @@ export function banners(state, hidden, nowMs) {
   out.push(...noticeBanners(state, hidden, nowMs));
   const cut = stopBanner(state, state.now);
   if (cut) out.push(cut);
+  const skip = state.backup_skipped;
+  if (skip) {
+    out.push({ id: 'backup-skipped', tone: 'warn', title: `No backup could be made since ${clock(skip.since, state.now)}`,
+      text: `${skip.why ? `The last one was skipped: ${skip.why}. ` : ''}Free some room, keep fewer backups, or choose another folder for them. `
+        + 'Lowering "Backups to keep" makes room at the next backup.', actions: [{ id: 'backups', label: 'Backups' }] });
+  }
   if (w.switch_failed) {
     const f = w.switch_failed;
     out.push({ id: 'switch-failed', tone: 'warn', title: 'The switch did not work',
