@@ -429,6 +429,17 @@ eq "progress: start" "0% of 1.9 GB" "$(game_progress 0)"
 eq "progress: part" "32% of 1.9 GB" "$(game_progress 1540000)"
 eq "progress: never 100" "99% of 1.9 GB" "$(game_progress 9000000)"
 eq "phase: downloading" Downloading "$(game_phase)"
+game_speed 0 1000; eq "speed: one reading is not enough" "" "$SPEED_TEXT"
+game_speed 231000 4000; eq "speed: a line of 240 Mbps" " · 246 Mbps · about 60 s left" "$SPEED_TEXT"
+game_speed 2310000 7000; eq "speed: a fast line" " · 1.2 Gbps · about 10 s left" "$SPEED_TEXT"
+game_speed 2310000 30000; game_speed 2310000 33000; eq "speed: nothing comes in" " · 0 Mbps" "$SPEED_TEXT"
+game_speed 2310500 36000; game_speed 2312000 48000; eq "speed: only the last 15 seconds count" " · 0.4 Mbps" "${SPEED_TEXT% · about*}"
+game_speed 5 50000; eq "speed: started over" "" "$SPEED_TEXT"
+game_speed; eq "speed: forgotten" "0" "${#SPEED_KB[@]}"
+eq "speed: words" "0 Mbps|0.5 Mbps|9.9 Mbps|10 Mbps|999 Mbps|1.0 Gbps|2.4 Gbps" \
+  "$(for b in 0 500000 9900000 9960000 999000000 999600000 2400000000; do speed_text $b; echo; done | paste -sd'|')"
+eq "time left: words" "10 s|40 s|90 s|2 min|12 min|1 h 0 min|1 h 20 min" \
+  "$(for t in 5 42 94 95 720 3580 4800; do left_text $t; done | paste -sd'|')"
 printf '%s\r\n' '[2026-01-02 10:01:00] AppID 1366540 App update changed : Running Update,' \
   '[2026-01-02 10:01:00] AppID 1366540 App update changed : Running Update,Verifying Staged,' >>"$clog"
 eq "phase: verifying" "Verifying Staged" "$(game_phase)"

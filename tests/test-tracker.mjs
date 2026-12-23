@@ -196,7 +196,9 @@ eq('needs you: at the sign-in', 'sign-in', needs('waiting-for-sign-in'));
 eq('needs you: gone once signed in', '', needs('game-download'));
 eq('needs you: gone when running', '', needs('server-running'));
 eq('eta: shown while setting up', true, /^A first start takes about 10 minutes/.test(view(st('wine-prefix'), now).eta));
-eq('eta: names the download', true, view(st('game-download'), now).eta.includes('about 17 GB'));
+eq('eta: the download and the disk space are two numbers', [true, true], [/download of about 2 GB/, /about 17 GB of disk space/].map((r) => r.test(view(st('game-download'), now).eta)));
+eq('download: with its speed', ['34% of 1.9 GB · 240 Mbps · about 40 s left', 34],
+  ((x) => [x.text, x.percent])(view(st('game-download', { detail: '34% of 1.9 GB · 240 Mbps · about 40 s left' }), now)));
 eq('eta: on shfs it says more', true, view(st('wine-prefix', { storage: 'shfs' }), now).eta.includes('On /mnt/user'));
 eq('eta: not without shfs', false, view(st('wine-prefix'), now).eta.includes('/mnt/user'));
 eq('eta: gone when running', '', view(st('server-running'), now).eta);
