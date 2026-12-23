@@ -302,6 +302,13 @@ export function banners(state, hidden, nowMs) {
   return out;
 }
 
+// The note over the tabs while the container gives no answer: what they show is from its last one.
+export function lostBanner(state, now) {
+  return { id: 'lost', tone: 'warn', title: 'No answer from the container',
+    text: `This page shows how things were at ${clock(state && state.now, now)}. The container may be stopped or restarting, or the network is down. `
+      + 'The page goes on by itself once there is an answer.', actions: [] };
+}
+
 const TONE = { 'server-running': 'ok', 'needs-attention': 'bad', failed: 'bad', 'steam-stopped': 'bad',
   'waiting-for-nebula': 'warn', 'rolled-back': 'warn' };
 
@@ -403,7 +410,8 @@ export function brandView(state) {
     icon: `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'><circle cx='18' cy='18' r='7' fill='${c}'/>${ring(0)}${ring(60)}</svg>` };
 }
 
-// The header: the line under the brand, the versions on the right, and the status badge.
+// The header: the line under the brand, the versions on the right, and the status badge. LOST: the container gives no
+// answer, so how long it has been up and when the next backup comes are not known.
 const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Needs attention', 'bad'],
   failed: ['Needs attention', 'bad'], 'steam-stopped': ['Needs attention', 'bad'], 'rolled-back': ['Starting', 'warn'],
   'waiting-for-nebula': ['Stopped', 'warn'], switching: ['Switching', 'warn'], stopping: ['Stopping', 'warn'],
@@ -411,7 +419,7 @@ const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Nee
 export function headerView(state, now, host, lost) {
   const s = st(state);
   const v = (state && state.versions) || {};
-  const running = s === 'server-running';
+  const running = s === 'server-running' && !lost;
   const facts = [host || ''];
   facts.push(`port ${joinPort(state)}`);
   if (running && state.speed && state.speed.running_since) facts.push(`up ${fmtShort(now - state.speed.running_since)}`);
@@ -422,7 +430,7 @@ export function headerView(state, now, host, lost) {
   }
   let badge = BADGE_OF[s] || (s ? ['Starting', 'warn'] : ['Stopped', 'muted']);
   if (busySwitch(state)) badge = ['Switching', 'warn'];
-  if (lost || !state) badge = ['Stopped', 'muted'];
+  if (lost) badge = ['No answer', 'warn'];
   return {
     facts: facts.filter(Boolean).join(' · '),
     image: v.image ? `dsp-nebula ${v.image}` : 'dsp-nebula',

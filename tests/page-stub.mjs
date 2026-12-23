@@ -54,9 +54,11 @@ class Node {
 }
 
 let pages = 0;
-// Opens the page at a moment of the demo D: { demo, $, find, all, run, close }. run(SECONDS) lets the time go on.
+// Opens the page at a moment of the demo D: { demo, $, find, all, run, sleep, close, net }. run(SECONDS) lets the time go on;
+// sleep(SECONDS) does too, but nothing runs meanwhile; net.down: no request gets an answer.
 export async function openPage(D, moment) {
   let now = 1_800_000_000, timers = [], ids = 0;
+  const net = { down: false };
   const demo = new D.Demo({ clock: () => now, moment });
   const body = new Node('body'), byId = {};
   for (const [, tag, attrs, id] of readFileSync(join(web, 'index.html'), 'utf8').matchAll(/<([a-z]+)([^>]*?\bid="([^"]+)"[^>]*)>/g)) {
@@ -77,9 +79,12 @@ export async function openPage(D, moment) {
     history: { replaceState() {} },
     localStorage: { getItem: () => null, setItem() {} },
     fetch: async (path, { method = 'GET', headers = {}, body: text } = {}) => {
+      if (net.down) throw new TypeError('Failed to fetch');
       const got = await demo.handle(method, path, Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v])), text);
       return new Response(got.json === undefined ? got.bytes : JSON.stringify(got.json), { status: got.status, headers: got.headers });
     },
+    // The browser's clock goes with the test's.
+    Date: class extends Date { constructor(...x) { super(...(x.length ? x : [now * 1000])); } static now() { return now * 1000; } },
     setTimeout: timer(false), setInterval: timer(true), clearTimeout: stop, clearInterval: stop,
   };
   const before = Object.fromEntries(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
@@ -105,5 +110,5 @@ export async function openPage(D, moment) {
       await settle();
     }
   };
-  return { demo, $, find: (selector) => body.querySelector(selector), all: (selector) => body.querySelectorAll(selector), run, close };
+  return { demo, $, find: (selector) => body.querySelector(selector), all: (selector) => body.querySelectorAll(selector), run, sleep: (seconds) => { now += seconds; }, close, net };
 }

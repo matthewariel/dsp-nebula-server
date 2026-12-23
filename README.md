@@ -944,6 +944,7 @@ Test images (`dev`) and images you build yourself never ask.
 | The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory-ram). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
 | Progress is missing after a restart, or the WebUI says *The last stop was cut off* | The container was ended before the game had finished saving. On Unraid set *Settings > Docker > Docker stop timeout* to `150`, elsewhere use `docker stop -t 150` or `stop_grace_period: 150s`, or press *Save and stop* in the WebUI first; see [Stopping](#stopping-and-unraids-time-outs). |
+| The WebUI says *No answer* | The page gets no answer from the container, and shows how things were before. A restart or an update of the container does this for a moment. If it stays, look whether the container runs. |
 | The container runs, but the WebUI says *Stopped* | Somebody pressed *Save and stop*. Press *Start server*, or restart the container. |
 | The log says `Saves: ERROR: SAVE names ...` or `no save in the Save folder is complete` and the server does not start | That save was cut short by a stop. If `SAVE` is set, clear it: the newest complete save then loads. If none is complete, restore a backup with `RESTORE`: see [Restore](#restore). |
 

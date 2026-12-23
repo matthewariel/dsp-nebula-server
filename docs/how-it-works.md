@@ -879,6 +879,12 @@ next action. A finished job that went well shows only on its own tab (import: Sa
 Backups); running and failed ones, and a backup that was skipped, show on Server, Saves and Backups. A backup asked for
 on the Server tab also gives a note there once it is made.
 
+**No answer.** When three polls in a row, over at least 15 seconds, get no answer (one that takes longer than 15 seconds counts
+as none), the badge says *No answer*, the header leaves out the uptime and the next backup, and a banner over the tabs says from
+when the page is (`lostBanner`). The next answer takes it away, and the lists are read again. A miss more than a minute after
+the one before starts the count anew: a computer that wakes from sleep needs a moment for its own network. The setup view keeps
+its last message instead when nothing more happens on it (`STICKY` in `tracker.js`: *you can close this page*).
+
 **While the server waits with no game** (`needs-attention`, `waiting-for-nebula`) nobody can be connected, so Load, Roll
 back, Import and load and the restart for changed settings have one choice, sent as `now` (`loadDialog`, `restartBits`).
 

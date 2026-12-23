@@ -663,7 +663,13 @@ eq('join: note says Join Game', true, /Join Game/.test(V.joinView(null, '10.0.0.
 eq('header: backup due', 'next backup at the next autosave', V.headerView(S('server-running', { backup: { every: 60, due: null } }), now, 'h').facts.split(' · ').pop());
 eq('header: badges', ['Starting', 'Switching', 'Needs attention', 'Stopped', 'Stopped', 'Needs attention'],
   [S('server-loading'), S('switching'), S('needs-attention'), S('waiting-for-nebula'), null, S('failed')].map((x) => V.headerView(x, now, 'h').badge.label));
-eq('header: a lost container is Stopped', 'Stopped', V.headerView(S('server-running'), now, 'h', true).badge.label);
+{ // The container gives no answer: nothing in the header says that it runs, and a banner says from when the page is.
+  const s = S('server-running', { speed: { running_since: now - 7200 }, backup: { every: 60, due: now + 600 } });
+  eq('header: no answer', ['h · port 8469', { label: 'No answer', tone: 'warn' }], ((x) => [x.facts, x.badge])(V.headerView(s, now, 'h', true)));
+  eq('header: no answer during a switch', 'No answer', V.headerView(S('switching'), now, 'h', true).badge.label);
+  eq('lost: the banner names the time of the last answer', ['warn', true], ((b) => [b.tone, b.text.startsWith(`This page shows how things were at ${hhmm}. `)])(V.lostBanner(s, now + 60)));
+  eq('lost: and its date on another day', true, V.lostBanner(s, now + 3 * 86400).text.includes(`were at ${V.fmtWhen(now)}. `));
+}
 eq('header: no versions yet', ['dsp-nebula', ''], ((x) => [x.image, x.nebula])(V.headerView(S('server-starting'), now, 'h')));
 eq('fmtShort', ['1m', '45m', '3h 12m', '2d 4h', ''], [10, 2700, 11520, 187200, -1].map(V.fmtShort));
 eq('server view: the three cards', ['59.9', 'Main world', '2'], ((v) => [v.speedCard.value, v.saveCard.name, v.playersCard.count])(
