@@ -101,6 +101,7 @@ const now = () => Date.now() / 1000 + clockSkew;
 function render() {
   const m = misses >= 3 && !(state && state.status && STICKY.includes(state.status.state)) ? 'lost' : mode(state);
   const setup = m === 'setup' || m === 'pin' || (m === 'lost' && (!state || state.webui === 'setup-only'));
+  const opens = !setup && $('tabs-view').hidden;
   $('setup-view').hidden = !setup;
   $('tabs-view').hidden = setup;
   document.body.className = setup ? 'is-setup' : 'is-tabs';
@@ -108,6 +109,7 @@ function render() {
   if (setup) renderSetup(m);
   else { stopVnc(); renderTabs(m); }
   if (!setup) drawHeader(m === 'lost');
+  if (opens) logPoll();      // it stops while the setup view is on the page
 }
 
 // ---- setup view (the steps and the Steam window), as the page of version 1.0
@@ -1663,4 +1665,4 @@ setInterval(() => {      // "4 min ago" moves on by itself
   if (tab === 'backups' && !document.hidden) for (const el of document.querySelectorAll('.b-ago')) el.textContent = fmtAgo(Number(el.dataset.at), now());
 }, 15000);
 render();
-poll().then(logPoll);
+poll();
