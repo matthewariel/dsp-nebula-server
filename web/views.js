@@ -56,12 +56,19 @@ export function fmtPlayTime(h) {
   return `${h >= 100 ? Math.round(h) : h.toFixed(1)} h`;
 }
 
-// A date and time from seconds, in the browser's own format ("" when there is none).
+// The clock of the whole page, 12 or 24 hours: app.js sets it (this browser's own way, or what the user picked on the
+// Backups tab).
+let clock12 = false;
+export function setClock(h12) { clock12 = !!h12; }
+
+// A date and time from seconds, in this browser's time zone: "2026-12-23 14:05" or "2026-12-23 2:05 PM" ("" when there
+// is none).
 export function fmtWhen(t) {
   if (typeof t !== 'number' || !t) return '';
   const d = new Date(t * 1000);
   const p = (x) => String(x).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${clock12
+    ? `${d.getHours() % 12 || 12}:${p(d.getMinutes())} ${d.getHours() < 12 ? 'AM' : 'PM'}` : `${p(d.getHours())}:${p(d.getMinutes())}`}`;
 }
 
 const st = (state) => (state && state.status && state.status.state) || '';
@@ -96,10 +103,10 @@ export function mode(state) {
 export function pollDelay(state, hidden) {
   if (hidden) return null;
   if (!state) return 3000;
-  const calm = ['server-running', 'needs-attention', 'waiting-for-nebula'];
+  const calm = ['server-running', 'needs-attention', 'waiting-for-nebula', 'stopped'];
   const job = state.job && state.job.running;
   const req = state.world && state.world.request;
-  if (job || busySwitch(state) || (req && req.when === 'now') || !calm.includes(st(state))) return 2000;
+  if (job || busySwitch(state) || (state.stop && state.stop.asked) || (req && req.when === 'now') || !calm.includes(st(state))) return 2000;
   return 10000;
 }
 
@@ -153,6 +160,96 @@ export function noticeLines(state, hidden, nowMs, all = false) {
   return out;
 }
 
+// Stops (bin/dsp-stop; state.stop: { note, hint, ended, asked, timeout, unraid }).
+const stopOf = (state) => (state && state.stop) || {};
+const stopTimeout = (state) => (finite(stopOf(state).timeout) ? stopOf(state).timeout : 150);
+// The banner after a stop that lost something (note: { by, why, wait, save, save_at, lost, loaded: { save, at, chosen } }),
+// or null. It waits until the start has chosen its save. NOW in seconds.
+const STOP_WHY = { switch: 'switch', restore: 'roll back', restart: 'restart', update: 'update' };
+export function stopBanner(state, now) {
+  const n = stopOf(state).note;
+  if (!n || !n.loaded) return null;
+  const t = stopTimeout(state), got = n.loaded;
+  const when = `at the last ${STOP_WHY[n.by] || 'stop'}`;
+  const at = (x) => (x ? ` from ${clock(x, now)}` : '');
+  let title, why, how = null;
+  if (n.why === 'docker') {
+    title = 'The last stop was cut off';
+    why = 'The container was ended before the game had finished saving.';
+    how = [...(stopOf(state).unraid ? [] : [{ where: 'Docker:', code: `docker stop -t ${t} <container>` },
+      { where: 'Docker Compose:', code: `stop_grace_period: ${t}s` }]),
+    { where: 'Unraid:', text: `set Settings > Docker > Docker stop timeout to ${t}. If the whole server was shutting down, set Settings > Disk `
+      + 'Settings > Shutdown time-out to more than that.' }];
+    how.push({ where: '', text: 'Or press Save and stop on the Server tab before you stop the container.' });
+  } else if (n.why === 'wait') {
+    title = 'The game was not saved in time';
+    why = `The save ${when} was not finished when Stop wait (${n.wait || 90} s) ran out.`;
+    how = [{ where: '', text: 'Raise Stop wait (Settings > Advanced), and keep Docker\'s stop timeout at least 60 s above it.' }];
+  } else if (n.why === 'interrupted') {
+    title = 'The server ended while it was saving';
+    why = `The save ${when} was not finished: a crash or a power cut, perhaps.`;
+  } else {
+    title = 'The game was not saved';
+    why = `The game ended before the save ${when} was finished. The log may say why.`;
+  }
+  const newest = n.save ? ` The newest complete save from before is ${n.save}${at(n.save_at)}.` : '';
+  let then;
+  if (got.chosen === 'switch') then = `Another save runs now.${n.world ? newest.replace('save from before', `save of ${n.world}`) : newest}`;
+  else if (got.chosen === 'NEW') then = `A new game was started, as the NEW_GAME variable asks.${newest}`;
+  else if (got.chosen) then = `The server loaded ${got.save}, as the ${got.chosen} variable asks.${newest}`;
+  else if (!got.save) then = 'There was no complete save, so a new game was started.';
+  else {
+    then = `The server loaded ${got.save}${at(got.at)} instead`
+      + (finite(n.lost) && n.lost > 0 ? `; up to ${fmtDuration(n.lost)} of play is lost.` : '.')
+      // Nebula pauses an empty server, and a paused game makes no autosave: the last one is old, and nothing is missing.
+      + (n.lost > 1800 ? ' Less if nobody was playing: the game is paused then.' : '');
+  }
+  return { id: 'stop-cut', tone: 'warn', title, text: `${why} ${then}`, how, actions: [{ id: 'dismiss-stop', label: 'Dismiss' }] };
+}
+// The note on the Server tab (Unraid only) that a stop may need longer than Unraid gives it, or ''. The container cannot
+// see Unraid's setting, so it never says that it is wrong.
+export function stopHint(state) {
+  const x = stopOf(state).hint;
+  if (!x || st(state) !== 'server-running') return '';
+  const set = `set Settings > Docker > Docker stop timeout to ${stopTimeout(state)}, or use Save and stop here first.`;
+  return finite(x.took) ? `Saving takes about ${Math.round(x.took)} s. Unraid gives a container 10 s to stop unless you change it: ${set}`
+    : `This save is ${fmtBytes(x.size)}, so saving it may take 10 s or more. Unraid gives a container 10 s to stop unless you change it: ${set}`;
+}
+// The Server tab's card during and after Save and stop (NAME: the save's), or null: { title, tone, lines, steps: [{ label, mark }], start }.
+const STOP_STEPS = ['Save the game', 'Close the game', 'Close Steam'];
+export function stopView(state, now, name = '') {
+  const s = st(state);
+  if (s === 'stopping') {
+    const d = String(state.status.detail || '');     // server.sh, stop_step
+    const at = /^Closing Steam/.test(d) ? 2 : /^Closing the game/.test(d) ? 1 : 0;
+    return { title: 'Saving and stopping', tone: 'busy', lines: ['Leave the container running until this is done.'],
+      steps: STOP_STEPS.map((label, i) => ({ label, mark: i < at ? 'done' : i === at ? 'current' : 'waiting' })), start: false };
+  }
+  if (s !== 'stopped') return null;
+  const e = stopOf(state).ended;
+  const job = state.job && state.job.running;
+  const after = [job ? 'Wait until the action below is done before you stop the container.'
+    : 'You can stop the container now, or leave it as it is.', 'Restarting the container starts the server too.'].join(' ');
+  if (!e) return { title: 'The server is stopped', tone: 'warn', lines: ['How the save ended cannot be told here; the log below says it.', after], steps: [], start: true };
+  if (e.ok) {
+    return { title: 'Saved and stopped', tone: 'ok', steps: [], start: true,
+      lines: [`${name || 'The game'} was saved at ${clock(e.at, now)} as ${e.save}${e.size ? ` (${fmtBytes(e.size)})` : ''}.`, after] };
+  }
+  const next = e.next || {};
+  const why = e.why === 'wait' ? `The save was not finished when Stop wait (${e.wait || 90} s) ran out. Raise Stop wait (Settings > Advanced) before the next try.`
+    : 'The game ended before its save was finished. The log below may say why.';
+  return { title: 'Stopped, but the game was not saved', tone: 'bad', steps: [], start: true,
+    lines: [why, next.save ? `The next start loads ${next.save}${next.at ? ` from ${clock(next.at, now)}` : ''}; what was played after it is lost.`
+      : 'There is no complete save to load at the next start. Restore a backup (Backups tab).', after] };
+}
+// What the Save and stop dialog says.
+export function stopDialog(state) {
+  const n = playerCount(state) || 0;
+  return { title: 'Save and stop', ok: 'Save and stop',
+    text: ['The game is saved and the server stops. The container and this page stay up, and Start server starts it again.',
+      n ? `${n} player${n === 1 ? ' is' : 's are'} connected and will be disconnected.` : ''].filter(Boolean) };
+}
+
 // The notes above the tabs: [{ id, tone: bad|warn|info|busy, title, text, actions: [{ id, label }] }]; an update notice
 // also has how (lines) and link. HIDDEN, NOWMS: see noticeBanners.
 export function banners(state, hidden, nowMs) {
@@ -168,6 +265,8 @@ export function banners(state, hidden, nowMs) {
       actions: [{ id: 'retry', label: 'Try again' }, { id: 'worlds', label: 'Saves' }] });
   }
   out.push(...noticeBanners(state, hidden, nowMs));
+  const cut = stopBanner(state, state.now);
+  if (cut) out.push(cut);
   if (w.switch_failed) {
     const f = w.switch_failed;
     out.push({ id: 'switch-failed', tone: 'warn', title: 'The switch did not work',
@@ -219,7 +318,7 @@ export function serverView(state, now, list) {
   if (req && !req.journal) {
     const what = req.action === 'restore' ? `Roll back to ${String(req.backup || '').split('/').pop()}`
       : `Switch to ${req.to}`;
-    pending = { text: `${what}: ${req.when === 'now' ? 'now' : 'once nobody has been connected for 5 minutes'}.`,
+    pending = { text: `${what}: ${s === 'stopped' ? 'when the server starts' : req.when === 'now' ? 'now' : 'once nobody has been connected for 5 minutes'}.`,
       cancel: true };
   }
   const disk = [];
@@ -243,7 +342,9 @@ export function serverView(state, now, list) {
     text: s ? t.text : 'The server has not reported anything yet.',
     tone: TONE[s] || 'busy',
     running: s === 'server-running',
-    rows: s && s !== 'server-running' && s !== 'needs-attention' ? t.rows : [],
+    rows: s && !['server-running', 'needs-attention', 'stopping', 'stopped'].includes(s) ? t.rows : [],
+    stop: stopView(state, now, (run && run.name) || id),
+    stopHint: stopHint(state),
     world: id ? { id, name: (run && run.name) || id, gameName: save && save.game_name !== (run && run.name)
       ? save.game_name || '' : '' } : null,
     playTime: save ? fmtPlayTime(save.play_time_h) : '',
@@ -303,7 +404,8 @@ export function brandView(state) {
 // The header: the line under the brand, the versions on the right, and the status badge.
 const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Needs attention', 'bad'],
   failed: ['Needs attention', 'bad'], 'steam-stopped': ['Needs attention', 'bad'], 'rolled-back': ['Starting', 'warn'],
-  'waiting-for-nebula': ['Stopped', 'warn'], switching: ['Switching', 'warn'] };
+  'waiting-for-nebula': ['Stopped', 'warn'], switching: ['Switching', 'warn'], stopping: ['Stopping', 'warn'],
+  stopped: ['Stopped', 'muted'] };
 export function headerView(state, now, host, lost) {
   const s = st(state);
   const v = (state && state.versions) || {};
@@ -488,12 +590,12 @@ export function logView(log, which) {
 // (or while nothing is reported). { text, time, still }: STILL when nothing moves (it waits for somebody, or stopped).
 // status.since is when the state was last written; a percentage is written again and again, so there the step's own
 // start counts.
-const STILL = ['needs-attention', 'failed', 'steam-stopped', 'waiting-for-nebula'];
+const STILL = ['needs-attention', 'failed', 'steam-stopped', 'waiting-for-nebula', 'stopped'];
 export function liveLine(state, now) {
   const s = st(state);
   if (!s || s === 'server-running') return null;
   const t = trackView(state.status, now);
-  if (STILL.includes(s)) return { text: t.title, time: '', still: true };
+  if (STILL.includes(s)) return { text: (s === 'stopped' && state.status.detail) || t.title, time: '', still: true };
   const detail = typeof state.status.detail === 'string' ? state.status.detail : '';
   const begun = t.percent !== null && finite(state.status.step_since) ? state.status.step_since : state.status.since;
   return { text: `${(detail || t.title).replace(/[\s.…]+$/, '')}...`, still: false,
@@ -697,12 +799,25 @@ export function can(state, action, world) {
   if (['import', 'restore', 'backup', 'verify', 'move'].includes(action) && job) {
     return no('Another long action is running; wait until it is done.');
   }
+  if (st(state) === 'stopping' && ['load', 'restore'].includes(action)) return no('The server is stopping; wait until it has stopped.');
   if (busySwitch(state) && ['load', 'delete', 'restore', 'import', 'cancel', 'move'].includes(action)) {
     return no('A switch is under way.');
   }
+  // Save and stop: the same reasons as dsp-stop's and dsp-web's.
+  if (action === 'save-stop') {
+    const s = st(state);
+    if (s === 'stopping' || stopOf(state).asked) return no('The server is stopping already.');
+    if (s === 'stopped') return no('The server is stopped.');
+    if (busySwitch(state) || (req && req.when === 'now')) return no('A switch is under way; wait until the save has loaded.');
+    // The save and the end of the game before a restart of its own (server.sh, stop_step).
+    if (s === 'server-starting' && /^(Saving|Closing)/.test(state.status.detail || '')) return no('The server is restarting; try again once it runs.');
+    if (s !== 'server-running') return no('No save is loaded, so there is nothing to save.');
+    if (job && ['import', 'restore'].includes(state.job.kind)) return no('An import or a restore is running; wait until it is done.');
+    return { ok: true, why: '' };
+  }
   if (action === 'load') {
     if (!world) return no('');
-    if (world.running) return no('This save is running.');
+    if (world.running) return no(st(state) === 'stopped' ? 'This save loads when you press Start server (Server tab).' : 'This save is running.');
     if (req && req.to === world.id) return no('A switch to this save is already requested.');
     if (world.save && world.save.length_ok === false) return no('Its save file is incomplete.');
     return { ok: true, why: '' };
@@ -742,7 +857,7 @@ export function worldCards(list, state) {
   const now = (state && state.now) || Date.now() / 1000;
   return worlds.map((x) => {
     const badges = [];
-    if (x.running) badges.push('RUNNING');
+    if (x.running) badges.push(st(state) === 'stopped' ? 'CURRENT' : 'RUNNING');
     if (x.large) badges.push('large save');
     if (!x.has_save) badges.push('new game');
     const lines = facts(x.save);
@@ -769,6 +884,13 @@ export function worldCards(list, state) {
 // or now, which disconnects whoever is on.
 export function loadDialog(world, state) {
   const n = playerCount(state) || 0;
+  if (st(state) === 'stopped') {     // after Save and stop: nothing runs, so there is nobody to wait for
+    return { title: `Load ${world.name || world.id}`, text: `The server is stopped. It can start with ${world.id} now.`
+      + (world.large ? ' It is a large save: loading takes a few minutes.' : ''),
+    options: [{ when: 'now', label: 'Start the server with it now', checked: true },
+      { when: 'idle', label: 'Only choose it: it loads when the server is started', checked: false }],
+    confirmNow: () => '' };
+  }
   return {
     title: `Load ${world.name || world.id}`,
     text: `The server saves the game it runs now and restarts with ${world.id}.`
@@ -1117,7 +1239,7 @@ export function restartBits(needed, req, state, show = false) {
   return {
     restartNeeded: !!needed,
     showRequest: !!req && (!!needed || !!show),
-    restart: req ? { when: req.when, text: req.when === 'now' ? 'Restarting now.'
+    restart: req ? { when: req.when, text: st(state) === 'stopped' ? 'The changes apply when the server starts.' : req.when === 'now' ? 'Restarting now.'
       : 'Restart requested: it happens once nobody has been connected for 5 minutes.' } : null,
     canRestartIdle: running && !!needed && !req,
     canRestartNow: running && !!needed && players === 0 && !(req && req.when === 'now'),
