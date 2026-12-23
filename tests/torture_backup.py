@@ -1305,6 +1305,8 @@ class Scenario:
                 try:
                     have = self.look_backups().values() if end == "done" else ()
                     if any(b.content == want and b.reason == "start" for b in have):
+                        while time.monotonic() - t0 < 60 and any(self.backups.glob("*/.stage-*")):
+                            time.sleep(0.05)  # on a busy machine it is still tidying up
                         time.sleep(0.3)  # the prune and the record
                         break
                 except FileNotFoundError:  # deleted while it was looked at

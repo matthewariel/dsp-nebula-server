@@ -2663,6 +2663,35 @@ class Switch(WBase):
             self.check_done(w)
         self.assertGreater(n, 10)
 
+    def test_cut_short_between_two_exit_saves(self):
+        """The files go one by one, in the folder's order. What is left of two exit saves then looks like one that was being
+        kept (finish_exit): the next start must not join files of the two."""
+        for stem, tick in (("_lastexit_prev", 1), ("_lastexit_", 2)):
+            self.set_of(self.saves, stem, sidecars=(".server", ".moddsv"), tick=tick, age=60)
+            (self.saves / f"{stem}.moddsv").write_text(stem)
+            when = (self.saves / f"{stem}.dsv").stat().st_mtime
+            os.utime(self.saves / f"{stem}.moddsv", (when, when))
+        self.set_of(self.saves, "_autosave_0", age=10)  # the save that is filed
+        w, real = self.request(), bk.move_file
+        new = self.root / "worlds" / "main" / "previous.new"
+
+        class Killed(BaseException):
+            pass
+
+        def move_file(src, dst):
+            if Path(dst).parent != new:
+                return real(src, dst)
+            for name in ("_lastexit_.dsv", "_lastexit_prev.moddsv", "_lastexit_prev.server"):
+                real(self.saves / name, new / name)
+            raise Killed()
+        with mock.patch.object(bk, "move_file", move_file), self.assertRaises(Killed):
+            quiet(w.apply)
+        quiet(self.w().init)
+        r, _ = quiet(self.w().apply)
+        self.assertTrue(r["applied"])
+        for stem in ("_lastexit_prev", "_lastexit_"):
+            self.assertEqual((new.with_name("previous") / f"{stem}.moddsv").read_text(), stem)
+
     def test_stop_after_each_journal_step(self):
         """The container stopped right after each journal step was written: the next start goes on from it."""
         for stop_at in ("picked", "filed", "cleared", "swapped", "moved-in"):
