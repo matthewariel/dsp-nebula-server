@@ -881,8 +881,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   its time is the game's.
 - **Not slowing the game.** The worker opens all files of the set at once and reads through them, so a rename or
   delete does not change what it reads (no copy, no hard link). Size and time of each file are compared before and
-  after; a change discards the backup. Files of two saves never go into one backup: once all are open, their names must
-  still lead to the same files (the game may have renamed its autosaves in between), and the set must not be halfway
+  after; a change discards the backup. Files of two saves never go into one backup: once all are open, the set is
+  listed again and must be the same files (the game may have renamed its autosaves in between), and the set must not be halfway
   (`half_saved`). Nebula writes `_autosave_tmp.server` and renames it to `_autosave_0.server` before the game begins with
   the `.dsv`, so for that long the `.server` is more than 5 s newer than the `.dsv` beside it. A backup made while the
   game may run waits for that to end; after a minute without a write (a crash left it so) it takes what is there.
@@ -934,7 +934,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   Only names of that form are deleted. The newest is not the one with the latest name: names have the container's local
   time, which goes back with another `TZ`, at the end of summer time and with a clock that was wrong at boot, and the
   new backup would be deleted as the oldest. So each has an `order` in its `backup.json` and its `.<name>.meta.json`: the
-  time in seconds since 1970, and always at least one more than any other backup of the save (`next_backup`). The
+  time in seconds since 1970, and always at least one more than any other backup of the save, and than the last one written (`last_order` in
+  `data/.backup-state.json`, for when the backups folder has changed; `next_backup`). The
   small record is written before the backup and again after it, so a full disk or a kill leaves none without. Without it (1.1.0 and older)
   `created` counts (UTC, in the same records), and for the archives of 1.0, which have no record next to them, the
   file's own time (for a plain backup whose record is damaged, its oldest file's), unless it is more than 27 hours from

@@ -1337,19 +1337,25 @@ def entry_time(entry):
 
 def entry_order(entry):
     """What "newest" goes by when backups are deleted: "order" in the record (see next_backup), else its time."""
-    order = entry_meta(entry).get("order")
-    return float(order) if isinstance(order, (int, float)) and 0 < order < 1e12 else entry_time(entry)
+    return good_order(entry_meta(entry).get("order")) or entry_time(entry)
+
+
+def good_order(order):
+    return float(order) if isinstance(order, (int, float)) and 0 < order < 1e12 else 0.0
 
 
 def next_backup(cfg, reason, stem):
     """(name, order) of a backup written now. The name is one no backup of this save has (a clock that went back comes by
     the same second again). The order is the time, but always after every backup there is: with a clock that went
-    back, or was ahead before, the new one still counts as the newest (prune)."""
+    back, or was ahead before, the new one still counts as the newest (prune). The last order is in the backup state
+    as well: after a change of the backups folder the ones before are not here to see."""
     have, now = own_entries(cfg), time.time()
     taken, when = {e[0] for e in have}, now
     while backup_name(reason, stem, when) in taken:
         when += 1
-    return backup_name(reason, stem, when), round(max([now] + [entry_order(e) + 1 for e in have]), 3)
+    order = round(max([now, good_order(state_read(cfg).get("last_order")) + 1] + [entry_order(e) + 1 for e in have]), 3)
+    state_write(cfg, last_order=order)
+    return backup_name(reason, stem, when), order
 
 
 def root_world(cfg, entry):
@@ -1642,17 +1648,18 @@ def finish(code):
 
 
 def open_set(files, live=False):
-    """Opens every file of a set at once; [(name, file, stat)]. Stop when they are not of one save: the game renamed its
-    autosaves after the first was opened (the names lead to other files now), or, with LIVE (the game may be
-    running), it is halfway through one (half_saved)."""
+    """Opens every file of a set at once; [(name, file, stat)]. Stop when they are not one whole save: the game renamed its
+    autosaves after they were listed or the first was opened (the names lead to other files now, or there is one
+    more), or, with LIVE (the game may be running), it is halfway through one (half_saved)."""
     out = []
+    folder, stem = files[0].parent, next(p.name[:-len(".dsv")] for p in files if p.name.endswith(".dsv"))
     try:
         for p in files:
             f = open(p, "rb")
             out.append((p.name, f, os.fstat(f.fileno())))
         sig = tuple((n, st.st_size, st.st_mtime_ns) for n, _, st in out)
         # In this order: what is renamed after the first look is seen by the second.
-        if (live and files and half_saved(files[0].parent, sig)) or signature(files) != sig:
+        if (live and half_saved(folder, sig)) or signature(save_set(folder, stem)) != sig:
             raise Stop("the save changed before it was read")
     except (OSError, Stop):
         for _, f, _ in out:

@@ -166,7 +166,7 @@ WITHOUT = [
     ("an exit save whose rename was cut short stays in two parts",
      [("    rest = save_set(saves, LAST_EXIT)\n", "    return\n")]),
     ("files of two saves are opened for one backup",
-     [("        if (live and files and half_saved(files[0].parent, sig)) or signature(files) != sig:\n", "        if False:\n")]),
+     [("        if (live and half_saved(folder, sig)) or signature(save_set(folder, stem)) != sig:\n", "        if False:\n")]),
     ("a plain backup is deleted under its own name",
      [("            os.replace(path, half)\n            shutil.rmtree(half)\n", "            shutil.rmtree(path)\n")]),
     ("what a restore that was cut short brought in stays", [("            (hold / HELD_ALL).touch()\n", "            pass\n")]),

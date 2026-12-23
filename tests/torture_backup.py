@@ -1221,9 +1221,26 @@ class Scenario:
                     continue
                 dst.parent.mkdir(exist_ok=True)
                 shutil.copytree(src.path, dst) if src.path.is_dir() else shutil.copy2(src.path, dst)
+                self.as_old_as(dst, b)
                 if (src.folder, src.name) in self.bad:
                     self.bad.add((b.folder, b.name))
                 self.note(f"  by hand: {'the same' if src is b else 'another'} {b.folder}/{b.name} is in the new folder")
+
+    @staticmethod
+    def as_old_as(dst, b):
+        """DST, put there by hand under the name of backup B, was written when B was: by its record or its times."""
+        record = b.path.with_name(f".{b.name}.meta.json")
+        if record.exists():
+            shutil.copy2(record, dst.with_name(record.name))
+        for p in [dst, *(dst.iterdir() if dst.is_dir() else ())]:
+            if p.name == "backup.json" and (b.path / p.name).exists():
+                try:
+                    meta, old = (json.loads((d / p.name).read_text()) for d in (dst, b.path))
+                    if meta != old:
+                        p.write_text(json.dumps({**meta, "created": old["created"]}))
+                except (ValueError, KeyError):
+                    pass
+            os.utime(p, ns=(b.mtime, b.mtime))
 
     def check_moved(self, res):
         if res.code:

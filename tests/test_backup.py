@@ -629,6 +629,10 @@ class Clock(Base):
         self.backup(6, t + 60)
         self.backup(7, t + 120)
         self.assertEqual(self.ticks(), [6, 7])
+        before = max(bk.entry_order(e) for e in bk.entries(self.backups))
+        self.backups = self.backups.with_name("another-folder")  # the ones there may be moved here later
+        self.backup(8, t + 180, DSP_BACKUPS=str(self.backups))
+        self.assertGreater(bk.entry_order(bk.entries(self.backups)[0]), before)
 
     def test_backups_from_before_there_was_an_order(self):
         """1.1.0: "created" (UTC) is in the record. The one written last is the newest, whatever the names say."""
@@ -913,6 +917,15 @@ class RoundTrip(Base):
         with mock.patch.object(bk, "read_header", lambda p: header), mock.patch.object(bk, "open", opens, create=True), \
                 self.assertRaises(bk.Stop):
             quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "hourly", stem)
+        self.assertEqual(bk.entries(self.backups), [])
+
+    def test_rotation_between_the_list_and_the_opens(self):
+        """The new autosave has a file the old one had not: a backup without it would be half a save."""
+        stem = self.save(tick=1, sidecars=(".server",))
+        files = bk.save_set(self.saves, stem)
+        self.save(tick=2)
+        with self.assertRaises(bk.Stop):
+            bk.write_backup(self.cfg(), "manual", stem, files)
         self.assertEqual(bk.entries(self.backups), [])
 
     def test_an_autosave_that_is_halfway(self):
