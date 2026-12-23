@@ -90,6 +90,10 @@ eq('the menu', ['Normal evening', 'First start', 'Nobody online', 'After a cut-o
 for (const moment of ['constructor', '__proto__', 'nope', '']) eq(`a moment that is none: '${moment}'`, 'evening', demoAt(D, moment).demo.moment);
 for (const moment of Object.keys(D.MOMENTS)) {
   const { ask } = demoAt(D, moment), { worlds, backups } = await read(ask);
+  for (const w of worlds.worlds) {
+    const n = backups.backups.filter((b) => b.world === w.id && !['activity', 'update'].includes(b.reason)).length;
+    yes(`${moment}: ${w.id} has no more backups than Backups to keep`, n <= backups.keep);
+  }
   for (const w of worlds.worlds.filter((x) => x.has_save && !x.has_server)) {
     eq(`${moment}: ${w.id} has no .server file, so it never ran here`, [null, 0], [w.last_played, backups.backups.filter((b) => b.world === w.id).length]);
   }

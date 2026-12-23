@@ -166,6 +166,7 @@ export const MOMENTS = {
         loaded: { ...whole, chosen: '' } };
       const played = (since - 20) / HOUR;
       s.addBackup(s.backups, { reason: 'start', at: s.now - since + 6, tick: Math.floor(save.tick - played * TICKS), size: save.size * 0.36, saveSize: save.size });
+      s.prune(MAIN);
       startLog(s, since, { file: whole.save, warning: 'WARNING: Stop: the last stop was cut off before the game had finished saving; loading '
         + `${whole.save} from ${stamp(whole.at).slice(0, 16).replace('_', ' ').replace(/-(?=\d\d$)/, ':')} instead, so up to ${Math.round(lost / 60)} min of play is lost. Set Settings > Docker > Docker stop timeout to 150.` });
       runs(s, since, 60, [59.6, 59.8]);

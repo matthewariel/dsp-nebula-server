@@ -553,14 +553,18 @@ export class Demo {
     const s = this.save, step = this.settings.get('backup_compression'), size = s.size * PACKED[step];
     const b = this.addBackup(this.backups, { reason, at: this.now, tick: s.tick, size, saveSize: s.size, version: s.version, stem: s.file.slice(0, -4), packed: step > 0 });
     if (reason !== 'activity') this.lastTimed = this.now;
-    // prune: the newest BACKUP_KEEP, the newest one before an update, and 3 extra ones after big changes.
-    const left = { activity: 3, update: 1, other: this.settings.get('backup_keep') };
-    const gone = this.backups.filter((x) => x.world === s.id && (left[x.reason in left ? x.reason : 'other'] -= 1) < 0);
-    this.backups = this.backups.filter((x) => !gone.includes(x));
+    const gone = this.prune(s.id);
     this.log(`Backups: ${b.name} (${human(b.size)}${step ? `, ${Math.round(100 - 100 * PACKED[step])}% smaller` : ''}, ${2 + Math.round(s.size / 25e7)} s)`
-      + `${gone.length ? `; removed ${gone.length} older` : ''}`);
+      + `${gone ? `; removed ${gone} older` : ''}`);
     this.changed();
     return b;
+  }
+  // The newest BACKUP_KEEP stay, the newest one before an update, and 3 extra ones after big changes. How many went.
+  prune(world) {
+    const left = { activity: 3, update: 1, other: this.settings.get('backup_keep') };
+    const gone = this.backups.filter((x) => x.world === world && (left[x.reason in left ? x.reason : 'other'] -= 1) < 0);
+    this.backups = this.backups.filter((x) => !gone.includes(x));
+    return gone.length;
   }
   // "<save>/<name>" or a name alone.
   findBackup(ref) {
