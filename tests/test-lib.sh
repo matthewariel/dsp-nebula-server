@@ -731,6 +731,9 @@ eq "worlds: after restart_self a HUP reaches the new trap" caught "$(bash -c "$(
 top() { rm -f "$rs_dir/starts"; SETUP_PAGE_PID=7 SETUP_WEB_PID=8 bash -c "$1 exec bash $rs_dir/top.sh one 'two three'" 2>&1; echo "starts: $(grep -c . "$rs_dir/starts")"; }
 eq "worlds: a container that starts with HUP ignored takes requests" "asked: [switch] args: [one two three] left: [] pids: [7 8]|starts: 1" "$(top "trap '' HUP;" | paste -sd'|')"
 eq "worlds: the usual start is not done twice" "asked: [switch] args: [one two three] left: [] pids: [7 8]|starts: 1" "$(top "" | paste -sd'|')"
+cp "$rs_dir/top.sh" "$rs_dir/keep.sh"; sed -i 's/ --default-signal=HUP//' "$rs_dir/top.sh"; echo 'echo run >>'"$rs_dir/runs" | cat - "$rs_dir/top.sh" >"$rs_dir/t" && mv "$rs_dir/t" "$rs_dir/top.sh"
+eq "worlds: ... when that does not help it goes on, no loop" "asked: [] args: [one two three] left: [] pids: [7 8]|starts: 1|runs: 2" "$({ top "trap '' HUP;"; echo "runs: $(grep -c . "$rs_dir/runs")"; } | paste -sd'|')"
+mv "$rs_dir/keep.sh" "$rs_dir/top.sh"
 eq "worlds: ... and without that the request is lost" "asked: [] args: [one two three]" "$(sed -i 's/^if \[\[ "$(trap -p HUP)".*/if false; then/' "$rs_dir/top.sh"; top "trap '' HUP;" | head -1 | cut -d' ' -f1-6)"
 rm -rf "$rs_dir"
 eq "worlds: a failed load after a switch goes back or waits" 1 "$(grep -c 'dsp-backup world failed' "$srv")"
