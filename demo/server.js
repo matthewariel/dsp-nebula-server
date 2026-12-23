@@ -97,7 +97,7 @@ export class Demo {
     this.social = false;       // players come and go by themselves
     this.met = 1;
     this.lastTimed = null;
-    this.moment = MOMENTS[moment] ? moment : 'evening';
+    this.moment = Object.hasOwn(MOMENTS, moment) ? moment : 'evening';
     MOMENTS[this.moment].start(this);
   }
 
@@ -430,6 +430,8 @@ export class Demo {
     if (request.journal) fail(409, 'busy', 'the switch is under way and cannot be cancelled now');
     this.request = null;
     this.notIdle();
+    // The stop for it has begun already: it goes on, and the save that ran is loaded again (goAgain).
+    if (this.status.state === 'switching') this.say('server-starting', this.status.detail);
     this.log(`Saves: cancelled the pending ${request.action}${request.to ? ` to ${request.to}` : ''}`);
     return this.done('cancel', '', { cancelled: true, request });
   }
@@ -463,10 +465,12 @@ export class Demo {
     return this.done('dismiss', '', { dismissed: had });
   }
   retry() {
-    if (!this.attention) fail(409, 'refused', 'there is nothing to try again');
+    if (!this.attention && !(this.request && this.request.journal)) fail(409, 'refused', 'there is nothing to try again');
     this.log('Saves: trying again');
-    this.play([[1, () => this.boot()]]);
-    this.say('server-starting', 'Getting ready to start');
+    if (!this.request) {                         // else its switch is under way, and goes on
+      this.play([[1, () => this.boot()]]);
+      this.say('server-starting', 'Getting ready to start');
+    }
     return this.done('retry', '', { signalled: true });
   }
 
@@ -762,6 +766,7 @@ export class Demo {
     const r = this.run;
     if (!r) return;
     if (this.people.length) r.tick += (this.now - r.at) * (59.1 + this.random() * 0.9);
+    else if (r.from) r.from.at += this.now - r.at;       // a pause does not count in the speed
     r.at = this.now;
   }
   wake() {
@@ -773,7 +778,8 @@ export class Demo {
     const r = this.run, s = this.save;
     this.settle();
     if (!this.people.length) return;           // no autosave of a paused game; wake() goes on
-    if (r.saves.length) r.speeds.push(Math.round((r.tick - r.from.tick) / (this.now - r.from.at) * 10) / 10);
+    const played = this.now - r.from.at;
+    if (r.saves.length && played >= 1) r.speeds.push(Math.round((r.tick - r.from.tick) / played * 10) / 10);
     r.saves.push(this.now);
     r.from = { at: this.now, tick: r.tick };
     this.writeSave(s, '_autosave_0.dsv');
@@ -816,23 +822,36 @@ export class Demo {
     }], [2, () => { this.log('Closing Steam...'); this.say(state, 'Closing Steam'); }]];
   }
   goRestart() {
-    this.play([...this.stopping('server-starting', 'restart'), [2, () => { this.log('Restarting the server for the new settings'); this.boot(); }]]);
+    this.play([...this.stopping('server-starting', 'restart'), [2, () => { this.log('Restarting the server for the new settings'); this.goAgain(); }]]);
   }
   goSwitch() {
-    const req = this.request, { to } = req, waiting = !!this.attention, copy = req.action === 'restore';
+    const req = this.request;
+    if (!req) return;                  // cancelled just before
+    const { to } = req, waiting = !!this.attention, copy = req.action === 'restore';
     // Without a game that runs (it needs attention) there is nothing to save and close first.
     const stop = waiting || req.back ? [] : this.stopping('switching', copy ? 'restore' : 'switch', to ? ` to ${to}` : '');
     const text = copy ? 'Restoring the backup' : `Switching saves to ${to}`;
     if (!stop.length) this.say('switching', text);
     this.play([...stop, [2, () => {
+      if (this.request !== req) { this.say('server-starting', 'Getting ready to start'); return; }
       this.log('Restarting the server to switch saves');
       this.say('switching', text);
       if (!copy) req.journal = { from: this.active, set: this.save && this.save.size ? this.save.file.slice(0, -4) : '', files: ['.dsv', '.server'], step: 'picked', kept: [], keep_previous: false, aside: '' };
       this.changed();
-    }], [3, () => {
-      if (copy) this.applyRestore(); else this.applySwitch(req);
-      this.boot();
-    }]]);
+    }], [3, () => this.goAgain()]]);
+  }
+  // The start after a stop. As `world apply` in bin/dsp-backup it looks only now at what is asked for: a request that
+  // was cancelled during the stop is gone, a newer one counts.
+  goAgain() {
+    const req = this.request;
+    if (req && req.action === 'restore') this.applyRestore();
+    else if (req) this.applySwitch(req);
+    else if (this.attention) {
+      this.settings.restart = null;
+      this.needsAttention(this.save, this.attention.error);
+      return;
+    }
+    this.boot();
   }
   applyRestore() {
     const b = this.restoring, s = this.save;
@@ -846,6 +865,14 @@ export class Demo {
   }
   applySwitch(req) {
     const from = this.active, s = this.save, to = this.saves.get(req.to);
+    if (!to) {                         // refuse_switch in bin/dsp-backup
+      const error = `there is no save ${req.to}`;
+      this.request = null;
+      this.switchFailed = { world: req.to, back_to: from, error, at: this.seconds };
+      this.log(`Saves: ERROR: did not switch to ${req.to}: ${error}. ${from} keeps running.`);
+      this.changed();
+      return;
+    }
     this.log(`Saves: switching from ${from} to ${req.to}${s.size ? ` (filing ${s.file.slice(0, -4)} as ${from}.dsv)` : ''}`);
     s.file = `${from}.dsv`;
     this.active = req.to;
@@ -938,6 +965,7 @@ export class Demo {
     this.log(`Saves: ERROR: ${error}. Pick another save (WebUI, or \`dsp-backup world load <id>\` in the console).`);
     this.log('Saves: waiting. Load another save (WebUI, or `dsp-backup world load <id> --now` in the console), or stop the container.');
     this.say('needs-attention', `The save ${s.id} did not load (exit 1). Pick another save.`);
+    if (this.request) this.after(IDLE_S, 'run', () => this.goSwitch());      // one asked for "when nobody is on" meanwhile
   }
 
   // First start: the visitor does not want to wait for the demo to go on by itself.

@@ -13,7 +13,8 @@ function saves(s) {
   s.addSave('fog-frontier', { name: 'Fog Frontier', source: 'imported from fog.dsv', created: at(21 * 24), played: at(4.2 * 24), size: 214e6, tick: 31.7 * TICKS,
     seed: 70250418, stars: 48, fog: true, resources: 2, gameName: 'Distant Corvus' });
   s.addSave('cygnus-drift', { created: at(50), played: at(47), size: 8.6e6, tick: 1.8 * TICKS, seed: 15503977, stars: 64 });
-  s.addSave('first-galaxy', { name: 'First Galaxy (solo)', source: 'imported from First Galaxy.dsv', created: at(37 * 24), played: at(16 * 24), size: 2.31e9, tick: 212 * TICKS,
+  // Imported and never loaded here: this server would have written a .server file next to it.
+  s.addSave('first-galaxy', { name: 'First Galaxy (solo)', source: 'imported from First Galaxy.dsv', created: at(37 * 24), size: 2.31e9, tick: 212 * TICKS,
     seed: 90817, stars: 64, server: false, mods: ['.moddsv'] });
 }
 
@@ -36,7 +37,6 @@ function allBackups(s, latest) {
     [26.4, 'hourly', 8.1], [47.2, 'hourly', 9.2], [48.2, 'hourly', 10.2], [71.5, 'hourly', 12.9], [71.9, 'update', 13.3]]);
   backups(s, 'fog-frontier', [[4.2 * 24, 'hourly', 0.1], [4.3 * 24, 'hourly', 1.1], [4.35 * 24, 'activity', 1.6], [4.4 * 24, 'start', 2.1], [8 * 24, 'hourly', 5.4]]);
   backups(s, 'cygnus-drift', [[47.1, 'hourly', 0.2], [48.3, 'hourly', 1.2]]);
-  backups(s, 'first-galaxy', [[16 * 24, 'hourly', 0.3], [16.1 * 24, 'start', 2.4]]);
 }
 
 // The log of the start this run began with, SINCE seconds ago.
@@ -88,11 +88,12 @@ export const MOMENTS = {
       s.active = MAIN;
       s.friends = ['Tin Pelican', 'vega_nine', 'Kolibri', 'Moss & Copper'];
       s.social = true;
-      // A timed backup is due soon, so one is made while somebody looks.
-      allBackups(s, 59.4 / 60);
+      // The hour of the timed backup is over at the first autosave, so one is made while somebody looks.
+      const last = 59.6;
+      allBackups(s, last / 60);
       startLog(s, 3.2 * HOUR);
       runs(s, 3.2 * HOUR, 85, [...SPEEDS]);
-      s.lastTimed = s.now - 59.4 * 60;
+      s.lastTimed = s.now - last * 60;
       for (const [name, minutes] of [['Tin Pelican', 148], ['vega_nine', 36]]) {
         s.join(name);
         s.arrive(s.people.at(-1), name, s.seconds - minutes * 60);

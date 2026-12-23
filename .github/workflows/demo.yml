@@ -1,6 +1,8 @@
 # The public demo of the WebUI (demo/, CONTRIBUTING "The demo"): static files on GitHub Pages.
 #   by hand (Actions > demo > Run workflow, on main): builds main and publishes it.
 #   tag vMAJOR.MINOR.PATCH, once GitHub Pages is on: the same for that release, when it is the newest one.
+# Run it by hand only while main is what the newest release has: the page shows that release's number, and main may be
+# ahead of it. Else wait for the release, which publishes it by itself.
 # To switch it on (nothing is published before that):
 #   1. Settings > Pages > Source: GitHub Actions.
 #   2. Settings > Environments > github-pages > Deployment branches and tags: add the tag rule v*

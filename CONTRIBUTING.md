@@ -101,8 +101,13 @@ python3 -m http.server -b 127.0.0.1 -d /tmp/demo 8000    # then open http://127.
 The result is only files with relative paths: any web server can serve it, from any folder. For another address than the
 GitHub Pages one, set `DEMO_URL` when building, so that links to it show their picture.
 
+The header shows the newest release in `notices.json`. When the branch has things that release does not have, build with
+`DEMO_VERSION` set to the release they will be in (`DEMO_VERSION=1.2.0 scripts/build-demo.sh /tmp/demo`), and publish the
+demo only once that release is out: otherwise visitors install less than they saw.
+
 - **A new route or a new key in an answer of `bin/dsp-web`** makes `tests/test_demo.py` or `tests/test-demo.mjs` fail until
   `demo/server.js` has it too. The failure names what is missing.
+- **A renamed id or class** that the demo's notes are placed by (`demo/places.js`, `demo/page.css`) stops the build.
 - `demo/moments.js` holds what is in the *Other moments* menu. Everything in there is made up: no real names, addresses
   or saves.
 - The demo never shows a place to type a Steam name, password or code.

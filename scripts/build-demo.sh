@@ -4,7 +4,8 @@
 #   web/app.js, views.js, tracker.js and fonts/ are copied as they are; index.html gets demo/head.html, bar.html,
 #   foot.html and demo/page.js.
 # DEMO_URL: the address it will have, for the link's picture (Discord wants a full one). DEMO_VERSION: the image version
-# to show, a release x.y.z (default: the newest one in notices.json). The game and Nebula versions are the Dockerfile's.
+# to show, a release x.y.z (default: the newest one in notices.json; set it when web/ has more than that release). The
+# game and Nebula versions are the Dockerfile's.
 # Usage: scripts/build-demo.sh OUTDIR
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,6 +40,17 @@ for old, new in (("<title>DSP Nebula server</title>\n", head), ("<body>\n", "<bo
     if page.count(old) != 1:
         sys.exit(f"web/index.html: {old.strip()!r} is there {page.count(old)} times, not once; see scripts/build-demo.sh")
     page = page.replace(old, new)
+# So are the places of the page that demo/places.js and demo/page.css name: a renamed id or class stops the build too.
+# In app.js they are the strings after id:, class: and className =.
+script = (root / "web" / "app.js").read_text()
+ids = set(re.findall(r'\bid="([^"]+)"', page) + re.findall(r"\bid: '([^']+)'", script))
+classes = " ".join(re.findall(r'\bclass="([^"]+)"', page) + re.findall(r"\bclass(?:Name =|:) (`[^`]*`|'[^']*'|[^,{}\n]*)", script))
+classes = set(re.findall(r"[\w-]+", re.sub(r"\$\{.*?\}", " ", classes)))
+css = re.sub(r"(?s)/\*.*?\*/|\{[^{}]*\}", " ", part("page.css"))
+names = re.findall(r"([#.])([A-Za-z][\w-]*)", css + " ".join(re.findall(r": '([^']+)'", part("places.js"))))
+gone = sorted({kind + name for kind, name in names if not name.startswith("demo-") and name not in (ids if kind == "#" else classes)})
+if gone:
+    sys.exit(f"demo/places.js or demo/page.css names what web/index.html and web/app.js do not have (any more): {', '.join(gone)}")
 (out / "index.html").write_text(page)
 PY
 echo "The demo is in $out ($(du -sh "$out" | cut -f1)). Look at it: python3 -m http.server -b 127.0.0.1 -d $out 8000"

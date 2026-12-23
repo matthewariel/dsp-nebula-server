@@ -2,7 +2,8 @@
 """Offline checks that the demo site (demo/, scripts/build-demo.sh) keeps up with the real WebUI:
 the fake server knows every route of bin/dsp-web with the same fields; its answers have the keys and types of the real
 one's (both are asked the same things: the real dsp-web with the real dsp-backup, as in tests/test_web.py), the same
-errors with the same words, and the same settings, limits and checks; and the built site holds only relative paths and no
+errors with the same words, the same fixed words (a backup's reason, a player's status), and the same settings, limits
+and checks; and the built site holds only relative paths and no
 outside address but the listed links. Nothing of demo/ goes into the image.
 What the page makes of the answers: tests/test-demo.mjs. Needs node.
 Usage: python3 tests/test_demo.py"""
@@ -10,6 +11,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -91,6 +93,18 @@ class Shape:
         return out
 
 
+def values(v, path=""):
+    """Every text in the JSON value V with its place: (".backups[].reason", "hourly")."""
+    if isinstance(v, dict):
+        for k, x in v.items():
+            yield from values(x, f"{path}.{k}")
+    elif isinstance(v, list):
+        for x in v:
+            yield from values(x, f"{path}[]")
+    elif isinstance(v, str):
+        yield path, v
+
+
 class Routes(unittest.TestCase):
     def test_every_route(self):
         """A new route in bin/dsp-web: add it to demo/server.js (GETS or POSTS) with what it answers."""
@@ -123,6 +137,65 @@ class Routes(unittest.TestCase):
         self.assertEqual((table["RESTART"], table["MP_KEYS"]), (list(bk.SETTINGS_RESTART), list(bk.MP_KEYS)))
         for (key, value), mine in zip(cases, got["checks"], strict=True):
             self.assertEqual(mine, json.loads(json.dumps(bk.setting_check(key, value))), (key, value))
+
+
+class Words(unittest.TestCase):
+    # Where an answer has one of a few fixed words -> where bin/ writes them: the pattern of its line (the words are the
+    # quoted ones in the group), or the words' own table.
+    TABLES = {
+        "reason": r'NAME = re\.compile\(r"\^\(.*?\)_\(([a-z|]+)\)',
+        "player": r'\{"name": [^}]*"status": ("[a-z]+")',
+        "import": r'\be\["status"\] = (.+)',
+        "code": r'(?:"code":|warn\() ?("[a-z-]+")',
+        "action": r'"action": ("[a-z]+")',
+        "when": r'want_choice\(body, "when", (\([^)]*\))',
+        "kind": r'self\.run_job\(("[a-z]+")',
+    }
+    PLACES = {
+        "/api/backups.backups[].reason": "reason", "/api/state.players.list[].status": "player", "/api/import.sets[].status": "import",
+        "/api/import.sets[].warnings[].code": "code", "/api/state.world.request.action": "action", "/api/state.world.request.when": "when",
+        "/api/state.job.kind": "kind", "/api/settings.restart.when": "when",
+    }
+
+    def test_fixed_words(self):
+        """A renamed word leaves keys and types as they are: every word the demo uses must be one bin/ writes."""
+        source = T.WEB.read_text() + T.BACKUP.read_text()
+        known = {}
+        for name, line in self.TABLES.items():
+            found = re.findall(line, source)
+            known[name] = set(re.findall(r"[a-z-]+", " ".join(found))) if name == "reason" else set(re.findall(r'"([a-z-]+)"', " ".join(found)))
+            self.assertTrue(known[name], f"{name}: bin/ has no such line any more; see TABLES")
+        post = lambda path, **body: {"method": "POST", "path": f"/api/{path}", "body": body}
+        look = [{"path": p, "wait": 1} for p in Answers.LISTS]
+        with tempfile.TemporaryDirectory() as d:
+            alone, late, pair = (full_dsv(Path(d) / f"{n}.dsv") for n in ("alone", "late", "pair"))
+            up = lambda n, src, at: {"method": "POST", "path": f"/api/upload?name={n}&mtime={at}", "file": str(src)}
+            old = 1_700_000_000_000
+            files = [up("alone.dsv", alone, old), up("late.dsv", late, old), up("late.server", late, old + 86_400_000), up("pair.dsv", pair, old),
+                     up("pair.server", pair, old), up("pair.moddsv", pair, old), up("new.dsv", pair, 1_800_000_000_000)]
+            newest = fake({"moment": "evening", "steps": [{"path": "/api/backups"}]})["runs"][0][0]["json"]["backups"][0]["name"]
+            bk = f"amber-lyra-reach/{newest}"
+            steps = [*files, *look, post("backups/now"), *look, post("backups/verify", backup=bk), *look, post("import", name="alone", load="no"), *look,
+                     post("backups/restore", backup=bk, mode="over"), *look, post("worlds/cancel"), post("settings", set={"workers": "3"}), post("restart", when="idle"), *look,
+                     post("worlds/load", id="fog-frontier", when="now", force=True), *look * 18]
+            runs = [{"moment": "evening", "steps": steps}, {"moment": "empty", "steps": [post("backups/move"), *look, post("restart", when="now"), *look]},
+                    {"moment": "trouble", "steps": look}]
+            used = {}
+            for run, answers in zip(runs, fake(*runs)["runs"], strict=True):
+                for step, a in zip(run["steps"], answers, strict=True):
+                    self.assertIn(a["status"], (200, 202), (step, a["json"]))
+                    for at, word in values(a["json"], step["path"].split("?")[0]):
+                        used.setdefault(at, set()).add(word)
+        for at, name in self.PLACES.items():
+            with self.subTest(at=at):
+                self.assertTrue(used.get(at), "never in the demo's answers")
+                self.assertEqual(used[at] - known[name], set(), f"bin/ writes {sorted(known[name])}")
+        # The page's own names for them.
+        page = (ROOT / "web" / "views.js").read_text()
+        for name in ("REASON", "STATUS_TEXT"):
+            keys = re.search(rf"(?s)const {name} = \{{(.*?)\}};", page).group(1)
+            at = "/api/backups.backups[].reason" if name == "REASON" else "/api/import.sets[].status"
+            self.assertEqual({w for w in used[at] if not re.search(rf"(?:^|[\s,'\"]){w}['\"]?:", keys)}, set(), f"{name} in web/views.js")
 
 
 class Download(unittest.TestCase):
@@ -512,6 +585,28 @@ class Site(unittest.TestCase):
         (Path(self.tmp.name) / "mine").mkdir()
         (Path(self.tmp.name) / "mine" / "x").write_text("x")
         self.assertEqual(self.build(Path(self.tmp.name) / "mine").returncode, 1)
+
+    def test_places_of_the_page(self):
+        """page.js finds the page's elements by demo/places.js only, and a renamed one stops the build."""
+        script = (ROOT / "demo" / "page.js").read_text()
+        asked = re.findall(r"(?:getElementById|querySelector(?:All)?|closest)\(([^)]*)\)", script)
+        self.assertEqual([a for a in asked if not re.match(r"'#?demo-|PLACES[.\[]|'meta\[name=\"demo-|'input\[type=password\]'|'summary'", a)], [])
+        copy = Path(self.tmp.name) / "copy"
+        for name in ("web", "demo", "scripts"):
+            shutil.copytree(ROOT / name, copy / name)
+        for name in ("Dockerfile", "notices.json"):
+            shutil.copy(ROOT / name, copy)
+        build = lambda: subprocess.run([str(copy / "scripts" / "build-demo.sh"), str(self.out)], capture_output=True, text=True)
+        self.assertEqual(build().returncode, 0)
+        for old, new, gone in (("screen", "steam-screen", "#screen"), ("upload-input", "upload-pick-input", "#upload-input"), ("pin-fields", "pins", ".pin-fields"),
+                               ("steps", "how-to", ".steps"), ("drop", "dropzone", ".drop")):
+            with self.subTest(gone=gone):
+                for f in ("index.html", "app.js"):
+                    text = (ROOT / "web" / f).read_text()
+                    (copy / "web" / f).write_text(re.sub(rf"(?<![\w-]){old}(?![\w-])", new, text))
+                p = build()
+                self.assertEqual(p.returncode, 1)
+                self.assertIn(gone, p.stderr)
 
     def test_nothing_of_it_in_the_image(self):
         self.assertNotRegex((ROOT / "Dockerfile").read_text(), r"(?m)^(COPY|ADD).*\bdemo\b")

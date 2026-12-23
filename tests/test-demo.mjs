@@ -1,10 +1,12 @@
 // Offline checks of the demo's fake server (demo/server.js) with the page's own view module (web/views.js): every moment
 // of the menu gives the view it promises, everything the page can press works and ends, views.js finds every key it
 // reads in the answers, and no password or PIN is kept in a log or a download.
+// And the page's own script (web/app.js) with a stand-in for the browser's page: its log goes on after the setup view.
 // The answers are compared with the real server's in tests/test_demo.py.
 // Usage: node tests/test-demo.mjs
 import { gunzipSync } from 'node:zlib';
-import { load, demoAt } from './demo-load.mjs';
+import { load, demoAt, SENT } from './demo-load.mjs';
+import { openPage } from './page-stub.mjs';
 
 const D = await load(), V = D.views;
 let checks = 0, fails = 0;
@@ -14,6 +16,12 @@ function eq(name, want, got) {
   if (w !== g) { fails++; console.log(`FAIL ${name}: want ${w}, got ${g}`); }
 }
 const yes = (name, got) => eq(name, true, !!got);
+
+// Every state the fake server ever says, with its step: looked up in the page's table at the end.
+const said = new Map(), say = D.Demo.prototype.say;
+D.Demo.prototype.say = function (...x) { say.apply(this, x); said.set(this.status.state, this.status.step); };
+
+eq('the headers web/app.js sends were found', [2, 2], [Object.keys(SENT.post).length, Object.keys(SENT.upload).length]);
 
 // ---- keys views.js reads. An answer is wrapped, so a key that is read and not there is noted, with its place.
 // A key the real server leaves out too in such a state is listed here, with the reason.
@@ -79,6 +87,19 @@ const jobDone = (s) => s.job && !s.job.running;
 
 // ---- the moments
 eq('the menu', ['Normal evening', 'First start', 'Nobody online', 'Something went wrong'], Object.values(D.MOMENTS).map((m) => m.label));
+for (const moment of ['constructor', '__proto__', 'nope', '']) eq(`a moment that is none: '${moment}'`, 'evening', demoAt(D, moment).demo.moment);
+for (const moment of Object.keys(D.MOMENTS)) {
+  const { ask } = demoAt(D, moment), { worlds, backups } = await read(ask);
+  for (const w of worlds.worlds.filter((x) => x.has_save && !x.has_server)) {
+    eq(`${moment}: ${w.id} has no .server file, so it never ran here`, [null, 0], [w.last_played, backups.backups.filter((b) => b.world === w.id).length]);
+  }
+}
+{
+  const { ask } = demoAt(D, 'evening'), { state } = await read(ask);
+  await ask({ wait: 36, path: '/api/state' });
+  const [newest] = (await ask({ wait: 9, path: '/api/backups' })).json.backups;
+  eq('evening: a timed backup within 45 s', ['hourly', true], [newest.reason, newest.at > state.now]);
+}
 {
   const { ask } = demoAt(D, 'evening');
   let { state, worlds } = await read(ask);
@@ -155,6 +176,55 @@ eq('the menu', ['Normal evening', 'First start', 'Nobody online', 'Something wen
   await post(ask, 'worlds/load', { id: 'fog-frontier', when: 'now', force: true });
   await until('trouble: switches', ask, (s) => s.world.active === 'fog-frontier');
   await until('trouble: it loads after the roll back', ask, running);
+}
+
+// ---- in the middle of a switch
+for (const wait of [0, 0.6, 1, 1.6, 2.2, 3, 4]) {
+  const { ask } = demoAt(D, 'trouble'), name = `try again ${wait} s after Load`;
+  await post(ask, 'worlds/load', { id: 'amber-lyra-reach', when: 'now' });
+  eq(name, 200, (await ask({ wait, method: 'POST', path: '/api/worlds/retry', body: {} })).status);
+  const s = await until(name, ask, running);
+  eq(name, ['amber-lyra-reach', null, null], [s.world.active, s.world.request, s.world.needs_attention]);
+}
+{
+  const { ask } = demoAt(D, 'evening');
+  await post(ask, 'worlds/load', { id: 'fog-frontier' });
+  await ask({ wait: 13, method: 'POST', path: '/api/worlds/cancel', body: {} });
+  for (let i = 0; i < 200; i++) {
+    const { speed } = (await ask({ wait: 3, path: '/api/state' })).json;
+    yes('cancelled after 13 s: the speed stays', speed.ups > 58 && speed.ups <= 60);
+  }
+}
+// Cancel at every second: before the stop and during it nothing is switched, later it is refused.
+for (const [moment, when, active] of [['empty', 'idle', 'amber-lyra-reach'], ['evening', 'now', 'amber-lyra-reach'], ['trouble', 'now', 'fog-frontier']]) {
+  const to = active === 'fog-frontier' ? 'cygnus-drift' : 'fog-frontier', answers = new Set();
+  for (let wait = 0; wait < 30; wait++) {
+    const { ask } = demoAt(D, moment), name = `${moment}: cancel ${wait} s after Load`;
+    await post(ask, 'worlds/load', { id: to, when, force: true });
+    const r = await ask({ wait, method: 'POST', path: '/api/worlds/cancel', body: {} });
+    answers.add(r.json.error || r.json.cancelled);
+    if (r.json.cancelled) eq(`${name}, then the save can go`, 200, (await post(ask, 'worlds/delete', { id: to, confirm: to })).status);
+    await ask({ wait: 60, path: '/api/state' });
+    const { state } = await read(ask);
+    eq(name, [r.json.cancelled ? active : to, null, r.json.cancelled && moment === 'trouble' ? 'needs-attention' : 'server-running'],
+      [state.world.active, state.world.request, state.status.state]);
+  }
+  eq(`${moment}: cancel, every answer`, ['busy', false, true], [...answers].sort());
+}
+
+// ---- the page's own script: the Server log stops while the setup view is on the page, and goes on after it
+for (const [moment, seconds] of [['first-start', 120], ['empty', 60]]) {
+  const page = await openPage(D, moment);
+  if (moment === 'empty') {                // a changed list of mods: the setup view comes back at the restart
+    await page.run(5);
+    await page.demo.handle('POST', '/api/settings', SENT.post, JSON.stringify({ set: { mods: ['Someone-CoolMod'] } }));
+    await page.demo.handle('POST', '/api/restart', SENT.post, JSON.stringify({ when: 'now' }));
+  }
+  let setup = false;
+  for (let s = 0; s < seconds; s++) { await page.run(1); setup ||= !page.$('setup-view').hidden; }
+  eq(`${moment}: the setup view, then the tabs with the log up to now`, [true, true, page.demo.lines.at(-1)],
+    [setup, !page.$('tabs-view').hidden, page.find('pre').textContent.split('\n').at(-1)]);
+  page.close();
 }
 
 // ---- everything the page can press
@@ -240,6 +310,10 @@ eq('the menu', ['Normal evening', 'First start', 'Nobody online', 'Something wen
   yes('no PIN or password in any answer', !all.includes(PIN) && !all.includes(PASS));
   yes('a password is not kept at all', !JSON.stringify(demo.mp).includes(PASS));
 }
+
+// A state that was renamed in bin/ and web/ would show the wrong view here.
+for (const [state, step] of said) eq(`the page knows the state ${state} (STEP_OF in web/tracker.js)`, step, D.tracker.STEP_OF[state]);
+yes('the states were seen', said.size > 10);
 
 const unknown = [...missing].filter((k) => !OPTIONAL.some((o) => (typeof o === 'string' ? o === k : o.test(k)))).sort();
 eq('views.js reads only keys the demo answers with (add them to demo/server.js)', [], unknown);
