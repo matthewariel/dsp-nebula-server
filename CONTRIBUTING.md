@@ -138,8 +138,7 @@ It is only files with relative paths: any web server can serve it, from any fold
 (with the `demo/` at its end) when building, so that links to it show their picture.
 
 The header shows the newest release in `notices.json`. When the branch has things that release does not have, build with
-`DEMO_VERSION` set to the release they will be in (`DEMO_VERSION=1.2.0 scripts/build-demo.sh /tmp/demo`), and publish the
-demo only once that release is out: otherwise visitors install less than they saw.
+`DEMO_VERSION` set to the release they will be in (`DEMO_VERSION=1.2.0 scripts/build-demo.sh /tmp/demo`).
 
 - **A new route or a new key in an answer of `bin/dsp-web`** makes `tests/test_demo.py` or `tests/test-demo.mjs` fail until
   `demo/server.js` has it too. The failure names what is missing.
@@ -169,8 +168,10 @@ uv run scripts/screenshots.py                                   # or only some: 
 
 ### Publishing it
 
-`.github/workflows/demo.yml` publishes the demo to GitHub Pages, by hand or with a release. It does nothing until Pages is switched on; the
-steps are at the top of that file.
+The public demo is always the newest release, so visitors see what they can install. A release publishes it by itself, as its
+last step, once the image is out (`.github/workflows/demo.yml`, called by `build.yml`). What is only on `dev` or `main` never
+gets there. If that step failed: *Actions > demo > Run workflow* publishes the newest release once more. Nothing is
+published until Pages is switched on; the steps are at the top of `demo.yml`.
 
 ## Licence
 

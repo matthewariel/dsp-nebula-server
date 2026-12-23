@@ -1,20 +1,17 @@
 # The public demo of the WebUI (demo/, CONTRIBUTING "The demo"): static files on GitHub Pages, at
 # https://matthewariel.github.io/dsp-nebula-server/demo/ (the folder above it only sends people on to it).
-#   by hand (Actions > demo > Run workflow, on main): builds main and publishes it.
-#   tag vMAJOR.MINOR.PATCH, once GitHub Pages is on: the same for that release, when it is the newest one.
-# Run it by hand only while main is what the newest release has: the page shows that release's number, and main may be
-# ahead of it. Else wait for the release, which publishes it by itself.
+# It always shows the newest release, the one people get with :latest, never what dev or main have beyond it:
+#   with a release: build.yml calls this as its last job, once the image is pushed and the release is out.
+#   by hand (Actions > demo > Run workflow): the newest release once more, from its tag; for when a publish failed.
 # To switch it on (nothing is published before that):
 #   1. Settings > Pages > Source: GitHub Actions.
 #   2. Settings > Environments > github-pages > Deployment branches and tags: add the tag rule v*
 #      (GitHub lets only the default branch publish at first).
-#   3. Run it once by hand on main, then put the link into README.md.
 name: demo
 
 on:
   workflow_dispatch:
-  push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_call:
 
 permissions:
   contents: read
@@ -34,17 +31,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0  # all tags and main
-      - name: Which version
+          fetch-depth: 0  # all tags
+      - name: The newest release
         id: which
         run: |
+          newest="$(git tag -l | scripts/newest-release.sh)"
           publish=yes
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            echo "DEMO_VERSION=${GITHUB_REF_NAME#v}" >>"$GITHUB_ENV"
-            # As the image's release: only what main has, and a fix for an older line never takes the demo back.
-            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
-            [[ "$(git tag -l | scripts/newest-release.sh)" == "$GITHUB_REF_NAME" ]] || { echo "::notice::not the newest release; the demo stays as it is"; publish=no; }
+          # A fix for an older line never takes the demo back.
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$newest" ]]; then
+            echo "::notice::$GITHUB_REF_NAME is not the newest release ($newest is); the demo stays as it is"; publish=no
           fi
+          # Its own files, whatever this was started on.
+          git checkout -q "$newest" --
+          [[ -x scripts/build-demo.sh ]] || { echo "::error::$newest has no demo; the first release with one is v1.2.0"; exit 1; }
+          echo "DEMO_VERSION=${newest#v}" >>"$GITHUB_ENV"
           echo "publish=$publish" >>"$GITHUB_OUTPUT"
       - name: Demo
         run: node tests/test-demo.mjs && python3 tests/test_demo.py

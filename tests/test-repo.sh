@@ -145,9 +145,10 @@ check "THIRD-PARTY-NOTICES names $spdx" 'grep -q "are under the $spdx, see" THIR
 check "base image pinned by digest" 'grep -qE "^FROM [a-z/]+:[a-z0-9.-]+@sha256:[0-9a-f]{64}$" Dockerfile'
 check "package snapshot pinned" 'grep -qE "^ARG ARCH_SNAPSHOT=[0-9]{4}/[0-9]{2}/[0-9]{2}$" Dockerfile'
 
-# --- workflows: every action pinned by a full commit id, no pull_request_target, write access only where it pushes
+# --- workflows: every action pinned by a full commit id (a workflow of this repository is of the same commit anyway), no
+# pull_request_target, write access only where it pushes
 for wf in .github/workflows/*.yml; do
-  unpinned="$(grep -E '^\s*(-\s*)?uses:' "$wf" | grep -vE 'uses:\s*[^@[:space:]]+@[0-9a-f]{40}(\s|$)' || true)"
+  unpinned="$(grep -E '^\s*(-\s*)?uses:' "$wf" | grep -vE 'uses:\s*([^@[:space:]]+@[0-9a-f]{40}|\./\.github/workflows/[a-z]+\.yml)(\s|$)' || true)"
   check "$wf: actions pinned by commit (${unpinned})" '[[ -z "$unpinned" ]]'
   check "$wf: no pull_request_target" '! grep -q pull_request_target "$wf"'
   check "$wf: packages: write only in the dev and release jobs" '[[ "$(grep -c "packages: write" "$wf")" -le 2 ]]'
@@ -162,7 +163,31 @@ check "newest release: dates are not release tags" '[[ "$(newest v1.0.0 2026.12.
 check "newest release: --sorted lists oldest first" '[[ "$(printf "%s\n" v1.0.1 0.9.27-r2 v1.0.0 | scripts/newest-release.sh --sorted | tr "\n" " ")" == "0.9.27-r2 v1.0.0 v1.0.1 " ]]'
 check "newest release: no tags, no output" '[[ -z "$(newest)" ]]'
 demo_on="$(sed -n '/^on:/,/^permissions:/p' .github/workflows/demo.yml)"
-check "demo workflow: only by hand or at a release tag" '[[ "$demo_on" == *"workflow_dispatch:"*"push:"*"tags: ["* && ! "$demo_on" =~ branches|schedule|pull_request|workflow_run ]]'
+check "demo workflow: only by hand or called" '[[ "$demo_on" == *"workflow_dispatch:"*"workflow_call:"* && ! "$demo_on" =~ push|branches|schedule|pull_request|workflow_run ]]'
+check "demo workflow: called once, after the release is out" '[[ "$(grep -c "uses: ./.github/workflows/demo.yml" .github/workflows/build.yml)" == 1 ]] && sed -n "/^  demo:/,\$p" .github/workflows/build.yml | grep -qx "    needs: release"'
+# Its first step, as it is, in a made-up repository: which release the demo is made of.
+demo_step="$(sed -n '/id: which/,/^      - /p' .github/workflows/demo.yml | sed -n 's/^          //p')"
+demo_repo="$tmp/demo-repo"; mkdir -p "$demo_repo/scripts" && cp scripts/newest-release.sh "$demo_repo/scripts/"
+(
+  set -e; cd "$demo_repo"; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+  git init -q -b main; git config user.name test; git config user.email test@example.invalid
+  save() { echo "$1" >which; git add -A; git commit -qm "$1"; }
+  save old; git tag v1.1.0
+  : >scripts/build-demo.sh; chmod +x scripts/build-demo.sh; save new; git tag v1.2.0
+  git checkout -q -b fix v1.1.0; save fix; git tag v1.1.1
+  git checkout -q main; save ahead
+) >/dev/null 2>&1 || echo "could not make the repository for the demo's checks"
+demo_of() {  # demo_of TYPE NAME: what a run on that branch or tag takes: "files version publish"
+  git -C "$demo_repo" checkout -q "$2" -- && : >"$tmp/demo-env" && : >"$tmp/demo-out"
+  (cd "$demo_repo" && GITHUB_REF_TYPE="$1" GITHUB_REF_NAME="$2" GITHUB_ENV="$tmp/demo-env" GITHUB_OUTPUT="$tmp/demo-out" \
+    bash -eo pipefail -c "$demo_step" >/dev/null 2>&1) || { echo failed; return; }
+  echo "$(cat "$demo_repo/which") $(sed -n 's/^DEMO_VERSION=//p' "$tmp/demo-env") $(sed -n 's/^publish=//p' "$tmp/demo-out")"
+}
+check "demo workflow: a release is published" '[[ "$(demo_of tag v1.2.0)" == "new 1.2.0 yes" ]]'
+check "demo workflow: by hand it is the newest release, not the branch" '[[ "$(demo_of branch main)" == "new 1.2.0 yes" ]]'
+check "demo workflow: a fix for an older line does not take the demo back" '[[ "$(demo_of tag v1.1.1)" == *" no" ]]'
+git -C "$demo_repo" tag -d v1.2.0 >/dev/null
+check "demo workflow: a release without a demo stops it" '[[ "$(demo_of branch main)" == failed ]]'
 check "demo workflow: write access only in the publish job" '! sed "/^  publish:/,\$d" .github/workflows/demo.yml | grep -q ": write"'
 check "workflow: release tags are v-tags only" 'grep -qF "tags: ['"'"'v[0-9]+.[0-9]+.[0-9]+'"'"']" .github/workflows/build.yml && ! grep -qE "^ +tags:.*-r\[0-9\]" .github/workflows/build.yml'
 check "workflow: refuses a tag that is not vMAJOR.MINOR.PATCH" 'grep -qF "is not vMAJOR.MINOR.PATCH (like v1.0.0)" .github/workflows/build.yml'

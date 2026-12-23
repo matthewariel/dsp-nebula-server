@@ -3,7 +3,7 @@
 #   push to dev: the same, then push ghcr.io/<owner>/dsp-nebula-server:dev and :dev-<short commit>. Never "latest".
 #   tag vMAJOR.MINOR.PATCH (v1.0.0), on a commit of main: the tests, build, look inside, push the image as X.Y.Z, and
 #     as X.Y, X and "latest" when it is the newest release of that line, then make the GitHub release, whose notes
-#     start with the game and Nebula versions (scripts/release-notes.sh).
+#     start with the game and Nebula versions (scripts/release-notes.sh), and last the demo of the WebUI (demo.yml).
 # The old tags (0.9.27-r1, 0.9.27-r2) stay valid but no new ones are made. A released version is never pushed twice:
 # only a rerun of the same tag on the same commit (the image's revision label) may go on, to finish what failed
 # after the push (the moving tags, the GitHub release); it pushes nothing new as X.Y.Z.
@@ -218,3 +218,12 @@ jobs:
       - name: Log out
         if: always()
         run: docker logout ghcr.io
+
+  # The demo on GitHub Pages, last: it never shows a version that people cannot pull yet.
+  demo:
+    needs: release
+    uses: ./.github/workflows/demo.yml
+    permissions:
+      contents: read
+      pages: write     # publish the site
+      id-token: write  # GitHub Pages checks with it where the site comes from
