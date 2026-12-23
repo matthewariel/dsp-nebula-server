@@ -1,0 +1,248 @@
+// Offline checks of the demo's fake server (demo/server.js) with the page's own view module (web/views.js): every moment
+// of the menu gives the view it promises, everything the page can press works and ends, views.js finds every key it
+// reads in the answers, and no password or PIN is kept in a log or a download.
+// The answers are compared with the real server's in tests/test_demo.py.
+// Usage: node tests/test-demo.mjs
+import { gunzipSync } from 'node:zlib';
+import { load, demoAt } from './demo-load.mjs';
+
+const D = await load(), V = D.views;
+let checks = 0, fails = 0;
+function eq(name, want, got) {
+  checks++;
+  const w = JSON.stringify(want), g = JSON.stringify(got);
+  if (w !== g) { fails++; console.log(`FAIL ${name}: want ${w}, got ${g}`); }
+}
+const yes = (name, got) => eq(name, true, !!got);
+
+// ---- keys views.js reads. An answer is wrapped, so a key that is read and not there is noted, with its place.
+// A key the real server leaves out too in such a state is listed here, with the reason.
+const OPTIONAL = [
+  'state.speed.planets',                    // only a stats plugin sends it (docs/how-it-works.md)
+  /^state\.players\.list\[\]\./,            // the same: more values of a player; name, status and since are always there
+  'state.status.loaded_at', 'state.status.needs_attention',
+  'state.players.list',                     // nobody connected
+  'state.world.request.journal', 'state.world.request.to', 'state.world.request.backup',   // which one: by the kind of request
+  /^state\.job\.(progress|result|exit|source|save|finished)/,                              // by the kind of job, and once it is over
+  /^settings\.(fixed|ranges|multiplayer\.fixed)\./,          // only the settings that have one
+  'settings.multiplayer.error',             // nebula.cfg cannot be read
+  /^state\.disk\.saves\.(used|place|same_disk|reserve|movable|old)$/,
+];
+const missing = new Set();
+function watch(value, path) {
+  if (!value || typeof value !== 'object') return value;
+  return new Proxy(value, { get(target, key) {
+    if (typeof key === 'symbol' || key === 'toJSON' || key in target || (Array.isArray(target) && !/^\d+$/.test(key))) {
+      const got = target[key];
+      return typeof key === 'symbol' || typeof got === 'function' ? got : watch(got, Array.isArray(target) ? `${path}[]` : `${path}.${key}`);
+    }
+    if (!Array.isArray(target)) missing.add(`${path}.${key}`);
+    return undefined;
+  } });
+}
+// Everything views.js can show of one state and its lists.
+function show(raw) {
+  const { state, worlds, backups, scan, settings, log } = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, watch(v, k)]));
+  const now = raw.state.now, ms = now * 1000;
+  V.mode(state); V.pollDelay(state, false); V.banners(state, {}, ms); V.noticeLines(state, {}, ms, true);
+  V.serverView(state, now, worlds); V.headerView(state, now, '192.0.2.10', false); V.joinView(state, '192.0.2.10');
+  V.liveLine(state, now); V.logView(log, 'server'); V.logView(log, 'game');
+  V.worldCards(worlds, state).forEach((c) => V.loadDialog(c, state));
+  V.importRows(scan, state.job); V.importNow(state.job, scan); V.jobView(state.job);
+  const rows = V.backupGroups(backups, worlds, 'all', now).rows;
+  V.backupsPlace(state.disk); V.oldBackups(state, 12);
+  V.keepEstimate({ list: backups.backups, world: raw.worlds.active, active: raw.worlds.active, name: 'x', keep: 12, extras: true, compressed: true, free: 1e12, reserve: 1e10 });
+  V.settingsView(settings); V.serverSettingsView(settings, state); V.multiplayerView(settings, state);
+  for (const action of ['load', 'delete', 'backup', 'import', 'cancel', 'move', 'settings', 'upload', 'logs']) V.can(state, action, worlds.worlds[0]);
+  return rows.length;
+}
+const LISTS = { worlds: '/api/worlds', backups: '/api/backups', scan: '/api/import', settings: '/api/settings', log: '/api/log' };
+async function read(ask) {
+  const raw = { state: (await ask({ path: '/api/state' })).json };
+  for (const [k, path] of Object.entries(LISTS)) raw[k] = (await ask({ path })).json;
+  show(raw);
+  return raw;
+}
+const post = (ask, path, body = {}) => ask({ method: 'POST', path: `/api/${path}`, body });
+async function until(name, ask, done, most = 120) {
+  for (let s = 0; s < most; s += 2) {
+    const r = await ask({ wait: 2, path: '/api/state' });
+    show({ ...await lists(ask), state: r.json });
+    if (done(r.json)) return r.json;
+  }
+  yes(`${name}: within ${most} s`, false);
+  return (await ask({ path: '/api/state' })).json;
+}
+const lists = async (ask) => Object.fromEntries(await Promise.all(Object.entries(LISTS).map(async ([k, path]) => [k, (await ask({ path })).json])));
+const running = (s) => s.status.state === 'server-running';
+const jobDone = (s) => s.job && !s.job.running;
+
+// ---- the moments
+eq('the menu', ['Normal evening', 'First start', 'Nobody online', 'Something went wrong'], Object.values(D.MOMENTS).map((m) => m.label));
+{
+  const { ask } = demoAt(D, 'evening');
+  let { state, worlds } = await read(ask);
+  eq('evening: runs, with players', ['tabs', true, 2], [V.mode(state), running(state), state.players.count]);
+  eq('evening: several saves, one with combat, one small', [4, 1, true], [worlds.worlds.length, worlds.worlds.filter((w) => w.save.dark_fog).length,
+    worlds.worlds.some((w) => w.size < 2e7)]);
+  const counts = new Set(), names = new Set(), first = state, backups = (await read(ask)).backups.backups.length;
+  let joining = false;
+  for (let i = 0; i < 180; i++) {
+    ({ state } = await read((x) => ask({ wait: 2, ...x })));
+    counts.add(state.players.count);
+    for (const p of state.players.list) { if (p.name) names.add(p.name); joining ||= p.status === 'joining'; }
+    yes('evening: about 60', state.speed.ups > 55 && state.speed.ups <= 60.5);
+  }
+  yes('evening: players come and go', counts.size > 1 && names.size > 2 && joining && !counts.has(0));
+  const later = await read(ask);
+  yes('evening: autosaves go on, and the play time', later.state.speed.at > first.speed.at
+    && later.worlds.worlds.find((w) => w.running).save.game_tick > worlds.worlds.find((w) => w.running).save.game_tick);
+  yes('evening: a timed backup was made', later.backups.backups[0].reason === 'hourly' && later.backups.backups[0].at > first.now && backups > 20);
+  yes('evening: it is in the log', later.log.server.some((x) => x.includes(later.backups.backups[0].name)));
+  // A browser tab left alone for two days.
+  const after = await ask({ wait: 2 * 86400, path: '/api/state' });
+  yes('evening: two days later it still runs', running(after.json));
+  yes('evening: the log does not grow for ever', (await ask({ path: '/api/log' })).json.server.length <= 150);
+}
+{
+  const { demo, ask } = demoAt(D, 'first-start');
+  const seen = new Set();
+  for (let i = 0; i < 15; i++) {       // each read asks six times
+    const { state } = await read((x) => ask({ wait: 0.2, ...x }));
+    seen.add(state.status.state);
+    eq('first start: never a Steam window', false, state.vnc);
+  }
+  eq('first start: waits a while at the sign-in', 'waiting-for-sign-in', demo.status.state);
+  demo.goOn();
+  eq('first start: and goes on at once when asked to', 'saving', (await ask({ path: '/api/state' })).json.status.state);
+  await until('first start: runs', ask, (s) => { seen.add(s.status.state); return running(s); });
+  eq('first start: every step', ['wine-prefix', 'steam-install', 'starting', 'waiting-for-sign-in', 'saving', 'game-download', 'game-move', 'mods', 'server-starting',
+    'server-loading', 'server-running'], [...seen]);
+  const s = await until('first start: the first autosave', ask, (x) => x.speed && x.speed.at);
+  yes('first start: the new game is there', (await ask({ path: '/api/worlds' })).json.worlds[0].has_save && s.players.count > 0);
+}
+{
+  const { ask } = demoAt(D, 'empty');
+  const { state } = await read(ask);
+  eq('nobody online: paused', ['Paused', 0], [V.serverView(state, state.now, null).speedCard.value, state.players.count]);
+  eq('nobody online: old backups can be moved', 2, state.disk.backups.old.count);
+  await post(ask, 'backups/move');
+  yes('nobody online: the move tells how far it is', (await ask({ wait: 3, path: '/api/state' })).json.job.progress.size > 0);
+  const done = await until('nobody online: moved', ask, jobDone);
+  eq('nobody online: moved', [2, null], [done.job.result.moved, done.disk.backups.old]);
+  eq('nobody online: restart now', 200, (await post(ask, 'restart', { when: 'now' })).status);
+  eq('nobody online: it restarts', 'server-starting', (await ask({ path: '/api/state' })).json.status.state);
+  await until('nobody online: runs again', ask, running);
+}
+{
+  const { ask } = demoAt(D, 'trouble');
+  let { state } = await read(ask);
+  eq('trouble: the banner', 'needs-attention', V.banners(state, {}, state.now * 1000)[0].id);
+  eq('trouble: try again', 200, (await post(ask, 'worlds/retry')).status);
+  await until('trouble: starts', ask, (s) => s.status.state === 'server-loading');
+  await until('trouble: and fails again', ask, (s) => s.status.state === 'needs-attention');
+  await post(ask, 'worlds/load', { id: 'amber-lyra-reach' });
+  state = await until('trouble: another save loads', ask, running);
+  eq('trouble: no banner then', [], V.banners(state, {}, state.now * 1000));
+  await post(ask, 'worlds/load', { id: 'fog-frontier', when: 'now', force: true });
+  await until('trouble: the broken one does not', ask, (s) => s.world.switch_failed);
+  state = await until('trouble: back to the save before', ask, running);
+  eq('trouble: back to the save before', ['amber-lyra-reach', ['switch-failed']], [state.world.active, V.banners(state, {}, state.now * 1000).map((b) => b.id)]);
+  await post(ask, 'worlds/dismiss');
+  const bad = (await ask({ path: '/api/backups' })).json.backups.find((b) => b.world === 'fog-frontier');
+  await post(ask, 'backups/restore', { backup: `fog-frontier/${bad.name}`, mode: 'over' });
+  eq('trouble: rolled back', true, (await until('trouble: rolled back', ask, jobDone)).job.result.done);
+  await post(ask, 'worlds/load', { id: 'fog-frontier', when: 'now', force: true });
+  await until('trouble: switches', ask, (s) => s.world.active === 'fog-frontier');
+  await until('trouble: it loads after the roll back', ask, running);
+}
+
+// ---- everything the page can press
+{
+  const { demo, ask } = demoAt(D, 'evening');
+  await post(ask, 'worlds/load', { id: 'fog-frontier' });
+  let s = (await ask({ path: '/api/state' })).json;
+  eq('load when idle: waits, with Cancel', ['idle', true], [s.world.request.when, V.can(s, 'cancel').ok]);
+  await post(ask, 'worlds/cancel');
+  await until('load when idle: cancelled, players come back', ask, (x) => !x.world.request && x.players.count > 1, 400);
+  // A restart and a switch asked for together: the one start does both, and nothing stays pending.
+  await post(ask, 'settings', { set: { workers: '6', mods: ['Author-ModName'] } });
+  await post(ask, 'restart', { when: 'idle' });
+  await post(ask, 'worlds/load', { id: 'fog-frontier' });
+  const seen = new Set();
+  s = await until('load when idle', ask, (x) => { seen.add(x.status.state); return x.world.active === 'fog-frontier' && running(x); }, 200);
+  yes('load when idle: steps', ['switching', 'server-starting', 'mods', 'server-loading'].every((x) => seen.has(x)));
+  let set = (await ask({ path: '/api/settings' })).json;
+  eq('a restart takes the settings over', [[], false, null, ['Author-ModName']], [set.pending_restart, set.restart_needed, set.restart, set.mods_installed]);
+  // A switch while the server is still starting.
+  await post(ask, 'worlds/load', { id: 'cygnus-drift', when: 'now', force: true });
+  await until('switch: starts', ask, (x) => x.status.state === 'server-starting');
+  await post(ask, 'worlds/load', { id: 'first-galaxy' });
+  s = await until('switch asked for during a start', ask, (x) => x.world.active === 'first-galaxy' && running(x), 200);
+  eq('switch: the way it came', 'cygnus-drift', s.world.previous);
+
+  const made = await post(ask, 'worlds/new');
+  yes('new save: a galaxy name', V.validId(made.json.id));
+  await post(ask, 'worlds/load', { id: made.json.id, when: 'now', force: true });
+  s = await until('new save: loads', ask, (x) => x.world.active === made.json.id && running(x));
+  await until('new save: its first autosave', ask, (x) => x.speed && x.speed.at, 200);
+
+  const at = 1_799_990_000_000, size = 3_000_000;
+  const parts = D.files.sampleSave({ name: 'Paper Lantern', seed: 7, stars: 32, tick: 2_950_000, version: '0.10.35.29659', savedMs: at, size });
+  const file = new Blob(parts);
+  eq('the sample save: its size', size, file.size);
+  const head = V.readSaveHeader(new Uint8Array(await file.slice(0, V.HEADER_BYTES).arrayBuffer()), file.size);
+  eq('the sample save: whole, for the page', [true, 2_950_000], [head.complete, head.tick]);
+  const up = (name, blob) => ask({ method: 'POST', path: `/api/upload?name=${encodeURIComponent(name)}&mtime=${at}`, file: blob });
+  eq('upload', [200, true], await up('Paper Lantern.server', new Blob(['x'])).then((r) => [r.status, r.json.ok]));
+  eq('upload', [200, true], await up('Paper Lantern.dsv', file).then((r) => [r.status, r.json.ok]));
+  eq('upload: twice', 'exists', (await up('Paper Lantern.dsv', file)).json.error);
+  eq('upload: something else', 'not-a-save', (await up('x.dsv', new Blob(['PK and more']))).json.error);
+  const set1 = (await read(ask)).scan.sets[0];
+  eq('import list', ['Paper Lantern', 'ok', 'paper-lantern', 7, 32], [set1.save.game_name, set1.status, set1.suggested_id, set1.save.galaxy_seed, set1.save.star_count]);
+  await post(ask, 'import', { name: 'Paper Lantern', id: 'paper-lantern', load: 'no' });
+  eq('one long action at a time', 'job-running', (await post(ask, 'backups/now')).json.error);
+  eq('import', 'paper-lantern', (await until('import', ask, jobDone)).job.result.id);
+
+  // Backups to keep, and a copy.
+  await post(ask, 'settings', { set: { backup_keep: 2, backup_compression: 0 } });
+  for (let i = 0; i < 3; i++) { await post(ask, 'backups/now'); await until('backup', ask, jobDone); }
+  const list = (await read(ask)).backups.backups.filter((b) => b.world === made.json.id);
+  eq('backups to keep: 2', [2, false], [list.length, list[0].compressed]);
+  await post(ask, 'backups/restore', { backup: `${made.json.id}/${list[0].name}`, mode: 'new', id: 'a-copy' });
+  eq('restore as a copy', 'a-copy', (await until('restore', ask, jobDone)).job.result.id);
+  await post(ask, 'backups/restore', { backup: `${made.json.id}/${list[1].name}`, mode: 'over', when: 'now', force: true });
+  await until('roll back: requested', ask, (x) => x.status.state === 'switching');
+  s = await until('roll back the running save', ask, running);
+  yes('roll back: a backup of what was there', (await read(ask)).backups.backups[0].reason === 'restore');
+  await post(ask, 'backups/now');
+  const job = (await ask({ path: '/api/state' })).json.job;
+  eq('stop a backup', 200, (await post(ask, 'job/cancel', { id: job.id })).status);
+  eq('stop a backup', 1, (await until('stopped', ask, jobDone)).job.exit);
+  eq('dismiss', [200, null], [(await post(ask, 'job/dismiss', { id: job.id })).status, (await ask({ path: '/api/state' })).json.job]);
+
+  // The PIN and the passwords: used, never shown again.
+  const PIN = 'zebra-pin-77', PASS = 'zebra-pass-77';
+  await post(ask, 'multiplayer', { set: { join_password: PASS, commands_password: PASS, commands_on: true } });
+  await post(ask, 'pin', { new: PIN });
+  await post(ask, 'logout');
+  s = (await ask({ path: '/api/state' })).json;
+  eq('PIN: read-only without it', [false, 'pin', 401], [s.auth.writable, s.auth.why_readonly, (await post(ask, 'worlds/new')).status]);
+  eq('PIN: no log without it', 401, (await ask({ path: '/api/log' })).status);
+  for (let i = 4; i >= 0; i--) eq('PIN: tries left', i, (await post(ask, 'login', { pin: 'nope' })).json.left);
+  eq('PIN: wait', 429, (await post(ask, 'login', { pin: PIN })).status);
+  await ask({ wait: 61, path: '/api/state' });
+  eq('PIN: right', 200, (await post(ask, 'login', { pin: PIN })).status);
+  const got = await ask({ path: '/api/logs.tar.gz' });
+  const tar = gunzipSync(got.bytes).toString();
+  yes('log download: a .tar.gz with the log', V.bundleFileName(got.headers['Content-Disposition']).startsWith('dsp-nebula-logs-demo-') && tar.includes('ustar') && tar.includes('server.log'));
+  const all = tar + JSON.stringify(await lists(ask)) + JSON.stringify((await ask({ path: '/api/state' })).json);
+  yes('no PIN or password in any answer', !all.includes(PIN) && !all.includes(PASS));
+  yes('a password is not kept at all', !JSON.stringify(demo.mp).includes(PASS));
+}
+
+const unknown = [...missing].filter((k) => !OPTIONAL.some((o) => (typeof o === 'string' ? o === k : o.test(k)))).sort();
+eq('views.js reads only keys the demo answers with (add them to demo/server.js)', [], unknown);
+
+console.log(`${checks} checks, ${fails} failed`);
+process.exit(fails ? 1 : 0);

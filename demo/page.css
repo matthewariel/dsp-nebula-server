@@ -1,0 +1,45 @@
+/* The demo's own parts: light, so they stand apart from the page they sit on. */
+#demo-bar, #demo-foot, .demo-hint { --demo: #f4ead5; --demo-ink: #2b2213; --demo-line: #b99f68; font-family: "Inter", system-ui, sans-serif; }
+#demo-bar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 6px 16px; padding: 6px 40px; background: var(--demo);
+  color: var(--demo-ink); font-size: 14px; line-height: 1.4; }
+#demo-bar p { flex: 1; margin: 0; }
+#demo-bar a, #demo-bar a:visited, #demo-bar summary { color: var(--demo-ink); font-weight: 600; }
+#demo-bar :focus-visible { outline-color: #0b5c86; }
+#demo-bar > a { padding: 8px 0; }
+#demo-menu { position: relative; margin: 0; }
+#demo-menu summary { min-height: 34px; padding: 0 12px; border: 1px solid var(--demo-line); border-radius: 8px; white-space: nowrap; list-style: none; }
+#demo-menu summary::-webkit-details-marker { display: none; }
+#demo-menu summary::after { content: "\25BE"; margin-left: 8px; }
+#demo-menu ul { position: absolute; right: 0; top: calc(100% + 6px); min-width: 220px; margin: 0; padding: 6px; list-style: none; background: var(--demo);
+  border: 1px solid var(--demo-line); border-radius: 8px; box-shadow: 0 10px 30px rgba(0, 0, 0, .5); }
+#demo-menu li { margin: 0; }
+#demo-menu li a { display: block; padding: 11px 12px; border-radius: 6px; text-decoration: none; }
+#demo-menu li a:hover { background: #e6d6b2; }
+#demo-menu li a[aria-current]::after { content: "\2713"; float: right; }
+#demo-menu li .over { border-top: 1px solid var(--demo-line); border-radius: 0; margin-top: 4px; }
+#demo-foot { margin: 0; padding: 10px 40px 16px; color: #8a97b0; font-size: 13px; text-align: center; }
+.demo-hint { margin: 8px 0; padding: 6px 12px; border-radius: 8px; background: var(--demo); color: var(--demo-ink); font-size: 13.5px; line-height: 1.6; }
+.setting .demo-hint { font-size: 13.5px; }
+.demo-hint button { min-height: 34px; margin: 2px 4px; padding: 0 12px; border-color: var(--demo-line); color: var(--demo-ink); font-weight: 600; }
+.demo-hint button:hover:not([disabled]) { border-color: var(--demo-ink); color: var(--demo-ink); }
+#demo-steam { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; padding: 24px; text-align: center; }
+#demo-steam h2 { margin: 0 0 8px; color: var(--bright); font-size: 18px; letter-spacing: .01em; text-transform: none; }
+#demo-steam p { max-width: 46ch; margin-bottom: 14px; color: var(--soft); }
+
+/* The page fills the window's height; the bar and the last line take their part of it. */
+html { scroll-padding-top: 60px; }
+body { height: auto; min-height: 100%; }
+@media (min-width: 861px) {
+  body.is-setup { display: flex; flex-direction: column; height: 100%; }
+  body.is-setup #setup-view { flex: 1; min-height: 0; height: auto; }
+}
+@media (max-width: 860px) { #demo-bar, #demo-foot { padding-left: 16px; padding-right: 16px; } }
+@media (max-width: 600px) {
+  #demo-bar { position: static; flex-wrap: wrap; font-size: 13px; }
+  #demo-bar p { flex: 1 1 100%; }
+  #demo-menu summary { min-height: 44px; }
+  #demo-menu ul { left: 0; right: auto; }
+  #demo-bar > a { padding: 12px 0; }
+  .demo-hint button { min-height: 44px; }
+  html { scroll-padding-top: 0; }
+}

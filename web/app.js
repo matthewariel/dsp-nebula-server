@@ -11,6 +11,9 @@ import {
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
+// The host this page was opened by: the join address and the header show it. Only the demo site (demo/) sets data-host,
+// to an example address; the real page has none.
+const pageHost = document.documentElement.dataset.host || location.hostname;
 
 // h('div', { class: 'x', onclick: f }, 'text', child, ...): an element; strings become text nodes.
 function h(tag, attrs, ...kids) {
@@ -274,7 +277,7 @@ async function refreshLists() {
 
 // The header: hostname · port · up · next backup on the left; the versions and the status badge on the right.
 function drawHeader(lost) {
-  const v = headerView(state, now(), location.hostname, lost);
+  const v = headerView(state, now(), pageHost, lost);
   $('hdr-facts').textContent = v.facts;
   $('hdr-image').textContent = v.image;
   $('hdr-nebula').textContent = v.nebula;
@@ -466,7 +469,7 @@ const noticeEls = (all) => noticeLines(state, noticesHidden, Date.now(), all).ma
 
 // JOIN: the address players type, big, with Copy (views.joinView). The port is Settings > Game, Game port.
 function joinCard() {
-  const j = joinView(state, location.hostname);
+  const j = joinView(state, pageHost);
   const addr = h('span', { class: 'join-addr', id: 'join-addr' }, j.address);
   const btn = j.copyable ? h('button', { type: 'button', onclick: () => copyText(j.address, addr) }, 'Copy') : null;
   return h('section', { class: 'card join', 'aria-label': 'Join address' },
