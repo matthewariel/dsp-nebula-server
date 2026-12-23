@@ -151,9 +151,10 @@ was started once; each one is copied into the documents folder when it is not th
 ## Stop time-outs
 
 The server saves when it stops and needs up to 150 s: `STOP_WAIT` (90; the *Stop wait* setting, read by
-`stop_wait_now` in `server.sh` at the stop itself, so a change needs no restart) for the save, then up to 45 s to close the
-game and Steam (measured exit saves: 5-6 s for 660-860 MB saves, 52 s for a 12.5 GB save). The template sets
-`--stop-timeout=150` and the compose file `stop_grace_period: 150s`, which a plain `docker stop` uses.
+`stop_wait_now` in `server.sh` at the stop itself, so a change needs no restart) for the save, then up to 45 s to
+close the game and Steam (measured exit saves: 5-6 s for 660-860 MB saves, 8-12 s for a 2 GB save (24 stops), 52 s
+for a 12.5 GB save). The template sets `--stop-timeout=150` and the compose file `stop_grace_period: 150s`, which a
+plain `docker stop` uses.
 
 Unraid passes its own time-out instead (its webgui source): the Docker tab's Stop button calls the Docker API's
 `/containers/<id>/stop?t=<DOCKER_TIMEOUT>` (`DockerClient.php`, `stopContainer`), and stopping the Docker service,
