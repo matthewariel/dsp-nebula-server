@@ -684,7 +684,7 @@ eq "start: the page shows Steam starting" yes "$(before 'login_status server-sta
 eq "start: the loading line comes before the game" yes "$(before 'log "Saves: loading $(load_text' 'wine DSPGAME.exe "${args[@]}"')"
 eq "start: a new game has its line too" yes "$(before 'log "Saves: creating the new game' 'wine DSPGAME.exe "${args[@]}"')"
 eq "start: the keeper knows when the load began" 1 "$(grep -cF 'DSP_LOAD_STARTED="$load_started"' "$srv")"
-eq "worlds: restart_self ignores HUP, drops the pid file, gives HUP its default back" 1 "$(grep -cF "restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; exec env --default-signal=HUP /usr/local/bin/server.sh \"\$@\"; }" "$srv")"
+eq "worlds: restart_self ignores HUP, drops the pid file, gives HUP its default back" 1 "$(grep -cF "restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; export JOIN_PASSWORD COMMANDS_PASSWORD; exec env --default-signal=HUP /usr/local/bin/server.sh \"\$@\"; }" "$srv")"
 eq "worlds: no other exec of server.sh" 1 "$(grep -c 'exec .*/usr/local/bin/server.sh' "$srv")"
 # The real mechanism: a run started by restart_self can trap HUP again (a second switch in one container run).
 rs_dir="$(mktemp -d)"
@@ -857,6 +857,31 @@ eq "settings: WEBUI_PIN leaves the environment before the game starts" yes "$(be
 eq "settings: a set WEBUI_PIN is named in the log" 1 "$(grep -cF 'log "WebUI: WEBUI_PIN in the template is no longer used' "$srv")"
 eq "every restart keeps the setup page's pids" "$(grep -c 'DSP_RESTART=' "$srv")" "$(grep -A1 'DSP_RESTART=' "$srv" | grep -c 'SETUP_WEB_PID=')"
 eq "health check: needs-attention is healthy" 1 "$(grep -cE '^ *needs-attention\).*exit 0 ;;$' "$here/../bin/entrypoint.sh")"
+
+# ENV_WINS=on: the variables win at every start, and the multiplayer passwords stay away from Steam, Wine and the game.
+eq "env wins: over the WebUI's stored value, at each start" "9|game|9" \
+  "$(web_set '{"set": {"workers": "game"}}'; a="$(WORKERS=9 ENV_WINS=on sl_run 'dsp-backup settings seed; settings_load --started; echo "$DSP_CFG_WORKERS"')"
+     b="$(WORKERS=9 sl_run 'dsp-backup settings seed; settings_load; echo "$DSP_CFG_WORKERS"')"
+     echo "$a|$b|$(WORKERS=9 ENV_WINS=on sl_run 'settings_load; echo "$DSP_CFG_WORKERS"')")"
+pw_code="$(grep -E '^(export -n JOIN_PASSWORD|with_passwords\(\) )' "$srv")"
+eq "passwords: taken out of the environment before the hooks and anything started" yesyes "$(before 'export -n JOIN_PASSWORD COMMANDS_PASSWORD' 'source /usr/local/bin/lib.sh')$(before 'export -n JOIN_PASSWORD COMMANDS_PASSWORD' 'if [[ -f "$hooks" ]]; then source "$hooks"; fi')"
+eq "passwords: both dsp-backup commands that need them get them" 2 "$(grep -cE '^ *with_passwords dsp-backup (settings seed|multiplayer apply) ' "$srv")"
+printf 'echo "next:${JOIN_PASSWORD-unset}:${COMMANDS_PASSWORD-unset}"\n' >"$tmp/pw-next.sh"
+pw_run() { bash -c 'set -euo pipefail; trap "restart_for=switch" HUP
+'"$pw_code"'
+'"$(grep '^restart_self()' "$srv" | sed "s#/usr/local/bin/server.sh#bash $tmp/pw-next.sh#")"'
+env | grep -c PASSWORD || true; with_passwords sh -c "echo with:\${JOIN_PASSWORD-unset}:\${COMMANDS_PASSWORD-unset}"
+env | grep -c PASSWORD || true; with_passwords false || echo "status kept"; restart_self' 2>&1 | paste -sd' '; }
+eq "passwords: only for those commands and this script's next run" "0 with:j w:unset 0 status kept next:j w:unset" "$(env -u COMMANDS_PASSWORD JOIN_PASSWORD='j w' bash -c "$(declare -f pw_run); pw_code=\$1; srv=\$2; tmp=\$3; pw_run" _ "$pw_code" "$srv" "$tmp")"
+# The join password asked for cannot be used (exit code 3): the server stops there. Anything else: a warning, as before.
+mp_code="$(sed -n '/^mp_rc=0$/,/^fi$/p' "$srv")"
+mp_case() { bash -c 'set -euo pipefail; with_passwords() { return '"$1"'; }
+  log() { echo "log $*"; }; setup_failed() { echo "stop $*"; exit 1; }
+'"$mp_code"'
+echo started' | cut -c1-38 | paste -sd'|'; }
+eq "join password: exit code 3 stops the start, others do not" "started / stop Not starting: the join password f / log WARNING: Multiplayer: could not ap|started" "$(mp_case 0) / $(mp_case 3) / $(mp_case 2)"
+eq "join password: checked before Steam and the game start" yesyes "$(before 'if ((mp_rc == 3)); then' 'start_steam "${steam_args[@]}"')$(before 'if ((mp_rc == 3)); then' 'wine DSPGAME.exe "${args[@]}"')"
+eq "passwords: not for the steam-login mode either" 1 "$(grep -cE '^  steam-login\) unset JOIN_PASSWORD COMMANDS_PASSWORD; exec' "$ep")"
 
 # --- the record of tried pairs
 UPDATE_RECORD="$tmp/updates.json"

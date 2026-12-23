@@ -337,7 +337,8 @@ steam_login_needed() {
   steam_shutdown
   hold_then_exit 78
 }
-# The first-run setup cannot go on. One message (also on the setup page), Steam closed, the same wait, exit 1.
+# The first-run setup cannot go on, or the start (the join password asked for cannot be used). One message (also on the
+# setup page), Steam closed, the same wait, exit 1.
 setup_failed() {
   log "ERROR: $*" >&2
   login_status failed "$*"

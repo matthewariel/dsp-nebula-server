@@ -229,6 +229,23 @@ done
 for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION BACKUP_THREADS BACKUP_ACTIVITY STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS UPDATE_NOTICES; do
   check "README: $var sets the first value only" 'grep -qE "^\| \`$var\` \| First value only" README.md'
 done
+# ENV_WINS=on: the variables overrule the WebUI; the headless example uses it.
+for var in ENV_WINS JOIN_PASSWORD PLAYER_COMMANDS COMMANDS_PASSWORD AUTO_PAUSE INVINCIBLE; do
+  check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'
+  check "template has no $var" '! grep -q "\b$var\b" "$tpl"'
+done
+for var in JOIN_PASSWORD PLAYER_COMMANDS COMMANDS_PASSWORD AUTO_PAUSE INVINCIBLE; do
+  check "README: $var only with ENV_WINS" 'grep -qE "^\| \`$var\` \| Only with \`ENV_WINS=on\`" README.md'
+done
+check "README: Without the WebUI" 'grep -qF "### Without the WebUI" README.md && grep -qF "needs a browser once" README.md'
+hl=docker-compose.headless.yml
+check "headless: the image, WEBUI off and ENV_WINS on" 'grep -qF "image: $image:latest" $hl && grep -qE "^      WEBUI: \"off\" " $hl && grep -qE "^      ENV_WINS: \"on\" " $hl'
+check "headless: ports, stop time and init as in docker-compose.yml" '[[ "$(grep -E "^    (init|restart|stop_grace_period|container_name)|^      - \"" docker-compose.yml | sed "s/ *#.*//")" == "$(grep -E "^    (init|restart|stop_grace_period|container_name)|^      - \"" $hl | sed "s/ *#.*//")" ]]'
+check "headless: the join password is a secret, never in the file" 'grep -qF "JOIN_PASSWORD_FILE: /run/secrets/join_password" $hl && ! grep -qE "^ *(JOIN|COMMANDS)_PASSWORD:" $hl'
+check "headless and README: how to change the password in the file" 'grep -qF "up -d --force-recreate" $hl && grep -qF "docker-compose.headless.yml up -d --force-recreate" README.md'
+check "headless and README: a \$ in a password, and BACKUP_KEEP with an existing server" 'grep -qF "write \$ as \$\$" $hl && grep -qF "write each \`\$\` as \`\$\$\`" README.md && grep -qF "Check BACKUP_KEEP below first" $hl && grep -qF "**Already have a server?**" README.md'
+check "headless: every variable is one the README lists" '[[ -z "$(sed -n "/^    environment:/,/^    secrets:/p" $hl | grep -oE "^      (# )?[A-Z_]+:" | tr -d " #:" | sed "s/_FILE$//" | while read -r v; do grep -qE "^\| .*\`$v\`" README.md || echo "$v"; done)" ]]'
+
 # UPS is gone (Nebula's -ups never holds on a dedicated server): nowhere offered as settable, only named as ignored.
 check "template has no UPS" '[[ "$(tpl_attr UPS Default)" == MISSING ]] && ! grep -q "\bUPS\b" "$tpl"'
 check "compose has no UPS, not even as an example" '! grep -q "\bUPS\b" docker-compose.yml'

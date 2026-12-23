@@ -130,7 +130,8 @@ if [[ "$mode" == server ]]; then
 fi
 case "$mode" in
   shell)       start_display; exec bash "$@" ;;
-  steam-login) exec /usr/local/bin/steam-login.sh "$@" ;;
+  # Steam gets no copy of the multiplayer passwords (server.sh does the same).
+  steam-login) unset JOIN_PASSWORD COMMANDS_PASSWORD; exec /usr/local/bin/steam-login.sh "$@" ;;
   # DSP_MODE is set here, never taken from outside: server.sh reads it.
   server)      DSP_MODE=server exec /usr/local/bin/server.sh "$@" ;;
   *)           DSP_MODE="$mode" exec "$modes_dir/$mode" "$@" ;;

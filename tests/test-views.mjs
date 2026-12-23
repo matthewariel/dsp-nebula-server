@@ -287,9 +287,15 @@ eq('settings: template says (ignored)', ['', '', '', 'Template says BACKUP_KEEP=
 eq('settings: use template value only where it differs', [false, false, false, true, false, false], sv2.backups.map((r) => r.useTemplate));
 eq('settings: ranges', [1, 1000], [sv2.backups[3].min, sv2.backups[3].max]);
 eq('settings: compression has five choices with help', [5, true], [sv2.backups[4].choices.length, sv2.backups[4].choices[0].text.startsWith('0: off')]);
-eq('settings: mods', { text: 'A-B\nC-D-1.2.3', badge: 'set here', installed: ['A-B'], restartNeeded: true, templateSays: 'Template says MODS=X-Y (ignored)', useTemplate: true, stored: true }, sv2.mods);
+eq('settings: mods', { text: 'A-B\nC-D-1.2.3', badge: 'set here', fixed: '', installed: ['A-B'], restartNeeded: true, templateSays: 'Template says MODS=X-Y (ignored)', useTemplate: true, stored: true }, sv2.mods);
 eq('settings: pin', { set: true, from: 'webui' }, sv2.pin);
 eq('settings: extra backup after big changes is a switch', ['bool', true], [sv2.backups[1].type, sv2.backups[1].value]);
+const svF = V.settingsView({ ...settings, fixed: { backups_on: 'BACKUP_KEEP', backup_keep: 'BACKUP_KEEP', mods: 'MODS' } });
+eq('settings: fixed by a variable', [['set by BACKUP_KEEP', 'BACKUP_KEEP'], ['default', ''], ['set by BACKUP_KEEP', 'BACKUP_KEEP'], ['set by MODS', 'MODS']],
+  [svF.backups[0], svF.backups[1], svF.backups[3], svF.mods].map((r) => [r.badge, r.fixed]));
+eq('settings: a fixed one is never sent', { set: { backup_every: 30 } }, V.serverSettingsChange({ rows: svF.backups }, { backup_keep: '99', backup_every: '30' }));
+eq('settings: the note only when a variable sets one', [true, ''],
+  [V.fixedNote(svF.backups).startsWith('Greyed out settings are set by variables (ENV_WINS=on).'), V.fixedNote(sv2.backups)]);
 eq('settings: none yet', null, V.settingsView(null));
 
 // --- jobs
@@ -691,6 +697,14 @@ eq('mp: remove the join password', { set: { join_password: '' } }, V.multiplayer
 eq('mp: cannot remove the commands password while on', true, !!V.multiplayerChange(mv, { commands_on: true, commands_password_remove: true }).error);
 eq('mp: off and removed together', { set: { commands_on: false, commands_password: '' } }, V.multiplayerChange(mv, { commands_on: false, commands_password_remove: true }));
 
+mv = V.multiplayerView(MP({ fixed: { join_password: 'JOIN_PASSWORD_FILE', commands_on: 'PLAYER_COMMANDS' }, commands_need_password: true,
+  passwords: { join_password: true, commands_password: false } }), S('server-running'));
+eq('mp: fixed by variables', ['set by JOIN_PASSWORD_FILE', 'not set', 'set by PLAYER_COMMANDS', ''],
+  [mv.passwords[0].badge, mv.passwords[1].badge, mv.switches[0].badge, mv.switches[1].badge]);
+eq('mp: commands wait for a password', 'PLAYER_COMMANDS is on, but player commands stay off until there is a password for them.', mv.switches[0].warn);
+eq('mp: fixed ones are never sent', { set: { invincible: true } },
+  V.multiplayerChange(mv, { commands_on: true, join_password: 'x', join_password_remove: true, invincible: true }));
+
 // --- Settings > Game, Updates, Advanced (the settings that moved from the template)
 const SRV_DEFAULTS = { auto_update: true, update_check_hours: 6, nebula_version: '', workers: 'auto',
   steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, extra_args: '',
@@ -774,6 +788,8 @@ eq('server settings: status names Extra mods', 'Changed since the server started
 scards = V.serverSettingsView(SRV({ pending: ['workers'] }), S('server-starting'));
 eq('server settings: no restart buttons while it is not running', [true, false, false], [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow]);
 // What a card saves: only what changed, checked as dsp-backup checks it.
+scards = V.serverSettingsView(SRV({ values: { workers: '8' }, extra: { fixed: { workers: 'WORKERS' } } }), S('server-running'));
+eq('server settings: fixed by a variable', ['set by WORKERS', 'WORKERS', 'default'], [scards[0].rows[0].badge, scards[0].rows[0].fixed, scards[0].rows[1].badge]);
 scards = V.serverSettingsView(SRV(), S('server-running'));
 const [game, upd, adv] = scards;
 const same = { workers: { mode: 'auto', number: '' }, steam_offline: true };

@@ -23,6 +23,8 @@ services:
       # Everything else is set in the WebUI (Settings and Backups tabs). A variable below only gives a setting its
       # first value; after that the WebUI wins. Every variable and what it does: README, "Environment variables
       # (Compose / docker run)". Uncomment one only to start with another value than the default:
+      # ENV_WINS: "off"            # on = the variables below win over the WebUI at every start (a server run from this
+                                   # file only: docker-compose.headless.yml)
       # AUTO_UPDATE: "on"          # on = Nebula, its mods and the game update by themselves; off = never look
       # UPDATE_CHECK_HOURS: "6"    # a running server looks this often; it restarts for an update once nobody is on
       # NEBULA_VERSION: ""         # empty = the newest, kept up to date; a version number pins it
