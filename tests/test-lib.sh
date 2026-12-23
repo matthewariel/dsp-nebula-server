@@ -724,6 +724,14 @@ kill -HUP $$
 sleep 2; echo missed
 NEXT
 eq "worlds: after restart_self a HUP reaches the new trap" caught "$(bash -c "$(grep '^restart_self()' "$srv" | sed "s#/usr/local/bin/server.sh#bash $rs_dir/next.sh#")"'; restart_self' 2>&1)"
+# A container that starts with HUP ignored (Docker on Unraid, at some starts): bash cannot trap it then, so the script starts
+# once more with HUP's default. The top of server.sh itself, up to there; `env` that does not help: it goes on, no loop.
+{ sed -n '/^set -euo pipefail$/,/^unset DSP_HUP_RESET$/p' "$srv" | sed "s#/usr/local/bin/server.sh#bash $rs_dir/top.sh#; s#/tmp/dsp-server.pid#$rs_dir/pid#"
+  printf '%s\n' "echo start >>$rs_dir/starts" 'kill -HUP $$; echo "asked: [$restart_for] args: [$*] left: [${DSP_HUP_RESET:-}] pids: [$SETUP_PAGE_PID $SETUP_WEB_PID]"'; } >"$rs_dir/top.sh"
+top() { rm -f "$rs_dir/starts"; SETUP_PAGE_PID=7 SETUP_WEB_PID=8 bash -c "$1 exec bash $rs_dir/top.sh one 'two three'" 2>&1; echo "starts: $(grep -c . "$rs_dir/starts")"; }
+eq "worlds: a container that starts with HUP ignored takes requests" "asked: [switch] args: [one two three] left: [] pids: [7 8]|starts: 1" "$(top "trap '' HUP;" | paste -sd'|')"
+eq "worlds: the usual start is not done twice" "asked: [switch] args: [one two three] left: [] pids: [7 8]|starts: 1" "$(top "" | paste -sd'|')"
+eq "worlds: ... and without that the request is lost" "asked: [] args: [one two three]" "$(sed -i 's/^if \[\[ "$(trap -p HUP)".*/if false; then/' "$rs_dir/top.sh"; top "trap '' HUP;" | head -1 | cut -d' ' -f1-6)"
 rm -rf "$rs_dir"
 eq "worlds: a failed load after a switch goes back or waits" 1 "$(grep -c 'dsp-backup world failed' "$srv")"
 eq "worlds: the keeper runs with worlds on" 1 "$(grep -cF '|| "$worlds" != off ]]; then' "$srv")"
@@ -828,7 +836,7 @@ sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone a
 eq "setup page: WebUI on" "websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case on | paste -sd'|')"
 eq "setup page: WebUI off" "dsp-web --setup-only|websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case "" | paste -sd'|')"
 rs_calls="$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$here/../bin/server.sh" | grep -E '\brestart_self "' )"
-eq "setup page: every restart passes both pids on" "9 9" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
+eq "setup page: every restart passes both pids on" "10 10" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
 # The WebUI's loop is a child of server.sh (the same process as entrypoint.sh): a bare wait would wait for it forever.
 bare="$(python3 - "$here/../bin/server.sh" "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" <<'PY'
 import re, sys

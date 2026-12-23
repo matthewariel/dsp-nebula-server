@@ -4841,6 +4841,45 @@ class KeeperReloadRestart(Base):
         bk.write_json(mp.restart_path, {"when": "now", "created": 2})
         self.assertTrue(quiet(k.step_restart)[0])
 
+    def test_a_server_that_does_not_react_keeps_its_backups(self):
+        """The signal to restart is lost (1.1.0 on Unraid: a container that had started with SIGHUP ignored): the keeper goes on
+        with the backups, leaves one under way alone, and asks again after ten minutes. It ends with the server."""
+        k = self.keeper()
+        del k.hup  # the real one
+        mp = bk.Multiplayer(bk.Config())
+        mp.restart_path.parent.mkdir(parents=True, exist_ok=True)
+        bk.write_json(mp.restart_path, {"when": "now", "created": 2})
+        self.loaded(k)
+        k.worker, asked, backups, t = FakeProc(), [], [], [5000.0]
+
+        def kill(pid, sig):
+            if sig == 0 and t[0] > 5000 + 1500:
+                raise ProcessLookupError
+            if sig:
+                asked.append((pid, sig, t[0] - 5000))
+
+        def sleep(s):
+            t[0] += s
+        k.step_backup = lambda: backups.append(t[0] - 5000)
+        ended = []
+        k.stop_worker = lambda: ended.append(t[0] - 5000)
+        with mock.patch.object(bk.os, "kill", kill), mock.patch.object(bk.time, "sleep", sleep), \
+                mock.patch.object(bk.time, "monotonic", lambda: t[0]), mock.patch.object(bk.signal, "signal"):
+            code, err = self.run_to_the_end(k)
+        self.assertEqual(asked, [(424242, signal.SIGHUP, 0), (424242, signal.SIGHUP, 600), (424242, signal.SIGHUP, 1200)])
+        self.assertEqual(backups, list(range(0, 1501, 15)))  # every round, also right after it was asked
+        self.assertEqual(ended, [1515])  # the backup under way is ended with the server only
+        self.assertEqual((code, err.count("restarting for the new settings"), err.count("10 minutes ago and still runs")), (0, 3, 2), err)
+
+    def run_to_the_end(self, k):
+        """(exit code, log) of the keeper's loop."""
+        def go():
+            try:
+                k.run()
+            except SystemExit as e:
+                return e.code
+        return quiet(go)
+
 
 class MoveOld(WBase):
     """`world move-backups`: the backups left in the old folder go to the one in use, and none is ever lost."""

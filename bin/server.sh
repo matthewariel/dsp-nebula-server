@@ -47,6 +47,12 @@ trap 'restart_for=switch' HUP
 # ignored when it started, so without it every later switch in this container run would be dropped.
 restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; export JOIN_PASSWORD COMMANDS_PASSWORD; exec env --default-signal=HUP /usr/local/bin/server.sh "$@"; }
 script_args=("$@")
+# A container can start with HUP ignored (Docker on Unraid hands that on at some starts), and then the trap above did not
+# take: every restart, switch, roll back and Save and stop would be lost. So once more, with HUP at its default.
+if [[ "$(trap -p HUP)" != *restart_for* && -z "${DSP_HUP_RESET:-}" ]]; then
+  DSP_HUP_RESET=1 SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@"
+fi
+unset DSP_HUP_RESET
 # A switch or a restart asked for (SIGHUP) before the game runs: this script starts again, which carries it out.
 switch_early() {
   [[ "$restart_for" == switch ]] || return 0

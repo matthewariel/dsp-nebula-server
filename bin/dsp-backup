@@ -112,6 +112,7 @@ WARN_FREE = 10 * GB
 # Lowest share of the save a backup needs at compression 1 and above (measured: 33-82 % smaller).
 WORST_RATIO = 0.65
 IDLE_PLAYERS_S = 300
+ASK_AGAIN_S = 600  # a server that was asked to save and restart, and still runs, is asked again after this long
 POLL_S = 15
 LOAD_POLL_S = 3
 # The game's autosaves, the hourly backup's candidates (the newer one is backed up). _autosave_errored is written
@@ -2386,6 +2387,7 @@ class Keeper:
       3. Every UPDATE_CHECK_HOURS (the first one hour after the start): `dsp-mods check`. When it would update,
          the new mods are downloaded ahead, one line says so, and once nobody has been connected for 5 minutes
          the server is asked to save and restart (SIGUSR1 to server.sh). Players are never kicked.
+    Asking for a restart does not end it (see ask): it runs, and backs up, until server.sh ends it.
     Automatic updates, the check interval and the save load time-out come from the settings (Settings > Updates
     and Advanced; the template's AUTO_UPDATE, UPDATE_CHECK_HOURS and WORLD_LOAD_TIMEOUT_MIN only seed them) and
     apply live, like the backup settings. DSP_UPDATES_OFF=1 (server.sh: SETUP=off, or a mode without updates)
@@ -2446,6 +2448,7 @@ class Keeper:
         self.mp = Multiplayer(cfg)
         self.restart_idle_since = None
         self.restart_logged = None
+        self.asked_at = None  # see ask
         # Loads in this run of the game: Nebula's /server load loads another save in the running game, with a new
         # "Game load completed" line. Read from the log a piece at a time (only what is new).
         self.log_pos, self.log_tail, self.loads, self.loads_known = 0, b"", 0, 1
@@ -2646,18 +2649,30 @@ class Keeper:
         # A backup under way finishes first (it is the newest restore point), for at most 30 minutes.
         if self.busy() and now - self.last_at < 1800:
             return False
-        log("Nobody has been connected for 5 minutes: saving and restarting to apply the update.")
-        self.stop_worker()
+        return self.ask(signal.SIGUSR1, "Nobody has been connected for 5 minutes: saving and restarting to apply the update.")
+
+    def ask(self, sig, why):
+        """Asks server.sh to save and restart (SIG), which first ends this keeper and a backup under way. Until it does, all
+        goes on here: a server that never reacts must not be left without backups."""
+        log(why)
+        self.asked_at = time.monotonic()
         if self.server_pid:
-            os.kill(self.server_pid, signal.SIGUSR1)
+            os.kill(self.server_pid, sig)
         return True
 
+    def asked(self):
+        """server.sh was asked to restart in the last ASK_AGAIN_S: not again yet."""
+        if self.asked_at is None:
+            return False
+        if time.monotonic() - self.asked_at < ASK_AGAIN_S:
+            return True
+        self.asked_at = None
+        log(f"WARNING: The server was asked to save and restart {ASK_AGAIN_S // 60} minutes ago and still runs. The backups go "
+            "on, and it is asked again. If that does not help, restart the container.")
+        return False
+
     def hup(self, why):
-        log(why)
-        self.stop_worker()
-        if self.server_pid:
-            os.kill(self.server_pid, signal.SIGHUP)
-        return True
+        return self.ask(signal.SIGHUP, why)
 
     def step_world(self):
         """The load after a switch: confirmed once the log says loaded, or given up after WORLD_LOAD_TIMEOUT_MIN
@@ -2780,8 +2795,8 @@ class Keeper:
             self.step_loaded()
             self.step_backup()
             self.step_reload()
-            if self.step_world() or self.step_restart() or self.step_update():
-                return
+            if not self.asked():
+                any(step() for step in (self.step_world, self.step_restart, self.step_update))  # until one of them asks
             # While the save loads: a look at the game's log every LOAD_POLL_S, so "is loaded" comes in time.
             time.sleep(min(POLL_S if self.load_seen or self.load_given_up else LOAD_POLL_S, max(1.0, self.idle_s / 5)))
 
