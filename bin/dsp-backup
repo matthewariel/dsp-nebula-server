@@ -1163,8 +1163,11 @@ def keep_exit(saves):
     _lastexit_prev.*, so an exit save cut short cannot take the last good one with it (the game opens
     _lastexit_.dsv with FileMode.Create: truncated, then rewritten). A rename, not a copy or a hard link: no time, no
     room, and a hard link would be truncated with the file. Only a complete _lastexit_ is kept: an incomplete one
-    (an earlier stop cut short) leaves the _lastexit_prev there is. Returns a line for the log, or ""."""
+    (an earlier stop cut short) leaves the _lastexit_prev there is. The order (the other files of the older set go,
+    then the .dsv is renamed, then the rest) is what finish_exit knows a kill halfway by. Returns a line for the log,
+    or ""."""
     saves = Path(saves)
+    finish_exit(saves)
     dsv = saves / f"{LAST_EXIT}.dsv"
     if dsv.is_symlink() or not dsv.is_file():
         return ""
@@ -1172,13 +1175,26 @@ def keep_exit(saves):
     if why:
         return f"Saves: {LAST_EXIT} is {why.split(':')[0]}; the earlier exit save stays as {LAST_EXIT_PREV}"
     files = save_set(saves, LAST_EXIT)
-    suffixes = {p.name[len(LAST_EXIT):] for p in files}
     for p in save_set(saves, LAST_EXIT_PREV):
-        if p.name[len(LAST_EXIT_PREV):] not in suffixes:
-            p.unlink()  # a file of the older set that the new one does not have (a mod since removed)
-    for p in sorted(files, key=lambda p: p.name == dsv.name):  # the .dsv last
+        if p.name != f"{LAST_EXIT_PREV}.dsv":
+            p.unlink()
+    for p in sorted(files, key=lambda p: p.name != dsv.name):  # the .dsv first
         os.replace(p, saves / (LAST_EXIT_PREV + p.name[len(LAST_EXIT):]))
     return ""
+
+
+def finish_exit(saves):
+    """After a keep_exit that was killed halfway (at the next start, before a save is picked): _lastexit_.dsv is
+    _lastexit_prev.dsv by now, and files of its set, such as the players' .server, still have the old name. They follow
+    it. A _lastexit_.* whose name _lastexit_prev has already is of a later exit save, and stays."""
+    saves = Path(saves)
+    rest = save_set(saves, LAST_EXIT)
+    have = {p.name[len(LAST_EXIT_PREV):] for p in save_set(saves, LAST_EXIT_PREV)}
+    if (os.path.lexists(saves / f"{LAST_EXIT}.dsv") or ".dsv" not in have
+            or any(p.name[len(LAST_EXIT):] in have for p in rest)):
+        return
+    for p in rest:
+        os.replace(p, saves / (LAST_EXIT_PREV + p.name[len(LAST_EXIT):]))
 
 
 def saving_now(saves, now=None):
@@ -1205,6 +1221,23 @@ def signature(files):
         except OSError:
             out.append((p.name, -1, -1))
     return tuple(out)
+
+
+HALF_SAVED_S = 60
+
+
+def half_saved(folder, sig, now=None):
+    """An autosave is halfway: Nebula writes the .server file first and gives it its final name (_autosave_0.server)
+    before the game even begins with the .dsv, so until the game is done the .server is newer than the .dsv next to
+    it and belongs to another save. Or the .dsv has its final name and another file is still to follow. SIG: the
+    signature of the set. Only for a minute after the last of these writes: a set that stays like that (a crash) is
+    what there is."""
+    tmp = {n: m for n, _, m in signature(Path(folder).glob("_autosave_tmp.*"))}
+    server = max((m for n, _, m in sig if n.endswith(".server")), default=0)
+    dsv = max((m for n, _, m in sig if n.endswith(".dsv")), default=0)
+    if server <= dsv + 5e9 and (not tmp or "_autosave_tmp.dsv" in tmp):
+        return False
+    return abs((time.time() if now is None else now) - max(server, *tmp.values(), 0) / 1e9) < HALF_SAVED_S
 
 
 class Settle:
@@ -1272,11 +1305,50 @@ def entries(folder):
     return sorted(out, key=lambda e: (e[3], e[0]), reverse=True)
 
 
+ZONES_S = 27 * 3600  # two time zones are at most 26 hours apart
+
+
+def entry_meta(entry):
+    """A backup's record: the small one next to it, or a plain backup's own backup.json; {} when there is none."""
+    path = entry[1]
+    return read_json_checked(meta_path(path))[0] or (read_json_checked(path / "backup.json")[0] if path.is_dir() else {})
+
+
 def entry_time(entry):
+    """When a backup was written, in seconds since 1970. Not from its name when there is better: that has the
+    container's local time, which another time zone or the end of summer time puts hours off. "created" in its
+    record; 1.0 has no record next to an archive: the file's own time, as long as it can be the name's in some time
+    zone (a copy made without its times is newer than that). A folder without a record is damaged: its name."""
     try:
-        return time.mktime(time.strptime(entry[3], "%Y-%m-%d_%H-%M-%S"))
-    except ValueError:
-        return 0.0
+        return datetime.datetime.strptime(entry_meta(entry)["created"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        named = time.mktime(time.strptime(entry[3], "%Y-%m-%d_%H-%M-%S"))
+    except (ValueError, OverflowError):
+        named = 0.0
+    try:
+        written = named if entry[1].is_dir() else entry[1].stat().st_mtime
+    except OSError:
+        return named
+    return written if abs(written - named) < ZONES_S else named
+
+
+def entry_order(entry):
+    """What "newest" goes by when backups are deleted: "order" in the record (see next_backup), else its time."""
+    order = entry_meta(entry).get("order")
+    return float(order) if isinstance(order, (int, float)) and 0 < order < 1e12 else entry_time(entry)
+
+
+def next_backup(cfg, reason, stem):
+    """(name, order) of a backup written now. The name is one no backup of this save has (a clock that went back comes by
+    the same second again). The order is the time, but always after every backup there is: with a clock that went
+    back, or was ahead before, the new one still counts as the newest (prune)."""
+    have, now = own_entries(cfg), time.time()
+    taken, when = {e[0] for e in have}, now
+    while backup_name(reason, stem, when) in taken:
+        when += 1
+    return backup_name(reason, stem, when), round(max([now] + [entry_order(e) + 1 for e in have]), 3)
 
 
 def root_world(cfg, entry):
@@ -1291,15 +1363,14 @@ def root_world(cfg, entry):
 
 
 def own_entries(cfg):
-    """The backups of this world, newest first: its own folder, plus the 1.0 backups (in the root of the backups
-    folder) written before the migration, when this is the world made from them (main). With worlds off (no
+    """The backups of this world, newest first (entry_order): its own folder, plus the 1.0 backups (in the root of the
+    backups folder) written before the migration, when this is the world made from them (main). With worlds off (no
     world), the root folder is this one."""
     have = entries(cfg.backups)
     if cfg.world:
         legacy = [e for e in entries(cfg.backup_root) if root_world(cfg, e) == cfg.world]
-        if legacy:
-            have = sorted(have + legacy, key=lambda e: (e[3], e[0]), reverse=True)
-    return have
+        have += legacy
+    return sorted(have, key=lambda e: (entry_order(e), e[0]), reverse=True)
 
 
 def all_entries(cfg):
@@ -1331,9 +1402,12 @@ def size_of(path):
         return 0
 
 
-def prune(cfg):
+def prune(cfg, spare=()):
     """Keeps the newest BACKUP_KEEP of start/hourly/restore/manual, the newest update backup and the newest
-    ACTIVITY_KEEP activity ones (not counted in BACKUP_KEEP); deletes the rest of ours."""
+    ACTIVITY_KEEP activity ones (not counted in BACKUP_KEEP); deletes the rest of ours. SPARE (paths), and the backup
+    a restore was asked of that waits for its turn, stay this time even when they are over the number."""
+    req = Worlds(cfg).request() or {}
+    asked = str(req.get("backup") or "").split("/")[-1] if req.get("action") == "restore" else ""
     kept, update_kept, activity_kept, gone = 0, False, 0, []
     # Per world: one world's hourly backups never push out another's.
     for name, path, reason, _ in own_entries(cfg):
@@ -1347,7 +1421,15 @@ def prune(cfg):
         elif reason != "update" and kept < cfg.keep:
             kept += 1
             continue
-        shutil.rmtree(path) if path.is_dir() else path.unlink()
+        if path in spare or name == asked:
+            continue
+        if path.is_dir():  # renamed first: a delete that is cut short leaves no half backup that looks like a whole one
+            half = path.with_name(f".{path.name}.partial")
+            shutil.rmtree(half, ignore_errors=True)
+            os.replace(path, half)
+            shutil.rmtree(half)
+        else:
+            path.unlink()
         meta_path(path).unlink(missing_ok=True)
         gone.append(name)
     return gone
@@ -1558,14 +1640,20 @@ def finish(code):
     sys.exit(code)
 
 
-def open_set(files):
-    """Opens every file of a set at once; [(name, file, stat)]."""
+def open_set(files, live=False):
+    """Opens every file of a set at once; [(name, file, stat)]. Stop when they are not of one save: the game renamed its
+    autosaves after the first was opened (the names lead to other files now), or, with LIVE (the game may be
+    running), it is halfway through one (half_saved)."""
     out = []
     try:
         for p in files:
             f = open(p, "rb")
             out.append((p.name, f, os.fstat(f.fileno())))
-    except OSError:
+        sig = tuple((n, st.st_size, st.st_mtime_ns) for n, _, st in out)
+        # In this order: what is renamed after the first look is seen by the second.
+        if (live and files and half_saved(files[0].parent, sig)) or signature(files) != sig:
+            raise Stop("the save changed before it was read")
+    except (OSError, Stop):
         for _, f, _ in out:
             f.close()
         raise
@@ -1584,10 +1672,10 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
     """Writes one backup of FILES (a save set). Returns (name, size). Raises Stop when it was stopped or a file
     changed while it was read; nothing of it is left then. EXPECT: the header identity the set must still have."""
     cfg.backups.mkdir(parents=True, exist_ok=True)
-    name = backup_name(reason, stem)
+    name, order = next_backup(cfg, reason, stem)
     final = cfg.backups / (name + (".tar.zst" if cfg.level is not None else ""))
     partial = cfg.backups / f".{final.name}.partial"
-    opened = open_set(files)
+    opened = open_set(files, live=bool(pause))
     try:
         dsv = next((f for n, f, _ in opened if n == f"{stem}.dsv"), None)
         header = read_header(f"/proc/self/fd/{dsv.fileno()}") if dsv else None
@@ -1596,7 +1684,8 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
         if expect is not None and identity(header) != expect:
             raise Stop("the save changed before it was read")
         meta = {"created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "reason": reason, "stem": stem, "world": cfg.world, "compression": cfg.step, "zstd_level": cfg.level,
+                "order": order, "reason": reason, "stem": stem, "world": cfg.world,
+                "compression": cfg.step, "zstd_level": cfg.level,
                 "game_version": header["version"] if header else "", "game_tick": header["tick"] if header else None,
                 "saved_utc_ticks": header["utc"] if header else None, "files": {}}
         meta.update(extra or {})
@@ -1644,6 +1733,10 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
                             z.given_up = True
                             raise
                 sink.sync()
+        try:
+            os.utime(partial, (order, order))  # entry_order goes by it when the small record below is missing
+        except OSError:
+            pass
         os.replace(partial, final)
         try:
             small = {k: v for k, v in meta.items() if k != "files"}
@@ -1674,7 +1767,7 @@ def stage_copy(files, folder, rate=0, pause=None):
     paused while the game saves, stopped when a file changes), with the files' times kept. Returns the copies."""
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir()
-    opened = open_set(files)
+    opened = open_set(files, live=bool(pause))
     try:
         out = []
         for n, f, st in opened:
@@ -1710,12 +1803,15 @@ def state_write(cfg, **fields):
         pass
 
 
-def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False):
+def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False, spare=None):
     """One backup of save STEM with every check: room on the disks, the archive, the record, the prune.
     STAGE (the keeper's worker, for a save the game writes over in place): at compression 1 and above the set is
     copied into the backups folder first and compressed from that copy (room for both is checked).
+    SPARE: a backup (its path) that is not deleted after this one: the one a restore is about to read.
     Returns the backup's name, or "" when it was skipped."""
     cfg.last_skip = ""
+    while pause and half_saved(cfg.saves, signature(save_set(cfg.saves, stem))):
+        time.sleep(1)
     files = save_set(cfg.saves, stem)
     dsv = cfg.saves / f"{stem}.dsv"
     if dsv not in files:
@@ -1769,7 +1865,7 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False):
     # activity_held: set when a backup was skipped (no room, the folder); no extra backups until one works again.
     timed = {} if reason == "activity" else {"last_timed_at": time.time()}
     state_write(cfg, last_identity=identity(header), last_name=name, last_at=time.time(), activity_held=False, **timed)
-    gone = prune(cfg)
+    gone = prune(cfg, (cfg.backups / name, spare))
     saved = f", {100 - 100 * size / max(1, sum(p.stat().st_size for p in files)):.0f}% smaller" if cfg.level is not None else ""
     log(f"Backups: {name} ({human(size)}{saved}, {time.monotonic() - t0:.0f} s)"
         + (f"; removed {len(gone)} older" if gone else ""))
@@ -1877,7 +1973,10 @@ def unpack(cfg, path, dest, rate=0, pause=None):
             if not safe_name(p.name) or p.is_symlink() or not p.is_file():
                 raise SystemExit(f"Backups: {path.name} holds something that is not a plain file: {p.name!r}")
             if p.name == "backup.json":
-                meta = json.loads(p.read_text())
+                try:
+                    meta = json.loads(p.read_text())
+                except ValueError as err:
+                    raise SystemExit(f"Backups: {path.name} is damaged (backup.json: {err})")
                 continue
             h = hashlib.sha256()
             with open(p, "rb") as raw, target(p.name) as out:
@@ -1961,7 +2060,7 @@ def restore(cfg, name):
         if not os.environ.get("DSP_AT_START"):
             lower_priority()
         try:
-            backup_set(cfg, "restore", newest)
+            backup_set(cfg, "restore", newest, spare=path)
         except Stop:
             pass
     stamp = time.strftime("%Y-%m-%d_%H%M")
@@ -2275,8 +2374,10 @@ class Keeper:
 
     def clear_partials(self):
         """What a backup that was killed left behind."""
-        for p in self.cfg.backups.glob(".*.partial") if self.cfg.backups.is_dir() else []:
-            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+        root = self.cfg.backup_root  # every save's folder: another one may have been running then
+        for p in [*root.glob(".*.partial"), *root.glob("*/.*.partial")] if root.is_dir() else []:
+            if p.parent == root or WORLD_ID.fullmatch(p.parent.name):
+                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 
     def step_backup(self):
         if not self.cfg.on or self.busy():
@@ -2293,6 +2394,8 @@ class Keeper:
         # Timed backups (every BACKUP_EVERY minutes) and, between them, the extra one after big changes
         # (big_change): both look only at the newest settled autosave, its header and its files' sizes and times.
         now = self.clock()
+        # A clock that was ahead and is right now: count from now, not from a time that is still to come.
+        self.last_at, self.last_timed_at = min(self.last_at, now), min(self.last_timed_at, now)
         hourly = bool(self.cfg.every) and now - self.last_timed_at >= self.cfg.every * 60
         activity = bool(self.cfg.every) and self.cfg.activity and now - self.last_at >= ACTIVITY_GAP_S
         if not (hourly or activity):
@@ -2833,6 +2936,9 @@ def pid_alive(pid):
         return True
 
 
+HELD_ALL = ".all"  # in previous.restore/: every file of the save before is in there, the backup's come in now
+
+
 class Worlds:
     def __init__(self, cfg, env=None):
         e = os.environ if env is None else env
@@ -3068,6 +3174,10 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         where the saves are: nothing moves), the import folder, the trash. Returns the imported world ids."""
         self.layout()
         with self.lock(None):
+            try:
+                finish_exit(self.saves)
+            except OSError as err:
+                log(f"Saves: WARNING: could not finish keeping the earlier exit save: {err.strerror or err}")
             self.clean_staging()
             self.purge_trash()
             self.recover_restores()
@@ -3898,6 +4008,8 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                     fsync_dir(folder)
                     for p in sorted(save_set(folder, world), key=lambda p: p.name != f"{world}.dsv"):
                         os.replace(p, hold / p.name)  # the .dsv first: no half-old set is ever taken for whole
+                    (hold / HELD_ALL).touch()
+                    fsync_dir(hold)
                     for p in sorted(stage.iterdir(), key=lambda p: p.name == f"{stem}.dsv"):
                         os.replace(p, folder / (world + p.name[len(stem):]))
                     fsync_dir(folder)
@@ -3924,6 +4036,7 @@ Backups are in the backups folder, one subfolder per save. Never change anything
     def finish_restore(self, folder):
         """previous.restore/ (the save before a restore) becomes previous/ (one generation)."""
         hold, cur, old = folder / "previous.restore", folder / "previous", folder / "previous.old"
+        (hold / HELD_ALL).unlink(missing_ok=True)
         if cur.is_dir():
             shutil.rmtree(old, ignore_errors=True)
             os.rename(cur, old)
@@ -3947,10 +4060,15 @@ Backups are in the backups folder, one subfolder per save. Never change anything
             if wid == a or wid in busy or not hold.is_dir():
                 continue
             try:
-                if (folder / f"{wid}.dsv").is_file() and not why_not(read_header(folder / f"{wid}.dsv")):
+                begun = (hold / HELD_ALL).exists() or (hold / f"{wid}.dsv").exists()  # else the .dsv there is the old one
+                if begun and (folder / f"{wid}.dsv").is_file() and not why_not(read_header(folder / f"{wid}.dsv")):
                     self.finish_restore(folder)
                     log(f"Saves: finished a restore over {wid} that was cut short")
                 else:
+                    if (hold / HELD_ALL).exists():  # what is in its place is the backup's: gone, also what has no older one
+                        for p in save_set(folder, wid):
+                            p.unlink()
+                        (hold / HELD_ALL).unlink()
                     for p in sorted(hold.iterdir(), key=lambda p: p.name == f"{wid}.dsv"):
                         if p.is_file() and not p.is_symlink():
                             os.replace(p, folder / p.name)
@@ -4239,6 +4357,10 @@ def world_main(cfg, argv):
 def cmd_pick(saves, name):
     """dsp-backup pick [NAME]: prints the save to load. Exit 0: printed (NAME as given when it has no .dsv yet: the
     game says so); 1: no .dsv at all (a new game); 2: NAME, or every .dsv, cannot be loaded (logged)."""
+    try:
+        finish_exit(saves)  # here too: without worlds there is no `world init`
+    except OSError as err:
+        log(f"Saves: WARNING: could not finish keeping the earlier exit save: {err.strerror or err}")
     if name:
         stem = name[:-4] if name.endswith(".dsv") else name
         path = Path(saves) / f"{stem}.dsv"

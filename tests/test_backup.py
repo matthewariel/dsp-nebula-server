@@ -370,6 +370,47 @@ class ExitSave(Base):
         self.assertEqual((self.saves / "_lastexit_prev.server").read_bytes(), b"side.server")
         self.assertEqual(quiet(bk.main, ["keep-exit"]), (0, ""))  # nothing to keep: nothing happens
 
+    def test_keep_exit_killed_halfway_is_finished_at_the_next_start(self):
+        """Killed before any of its steps: the start still loads the newest exit save, with its own players' file."""
+        class Killed(BaseException):
+            pass
+        for at in range(1, 7):
+            for p in self.saves.iterdir():
+                p.unlink()
+            self.save("_lastexit_prev", tick=100, sidecars=())
+            for ext in (".server", ".old-mod"):
+                (self.saves / f"_lastexit_prev{ext}").write_bytes(b"of the older save")
+            self.age("_lastexit_prev", 3600)
+            self.save("_lastexit_", tick=900, sidecars=(".server", ".moddsv"))
+            steps = []
+
+            def step(real):
+                def run(*a, **k):
+                    steps.append(1)
+                    if len(steps) == at:
+                        raise Killed
+                    return real(*a, **k)
+                return run
+            with mock.patch.object(bk.os, "replace", step(os.replace)), \
+                    mock.patch.object(bk.Path, "unlink", step(Path.unlink)):
+                try:
+                    bk.keep_exit(self.saves)
+                except Killed:
+                    pass
+            stem = self.pick()[1]
+            self.assertEqual(bk.read_header(self.saves / f"{stem}.dsv")["tick"], 900, at)
+            self.assertEqual({p.name[len(stem):]: p.read_bytes() for p in bk.save_set(self.saves, stem) if p.suffix != ".dsv"},
+                             {".server": b"side.server", ".moddsv": b"side.moddsv"}, at)
+        self.assertEqual(len(steps), 5)  # the last round was not killed
+
+    def test_an_exit_save_cut_short_before_its_dsv_keeps_its_file(self):
+        """Nebula had written the new _lastexit_.server and the game no .dsv yet: that file is not _lastexit_prev's."""
+        self.save("_lastexit_prev", tick=900)
+        (self.saves / "_lastexit_.server").write_bytes(b"new")
+        self.assertEqual(self.pick()[1], "_lastexit_prev")
+        self.assertEqual((self.saves / "_lastexit_prev.server").read_bytes(), b"side.server")
+        self.assertEqual((self.saves / "_lastexit_.server").read_bytes(), b"new")
+
     def test_keep_exit_leaves_a_good_prev_for_a_broken_exit_save(self):
         self.save("_lastexit_prev", tick=100)
         truncated(self.saves / "_lastexit_.dsv")
@@ -504,10 +545,149 @@ class Retention(Base):
         self.assertEqual([n for n in left if "_activity_" in n], acts[-bk.ACTIVITY_KEEP:])
         self.assertEqual(sorted(gone), acts[:-bk.ACTIVITY_KEEP])
 
+    def test_a_delete_cut_short_leaves_no_half_backup(self):
+        """A plain backup is renamed before its files go; what is left of it is no backup, and the keeper removes it."""
+        for d in (1, 2):
+            p = self.make(f"2026-12-0{d}_10-00-00_hourly_x", kind="dir")
+            (p / "x.dsv").write_bytes(b"x")
+
+        def cut(path, *a, **k):
+            if Path(path).exists():
+                raise KeyboardInterrupt
+        with mock.patch.object(bk.shutil, "rmtree", cut), self.assertRaises(KeyboardInterrupt):
+            bk.prune(self.cfg(BACKUP_KEEP=1))
+        self.assertEqual([e[0] for e in bk.entries(self.backups)], ["2026-12-02_10-00-00_hourly_x"])
+        c = self.cfg(DSP_WORLD="main")  # in the root: a backup from 1.0
+        self.assertEqual(len(list(self.backups.glob(".*.partial"))), 1)
+        bk.Keeper(c).clear_partials()
+        self.assertEqual([p.name for p in self.backups.iterdir()], ["2026-12-02_10-00-00_hourly_x"])
+
     def test_entries_match_kind(self):
         self.make("2026-12-01_10-00-00_hourly_x", kind="dir")
         (self.backups / "2026-12-01_10-00-01_hourly_y.tar.zst").mkdir()  # a folder named like an archive
         self.assertEqual([e[0] for e in bk.entries(self.backups)], ["2026-12-01_10-00-00_hourly_x"])
+
+
+class Clock(Base):
+    """A clock or a time zone that goes back: the new backup is still the newest, and none is written over."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(time.tzset)  # after tearDown: with the old TZ again
+
+    def zone(self, tz):
+        os.environ["TZ"] = tz
+        time.tzset()
+
+    def backup(self, tick, at=None, **env):
+        self.save(tick=tick)
+        c = self.cfg(**{"BACKUP_COMPRESSION": "0", "BACKUP_KEEP": "2", **env})
+        with mock.patch.object(bk.time, "time", (lambda: at) if at else time.time):
+            return quiet(bk.backup_set, c, "hourly", "_autosave_0")[0]
+
+    def ticks(self):
+        return sorted(json.loads((e[1] / "backup.json").read_text())["game_tick"] for e in bk.entries(self.backups))
+
+    def forget(self, *keys):
+        """The records as an older version wrote them; without KEYS there are none."""
+        for p in [*self.backups.glob(".*.meta.json"), *self.backups.glob("*/backup.json")]:
+            if p.name != "backup.json" and not keys:
+                p.unlink()
+                continue
+            d = json.loads(p.read_text())
+            for k in keys or ("order",):
+                d.pop(k, None)
+            p.write_text(json.dumps(d))
+
+    def test_time_zone_goes_back(self):
+        self.zone("XXX-10")
+        t = time.time()
+        self.backup(1, t - 7200)
+        self.backup(2, t - 3600)
+        self.zone("XXX+5")
+        for tick in (3, 4, 5):
+            self.assertTrue(self.backup(tick, t + tick))
+            self.assertEqual(self.ticks(), [tick - 1, tick])
+
+    def test_end_of_summer_time(self):
+        self.zone("EST5EDT,M3.2.0,M11.1.0")
+        first = 1793510999  # 2026-11-01 01:29:59, the first of the two
+        self.backup(1, first)
+        self.backup(2, first + 1200)
+        self.backup(3, first + 3600 - 600)  # 01:19:59 again
+        self.assertEqual(self.ticks(), [2, 3])
+
+    def test_clock_wrong_at_boot(self):
+        t = time.time()
+        self.backup(1, t - 7200)
+        self.backup(2, t - 3600)
+        self.backup(3, 1000.0)  # 1970, until the time is set
+        self.assertEqual(self.ticks(), [2, 3])
+        self.backup(4, t)
+        self.assertEqual(self.ticks(), [3, 4])
+        self.backup(5, t + 5 * 365 * 86400)  # years ahead, then right again
+        self.backup(6, t + 60)
+        self.backup(7, t + 120)
+        self.assertEqual(self.ticks(), [6, 7])
+
+    def test_backups_from_before_there_was_an_order(self):
+        """1.1.0: "created" (UTC) is in the record. The one written last is the newest, whatever the names say."""
+        self.zone("XXX-10")
+        self.backup(1)
+        self.zone("XXX+5")
+        self.backup(2, BACKUP_KEEP="3")
+        for p in self.backups.glob(".*.meta.json"):  # an hour apart, as the timed ones are
+            d = json.loads(p.read_text())
+            if d["game_tick"] == 1:
+                d["created"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+            p.write_text(json.dumps(d))
+        self.forget("order")
+        self.backup(3)
+        self.assertEqual(self.ticks(), [2, 3])
+
+    def test_archives_from_1_0_have_only_their_own_time(self):
+        now = time.time()
+        self.zone("XXX+5")
+
+        def make(name, written):
+            p = self.backups / f"{name}.tar.zst"
+            p.write_bytes(b"x")
+            os.utime(p, (written, written))
+        named = lambda t, h: time.strftime("%Y-%m-%d_%H-%M-%S", time.gmtime(t + h * 3600)) + "_hourly_x"
+        a, b = named(now - 7200, 10), named(now - 3600, -5)
+        make(a, now - 7200)  # written in another time zone: its name is the later one
+        make(b, now - 3600)
+        self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=1)), [a])
+        # Copied without their times: the names say more.
+        make("2026-01-02_10-00-00_hourly_x", now - 20)
+        make("2026-01-01_10-00-00_hourly_x", now - 10)
+        self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=2)), ["2026-01-01_10-00-00_hourly_x"])
+
+    def test_without_its_record_and_a_name_that_is_taken(self):
+        t = time.time()
+        first = self.backup(1, t, BACKUP_COMPRESSION="1" if HAVE_ZSTD else "0")
+        self.backup(2, t)  # the same second again: a name of its own, also next to an archive
+        self.assertEqual(len(bk.entries(self.backups)), 2)
+        with mock.patch.object(bk, "write_json", side_effect=OSError(28, "No space left on device")):
+            last = self.backup(3, t - 36000)
+        self.assertNotIn(first, [p.name for p in self.backups.iterdir()])
+        self.backup(4, t - 36000)
+        self.assertIn(last, [p.name for p in self.backups.iterdir()])
+        self.assertEqual(self.ticks(), [3, 4])
+
+    def test_timed_backups_go_on_when_the_clock_was_ahead(self):
+        c = self.cfg(BACKUP_EVERY=60)
+        now = time.time()
+        bk.state_write(c, last_at=now + 10 ** 8, last_timed_at=now + 10 ** 8)
+        k = bk.Keeper(c, clock=lambda: now)
+        k.loaded, seen = True, []
+        k.spawn = lambda reason, *_: seen.append(reason)
+        k.settle.poll = lambda: ([], bk.read_header(self.saves / f"{self.save()}.dsv"))
+        k.step_backup()
+        self.assertEqual(seen, [])
+        now += 3601
+        k.step_backup()
+        self.assertEqual(seen, ["hourly"])
 
 
 class Disk(Base):
@@ -662,6 +842,88 @@ class RoundTrip(Base):
         with mock.patch.dict(os.environ, {"DSP_AT_START": "1"}):
             quiet(bk.restore, bk.Config(), name)
         self.assertEqual(self.priority, [])
+
+    def test_restore_of_the_oldest_kept(self):
+        """The backup made before a restore may be one too many: the one to restore is not what goes for it."""
+        c = self.cfg(BACKUP_KEEP=2, BACKUP_COMPRESSION=0)
+        names = []
+        for tick in (1, 2):
+            self.save(tick=tick)
+            names.append(quiet(bk.backup_set, c, "hourly", "_autosave_0")[0])
+        self.save(tick=3)
+        new, _ = quiet(bk.restore, c, names[0])
+        self.assertEqual(bk.read_header(self.saves / f"{new}.dsv")["tick"], 1)
+        have = [e[0] for e in bk.entries(self.backups)]
+        self.assertIn(names[0], have)
+        self.assertEqual(len(have), 3)  # one more than Backups to keep, until the next backup
+        self.save(tick=4)
+        quiet(bk.backup_set, c, "hourly", "_autosave_0")
+        self.assertEqual(len(bk.entries(self.backups)), 2)
+        self.assertNotIn(names[0], [e[0] for e in bk.entries(self.backups)])
+
+    def test_a_backup_waiting_to_be_restored_stays(self):
+        """Asked for "when nobody is on": the backups that go on until then do not delete it."""
+        c = self.cfg(BACKUP_KEEP=1, BACKUP_COMPRESSION=0)
+        self.save(tick=1)
+        first, _ = quiet(bk.backup_set, c, "hourly", "_autosave_0")
+        bk.write_json(self.path_of_data() / ".world-request.json", {"action": "restore", "backup": f"main/{first}", "when": "idle"})
+        for tick in (2, 3):
+            self.save(tick=tick)
+            quiet(bk.backup_set, c, "hourly", "_autosave_0")
+        self.assertEqual(len(bk.entries(self.backups)), 2)
+        self.assertIn(first, [e[0] for e in bk.entries(self.backups)])
+
+    def path_of_data(self):
+        p = Path(self.env["DSP_DATA"])
+        p.mkdir(exist_ok=True)
+        return p
+
+    def test_rotation_between_two_opens(self):
+        """The game renames its autosaves after the first file was opened: never the .dsv of one and the .server of
+        the other."""
+        stem = self.save(tick=1)
+        before = os.stat(self.saves / f"{stem}.server").st_mtime
+        real, opened = open, []
+
+        def opens(p, *a, **k):
+            if opened == [".dsv"]:
+                for ext in (".dsv", ".server", ".moddsv"):
+                    os.replace(self.saves / f"_autosave_0{ext}", self.saves / f"_autosave_1{ext}")
+                self.save(tick=2)
+                for q in self.saves.glob("_autosave_0.*"):
+                    os.utime(q, (before + 30, before + 30))
+            if str(p).startswith(str(self.saves)):
+                opened.append(Path(p).suffix)
+            return real(p, *a, **k)
+        header = bk.read_header(self.saves / f"{stem}.dsv")
+        with mock.patch.object(bk, "read_header", lambda p: header), mock.patch.object(bk, "open", opens, create=True), \
+                self.assertRaises(bk.Stop):
+            quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "hourly", stem)
+        self.assertEqual(bk.entries(self.backups), [])
+
+    def test_an_autosave_that_is_halfway(self):
+        """Nebula's .server has its final name before the game begins with the .dsv: that pair is of two saves."""
+        stem, now = self.save(tick=1), time.time()
+        sig = lambda: bk.signature(bk.save_set(self.saves, stem))
+        self.assertFalse(bk.half_saved(self.saves, sig()))
+        os.utime(self.saves / f"{stem}.server")
+        self.assertTrue(bk.half_saved(self.saves, sig()))
+        self.assertFalse(bk.half_saved(self.saves, sig(), now + 61))  # a crash left it so: it is what there is
+        with self.assertRaises(bk.Stop):
+            bk.write_backup(self.cfg(), "manual", stem, bk.save_set(self.saves, stem), pause=lambda: False)
+        self.assertEqual(bk.entries(self.backups), [])
+
+        def done(_):  # while the backup waits, the game writes the .dsv
+            self.save(tick=2)
+        with mock.patch.object(bk.time, "sleep", done):
+            name, err = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", stem, pause=lambda: False)
+        self.assertEqual(json.loads((self.backups / name / "backup.json").read_text())["game_tick"], 2, err)
+        # The .dsv is through, a mod's file is not.
+        (self.saves / "_autosave_tmp.moddsv").write_bytes(b"new")
+        self.assertTrue(bk.half_saved(self.saves, sig()))
+        # The game is not running (no pause): what is there is backed up, never refused.
+        os.utime(self.saves / f"{stem}.server")
+        self.assertTrue(quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "update", stem)[0])
 
     def test_changed_while_read_leaves_nothing(self):
         stem = self.save("_lastexit_", size=200_000)
@@ -824,6 +1086,13 @@ class Damaged(Base):
         data[len(data) // 2] ^= 0xFF
         path.write_bytes(bytes(data))
         self.refused(path, "damaged")
+
+    def test_plain_backup_with_a_damaged_list(self):
+        path = self.backups / "2026-12-01_10-00-00_hourly_x"
+        path.mkdir()
+        for bad in (b"{", b"", b"\xff\xfe"):
+            (path / "backup.json").write_bytes(bad)
+            self.refused(path, "damaged")
 
 
 class Worker(Base):
@@ -3478,6 +3747,51 @@ class RestoreOverCutShort(WBase):
         self.assertTrue(r["done"])
         self.assertEqual(bk.read_header(self.folder / "previous" / "two.dsv")["tick"], 7)
 
+    def test_stopped_at_every_rename_gives_one_save_or_the_other(self):
+        """The save has a mod's file, the backup another one: whatever was moved by then, never files of both."""
+        (self.saves / "_lastexit_.server").write_bytes(b"players of the backup")
+        (self.saves / "_lastexit_.moddsv").write_bytes(b"mod of the backup")
+        name = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")[0]
+        (self.backups / "two").mkdir()
+        shutil.move(str(self.backups / "main" / name), self.backups / "two" / name)
+        self.folder.joinpath("two.server").unlink()
+        self.folder.joinpath("two.oldmod").write_bytes(b"mod of the save")
+        files = lambda d: {p.name[len("two"):]: p.read_bytes() for p in bk.save_set(d, "two")}
+        old = files(self.folder)
+        new = {p.name[len("_lastexit_"):]: p.read_bytes() for p in bk.save_set(self.saves, "_lastexit_")}
+        real, seen = os.replace, []
+
+        class Killed(BaseException):
+            pass
+        for at in range(1, 7):
+            shutil.rmtree(self.folder)
+            self.w().make_world("two", "Two", "t")
+            for ext, data in old.items():
+                (self.folder / f"two{ext}").write_bytes(data)
+            (self.folder / "previous").mkdir()
+            (self.folder / "previous" / "two.dsv").write_bytes(b"older")
+            n = []
+
+            def replace(src, dst):
+                if Path(src).suffix != ".tmp":
+                    n.append(1)
+                    if len(n) == at:
+                        raise Killed
+                return real(src, dst)
+            with mock.patch.object(bk.os, "replace", replace):
+                try:
+                    quiet(self.w().restore_over, f"two/{name}")
+                except Killed:
+                    pass
+            quiet(self.w().init)
+            got = files(self.folder)
+            self.assertIn(got, (old, new), at)
+            self.assertFalse((self.folder / "previous.restore").exists())
+            self.assertEqual(files(self.folder / "previous"), {".dsv": b"older"} if got == old else old, at)
+            self.assertFalse((self.folder / "previous" / bk.HELD_ALL).exists())
+            seen.append(got == new)
+        self.assertEqual(seen, [False] * 5 + [True])
+
     def test_refused_while_a_switch_of_it_is_under_way(self):
         w = self.w()
         w.put_request({"action": "switch", "to": "two", "journal": {"from": "main", "step": "filed"}})
@@ -3497,6 +3811,7 @@ class RollbackBackups(WBase):
         folder.mkdir(parents=True, exist_ok=True)
         p = folder / f"{time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(when))}_{reason}__lastexit_.tar.zst"
         p.write_bytes(b"x")
+        os.utime(p, (when, when))
         return p.name[:-len(".tar.zst")]
 
     def test_newer_root_backups_are_unknown(self):

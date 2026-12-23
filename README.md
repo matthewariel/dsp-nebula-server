@@ -701,7 +701,8 @@ the clock):
   without losing newer play. Load it from *Saves* when you like.
 - *Roll back*: puts that save back to that moment. What came after is replaced (a copy of it goes to the save's
   `previous/` folder). For the running save the newest progress is backed up first, and the server restarts for it, when nobody
-  is connected or now, as you choose (*Now* asks again when players would be disconnected).
+  is connected or now, as you choose (*Now* asks again when players would be disconnected). The backup you go back to is
+  not deleted for the new one, so there can be one more than *Backups to keep* until the next backup.
 - *Check file* reads a backup through to see that it is whole. A backup or a check that runs can be stopped (*Stop*).
 - Restores and imports run at the lowest priority while the game runs, at most 100 MB/s, and pause while the game
   saves.

@@ -171,8 +171,10 @@ renamed (or, after an error, written over `_autosave_errored` in place), and the
 does not touch them. Two guards keep a cut-short exit save from costing more than the play since the last autosave:
 
 - **Before the exit save** (`save_and_stop`, also before the restart for an update): `dsp-backup keep-exit` renames
-  the set `_lastexit_.*` (`.dsv`, `.server`, mod files; `save_set`) to `_lastexit_prev.*`, the `.dsv` last, and
-  removes any `_lastexit_prev.*` file the new set does not have. A rename: no time, no room, nothing to clean up. A
+  the set `_lastexit_.*` (`.dsv`, `.server`, mod files; `save_set`) to `_lastexit_prev.*`: first the older set's other
+  files go, then the `.dsv` is renamed (over the older one), then the rest. When it is killed halfway, `_lastexit_.dsv`
+  is gone and some of its files still have the old name: the next start (`world init`, `pick`; `finish_exit`)
+  renames those too, before a save is picked. A rename: no time, no room, nothing to clean up. A
   hard link would not do (the game's `FileMode.Create` truncates the shared inode), and a copy of a 12 GB save
   would eat the stop's time and need room. Only a complete `_lastexit_` is renamed; an incomplete one (an earlier
   stop cut short, its file never replaced) leaves `_lastexit_prev` as it is. The name has no dot, so it is a save
@@ -383,7 +385,7 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world new ID [--name TEXT]` / `world rename ID TEXT` | `id` (, `name`) |
 | `world delete ID --confirm ID` | `id`, `trash` |
 | `world restore BACKUP --new [--id ID] [--name TEXT]` | `id`, `backup`, `from_world`. The display name: TEXT, else ID when it is given and does not end like the default id (`-restored-<date>-<time>`), else `<name> (restored <time>)` |
-| `world restore BACKUP --over [--now [--force]]` | `id`, `backup`, `done` (true: an idle world, done now; false: a request for the running one), `signalled`. An idle world: unpacked and checked first without the worlds lock (100 MB/s and paused while the game saves, when it runs), then renames only under the lock, its old set held in `previous.restore/` until done (refused while a switch of that world is under way); a backup of no known world: `refused` |
+| `world restore BACKUP --over [--now [--force]]` | `id`, `backup`, `done` (true: an idle world, done now; false: a request for the running one), `signalled`. An idle world: unpacked and checked first without the worlds lock (100 MB/s and paused while the game saves, when it runs), then renames only under the lock, its old set held in `previous.restore/` until done; a stop halfway is finished or undone by the next `world init` (the file `.all` in there says that the old set is complete in it, so what lies in its place is the backup's) (refused while a switch of that world is under way); a backup of no known world: `refused` |
 | `world backups` | `folder`, `keep`, `backups` [{`name`, `world`, `legacy`, `reason`, `time`, `size`, `compressed`, `game_version`, `stem`, `play_time_h`}] |
 | `world restore BACKUP --over ... [--by web]` | also `world`: the world it restores over (the backup's own, not always the running one) |
 | `world verify BACKUP` | `backup`, `world`, `legacy`, `files`, `stem`, `game_version`; at the lowest priority and 100 MB/s |
@@ -879,7 +881,12 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   its time is the game's.
 - **Not slowing the game.** The worker opens all files of the set at once and reads through them, so a rename or
   delete does not change what it reads (no copy, no hard link). Size and time of each file are compared before and
-  after; a change discards the backup. It runs with nice 19, `SCHED_IDLE`, `ionice -c3` (every thread: they are all
+  after; a change discards the backup. Files of two saves never go into one backup: once all are open, their names must
+  still lead to the same files (the game may have renamed its autosaves in between), and the set must not be halfway
+  (`half_saved`). Nebula writes `_autosave_tmp.server` and renames it to `_autosave_0.server` before the game begins with
+  the `.dsv`, so for that long the `.server` is more than 5 s newer than the `.dsv` beside it. A backup made while the
+  game may run waits for that to end; after a minute without a write (a crash left it so) it takes what is there.
+  It runs with nice 19, `SCHED_IDLE`, `ionice -c3` (every thread: they are all
   started after that and inherit it), compresses in-process (`compression.zstd`) on `backup_threads` threads, reads at
   most 100 MB/s per thread and 400 MB/s in all in 4 MB chunks dropped from the page cache, writes with
   `fdatasync` and a cache drop every 64 MB, and pauses while `_autosave_tmp.*` exists or `_autosave_errored` is
@@ -919,12 +926,20 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   | 4 (zstd 19) | 148, 145, 140 MB | 100, 182, 410 MB | 76-113, 204-432, 710-870 MB | 51, 205, 1.1 GB (not used) |
 
 - **Format.** `<YYYY-MM-DD_HH-MM-SS>_<reason>_<name>.tar.zst` (zstd content checksum on) with `backup.json` last
-  (sha256 and size per file, the game version, tick and save time from the header, the compression); at
+  (`order`, `created`, sha256 and size per file, the game version, tick and save time from the header, the compression); at
   `BACKUP_COMPRESSION=0` a plain folder of the same name. `BACKUP_COMPRESSION` 1-4 are zstd levels 1, 3, 9, 19.
 - **Keeping.** After each backup: the newest `BACKUP_KEEP` of `start`/`hourly`/`restore`/`manual`, plus the newest
   `update`, plus the newest 3 `activity` (`ACTIVITY_KEEP`, not counted in `BACKUP_KEEP`; the disk-fit warning counts
   them while they are on), so a long building session never shortens the timed history or removes the start backup.
-  Only names of that form are deleted. At start the log has one line about the folder and, when `BACKUP_KEEP` times
+  Only names of that form are deleted. The newest is not the one with the latest name: names have the container's local
+  time, which goes back with another `TZ`, at the end of summer time and with a clock that was wrong at boot, and the
+  new backup would be deleted as the oldest. So each has an `order` in its `backup.json` and its `.<name>.meta.json`: the
+  time in seconds since 1970, and always at least one more than any other backup of the save (`next_backup`). Without it (1.1.0 and older)
+  `created` counts (UTC, in the same records), and for the archives of 1.0, which have no record next to them, the
+  file's own time, unless it is more than 27 hours from the name's. A name that is taken gets the next free second.
+  The backup just written, the one a restore reads next, and the one named in a waiting restore request are never
+  deleted, so there can be one more than `BACKUP_KEEP` until the next backup. A plain backup is renamed to
+  `.<name>.partial` before its files are deleted; what a kill leaves of it is removed at the keeper's start. At start the log has one line about the folder and, when `BACKUP_KEEP` times
   the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the
   page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
   disk the game saves to, or less than a tenth of the backups disk's size (at least 1 GB, at most 10 GB) free there:
