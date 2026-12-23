@@ -189,6 +189,9 @@
   .card.world.running { border-color: var(--ok-line); }
   .world-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
   .world-head b { font-family: var(--head); font-size: 18px; color: var(--bright); }
+  /* Set by a variable (ENV_WINS=on): greyed out, still readable. */
+  .setting.fixed input, .setting.fixed select, .setting.fixed textarea { opacity: .6; cursor: not-allowed; }
+  .fixed-note { padding: 8px 12px; border-left: 3px solid var(--line2); color: var(--soft); font-size: 14px; overflow-wrap: anywhere; }
   .badge { font: 500 11.5px/1.6 var(--body); padding: 0 8px; border-radius: 999px; border: 1px solid var(--line2);
            color: var(--muted); white-space: nowrap; }
   .badge.ok { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok-text); }
