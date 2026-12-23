@@ -37,6 +37,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -277,7 +278,7 @@ def build(root, specs):
     old_managed = (root / "managed.txt").read_text() if keep_old else ""
     prev = root / PREVIOUS
     if keep_old:
-        shutil.rmtree(prev, ignore_errors=True)
+        put_away(root, [prev] if prev.exists() else [])
         prev.mkdir()
     # From here until the last line the folder is neither the old profile nor the new one.
     (root / "managed.txt").write_text(INCOMPLETE)
@@ -312,6 +313,18 @@ def prune(root):
                 old.unlink()
 
 
+def put_away(root, entries):
+    """Deletes ENTRIES of ROOT, moved aside first: on an Unraid user share (FUSE) a folder cannot be removed while somebody has
+    a file in it open, but it can be renamed. What stays that way goes the next time."""
+    cache = root / "cache"
+    cache.mkdir(exist_ok=True)
+    gone = Path(tempfile.mkdtemp(prefix="old-", dir=cache))
+    for entry in entries:
+        entry.rename(gone / entry.name)
+    for old in cache.glob("old-*"):
+        shutil.rmtree(old, ignore_errors=True)
+
+
 def rollback(root):
     """Puts the profile the last build replaced back in place. The current one is removed."""
     root = Path(root)
@@ -319,15 +332,13 @@ def rollback(root):
     if not complete(prev):
         raise Problem("there is no previous mod profile to go back to")
     (root / "managed.txt").write_text(INCOMPLETE)
-    for entry in root.iterdir():
-        if entry.name not in KEEP and entry.name != "managed.txt":
-            shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+    put_away(root, [entry for entry in root.iterdir() if entry.name not in KEEP and entry.name != "managed.txt"])
     managed = (prev / "managed.txt").read_text()
     for entry in prev.iterdir():
         if entry.name != "managed.txt":
             entry.rename(root / entry.name)
-    shutil.rmtree(prev)
     (root / "managed.txt").write_text(managed)
+    shutil.rmtree(prev, ignore_errors=True)
     print(f"Mods: went back to Nebula {lock_versions(root / 'profile.lock').get(NEBULA, 'none')}", flush=True)
 
 

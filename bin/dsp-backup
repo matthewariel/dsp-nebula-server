@@ -323,8 +323,18 @@ def threads_for(setting, cpus, step=DEFAULT_STEP, quota=False):
 def read_json_checked(path):
     """(object, problem): ({}, "") when PATH is missing; ({}, why) when it is there but cannot be read or is not a
     JSON object (a hand edit, a file owned by root, a write cut short)."""
+    path = Path(path)
     try:
-        data = json.loads(Path(path).read_text())
+        for more in range(4, -1, -1):
+            try:
+                data = json.loads(path.read_text())
+                break
+            except OSError as err:
+                # On an Unraid user share (FUSE) a file that is just being replaced can look gone for a moment. Its folder tells.
+                if err.errno not in (errno.ENOENT, errno.ESTALE) or not more or not any(
+                        n == path.name or n.startswith(".fuse_hidden") for n in os.listdir(path.parent)):
+                    raise
+                time.sleep(0.01)
     except FileNotFoundError:
         return {}, ""
     except OSError as err:
@@ -1557,7 +1567,7 @@ def prune(cfg, spare=()):
                 half = path.with_name(f".{path.name}.partial")
                 shutil.rmtree(half, ignore_errors=True)
                 os.replace(path, half)
-                shutil.rmtree(half)
+                rmtree_open(half)
             else:
                 path.unlink()
         except FileNotFoundError:
@@ -1568,6 +1578,19 @@ def prune(cfg, spare=()):
         meta_path(path).unlink(missing_ok=True)
         gone.append(name)
     return gone
+
+
+ROOM_BACK_S = 10  # an Unraid user share (FUSE) gives the room of a deleted backup back a moment later
+
+
+def rmtree_open(folder):
+    """Deletes FOLDER. On an Unraid user share (FUSE) a file that somebody has open stays in it until it is closed, and the
+    folder with it: that is no failure, the next start takes the rest (clear_partials, recover)."""
+    try:
+        shutil.rmtree(folder)
+    except OSError as err:
+        if err.errno != errno.ENOTEMPTY:
+            raise
 
 
 def free_bytes(path):
@@ -1996,7 +2019,9 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False, 
         # Backups to keep may be lower than when these were made: what is over it goes now, or it would never go.
         if why and cfg.on and (gone := prune(cfg, (spare,))):
             log(f"Backups: removed {len(gone)} older (keeping {cfg.keep}), as {why}")
-            why = room_for(cfg, estimate_one(cfg, dsv_size) + extra_room, dsv_size)
+            until = time.monotonic() + ROOM_BACK_S
+            while (why := room_for(cfg, estimate_one(cfg, dsv_size) + extra_room, dsv_size)) and time.monotonic() < until:
+                time.sleep(0.2)
     except OSError as err:
         log(f"Backups: cannot use the backups folder {cfg.backups} ({err.strerror or err}); no backup of {stem}.")
         note_skip(cfg, reason, f"cannot use the backups folder ({err.strerror or err})")
@@ -2030,7 +2055,11 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False, 
     state_write(cfg, last_identity=identity(header), last_name=name, last_at=time.time(), activity_held=False, skipped=None,
                 **timed)
     gone = prune(cfg, (cfg.backups / name, spare))
-    saved = f", {100 - 100 * size / max(1, sum(p.stat().st_size for p in files)):.0f}% smaller" if cfg.level is not None else ""
+    try:
+        whole = sum(p.stat().st_size for p in files)
+    except OSError:
+        whole = 0  # the game has replaced one of them meanwhile
+    saved = f", {100 - 100 * size / whole:.0f}% smaller" if cfg.level is not None and whole else ""
     log(f"Backups: {name} ({human(size)}{saved}, {time.monotonic() - t0:.0f} s)"
         + (f"; removed {len(gone)} older" if gone else ""))
     return name
@@ -2253,7 +2282,7 @@ def restore_it(cfg, name):
         for p in parts:
             target = cfg.saves / (new + p.name[len(stem):])
             try:
-                os.link(p, target)  # never over an existing file
+                rename_new(p, target)  # never over an existing file; not by a hard link: Unraid can have them switched off
             except FileExistsError:
                 raise SystemExit(f"Backups: {target.name} exists already; nothing more restored")
     finally:
@@ -4911,7 +4940,7 @@ class MoveBackups:
             else:
                 gone = src.with_name(f".{src.name}{DELETING}")
                 rename_new(aside, gone)
-                shutil.rmtree(gone)
+                rmtree_open(gone)
         except OSError as err:
             raise Left(f"it was copied, but the old one could not be deleted ({err.strerror or err})")
         if os.path.lexists(meta_path(dst)):

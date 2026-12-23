@@ -989,13 +989,98 @@ class Disk(Base):
         name, err = quiet(bk.backup_set, cfg, "hourly", stem)
         self.assertEqual((name, there()), ("", have))
         # Not enough yet: the ones over it go, the ones to keep stay, and so does the one a restore is about to read.
-        name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=4), "restore", stem, spare=self.backups / have[0])
+        with mock.patch.object(bk, "ROOM_BACK_S", 0):
+            name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=4), "restore", stem, spare=self.backups / have[0])
         self.assertEqual((name, there()), ("", have[:1] + have[2:]))
         self.assertIn("Backups: removed 1 older (keeping 4), as it would leave less than 5.0 GB free", err)
         self.assertIn("Backups: skipped a backup of _autosave_0", err)
         name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=2), "hourly", stem)
         self.assertEqual(there(), sorted([have[5], name]))
         self.assertIn("removed 3 older (keeping 2)", err)
+
+
+class UserShare(Base):
+    """What an Unraid user share (FUSE) does otherwise. tests/torture_backup.py runs on such a file system in GitHub's checks
+    (scripts/test-user-share.sh); these are the cases that need more luck."""
+
+    def test_a_file_that_is_just_being_replaced(self):
+        """It can look gone for a moment. Missing settings mean the defaults, and those would delete backups."""
+        path = Path(self.tmp.name) / "settings.json"
+        path.write_text('{"backup_keep": 100}')
+        real, gone = Path.read_text, []
+
+        def read_text(p, *a, **kw):
+            if p == path and len(gone) < 2:
+                gone.append(1)
+                raise OSError((bk.errno.ENOENT, bk.errno.ESTALE)[len(gone) - 1], "gone", str(p))
+            return real(p, *a, **kw)
+        with mock.patch.object(Path, "read_text", read_text):
+            self.assertEqual(bk.read_json_checked(path), ({"backup_keep": 100}, ""))
+        self.assertEqual(len(gone), 2)
+        # In the moment itself only the old file is there, under the name the library gives it.
+        path.rename(path.with_name(".fuse_hidden0000000300000001"))
+        with mock.patch.object(bk.time, "sleep", lambda s: path.write_text('{"backup_keep": 7}')):
+            self.assertEqual(bk.read_json_checked(path), ({"backup_keep": 7}, ""))
+        # Really missing, with and without its folder: at once.
+        path.unlink()
+        path.with_name(".fuse_hidden0000000300000001").unlink()
+        with mock.patch.object(bk.time, "sleep", side_effect=AssertionError("waited")):
+            self.assertEqual(bk.read_json_checked(path), ({}, ""))
+            self.assertEqual(bk.read_json_checked(path.parent / "no" / "x.json"), ({}, ""))
+            self.assertIn("cannot be read", bk.read_json_checked(path.parent)[1])
+
+    def test_room_that_comes_back_a_moment_later(self):
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0, BACKUP_KEEP=3)
+        for n in range(3):
+            with mock.patch.object(bk.time, "time", lambda n=n: 1_800_000_000 + 60 * n):
+                quiet(bk.backup_set, cfg, "hourly", stem)
+        says = iter(["no room", "no room", "no room", ""])
+        with mock.patch.object(bk, "room_for", lambda *a, **kw: next(says)), mock.patch.object(bk.time, "sleep", lambda s: None):
+            name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=2), "hourly", stem)
+        self.assertTrue(name)
+        self.assertNotIn("skipped", err)
+
+    def test_an_old_backup_that_somebody_reads(self):
+        """A plain folder with an open file cannot be removed yet: the new backup is made all the same."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0, BACKUP_KEEP=1)
+        with mock.patch.object(bk.time, "time", lambda: 1_800_000_000):
+            old = quiet(bk.backup_set, cfg, "hourly", stem)[0]
+        real, why = shutil.rmtree, [bk.errno.ENOTEMPTY]
+
+        def rmtree(p, *a, **kw):
+            if Path(p).name == f".{old}.partial" and Path(p).exists():
+                raise OSError(why[0], "Directory not empty", str(p))
+            return real(p, *a, **kw)
+        with mock.patch.object(bk.shutil, "rmtree", rmtree):
+            name, err = quiet(bk.backup_set, cfg, "hourly", stem)
+            self.assertTrue(name)
+            self.assertIn("removed 1 older", err)
+            self.assertEqual([x[0] for x in bk.own_entries(cfg)], [name])
+            why[0] = bk.errno.EACCES  # anything else is still an error
+            with self.assertRaises(PermissionError):
+                bk.rmtree_open(self.backups / f".{old}.partial")
+
+    def test_restore_without_hard_links(self):
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        name = quiet(bk.backup_set, cfg, "manual", stem)[0]
+        with mock.patch.object(bk.os, "link", side_effect=OSError(bk.errno.EOPNOTSUPP, "Operation not supported")):
+            new = quiet(bk.restore, cfg, name)[0]
+        for ext in (".dsv", ".server", ".moddsv"):
+            self.assertEqual((self.saves / f"{new}{ext}").read_bytes(), (self.saves / f"{stem}{ext}").read_bytes())
+        self.assertEqual([p.name for p in self.saves.iterdir() if p.name.startswith(".")], [])
+
+    def test_a_save_replaced_just_after_its_backup(self):
+        """Only the log line wants its size again: the backup is made, and that is no error."""
+        stem, real = self.save(), bk.write_backup
+
+        def write_backup(*a, **kw):
+            r = real(*a, **kw)
+            (self.saves / f"{stem}.server").unlink()
+            return r
+        with mock.patch.object(bk, "write_backup", write_backup):
+            name, err = quiet(bk.backup_set, self.cfg(), "hourly", stem)
+        self.assertTrue(name)
+        self.assertRegex(err, rf"Backups: {name} \(\d+ kB, \d+ s\)")
 
 
 @needs_zstd

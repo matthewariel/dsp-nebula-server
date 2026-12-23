@@ -11,6 +11,7 @@ import unittest
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 _path = str(Path(__file__).resolve().parent.parent / "bin" / "dsp-mods")
@@ -244,6 +245,32 @@ class Build(unittest.TestCase):
         # The next build prunes the zips that only the 0.9.28 profile used.
         self.build("nebula-NebulaMultiplayerMod-0.9.27", "some-Extra-1.0.0")
         self.assertNotIn("cache/nebula-NebulaMultiplayerMod-0.9.28.zip", tree(self.root))
+
+    def test_a_folder_that_cannot_be_removed_yet(self):
+        """An open file on an Unraid user share keeps its folder until it is closed: neither an update nor a roll back fails."""
+        self.build("nebula-NebulaMultiplayerMod-0.9.27")
+        self.build("nebula-NebulaMultiplayerMod-0.9.28")
+        real = mods.shutil.rmtree
+
+        def rmtree(path, ignore_errors=False, **kw):
+            path = Path(path)
+            if path.exists() and path.name != ".build":
+                (path / ".fuse_hidden01").touch()
+                if not ignore_errors:
+                    raise OSError(39, "Directory not empty", str(path))
+        with mock.patch.object(mods.shutil, "rmtree", rmtree):
+            self.build("nebula-NebulaMultiplayerMod-0.9.27")
+            self.assertEqual(mods.lock_versions(self.root / ".previous" / "profile.lock")["nebula-NebulaMultiplayerMod"], "0.9.28")
+            with redirect_stdout(io.StringIO()):
+                mods.rollback(self.root)
+        self.assertEqual(mods.lock_versions(self.root / "profile.lock")["nebula-NebulaMultiplayerMod"], "0.9.28")
+        self.assertTrue((self.root / "BepInEx" / "core").is_dir())
+        self.assertTrue(mods.complete(self.root))
+        # What stayed goes the next time.
+        self.assertTrue(list((self.root / "cache").glob("old-*")))
+        self.build("nebula-NebulaMultiplayerMod-0.9.27")
+        self.assertEqual(list((self.root / "cache").glob("old-*")), [])
+        self.assertIs(mods.shutil.rmtree, real)
 
     def test_rollback_without_previous(self):
         with self.assertRaises(mods.Problem):

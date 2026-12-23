@@ -132,6 +132,14 @@ the README and the setup page's note point to it. Two checks in the container:
 A pool path shows up in `mountinfo` as the pool's own file system (`btrfs`, `xfs`,
 `zfs`), and then nothing is said.
 
+A user share also treats open files in its own way (libfuse without `hard_remove`): a file that is deleted, or replaced by a rename,
+while somebody has it open stays in its folder as `.fuse_hidden...` until it is closed. So a folder with such a file cannot be
+removed yet, a replaced file is missing for a moment, and the room of a deleted one comes back a little later. Hard links can be
+switched off in Unraid's settings. What follows from that: `read_json_checked` reads again when the file seems to be missing
+but its folder shows it (missing settings would mean the defaults, and fewer backups to keep), `rmtree_open` and `put_away`
+(`bin/dsp-mods`) do not fail on a folder that cannot go yet, and `backup_set` waits up to 10 s for the room of what it
+deleted. The backup scenarios run on such a file system too (`scripts/test-user-share.sh`).
+
 ## Server settings
 
 The README lists the settings (all in the WebUI) and the variables that seed them. `STOP_WAIT` (seconds to wait
