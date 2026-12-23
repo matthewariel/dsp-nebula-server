@@ -86,7 +86,7 @@ WITHOUT = [
      [("        if half or now.keys() != {n for n, _, _ in out} or not all(same_file(st, now[n]) for n, _, st in out):\n",
        "        if False:\n")]),
     ("a plain backup is deleted under its own name",
-     [("                os.replace(path, half)\n                shutil.rmtree(half)\n", "                shutil.rmtree(path)\n")]),
+     [("                os.replace(path, half)\n                rmtree_open(half)\n", "                shutil.rmtree(path)\n")]),
     ("what a restore that was cut short brought in stays", [("            (hold / HELD_ALL).touch()\n", "            pass\n")]),
     ("the save the game writes while closing, without the players, is loaded",
      [('    if newest.name != "_autosave_errored.dsv":\n        return newest\n', "    return newest\n")]),
@@ -152,6 +152,7 @@ def main(argv):
     ap.add_argument("--count", type=int, default=1500)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--only", default="")
+    ap.add_argument("--fits", action="store_true", help="only look whether every step still fits dsp-backup (GitHub's checks do)")
     a = ap.parse_args(argv)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     text = Path(a.dsp_backup).read_text()
@@ -162,6 +163,8 @@ def main(argv):
         print("This dsp-backup does not move old backups yet; the steps of the move are left out.")
     steps = [x for x in steps if a.only in x[0]]
     bodies = [change(text, changes, name) for name, changes in steps]  # all of them fit, before the long part
+    if a.fits:
+        return print(f"all {len(steps)} steps fit") or 0
     base, missed, left_out, most = Path(tempfile.mkdtemp(prefix="dsp-prove-")), [], [], 0
     mounts = torture.Program(Path(a.dsp_backup)).disk
 

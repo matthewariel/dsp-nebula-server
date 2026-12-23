@@ -202,6 +202,7 @@ check "release notes: a non-empty line follows \"## Changes\"" '[[ -n "$(sed -n 
 game_pin="$(sed -n "s/^ARG DSP_GAME_VERSION=//p" Dockerfile)"; nebula_pin="$(sed -n "s/^ARG NEBULA_VERSION=//p" Dockerfile)"
 check "release notes: first line names the pinned game and Nebula" '[[ "$(head -n 1 <<<"$notes")" == "**For Dyson Sphere Program $game_pin and Nebula $nebula_pin** (tested together; the container keeps both up to date by itself)" ]]'
 check "release notes: then the Wine version" '[[ "$(sed -n 3p <<<"$notes")" == "Wine 9.99" ]]'
+check "the proof of the backup scenarios fits this dsp-backup (tests/torture_prove.py)" 'python3 tests/torture_prove.py --fits'
 check "workflow runs the backup scenarios, with new numbers every time" 'grep -qE "run: python3 tests/torture_backup.py --seconds 60$" .github/workflows/build.yml'
 # An action is left out when dsp-backup lacks its command, so a changed help text must not switch actions off unseen.
 check "the backup scenarios leave no action out for a command that is there" '! python3 tests/torture_backup.py --list | sed -n "s/.*has no .world \([a-z-]*\).*/\1/p" | grep -qFf - bin/dsp-backup'
