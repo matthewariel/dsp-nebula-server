@@ -139,6 +139,8 @@ world_apply() {
   DSP_SWITCH_FAILED="$(json_get switch_failed <<<"$out")"
   export DSP_WORLD DSP_SWITCHING DSP_SWITCH_FAILED
   if ((rc == 3)); then needs_attention "$(json_get error <<<"$out")"; fi
+  # Any other failure with the switch still to be done: the Save folder may be half switched, and the game would start a new one.
+  if ((rc != 0)) && [[ -f /data/.world-request.json ]]; then needs_attention "the switch did not finish (exit $rc); the log says why"; fi
 }
 # Worlds, before anything else and with the game stopped: the folders, 1.0's saves as world main (nothing moves),
 # the import folder, a pending switch (finished first: SAVE never replaces it), then SAVE once per value (a world id

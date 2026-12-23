@@ -31,6 +31,7 @@ Which game build a Nebula release needs: Thunderstore's changelog for that versi
 X"), else the CHANGELOG.md in the zip, else the one build number in NebulaPatcher.dll.
 """
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -320,7 +321,12 @@ def put_away(root, entries):
     cache.mkdir(exist_ok=True)
     gone = Path(tempfile.mkdtemp(prefix="old-", dir=cache))
     for entry in entries:
-        entry.rename(gone / entry.name)
+        try:
+            entry.rename(gone / entry.name)
+        except OSError as err:
+            if err.errno != errno.EXDEV:  # the cache folder may be mounted from elsewhere
+                raise
+            shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
     for old in cache.glob("old-*"):
         shutil.rmtree(old, ignore_errors=True)
 

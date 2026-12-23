@@ -320,6 +320,17 @@ def threads_for(setting, cpus, step=DEFAULT_STEP, quota=False):
     return max(1, min(n, THREADS_AT_STEP.get(step, THREADS_MAX)))
 
 
+def just_replaced(path):
+    """PATH could not be found a moment ago: is it there again, or its old version, which is still open somewhere?"""
+    for n in os.listdir(path.parent):
+        try:
+            if n == path.name or n.startswith(".fuse_hidden") and abs(time.time() - os.lstat(path.parent / n).st_ctime) < 5:
+                return True
+        except OSError:
+            continue  # gone meanwhile
+    return False
+
+
 def read_json_checked(path):
     """(object, problem): ({}, "") when PATH is missing; ({}, why) when it is there but cannot be read or is not a
     JSON object (a hand edit, a file owned by root, a write cut short)."""
@@ -331,8 +342,7 @@ def read_json_checked(path):
                 break
             except OSError as err:
                 # On an Unraid user share (FUSE) a file that is just being replaced can look gone for a moment. Its folder tells.
-                if err.errno not in (errno.ENOENT, errno.ESTALE) or not more or not any(
-                        n == path.name or n.startswith(".fuse_hidden") for n in os.listdir(path.parent)):
+                if err.errno not in (errno.ENOENT, errno.ESTALE) or not more or not just_replaced(path):
                     raise
                 time.sleep(0.01)
     except FileNotFoundError:
@@ -2282,7 +2292,12 @@ def restore_it(cfg, name):
         for p in parts:
             target = cfg.saves / (new + p.name[len(stem):])
             try:
-                rename_new(p, target)  # never over an existing file; not by a hard link: Unraid can have them switched off
+                try:
+                    os.link(p, target)  # never over an existing file, in one step on every file system
+                except FileExistsError:
+                    raise
+                except OSError:  # Unraid can have hard links switched off
+                    rename_new(p, target)
             except FileExistsError:
                 raise SystemExit(f"Backups: {target.name} exists already; nothing more restored")
     finally:
@@ -5361,8 +5376,11 @@ def world_main(cfg, argv):
                 else:
                     why = f"the switch stopped halfway: {type(err).__name__}: {err}"
                 w.unlock()
-                w.set_state(needs_attention={"world": (w.request() or {}).get("to", ""), "error": why,
-                                             "at": int(time.time())})
+                try:
+                    w.set_state(needs_attention={"world": (w.request() or {}).get("to", ""), "error": why,
+                                                 "at": int(time.time())})
+                except OSError as err:  # a full disk takes this too; exit 3 all the same, or the server would start a new game
+                    log(f"WARNING: Saves: could not note that: {err.strerror or err}")
                 log(f"Saves: ERROR: {why}. It goes on from there at the next try (a restart, or a new request).")
                 return out({"applied": False, "error": why, "active": w.active()}, None, 3)
             if r.get("needs_attention"):

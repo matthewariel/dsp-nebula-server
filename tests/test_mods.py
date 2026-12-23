@@ -272,6 +272,23 @@ class Build(unittest.TestCase):
         self.assertEqual(list((self.root / "cache").glob("old-*")), [])
         self.assertIs(mods.shutil.rmtree, real)
 
+    def test_a_cache_folder_from_elsewhere(self):
+        """On another file system nothing can be renamed into it."""
+        self.build("nebula-NebulaMultiplayerMod-0.9.27")
+        real = Path.rename
+
+        def rename(path, target):
+            if (self.root / "cache") in Path(target).parents:
+                raise OSError(18, "Invalid cross-device link")
+            return real(path, target)
+        with mock.patch.object(Path, "rename", rename):
+            for ver in ("0.9.28", "0.9.27"):
+                self.build(f"nebula-NebulaMultiplayerMod-{ver}")
+            with redirect_stdout(io.StringIO()):
+                mods.rollback(self.root)
+        self.assertEqual(mods.lock_versions(self.root / "profile.lock")["nebula-NebulaMultiplayerMod"], "0.9.28")
+        self.assertTrue(mods.complete(self.root))
+
     def test_rollback_without_previous(self):
         with self.assertRaises(mods.Problem):
             mods.rollback(self.root)

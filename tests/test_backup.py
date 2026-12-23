@@ -1021,9 +1021,13 @@ class UserShare(Base):
         path.rename(path.with_name(".fuse_hidden0000000300000001"))
         with mock.patch.object(bk.time, "sleep", lambda s: path.write_text('{"backup_keep": 7}')):
             self.assertEqual(bk.read_json_checked(path), ({"backup_keep": 7}, ""))
-        # Really missing, with and without its folder: at once.
+        # Really missing, with and without its folder, or with an old one that was left behind: at once.
         path.unlink()
-        path.with_name(".fuse_hidden0000000300000001").unlink()
+        left = path.with_name(".fuse_hidden0000000300000001")
+        with mock.patch.object(bk.time, "time", lambda: left.stat().st_ctime + 60), \
+                mock.patch.object(bk.time, "sleep", side_effect=AssertionError("waited")):
+            self.assertEqual(bk.read_json_checked(path), ({}, ""))
+        left.unlink()
         with mock.patch.object(bk.time, "sleep", side_effect=AssertionError("waited")):
             self.assertEqual(bk.read_json_checked(path), ({}, ""))
             self.assertEqual(bk.read_json_checked(path.parent / "no" / "x.json"), ({}, ""))
@@ -2997,6 +3001,23 @@ class WorldCommands(WBase):
         rc, out, _ = self.run_cli("apply", "--json")
         self.assertEqual((rc, out["applied"], out["active"]), (0, True, "two"))
         self.assertNotIn("needs_attention", self.w().state())
+
+    def test_apply_stopped_by_a_full_disk(self):
+        """Nothing can be written any more, not even that the save needs attention: exit 3 all the same."""
+        w = self.w()
+        w.make_world("two", "Two", "t")
+        self.set_of(self.root / "worlds" / "two", "two")
+        quiet(w.load, "two")
+        full = OSError(28, "No space left on device")
+        out = io.StringIO()
+        with mock.patch.object(bk, "move_file", side_effect=full), mock.patch.object(bk.Worlds, "set_state", side_effect=full), \
+                redirect_stdout(out):
+            rc, err = quiet(bk.world_main, bk.Config(), ["apply", "--json"])
+        got = json.loads(out.getvalue())
+        self.assertEqual((rc, got["ok"], got["active"]), (3, False, "main"))
+        self.assertIn("No space left on device", got["error"])
+        self.assertIn("could not note that", err)
+        self.assertTrue(quiet(self.w().apply)[0]["applied"])
 
     def test_trash_purge(self):
         w = self.w()

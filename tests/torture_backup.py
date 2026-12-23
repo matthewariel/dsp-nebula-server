@@ -1305,11 +1305,13 @@ class Scenario:
                 try:
                     have = self.look_backups().values() if end == "done" else ()
                     if any(b.content == want and b.reason == "start" for b in have):
-                        while time.monotonic() - t0 < 60 and any(self.backups.glob("*/.stage-*")):
-                            time.sleep(0.05)  # on a busy machine it is still tidying up
-                        time.sleep(0.3)  # the prune and the record
+                        # The worker still deletes what is over the number to keep, on a slow disk for some seconds.
+                        while time.monotonic() - t0 < 60 and any(
+                                x.read_text().strip() for x in Path(f"/proc/{p.pid}/task").glob("*/children")):
+                            time.sleep(0.05)
+                        time.sleep(0.3)  # the record
                         break
-                except FileNotFoundError:  # deleted while it was looked at
+                except (FileNotFoundError, ProcessLookupError):  # deleted, or gone, while it was looked at
                     pass
                 time.sleep(0.05)
             if end == "all":

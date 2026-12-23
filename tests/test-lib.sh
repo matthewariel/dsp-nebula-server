@@ -917,6 +917,19 @@ eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply
 eq "worlds: a pending request is applied before SAVE" yes "$(before '  if [[ -f /data/.world-request.json ]]; then world_apply; fi' 'dsp-backup world save-var "$SAVE"')"
 eq "worlds: the final apply comes after SAVE" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply --final')"
 eq "worlds: world_apply passes its flag on" 1 "$(grep -cF 'out="$(dsp-backup world apply --json "$@")"' "$srv")"
+# A switch that failed in any way: the server waits, it never goes on to a new game (exit 3 is what dsp-backup gives, anything else is a crash).
+apply_ends() (  # apply_ends CODE REQUEST: what world_apply does when `world apply` ends with CODE; REQUEST yes: it is still to be done
+  d="$(mktemp -d)"; trap 'rm -rf "$d"' EXIT
+  [[ "$2" == yes ]] && echo '{"to": "b"}' >"$d/.world-request.json"
+  login_status() { :; }; needs_attention() { echo "waits: $1"; exit; }; json_get() { [[ "$1" == error ]] && echo "disk full"; return 0; }
+  dsp-backup() { return "$code"; }; code="$1"
+  eval "$(sed -n '/^world_apply() {$/,/^}$/p' "$srv" | sed "s#/data/#$d/#g")"
+  world_apply; echo "goes on"
+)
+eq "worlds: apply went well" "goes on" "$(apply_ends 0 no)"
+eq "worlds: apply stopped halfway: waits" "waits: disk full" "$(apply_ends 3 yes)"
+eq "worlds: apply crashed with the switch still to be done: waits" "waits: the switch did not finish (exit 1); the log says why" "$(apply_ends 1 yes)"
+eq "worlds: apply failed with nothing to be done: goes on" "goes on" "$(apply_ends 2 no)"
 eq "settings: WEBUI_PIN is only warned about and unset (the PIN is set in the WebUI only)" 3 "$(cat "$here"/../bin/*.sh "$here"/../bin/dsp-backup "$here"/../bin/dsp-web | grep -c WEBUI_PIN)"
 eq "settings: WEBUI_PIN leaves the environment before the game starts" yes "$(before 'unset WEBUI_PIN' '  first_run')"
 eq "settings: a set WEBUI_PIN is named in the log" 1 "$(grep -cF 'log "WebUI: WEBUI_PIN in the template is no longer used' "$srv")"
