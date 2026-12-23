@@ -229,6 +229,11 @@ eq('old backups: from and to', '6 older backups (29.0 GB) move from the Unraid s
 eq('old backups: nothing over the limit, nothing said', 3, V.oldBackups(OLD(old6), 12).lines.length);
 eq('old backups: over the limit', ['4 of them are over Backups to keep (12): the next backup deletes them. To keep them, raise Backups to keep first.', '1 of other saves is over it too, and goes once those saves run.'],
   V.oldBackups(OLD({ ...old6, over: 4, over_later: 1 }), 12).lines.slice(1, 3));
+eq('old backups: some cannot be moved', ['6 older backups (29.0 GB) are still in Appdata.', '1 more backup in Appdata cannot be moved: main/x (it is odd).'],
+  ((o) => [o.text, o.stay])(V.oldBackups(OLD({ ...old6, stay: [{ name: 'main/x', why: 'it is odd' }] }), 12)));
+eq('old backups: only such ones: no offer', ['', '2 backups in Appdata cannot be moved: a (w), b (w).'],
+  ((o) => [o.text, o.stay])(V.oldBackups(OLD({ ...old6, count: 0, size: 0, stay: [{ name: 'a', why: 'w' }, { name: 'b', why: 'w' }] }), 12)));
+eq('old backups: all can be moved', '', V.oldBackups(OLD({ ...old6, stay: [] }), 12).stay);
 eq('old backups: all over', true, V.oldBackups(OLD({ ...old6, over: 6 }), 12).lines[1].startsWith('All of them are over'));
 eq('old backups: no offer while they are moved', [null, false], [V.oldBackups(OLD(old6, { job: { id: 1, kind: 'move', running: true } })), V.oldBackups(OLD(old6, { job: { id: 1, kind: 'verify', running: true } })) === null]);
 const MV = (r, more = {}) => V.jobView({ id: 1, kind: 'move', label: '', running: false, exit: 0, result: { ok: true, moved: 6, bytes: 29e9, left: [], stopped: '', cancelled: false, over: 0, over_later: 0, ...r }, ...more }, 'server');

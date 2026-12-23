@@ -1299,7 +1299,8 @@ function backupSettings(g) {
   return h('section', { class: 'card', oninput: estimate }, h('h2', {}, 'Backup settings'),
     place.advice ? h('div', { class: 'banner warn' }, h('b', {}, `Backups take ${fmtBytes(disk.used)}`), h('span', {}, place.advice), h('ol', { class: 'steps' }, place.steps.map((x) => h('li', {}, x)))) : null,
     place.line ? h('p', { class: 'muted small', id: 'backups-place' }, place.line) : null,
-    old ? h('div', { class: 'banner', id: 'backups-old' }, h('span', {}, old.text), disabledBtn('Move them here', can(state, 'move'), () => moveBackups(old))) : null,
+    old && old.text ? h('div', { class: 'banner', id: 'backups-old' }, h('span', {}, old.text), disabledBtn('Move them here', can(state, 'move'), () => moveBackups(old))) : null,
+    old && old.stay ? h('p', { class: 'muted small', id: 'backups-stay' }, old.stay) : null,
     fixedLine(v.backups),
     h('div', { class: 'pair' }, rows.backups_on, rows.backup_activity, rows.backup_every, rows.backup_keep, rows.backup_compression, rows.backup_threads),
     h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok || v.backups.every((r) => r.fixed), onclick: save }, 'Save backup settings')));

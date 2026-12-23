@@ -1062,7 +1062,8 @@ class App:
                                  or bool(a and b and a["folder"] == b["folder"]))
 
     def old_backups(self, cfg):
-        """Backups still in the old folder (Appdata) that can be moved: {count, size, over, over_later, place}, or None."""
+        """Backups still in the old folder (Appdata) that can be moved: {count, size, over, over_later, stay, place}, or
+        None."""
         old = self.bk.old_backups(cfg)
         return old and {**old, "place": backups_place(cfg.worlds, self.bk.old_root(cfg))}
 

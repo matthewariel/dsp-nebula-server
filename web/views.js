@@ -847,14 +847,18 @@ export function backupsPlace(disk) {
 }
 const placeText = (p) => (p.share ? `the Unraid share ${p.share} (/mnt/user${p.folder})` : p.folder);
 
-// Backups still in the old folder (state.disk.backups.old), once Backups points elsewhere: { text, title, lines } for the
-// offer and its dialog, or null (none, or they are being moved now). KEEP: Backups to keep.
+// Backups still in the old folder (state.disk.backups.old), once Backups points elsewhere: { text, title, lines, stay } for
+// the offer and its dialog, or null (none, or they are being moved now). KEEP: Backups to keep. TEXT '': nothing to
+// offer; STAY: the line on those that cannot be moved, or ''.
 export function oldBackups(state, keep) {
   const b = (state && state.disk && state.disk.backups) || {}, o = b.old;
   const job = state && state.job;
-  if (!o || !o.count || (job && job.running && job.kind === 'move')) return null;
+  const stays = (o && o.stay) || [];
+  if (!o || !(o.count || stays.length) || (job && job.running && job.kind === 'move')) return null;
+  const stay = stays.length ? `${stays.length} ${o.count ? 'more ' : ''}backup${stays.length === 1 ? '' : 's'} in Appdata cannot be moved: ${leftNames(stays)}.` : '';
+  if (!o.count) return { text: '', title: '', lines: [], stay };
   const one = o.count === 1, what = `${o.count} older backup${one ? '' : 's'} (${fmtBytes(o.size)})`;
-  return { text: `${what} ${one ? 'is' : 'are'} still in Appdata.`, title: one ? 'Move the old backup here' : 'Move the old backups here',
+  return { stay, text: `${what} ${one ? 'is' : 'are'} still in Appdata.`, title: one ? 'Move the old backup here' : 'Move the old backups here',
     lines: [
       `${what} ${one ? 'moves' : 'move'} from ${o.place ? placeText(o.place) : 'the old folder in Appdata'} to ${b.place ? placeText(b.place) : 'the new Backups folder'}.`,
       ...overKeep(o, keep, `${one ? 'It is' : o.over === o.count ? 'All of them are' : `${o.over} of them ${o.over === 1 ? 'is' : 'are'}`}`),
@@ -871,6 +875,9 @@ function overKeep(o, keep, who) {
   return out;
 }
 
+// The backups a move left, with why: the first three. LEFT: [{ name, why }].
+const leftNames = (left) => left.slice(0, 3).map((x) => `${x.name} (${x.why})`).join(', ') + (left.length > 3 ? `, and ${left.length - 3} more (see the log)` : '');
+
 function movedText(r) {
   const n = (x) => `${x} backup${x === 1 ? '' : 's'}`;
   const out = [r.moved ? `Moved ${n(r.moved)} (${fmtBytes(r.bytes)}).` : 'No backups were moved.'];
@@ -878,7 +885,7 @@ function movedText(r) {
   if (r.stopped) out.push(`Stopped: ${r.stopped}.`);
   const left = r.left || [];
   if (left.length) {
-    out.push(`${n(left.length)} stayed in the old folder: ${left.slice(0, 3).map((x) => `${x.name} (${x.why})`).join(', ')}${left.length > 3 ? `, and ${left.length - 3} more (see the log)` : ''}.`);
+    out.push(`${n(left.length)} stayed in the old folder: ${leftNames(left)}.`);
   }
   return [...out, ...overKeep(r, NaN, `${r.over} of the moved ones ${r.over === 1 ? 'is' : 'are'}`)].join(' ');
 }

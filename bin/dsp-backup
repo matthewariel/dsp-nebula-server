@@ -3993,7 +3993,9 @@ Backups are in the backups folder, one subfolder per save. Never change anything
 #   1. Both paths may lead to one real folder (Unraid: /mnt/cache/appdata/... and /mnt/user/appdata/...), with
 #      nothing in stat to show it. A file with a random name, made in one, must not turn up in the other (check_apart
 #      before anything, pair_apart for each save's folder and again before each delete).
-#   2. The copy is made as .<name>.moving, read back, compared by sha256, and only then gets its name.
+#   2. The copy is made as .<name>.<random>.moving, read back, compared by sha256, and only then gets its name.
+#      data/.move.json names it before it is made: another server may use the same Backups folder, and only a copy of
+#      our own is ever cleaned up.
 #   3. The original is renamed to .<name>.moved, and the new one is opened again: were both the same folder after all, it
 #      is gone now, and the original gets its name back. Only then the original is deleted (a plain folder as
 #      .<name>.deleting, so one that is half deleted never looks like a backup).
@@ -4008,7 +4010,11 @@ RENAME_NOREPLACE = 1
 
 
 class Left(Exception):
-    """This backup stays where it is (why); the move goes on with the next."""
+    """This backup stays where it is (why); the move goes on with the next. STAYS: the next move would leave it too."""
+
+    def __init__(self, why, stays=False):
+        super().__init__(why)
+        self.stays = stays
 
 
 class Halt(Exception):
@@ -4169,9 +4175,19 @@ def one_place(cfg):
         return True
 
 
+def stay_mark(cfg, rel, path):
+    """What the reason to leave the old backup PATH hangs on: its own time, and whether the new folder has that name."""
+    name = path.name.removesuffix(".tar.zst")
+    try:
+        return [os.lstat(path).st_mtime_ns, any(os.path.lexists(cfg.backup_root / rel / n) for n in (name, f"{name}.tar.zst"))]
+    except OSError:
+        return []
+
+
 def old_backups(cfg):
-    """{count, size, over, over_later} of the backups a move would take, or None: for the WebUI, which asks often, so
-    nothing is written here. Whether both paths are one folder was found out at the start (move_tidy, the record)."""
+    """{count, size, over, over_later, stay} of the backups a move would take, or None: for the WebUI, which asks often,
+    so nothing is written here. Whether both paths are one folder was found out at the start (move_tidy, the record).
+    stay: [{name, why}] of those the last move had to leave; not counted, as the next one would leave them too."""
     rec = read_json(cfg.data / ".old-backups.json")
     if one_place(cfg) or rec.get("same", True) is True \
             or [rec.get("old"), rec.get("new")] != [str(old_root(cfg)), str(cfg.backup_root)]:
@@ -4179,8 +4195,15 @@ def old_backups(cfg):
     items, _ = old_items(old_root(cfg))
     if not items:
         return None
-    now, later = over_keep(cfg, items)
-    return {"count": len(items), "size": sum(size_of(e[1]) for _, e in items), "over": now, "over_later": later}
+    known, stay, go = rec.get("stay") or {}, [], []
+    for rel, e in items:
+        why, *mark = known.get(f"{rel}/{e[1].name}") or [""]
+        if why and mark == stay_mark(cfg, rel, e[1]):
+            stay.append({"name": f"{rel}/{e[0]}".lstrip("/"), "why": why})
+        else:
+            go.append((rel, e))
+    now, later = over_keep(cfg, go)
+    return {"count": len(go), "size": sum(size_of(e[1]) for _, e in go), "over": now, "over_later": later, "stay": stay}
 
 
 def move_tidy(cfg):
@@ -4208,6 +4231,8 @@ class MoveBackups:
         self.largest = 0  # the largest backup of the running save moved so far: the next one may be as large
         self.count = self.total = self.done = self.bytes = 0
         self.part, self.told = 0, 0.0
+        self.copies = []  # the working copies named in data/.move.json
+        self.stay = {}  # {save id/file name: [why, *stay_mark]} of the backups that cannot be moved
 
     def cancel(self, *_):
         """SIGTERM: noticed at the next piece read, or before the next backup; never while an original is deleted."""
@@ -4292,10 +4317,10 @@ class MoveBackups:
         try:
             if not self.shows_in(b, [a]) and not self.shows_in(a, [b]):
                 return
-            why = "this folder is the same one in both places"
         except OSError as err:
-            why = f"it could not be made sure that this folder is not the same one in both places ({err.strerror or err})"
-        raise Left(why)
+            raise Left("it could not be made sure that this folder is not the same one in both places "
+                       f"({err.strerror or err})")
+        raise Left("this folder is the same one in both places", stays=True)
 
     # -- one backup
 
@@ -4308,7 +4333,7 @@ class MoveBackups:
         def plain(p):
             st = os.lstat(p)
             if not stat.S_ISREG(st.st_mode):
-                raise Left("it holds something that is not a plain file")
+                raise Left("it holds something that is not a plain file", stays=True)
             return st.st_size, st.st_mtime_ns
         if stat.S_ISDIR(os.lstat(path).st_mode):
             return {n: plain(path / n) for n in sorted(os.listdir(path))}
@@ -4394,26 +4419,45 @@ class MoveBackups:
             os.utime(tmp, ns=(t, t))
             sync_dir(tmp)
 
+    def to_come(self, one, size, own):
+        """How many more bytes the running save's backups, ONE each, take until every new one replaces an old one: only
+        its own backups are ever deleted for a new one, never those of other saves, and the new one is written first.
+        OWN: the reason of the backup of SIZE bytes that is moved now, when it is one of them. Only ONE when both folders
+        are on one disk: a move takes nothing there (a device number 0:x does not tell: all Unraid shares have the same)."""
+        c = self.cfg
+        if not c.on or same_disk(self.old, self.new) and os.major(os.stat(self.new).st_dev):
+            return one
+        left = {"": c.keep, "update": 1, "activity": ACTIVITY_KEEP if c.activity and c.every else 0}  # as prune keeps them
+        need = one * (1 + sum(left.values()))
+        for reason, n in [(e[2], size_of(e[1])) for e in own_entries(c)] + ([(own, size)] if own else []):
+            kind = reason if reason in left else ""
+            if left[kind]:
+                left[kind] -= 1
+                need -= min(n, one)
+        return need
+
     def room(self, folder, size, own):
-        """Halt when SIZE more bytes would leave too little: what the server keeps free, and room for the running save's
-        next backup (it is written before older ones are deleted, so without that room no backup would ever fit again)."""
+        """Halt when SIZE more bytes would leave too little: what the server keeps free, and room for all the backups
+        the running save still makes before old ones make room for new ones (to_come). OWN: as there."""
         c = self.cfg
         stem = newest_save(c.saves)
         header = read_header(c.saves / f"{stem}.dsv") if stem else None
         dsv_size = header["size"] if header else 0
-        following = max(estimate_one(c, dsv_size), self.largest, size if own else 0)
+        following = self.to_come(max(estimate_one(c, dsv_size), self.largest, size if own else 0), size, own)
         if c.level is not None and (c.saves / f"{IN_PLACE[0]}.dsv").exists():
             following += sum(p.stat().st_size for p in save_set(c.saves, IN_PLACE[0]))  # copied there first (stage_copy)
         free, total = free_bytes(folder), disk_bytes(folder)
         if room_for(c, size + following, dsv_size, free if same_disk(folder, c.saves) else None, free, total):
             raise Halt(f"there is no room for more: the next one takes {human(size)} and {human(free)} is free. The server "
-                       f"keeps {human(backup_reserve(c, total))} free, and {human(following)} for its next backup")
+                       f"keeps {human(backup_reserve(c, total))} free, and {human(following)} for the next backups of the "
+                       f"running save (Backups to keep: {c.keep})")
 
     def move_one(self, rel, entry):
         """Moves one backup. Left: it stays. Halt: the move ends."""
         src = entry[1]
         folder = self.new / rel
-        dst, tmp = folder / src.name, folder / f".{src.name}{MOVING}"
+        dst, mark = folder / src.name, f".{os.urandom(4).hex()}{MOVING}"
+        tmp, tmp_meta = folder / f".{src.name}{mark}", folder / f".{meta_path(src).name}{mark}"
         have = self.files(src)
         size = sum(x[0] for x in have.values())
         own = (rel or root_world(self.cfg, entry)) == self.cfg.world
@@ -4422,11 +4466,12 @@ class MoveBackups:
                 folder.mkdir()
                 sync_dir(self.new)
             self.pair_apart(rel)
+            self.note_copies([tmp, tmp_meta])
             twin = entry[0] if src.name != entry[0] else f"{entry[0]}.tar.zst"  # the same one, stored the other way
             if os.path.lexists(folder / twin) or (os.path.lexists(dst) and not self.equal(src, dst, have)):
-                raise Left("the new folder has another backup with this name")
+                raise Left("the new folder has another backup with this name", stays=True)
             if not os.path.lexists(dst):
-                self.room(folder, size, own)
+                self.room(folder, size, entry[2] if own else "")
                 try:
                     self.copy(src, tmp, have)
                     rename_new(tmp, dst)
@@ -4435,8 +4480,8 @@ class MoveBackups:
                 finally:
                     if os.path.lexists(tmp):
                         shutil.rmtree(tmp, ignore_errors=True) if tmp.is_dir() else tmp.unlink(missing_ok=True)
+            self.move_meta(meta_path(src), tmp_meta, meta_path(dst))
             sync_dir(folder)
-            self.move_meta(src, dst)
         except OSError as err:
             if err.errno in DISK_FULL:
                 raise Halt(f"the new folder cannot take more ({err.strerror})")
@@ -4446,17 +4491,35 @@ class MoveBackups:
             self.largest = max(self.largest, size)
         return size
 
-    def move_meta(self, src, dst):
-        """The record next to it (.<name>.meta.json); a backup without one is as good, so no error matters."""
-        a, b = meta_path(src), meta_path(dst)
-        tmp = b.with_name(f".{b.name}{MOVING}")
+    def note_copies(self, paths):
+        """data/.move.json: the working copies this move makes (PATHS, before they are there), for recover."""
+        self.copies = [p for p in self.copies if os.path.lexists(p)] + paths
         try:
-            if a.is_symlink() or not a.is_file() or os.path.lexists(b):
+            write_json(self.cfg.data / ".move.json", {"copies": [str(p) for p in self.copies]})
+        except OSError as err:
+            raise Halt(f"the data folder cannot be written ({err.strerror or err})")
+
+    @staticmethod
+    def move_meta(src, tmp, dst):
+        """The record next to it (.<name>.meta.json). A backup without one is as good, and so is one whose record cannot
+        be read (it stays in the old folder). One that cannot be written is an error: the old backup stays."""
+        try:
+            if src.is_symlink() or not src.is_file() or os.path.lexists(dst):
                 return
-            tmp.write_bytes(a.read_bytes())
-            rename_new(tmp, b)
+            data = src.read_bytes()
+        except OSError:
+            return
+        try:
+            with open(tmp, "xb") as o:
+                o.write(data)
+                o.flush()
+                os.fsync(o.fileno())
+            rename_new(tmp, dst)
+        except FileExistsError:
+            tmp.unlink(missing_ok=True)  # another one is there by now
         except OSError:
             tmp.unlink(missing_ok=True)
+            raise
 
     def drop(self, rel, src, dst, have):
         """Deletes the original, once it is sure that the new one is another file and whole."""
@@ -4487,13 +4550,25 @@ class MoveBackups:
                 shutil.rmtree(gone)
         except OSError as err:
             raise Left(f"it was copied, but the old one could not be deleted ({err.strerror or err})")
-        meta_path(src).unlink(missing_ok=True)
+        if os.path.lexists(meta_path(dst)):
+            meta_path(src).unlink(missing_ok=True)
 
     # -- before and after
 
     def recover(self):
-        """What a move that was killed left: half copies and test files go, an original that was set aside gets its name
-        back (the next move compares it with the new one again), one that was being deleted goes."""
+        """What a move that was killed left: its half copies and test files go, an original that was set aside gets its
+        name back (the next move compares it with the new one again), one that was being deleted goes. A half copy that
+        data/.move.json does not name may be the one another server is making in the same Backups folder: it stays."""
+        named = self.cfg.data / ".move.json"
+        for p in map(Path, read_json(named).get("copies") or []):
+            try:
+                if p.suffix == MOVING and os.path.lexists(p):
+                    shutil.rmtree(p) if p.is_dir() else p.unlink()
+            except OSError as err:
+                log(f"Backups: could not tidy up {p}: {err.strerror or err}")
+                self.copies.append(p)  # named again by the next move
+        if not self.copies:
+            named.unlink(missing_ok=True)
         roots = [self.new, self.old] if self.old.is_dir() else [self.new]
         for folder in [f for r in roots for _, f in save_folders(r)[0]]:
             try:
@@ -4506,10 +4581,8 @@ class MoveBackups:
                     name = p.name[1:-len(end)] if end else ""
                     if PROBE.fullmatch(p.name):
                         p.unlink()
-                    elif end not in (MOVING, ASIDE, DELETING) or not NAME.match(name.lstrip(".")):
+                    elif end not in (ASIDE, DELETING) or not NAME.match(name):
                         continue
-                    elif end == MOVING:
-                        shutil.rmtree(p) if p.is_dir() else p.unlink()
                     elif end == ASIDE or self.whole(p):
                         rename_new(p, folder / name)
                     else:
@@ -4528,9 +4601,11 @@ class MoveBackups:
 
     def record(self):
         """data/.old-backups.json: whether the old folder holds backups and is another folder (same: true, false, or null
-        when it cannot be told). Written at a start and by a move, read by old_backups."""
+        when it cannot be told), and which of them cannot be moved (stay). Written at a start and by a move, read by
+        old_backups."""
         path = self.cfg.data / ".old-backups.json"
-        if one_place(self.cfg) or not old_items(self.old)[0]:
+        items = [] if one_place(self.cfg) else old_items(self.old)[0]
+        if not items:
             path.unlink(missing_ok=True)
             return
         try:
@@ -4538,15 +4613,26 @@ class MoveBackups:
             same = False
         except Fail as f:
             same = True if f.extra.get("same") else None
-        write_json(path, {"old": str(self.old), "new": str(self.new), "same": same})
+        have = {f"{rel}/{e[1].name}" for rel, e in items}
+        write_json(path, {"old": str(self.old), "new": str(self.new), "same": same,
+                          "stay": {k: v for k, v in {**self.known_stay(), **self.stay}.items() if v and k in have}})
+
+    def known_stay(self):
+        """The stay of the record there is, when it is about these two folders."""
+        rec = read_json(self.cfg.data / ".old-backups.json")
+        return rec.get("stay") or {} if [rec.get("old"), rec.get("new")] == [str(self.old), str(self.new)] else {}
 
     def tidy_old(self):
-        """In the old folder: records whose backup is not there any more, then the saves' folders that are empty."""
+        """In the old folder: records whose backup is not there any more (but not one that did not get to the new folder
+        with its backup), then the saves' folders that are empty."""
         for rel, folder in save_folders(self.old)[0]:
             try:
                 names = set(os.listdir(folder))
+                there = set(os.listdir(self.new / rel)) if (self.new / rel).is_dir() else set()
                 for n in names:
                     m = META.fullmatch(n)
+                    if m and n not in there and there & {m[1], f"{m[1]}.tar.zst"}:
+                        continue
                     if m and NAME.match(m[1]) and not names & {m[1], f"{m[1]}.tar.zst", f".{m[1]}{ASIDE}", f".{m[1]}.tar.zst{ASIDE}"}:
                         (folder / n).unlink()
                 if rel:
@@ -4589,9 +4675,10 @@ class MoveBackups:
                 log(f"Backups: moving {len(items)} older backup{'' if len(items) == 1 else 's'} ({human(self.total)}) "
                     f"from {self.old} to {self.new}")
             for rel, e in items:
-                self.part = 0
+                self.part, key = 0, f"{rel}/{e[1].name}"
                 try:
                     self.take()
+                    self.stay[key] = None  # looked at again
                     self.now_running()
                     self.tell(now=True)
                     self.bytes += self.move_one(rel, e)
@@ -4599,6 +4686,8 @@ class MoveBackups:
                     moved.append((rel, e))
                 except Left as err:
                     left.append({"name": f"{rel}/{e[0]}".lstrip("/"), "why": str(err)})
+                    if err.stays:
+                        self.stay[key] = [str(err), *stay_mark(self.cfg, rel, e[1])]
                     self.total -= sizes[e[1]]
                 except OSError as err:
                     left.append({"name": f"{rel}/{e[0]}".lstrip("/"), "why": f"{err.strerror or err}"})
@@ -4610,6 +4699,8 @@ class MoveBackups:
                     self.release()
             self.tidy_old()
             try:
+                if not any(os.path.lexists(p) for p in self.copies):
+                    (self.cfg.data / ".move.json").unlink(missing_ok=True)
                 self.record()
             except OSError:
                 pass  # only the offer on the page may be out of date

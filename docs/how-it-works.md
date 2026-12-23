@@ -747,8 +747,9 @@ share, shared}`: `share` the Unraid user share for a path under `/mnt/user` (fil
 the backups are on the saves' storage: the same share, the same device, or the same ZFS pool. It is null for two
 different shares, since nothing in the container tells whether a share is on a pool or on the array. The page warns
 (`backupsPlace` in `views.js`) only when it is true and all backups together take 50 GB, or 10 GB that are a fifth of the
-disk. It works the same on any Docker host. `disk.backups.old` is `{count, size, over, over_later, place}` while backups in
-the old folder can be moved to the one in use (else null; a poll only lists that folder, at most once a minute), and
+disk. It works the same on any Docker host. `disk.backups.old` is `{count, size, over, over_later, stay, place}` while
+the old folder holds backups that can be moved to the one in use, or that a move had to leave (`stay`: [{`name`, `why`}], not
+counted) (else null; a poll only lists that folder, at most once a minute), and
 `movable` is true while the backups in use are in that default folder, so the warning can promise the button.
 
 **The save finder** (Saves tab, in the page only; no API of its own). A page on plain HTTP has no
@@ -942,20 +943,29 @@ place (`with_players`): at a start, when a switch files the save away, and for b
     numbers. So a file with a random name, made in one, must not show in the other: for the top folders and what is next
     to and above them before anything moves, and for each save's folder before a copy and again before a delete. Any doubt
     or error refuses. The new folder is never walked: it may be a share with other files.
-  - *Copy.* To `.<name>.moving`, synced, read back, sha256 compared, renamed (`RENAME_NOREPLACE`). A name that is there
-    already: equal contents count as moved, others stay on both sides and are reported.
+  - *Copy.* To `.<name>.<random>.moving`, synced, read back, sha256 compared, renamed (`RENAME_NOREPLACE`). A name that is
+    there already: equal contents count as moved, others stay on both sides and are reported. The record goes along the
+    same way; when it cannot be written, the old backup stays too. A save's folder in the new place that is a link is
+    followed, as everywhere else.
   - *Delete.* The original is renamed to `.<name>.moved`, and the new one is listed and opened again. When it is gone, both
     were the same file: the original gets its name back and the move stops. Only then is the original deleted (a plain
     folder as `.<name>.deleting`). This works alone too, without the test files.
   - *Locks.* `data/.move.lock` for the whole move, the backup lock per backup. The keeper's worker, which skips its backup
     when that lock is held, waits instead while a move runs (`wait_for_move`): it holds `data/.backup.wait`, the move lets
     it go first, and it backs up the newest finished autosave there is by then. `now update` and `restore` take no lock.
-  - *Room.* Each copy must leave what `room_for` keeps free plus one more backup of the running save (and the staging copy of
-    `_autosave_errored`): a backup is written before older ones are pruned, so without that room none would fit again.
-    The move itself never prunes.
+  - *Room.* Each copy must leave what `room_for` keeps free plus all that the running save's backups still grow (`to_come`):
+    `BACKUP_KEEP`, the extra ones, one `update` and one more (a backup is written before older ones are pruned), less its own
+    that are there already, and the staging copy of `_autosave_errored`. Backups of other saves are never pruned for it, so
+    with less room its backups would end once the disk is full. When both folders are on one block device a move takes
+    nothing, and room for one more backup is enough. A save that itself grows a lot later is not foreseen, and other
+    saves are not counted. The move itself never prunes.
   - *Stop.* SIGTERM ends it at the next 4 MB piece, never between the rename and the delete. After a kill, `world init` at the
-    next start removes half copies and gives set-aside originals their name back, and the page offers the rest again. There
+    next start removes its half copies (named in `data/.move.json` before they are made; other ones may be of another server
+    that uses the same Backups folder) and gives set-aside originals their name back, and the page offers the rest again. There
     it also tests whether the two folders are one, for the offer (`data/.old-backups.json`).
+  - *What cannot be moved* (another backup with that name, something in it that is not a plain file, one folder in both
+    places) is kept in that file as well (`stay`), with the time of the old backup and whether the name is in the new folder.
+    While neither changes, the page names it with the reason and does not offer it again. Every move tries it again.
 - **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`, at the
   lowest priority like every backup), checks the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
   `restored-<YYYY-MM-DD_HHMM>.<ext>` (never over a file); `server.sh` loads it with `-load` and writes the name to

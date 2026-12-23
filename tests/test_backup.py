@@ -4187,7 +4187,7 @@ class MoveOld(WBase):
         def rename(a, b):
             real(a, b)
             if Path(b).name.endswith(".moved") or Path(a).name.endswith(".moving") and self.when == "early":
-                (self.backups / "main" / src.name / "_autosave_0.server").unlink()
+                (self.backups / "main" / src.name / "_autosave_0.server").unlink(missing_ok=True)
         for self.when in ("early", "late"):
             with mock.patch.object(bk, "rename_new", rename):
                 r, _ = self.move()
@@ -4240,25 +4240,143 @@ class MoveOld(WBase):
             self.assertEqual((r["moved"], bool(r["stopped"]), bool(r["left"])), (0, stops, not stops))
             self.assertEqual((self.whole(self.old), self.whole(self.backups)), (want, {}))
 
-    def test_room_for_the_next_backup_stays(self):
-        """The move stops while the next scheduled backup still fits (it is written before older ones are deleted)."""
-        gb = int(bk.GB)
-        sizes = {}
-        for h in range(6):
-            sizes[self.archive("main", f"2026-12-20_0{h}-00-00_hourly__autosave_0", size=5000).name] = 5 * gb
-        real = bk.size_of
-        size_of = lambda p: sizes.get(Path(p).name, real(p))
-        # 100 GB, 10 of them always free (the reserve); 24 GB free at first: 5 + 5 more fit twice only.
-        free = lambda p: 24 * gb - 5 * gb * len(bk.entries(self.backups / "main"))
-        with mock.patch.object(bk, "size_of", size_of), mock.patch.object(bk, "free_bytes", free), \
-                mock.patch.object(bk, "disk_bytes", lambda p: 100 * gb), mock.patch.object(bk, "same_disk", lambda a, b: False), \
-                mock.patch.object(bk.MoveBackups, "room", lambda m, f, size, own, room=bk.MoveBackups.room: room(m, f, 5 * gb, own)):
+    def small_disk(self, total, floor):
+        """The new folder on a disk of its own of TOTAL bytes that keeps FLOOR free; backups get a name each."""
+        n = iter(range(10 ** 6))
+        for name, fn in (("free_bytes", lambda p: total - sum(bk.size_of(e[1]) for _, f in bk.save_folders(self.backups)[0]
+                                                              for e in bk.entries(f))),
+                         ("disk_bytes", lambda p: total), ("backups_floor", lambda total: floor),
+                         ("same_disk", lambda a, b: False),
+                         ("backup_name", lambda reason, stem, when=None: "2026-12-21_{:02}-{:02}-00_{}_{}".format(
+                             *divmod(next(n), 60), reason, stem))):
+            p = mock.patch.object(bk, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_backups_go_on_after_a_move_that_ran_out_of_room(self):
+        """Not only the next one: only the running save's own backups are deleted for new ones, so all it keeps must fit."""
+        env = dict(BACKUP_COMPRESSION=0, BACKUP_ACTIVITY="off")
+        self.save(size=100_000)
+        size = bk.size_of(self.backups / "main" / quiet(bk.backup_set, self.cfg(**env), "hourly", "_autosave_0")[0])
+        self.small_disk(0, 0)
+        for whose, keep, moves in (("gone-save", 3, 3), ("gone-save", 6, 3), ("", 3, 3), ("main", 3, 6), ("main", 6, 8)):
+            shutil.rmtree(self.old)
+            shutil.rmtree(self.backups)
+            self.backups.mkdir()
+            for h in range(8):
+                self.archive(whose, f"2026-12-20_0{h}-00-00_hourly__autosave_0", size=size)
+            bk.write_json(self.data / ".world-state.json", {"active": "main"})  # those of 1.0 belong to no save
+            # What the running save fills (keep, an update backup, one before the oldest goes), and 3 backups and a half.
+            total = 1000 + int(size * (keep + 2 + 3.5))
+            with mock.patch.object(bk, "disk_bytes", lambda p: total), mock.patch.object(bk, "backups_floor", lambda x: 1000), \
+                    mock.patch.object(bk, "free_bytes", lambda p, free=bk.free_bytes: total + free(p)):
+                r, _ = self.move(BACKUP_KEEP=keep, **env)
+                self.assertEqual((r["moved"], bool(r["stopped"])), (moves, moves < 8), (whose, keep))
+                if r["stopped"]:
+                    self.assertIn(f"(Backups to keep: {keep})", r["stopped"])
+                for n in range(keep + 4):
+                    name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=keep, **env), "update" if n == 2 else "hourly",
+                                      "_autosave_0")
+                    self.assertTrue(name, (whose, keep, n, err))
+            self.assertEqual(len(self.whole(self.old)), 8 - moves)
+
+    def test_room_on_one_disk(self):
+        """Both folders on one disk: a move takes nothing, so room for the next backup is enough. Not when only the
+        device number says so: all shares of Unraid have the same one."""
+        m = bk.MoveBackups(self.cfg(BACKUP_KEEP=4, BACKUP_ACTIVITY="on"))
+        for major, same, want in ((8, True, 100), (0, True, 900), (8, False, 900)):
+            with mock.patch.object(bk.os, "major", lambda dev: major), mock.patch.object(bk, "same_disk", lambda a, b: same):
+                self.assertEqual(m.to_come(100, 50, ""), want)  # 4, 3 after big changes, an update, one more
+        self.archive("main", "2026-12-20_10-00-00_update__autosave_0", size=40, root=self.backups)
+        self.archive("main", "2026-12-20_09-00-00_update__autosave_0", size=40, root=self.backups)  # goes at the next one
+        with mock.patch.object(bk, "same_disk", lambda a, b: False):
+            self.assertEqual([m.to_come(100, 50, x) for x in ("", "hourly", "update")], [860, 810, 860])
+
+    def test_a_record_that_cannot_be_written(self):
+        """The old backup stays with its record; the next move ends it."""
+        p = self.archive("main", "2026-12-20_10-00-00_hourly__autosave_0")
+        want, real = self.whole(self.old), bk.rename_new
+
+        def rename(a, b):
+            if Path(b).name.endswith(".meta.json"):
+                raise OSError(self.code, "no")
+            real(a, b)
+        for self.code in (bk.errno.ENOSPC, bk.errno.EIO):
+            with mock.patch.object(bk, "rename_new", rename):
+                r, _ = self.move()
+            self.assertEqual((r["moved"], bool(r["stopped"]), len(r["left"])), (0, *((True, 0) if self.code == bk.errno.ENOSPC else (False, 1))))
+            self.assertEqual((self.whole(self.old), bk.meta_path(p).exists()), (want, True))
+            self.assertEqual(self.everything(self.backups), ["main", f"main/{p.name}"])
+        self.assertEqual(self.move()[0]["moved"], 1)
+        self.assertEqual(bk.read_json(bk.meta_path(self.backups / "main" / p.name))["game_tick"], 5000)
+        self.assertEqual(self.everything(self.old), [])
+
+    def test_a_record_that_cannot_be_read(self):
+        """The backup moves; the record, which is nowhere else, stays, also at the next move."""
+        p = self.archive("main", "2026-12-20_10-00-00_hourly__autosave_0")
+        bk.meta_path(p).chmod(0)
+        self.assertEqual([self.move()[0]["moved"] for _ in range(2)], [1, 0])
+        self.assertEqual(self.everything(self.old), ["main", f"main/{bk.meta_path(p).name}"])
+        (self.backups / "main" / p.name).unlink()  # its backup is gone: so may the record
+        self.move()
+        self.assertEqual(self.everything(self.old), [])
+
+    def test_two_servers_with_one_backups_folder(self):
+        """A start or a move of the other server leaves this one's working copies alone; its own go at its next start."""
+        want = self.some()
+        other = Path(self.tmp.name) / "other"
+        for d in ("data", "old"):
+            (other / d).mkdir(parents=True)
+        real, seen = bk.MoveBackups.copy, []
+
+        def copy(m, src, tmp, have):
+            real(m, src, tmp, have)
+            if m.old == self.old:
+                shutil.copytree(self.old, other / "old", dirs_exist_ok=True)  # backups with the same names
+                env = dict(DSP_DATA=other / "data", DSP_OLD_BACKUPS=other / "old")
+                quiet(bk.move_tidy, self.cfg(**env))
+                seen.append(self.move(**env)[0])
+                self.cfg(DSP_DATA=self.data, DSP_OLD_BACKUPS=self.old)
+                self.assertTrue(m.there(tmp, have))
+        with mock.patch.object(bk.MoveBackups, "copy", copy):
             r, _ = self.move()
-            self.assertEqual(r["moved"], 1)
-            self.assertIn("no room for more", r["stopped"])
-            name, err = quiet(bk.backup_set, self.cfg(), "hourly", "_autosave_0")
-            self.assertTrue(name, err)
-        self.assertEqual(len(self.whole(self.old)), 5)
+        self.assertEqual(len(seen), 1)  # the other one was first with all of them; the rest here were equal by then
+        self.assertEqual((seen[0]["moved"], r["moved"], [x["why"] for x in r["left"]]),
+                         (4, 3, ["the new folder has another backup with this name"]))
+        self.assertEqual(self.whole(self.backups), want)
+        self.assertIsNotNone(bk.old_backups(self.cfg()))  # an equal one: still offered, and the next move ends it
+        self.assertEqual((self.move()[0]["moved"], self.whole(self.old)), (1, {}))
+        mine, theirs = (self.backups / "main" / f".2026-12-20_10-00-00_hourly_x.{x * 8}.moving" for x in "ab")
+        for p in (mine, theirs):
+            p.mkdir()
+        bk.write_json(self.data / ".move.json", {"copies": [str(mine)]})
+        self.tidy()
+        self.assertEqual((mine.exists(), theirs.exists(), (self.data / ".move.json").exists()), (False, True, False))
+
+    def test_what_cannot_be_moved_is_not_offered_again(self):
+        name = "2026-12-20_10-00-00_hourly__autosave_0"
+        self.archive("main", name)
+        self.archive("main", name, root=self.backups).write_bytes(b"x" * 5000)
+        odd = self.plain("main", "2026-12-16_10-00-00_hourly__autosave_0")
+        (odd / "sub").mkdir()
+        self.archive("two", name)
+        self.tidy()
+        got = bk.old_backups(self.cfg())
+        self.assertEqual((got["count"], got["stay"]), (3, []))  # not tried yet
+        self.assertEqual(self.move()[0]["moved"], 1)
+        for _ in range(2):
+            got = bk.old_backups(self.cfg())
+            self.assertEqual((got["count"], got["size"], got["over"], got["stay"]), (0, 0, 0, [
+                {"name": f"main/{name}", "why": "the new folder has another backup with this name"},
+                {"name": f"main/{odd.name}", "why": "it holds something that is not a plain file"}]))
+            self.tidy()  # a start keeps that
+        self.archive("two", name.replace("_10-", "_11-"))  # a new one is offered, alone
+        got = bk.old_backups(self.cfg())
+        self.assertEqual((got["count"], got["size"], len(got["stay"])), (1, 5000, 2))
+        (self.backups / "main" / f"{name}.tar.zst").unlink()  # what was in the way is gone: offered again
+        (odd / "sub").rmdir()
+        self.assertEqual((bk.old_backups(self.cfg())["count"], bk.old_backups(self.cfg())["stay"]), (3, []))
+        self.assertEqual((self.move()[0]["moved"], bk.old_backups(self.cfg())), (3, None))
 
     def test_over_the_keep_limit(self):
         """The number told before and after is what the next backup really deletes."""
@@ -4329,6 +4447,7 @@ class MoveOld(WBase):
         self.assertEqual(e.exception.code, "busy")
         self.archive("main", "2026-12-20_10-00-00_hourly_x", root=self.backups).rename(
             self.backups / "main" / ".2026-12-20_10-00-00_hourly_x.tar.zst.moving")
+        bk.write_json(self.data / ".move.json", {"copies": [str(p) for p in self.backups.glob("main/.*.moving")]})
         self.tidy()  # a start while a move runs leaves its files alone
         self.assertTrue(list(self.backups.glob("main/.*.moving")))
         m.unlock()

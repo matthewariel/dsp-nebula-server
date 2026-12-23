@@ -612,10 +612,13 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   *Apply*, then open the *Backups* tab and press *Move them here*. Each backup is copied, read back and compared before
   the old one is deleted, at the lowest priority and at most 100 MB/s, and your saves are not touched. The server can keep
   running; a backup that is due waits for the one being moved. Restores, checks and *Back up save now* wait until the
-  move ends. You can stop it (*Stop*, or a restart of the container) and go on later; no backup is lost. It leaves
-  enough room for the next backup and stops when there is no more. *Backups to keep* counts the moved ones too, so the
-  next backup deletes those over the limit; the page says how many before you start. In the console:
-  `dsp-backup world move-backups`.
+  move ends. You can stop it (*Stop*, or a restart of the container) and go on later; no backup is lost. It
+  leaves room for all the backups the running save still makes (as many as *Backups to keep* says, and the extra ones)
+  and stops when there is no more, with the rest still in the old folder. New backups never delete those of other saves,
+  so without that room they would stop once the disk is full. To move more, lower *Backups to keep* or free some space.
+  *Backups to keep* counts the moved ones too, so the next backup deletes those over the limit; the page says how many
+  before you start. A backup that cannot be moved, such as one whose name is taken by another backup in the new folder,
+  stays, and the page says why. In the console: `dsp-backup world move-backups`.
 
   When the old *Backups* path was another folder, the container cannot see it any more. Then stop the container and move
   what is in the old folder (the folders named after your saves, and any backup files next to them) into the new one
