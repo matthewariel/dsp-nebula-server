@@ -357,7 +357,7 @@ start, or the first start after an update to 1.1), which is stored and shown as 
 is then ignored, and the log says so at the next start. To take the variable's value again, press *Use template
 value* next to the setting (the WebUI shows *Template says ... (ignored)* there). A number out of range is moved
 into it (a value above 0 never becomes 0) and a fraction is rounded, with a line in the log. Any other value that
-is not valid is ignored with a line in the log, and the default applies.
+is not valid is ignored with a line in the log, and the default applies (for `UPDATE_NOTICES`: `off`).
 
 *First value only* below: with `ENV_WINS=on` it is the value at every start instead.
 
@@ -397,7 +397,7 @@ is not valid is ignored with a line in the log, and the default applies.
 | `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`. |
 | `STEAM_WAIT` | First value only. Seconds a start waits for Steam before giving up, default `180`. |
 | `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
-| `UPDATE_NOTICES` | First value only (*Settings > Updates*). `on` (default): the WebUI and the log say when an important release of this image is out. `off`: never asks. See [Important updates](#important-updates). |
+| `UPDATE_NOTICES` | First value only (*Settings > Updates*). `on` (default): the WebUI and the log say when an important release of this image is out. `off`, or a word it does not know: never asks. See [Important updates](#important-updates). |
 | `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
 
 `SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Restore*
@@ -817,7 +817,8 @@ game or Nebula is updated.
   the version that Nebula is made for. *Automatic updates* off turns all of this off (the server then never looks,
   as in older releases).
 - **The image itself** (the server's own scripts): on Unraid use the Docker tab and *apply update*. With Compose:
-  `docker compose pull && docker compose up -d`.
+  `docker compose pull && docker compose up -d` (with `docker-compose.headless.yml`: see
+  [Without the WebUI](#without-the-webui)).
 
 The log says at every start which versions run:
 

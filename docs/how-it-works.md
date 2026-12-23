@@ -286,8 +286,8 @@ right are left out, so an old image can read a later file; `v` stays 1 as long a
   WebUI's subshell: it stays through every `exec server.sh` and ends with the container. It checks 60 s after the start, then every
   12 hours, give or take 10%, each time in a process of its own. With the setting off it only looks at `settings.json`
   every 10 minutes, so turning it on works without a restart.
-- `dsp-notice check`: one request with a fixed `User-Agent` (no version, id or name), https only, no redirect to
-  another host, 10 s in all, at most 64 KB. The checked answer goes to `data/.notice.json`, written whole. Any failure is
+- `dsp-notice check`: one request with a fixed `User-Agent` (no version, id or name), https only, no redirect,
+  10 s in all (only a name lookup that hangs can take longer; the loop ends the check after 120 s), at most 64 KB. The checked answer goes to `data/.notice.json`, written whole. Any failure is
   silent and keeps the last good answer.
 - `dsp-notice log`: `server.sh` runs it at each of its starts: one `WARNING: Update needed: ...` line per critical
   notice, else one plain line when `latest` is newer. The loop logs a notice that is new since then.
@@ -298,6 +298,7 @@ right are left out, so an old image can read a later file; `v` stays 1 as long a
   `views.js`. Nothing in the file can start an action.
 - **Setting:** `update_notices`, read through `dsp-backup settings get` (`Settings.notices_on`). A settings file that
   cannot be read counts as off: it may say so. With `ENV_WINS=on` and a valid `UPDATE_NOTICES` the file does not matter.
+  An `UPDATE_NOTICES` that is not valid (`disabled`) is not stored, but counts as off as long as no stored value applies.
 - **On the page:** `notice` in `/api/state` (also with `--setup-only`): `{critical: [{id, title, text}], info: [...],
   latest}` for this release, or null. `noticeBanners` and `noticeLines` in `views.js` draw it. *Hide for 7 days* is kept in the
   browser (`localStorage`, by `id`); a hidden critical notice still has its quiet line on the Server tab.
@@ -498,7 +499,7 @@ at the seed, `setting_from_env` and `setting_env_note`; `EXTRA_ARGS` from a vari
 
 One rule, in `Settings.effective` (so the keeper, `server.sh`, the console and the WebUI agree): the stored value
 when the key is there, else a valid environment value (`BACKUP_KEEP=0` means `backups_on` false), else the
-default. `server.sh` runs `dsp-backup settings seed` at every
+default (off for an `UPDATE_NOTICES` that is not valid). `server.sh` runs `dsp-backup settings seed` at every
 start in mode server, before `world init`: each key the file does not have and the environment gives validly is
 stored with origin `template`; a stored key the environment now contradicts stays, with one log line
 (`Settings: BACKUP_KEEP=24 in the template is ignored; the WebUI's value 12 is used ...`). Resetting a key deletes it,

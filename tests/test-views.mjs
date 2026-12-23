@@ -74,6 +74,8 @@ eq('banners: needs attention names the error', true, na[0].text.startsWith('b di
   eq('notice: a critical one is a red banner', ['update-c1', 'bad', 'Update needed: saves could be lost', crit.text], [b.id, b.tone, b.title, b.text]);
   eq('notice: how to update, on Unraid and with Docker', [true, true], [b.how.some((x) => x.where === 'Unraid:' && x.text.includes('update ready')),
     b.how.some((x) => x.code === 'docker compose pull && docker compose up -d')]);
+  eq('notice: the headless file has its own command', true, b.how.some((x) => x.where.includes('docker-compose.headless.yml')
+    && x.code === 'docker compose -f docker-compose.headless.yml pull && docker compose -f docker-compose.headless.yml up -d'));
   eq('notice: the link is the fixed releases page', 'https://github.com/matthewariel/dsp-nebula-server/releases', b.link);
   eq('notice: with the banner open, no quiet line on the Server tab', [], V.noticeLines(one, {}, t));
   const hid = V.hideNotice({}, 'c1', t);

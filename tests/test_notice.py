@@ -6,12 +6,14 @@ import importlib.util
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -152,7 +154,7 @@ class Run(unittest.TestCase):
             "huge": ((doc(notice(title="evil"), pad="x" * (64 << 10)),), {}),
             "redirect to another host": ((b"", 302), {"Location": f"http://127.0.0.1:{other.server_port}/x"}),
             "redirect to a file": ((b"", 302), {"Location": "file:///etc/passwd"}),
-            "redirect to itself": ((b"", 302), {"Location": "/notices.json"}),
+            "redirect on the same host": ((b"", 302), {"Location": "/new"}),
         }
         for name, (args, headers) in cases.items():
             with self.subTest(name):
@@ -168,19 +170,48 @@ class Run(unittest.TestCase):
         self.assertEqual(self.store.read_bytes(), before)
         self.assertFalse((self.data / ".notice.json.tmp").exists())
 
-    def test_redirect_on_the_same_host(self):
-        self.web.reply = lambda h: h.give(b"", 302, Location="/new") if h.path != "/new" else h.give(doc(notice()))
-        self.assertEqual(self.run_it("check"), (0, ""))
+    def test_redirect_is_refused_before_its_body_is_read(self):
+        def endless(h):  # no byte of the body comes: a client that reads it waits
+            h.send_response(302)
+            h.send_header("Location", "/new")
+            h.end_headers()
+            time.sleep(5)
+        self.web.reply = endless
+        t = time.monotonic()
+        self.assertEqual(self.run_it("check"), (1, ""))
+        self.assertLess(time.monotonic() - t, 4)
+        self.assertEqual([p for p, _ in self.web.seen], ["/notices.json"])
+
+    @staticmethod
+    def drip(h):  # a byte now and then: the socket's own time-out never comes
+        h.send_response(200)
+        h.end_headers()
+        for _ in range(60):
+            h.wfile.write(b" ")
+            h.wfile.flush()
+            time.sleep(0.5)
+
+    def test_time_limit_holds_after_a_dead_first_address(self):
+        dead = socket.socket()  # its queue is full, so it never answers
+        self.addCleanup(dead.close)
+        dead.bind(("127.0.0.1", 0))
+        dead.listen(0)
+        for _ in range(4):
+            c = socket.socket()
+            self.addCleanup(c.close)
+            c.setblocking(False)
+            c.connect_ex(dead.getsockname())
+        self.web.reply = self.drip
+        found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", a) for a in (dead.getsockname(), self.web.server_address)]
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.getsignal(signal.SIGALRM))
+        t = time.monotonic()
+        with mock.patch.object(nt, "TIMEOUT_S", 2), mock.patch.object(socket, "getaddrinfo", lambda *a, **kw: found), \
+                mock.patch.dict(os.environ, {"no_proxy": "*"}), self.assertRaises(Exception):
+            nt.fetch(self.url)
+        self.assertTrue(1.5 < time.monotonic() - t < 4)
 
     def test_slow_answer_ends_after_10_s(self):
-        def drip(h):  # a byte now and then: the socket's own time-out never comes
-            h.send_response(200)
-            h.end_headers()
-            for _ in range(60):
-                h.wfile.write(b" ")
-                h.wfile.flush()
-                time.sleep(0.5)
-        self.web.reply = drip
+        self.web.reply = self.drip
         t = time.monotonic()
         self.assertEqual(self.run_it("check"), (1, ""))
         self.assertTrue(9 < time.monotonic() - t < 20)
@@ -192,7 +223,9 @@ class Run(unittest.TestCase):
         (self.data / "settings.json").write_text("{ broken")
         self.assertEqual(self.run_it("check"), (0, ""))
         (self.data / "settings.json").unlink()
-        self.assertEqual(self.run_it("check", UPDATE_NOTICES="off"), (0, ""))
+        for word in ("off", "disabled", "never", "n"):
+            self.assertEqual(self.run_it("check", UPDATE_NOTICES=word), (0, ""))
+            self.assertEqual(self.run_it("check", UPDATE_NOTICES=word, ENV_WINS="on"), (0, ""))
         for v in ("dev", "dev-1234567", "", "1.1.1-mine"):
             self.assertEqual(self.run_it("check", DSP_IMAGE_VERSION=v), (0, ""))
             self.assertEqual(self.run_it("loop", DSP_IMAGE_VERSION=v), (0, ""))
@@ -223,7 +256,7 @@ class Run(unittest.TestCase):
         self.store.write_text(json.dumps(doc(notice(title="Bad\nERROR: x"), notice(id="i", level="info"))))
         _, out = self.run_it("log")
         self.assertEqual(len(out.splitlines()), 1)
-        self.assertRegex(out, r"^\[\d\d:\d\d:\d\d\] WARNING: Update needed: Bad ERROR: x\. .*docker compose pull.*/releases Fixed in 1\.1\.2\.$")
+        self.assertRegex(out, r"^\[\d\d:\d\d:\d\d\] WARNING: Update needed: Bad ERROR: x\. .*docker compose pull.*-f docker-compose\.headless\.yml.*/releases Fixed in 1\.1\.2\.$")
         self.assertEqual(self.log.read_text(), out)
         self.store.write_text(json.dumps(doc()))
         self.assertIn("] Release 1.1.2 is out; this server runs 1.1.1. https://", self.run_it("log")[1])

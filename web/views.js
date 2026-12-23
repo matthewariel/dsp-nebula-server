@@ -120,6 +120,8 @@ export const NOTICE_HIDE_MS = 7 * 86400e3;
 const UPDATE_HOW = [
   { where: 'Unraid:', text: 'Docker tab, dsp-nebula, "update ready". Not there? Press Check for Updates.' },
   { where: 'Docker Compose:', code: 'docker compose pull && docker compose up -d' },
+  { where: 'Started with docker-compose.headless.yml:',
+    code: 'docker compose -f docker-compose.headless.yml pull && docker compose -f docker-compose.headless.yml up -d' },
   { where: '', text: 'The game is saved first; players are disconnected while it restarts.' },
 ];
 // HIDDEN: { id: until (ms) }, what this browser hid; NOWMS: its clock. A time further off than 7 days (a clock that

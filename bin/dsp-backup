@@ -683,6 +683,8 @@ class Settings:
             if warn and setting_env_note(key, raw):
                 log(setting_env_note(key, raw))
             return v, "template"
+        if raw and key == "update_notices":  # a word that is not known (disabled, never): rather no request
+            return False, "template"
         if warn and raw and key in ("backups_on", "backup_every", "backup_compression"):
             var = SETTINGS_ENV[key]
             if key == "backup_compression" and re.fullmatch(r"-?\d+", raw):

@@ -2593,6 +2593,19 @@ class EnvWins(Base):
                           ({"ENV_WINS": "on", "UPDATE_NOTICES": "maybe"}, False)):
             self.assertIs(quiet(self.s(**env).notices_on)[0], want, env)
 
+    def test_update_notices_with_an_unknown_word_is_off(self):
+        for wins, text in (({}, "in the template is not valid; using off"), ({"ENV_WINS": "on"}, "is not valid, so it sets nothing; using off")):
+            env = {"UPDATE_NOTICES": "disabled", **wins}
+            with self.subTest(env):
+                (self.data / "settings.json").unlink(missing_ok=True)
+                self.assertIn(f"UPDATE_NOTICES='disabled' {text}", quiet(self.s(**env).seed)[1])
+                self.assertNotIn("update_notices", json.loads((self.data / "settings.json").read_text())["values"])
+                self.assertIs(self.s(**env).notices_on(), False)
+                self.assertIs(self.s(**env).show()["values"]["update_notices"], False)
+                self.assertIs(self.s(**{**env, "UPDATE_NOTICES": " "}).notices_on(), True)
+                quiet(self.s(**env).change, {"set": {"update_notices": True}})  # the WebUI's value still counts
+                self.assertIs(self.s(**env).notices_on(), True)
+
     def test_upgrade_from_1_0_changes_nothing(self):
         # The nine variables of the 1.0 template, without ENV_WINS: seeded once, then the WebUI's.
         env = {"AUTO_UPDATE": "on", "UPDATE_CHECK_HOURS": "6", "NEBULA_VERSION": "", "MODS": "A-B", "WORKERS": "auto",
