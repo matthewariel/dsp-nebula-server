@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DSP server</title>
-<link rel="icon" href="data:,">
+<title>DSP Nebula server</title>
+<link id="tab-icon" rel="icon" href="data:,">
 <!-- The WebUI, served by bin/dsp-web inside the container; loads nothing from the internet. No inline script (the
      Content-Security-Policy forbids it): app.js draws the page, views.js says what to show (tested in node),
      tracker.js turns the setup's status into the list of steps. The Steam window's viewer is noVNC (core/ and
@@ -20,6 +20,7 @@
     --text: #dbe4f3; --bright: #e8f6ff; --soft: #b6c2d9; --muted: #8a97b0; --muted2: #7d8aa6; --logtext: #9fb0cc;
     --accent: #38c8ff; --link: #7fdcff; --on-accent: #04121c;
     --ok: #3ee6a4; --ok-bg: #0b2a22; --ok-line: #1f6b52; --ok-text: #7ff0c4;
+    --gold: #ffd75e; /* a dev build */
     --wait: #ffb547; --wait-bg: #2a1f0c; --wait-line: #6b4f1f;
     --bad: #ff6b7a; --bad-bg: #2a0f16; --bad-line: #7a2a36;
     --head: "Exo 2", "Inter", system-ui, sans-serif;
@@ -46,10 +47,14 @@
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-  /* The brand: the orbit mark and DSP SERVER. */
+  /* The brand: the orbit mark and the name; gold, with a tag, on a dev build (body.dev). */
   .brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
-  .brand svg { flex: none; }
-  .brand-name { font: 700 21px/1.2 var(--head); letter-spacing: .06em; color: var(--bright); }
+  .brand svg { flex: none; color: var(--accent); }
+  .brand-name { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; font: 700 21px/1.2 var(--head); letter-spacing: .06em; color: var(--bright); }
+  .brand-line { font: 600 14px/1.4 var(--head); letter-spacing: .03em; color: var(--soft); }
+  .dev-tag { padding: 2px 8px; border-radius: 6px; font: 700 12px/1.3 var(--head);
+             letter-spacing: .08em; white-space: nowrap; background: var(--gold); color: #1d1503; }
+  .dev .brand svg, .dev .brand-name { color: var(--gold); }
   .brand-sub { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 
   /* ---- The setup view: the steps on the left, the Steam window on the right. */
@@ -427,7 +432,7 @@
      start. The same layout as 1.0's setup page. -->
 <div id="setup-view" hidden>
 <aside>
-  <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="#38c8ff"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg><div class="brand-name">DSP SERVER</div></div>
+  <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="currentColor"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg><div><div class="brand-name">DYSON SPHERE PROGRAM <span class="dev-tag" hidden>DEV BUILD</span></div><div class="brand-line">Nebula multiplayer server</div></div></div>
   <div id="setup-banners"></div>
   <h1>Set up the server</h1>
   <p id="setup-eta" class="muted eta" hidden></p>
@@ -482,8 +487,8 @@
 <!-- The WebUI: Server | Saves | Backups | Settings. app.js fills the tabs. -->
 <div id="tabs-view" hidden>
   <header class="top">
-    <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="#38c8ff"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg>
-      <div><div class="brand-name">DSP SERVER</div><div id="hdr-facts" class="brand-sub"></div></div>
+    <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="currentColor"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg>
+      <div><div class="brand-name">DYSON SPHERE PROGRAM <span class="dev-tag" hidden>DEV BUILD</span></div><div class="brand-line">Nebula multiplayer server</div><div id="hdr-facts" class="brand-sub"></div></div>
     </div>
     <div class="hdr-right">
       <div class="hdr-versions"><div id="hdr-image"></div><div id="hdr-nebula"></div></div>

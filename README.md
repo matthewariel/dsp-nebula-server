@@ -49,7 +49,7 @@ Nebula team.**
    kept. The first start prepares Wine and installs Steam before the window appears. The page lists
    every step and marks the one under way.
 
-3. **Wait.** Steam downloads the game (about 2 GB) and the mods are fetched. The page and the
+3. **Wait.** Steam downloads the game (about 2 GB, with its speed and the time left on the page) and the mods are fetched. The page and the
    container log show the progress. Then the server starts, and the page turns into the WebUI's tabs once it
    has loaded.
 

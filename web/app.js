@@ -5,7 +5,7 @@ import { view, STEP_OF, STICKY } from './tracker.js';
 import {
   backupsPlace, oldBackups, fixedNote, fmtAgo, mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
-  headerView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
+  headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
   liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES,
 } from './views.js';
@@ -104,6 +104,7 @@ function render() {
   $('setup-view').hidden = !setup;
   $('tabs-view').hidden = setup;
   document.body.className = setup ? 'is-setup' : 'is-tabs';
+  drawBrand();
   if (setup) renderSetup(m);
   else { stopVnc(); renderTabs(m); }
   if (!setup) drawHeader(m === 'lost');
@@ -273,6 +274,15 @@ async function refreshLists() {
   got.forEach((r, i) => { if (r && r.ok) { lists[names[i] === 'import' ? 'scan' : names[i]] = r; any = true; } });
   if (any) drawTab();
   if (names.includes('import')) settle();
+}
+
+// The name, the mark and the browser tab: gold with a DEV BUILD tag on a dev build.
+function drawBrand() {
+  const v = brandView(state);
+  document.body.classList.toggle('dev', v.dev);
+  for (const el of document.querySelectorAll('.dev-tag')) el.hidden = !v.dev;
+  if (document.title !== v.title) document.title = v.title;
+  if ($('tab-icon').getAttribute('href') !== v.icon) $('tab-icon').setAttribute('href', v.icon);
 }
 
 // The header: hostname · port · up · next backup on the left; the versions and the status badge on the right.
@@ -1625,7 +1635,9 @@ function dialog(spec) {
       dlg.close();
       resolve(out);
     });
-    dlg.onclose = () => resolve(null);
+    // The event comes a moment after close(): by then a second question (Now, with players on) may be open, and the
+    // first one's event must not cancel it.
+    dlg.onclose = () => { if (!dlg.open) resolve(null); };
     dlg.replaceChildren(form);
     dlg.showModal();
     const first = form.querySelector('input');

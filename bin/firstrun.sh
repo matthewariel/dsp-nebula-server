@@ -159,8 +159,9 @@ game_download() {
     used="$(du -sk "$STEAM_DIR/steamapps/downloading" 2>/dev/null | cut -f1 || true)"
     phase="$(game_phase)"
     text="$(game_progress "${used:-0}")"
+    if [[ "$phase" == Downloading && -n "$text" ]]; then game_speed "${used:-0}" "$(date +%s%3N)"; else game_speed; fi
     case "$phase" in
-      ""|Downloading|Preallocating|Reconfiguring) ;;
+      ""|Downloading|Preallocating|Reconfiguring) text+="$SPEED_TEXT" ;;
       Verifying*) text="Checking the files" ;;
       Committing) text="Finishing" ;;
       *) text="${text:-$phase}" ;;

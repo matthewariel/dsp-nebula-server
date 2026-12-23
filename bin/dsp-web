@@ -1120,6 +1120,7 @@ class App:
               "vnc": bool(status and status.get("state") in SIGN_IN_STATES), "notice": self.notice()}
         if self.mode == "setup-only":
             st["rev"] = self.counter
+            st["versions"] = {"image": E.get("DSP_IMAGE_VERSION", "")}  # a dev build looks different
             return st
         port = self.port()
         st.update(world=self.world_status(), players=self.players(status), port=port, join_port=self.join_port(port),

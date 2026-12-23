@@ -123,9 +123,10 @@ export const SLOW_STORAGE = {
 // expecting the setup to go on by itself.
 export const NEEDS_YOU = ['sign-in'];
 // The whole first start, shown under the page's title. Measured: Wine, Steam and the server about 5 minutes on a
-// pool path; the game is about 17 GB (about 3 minutes at 1 Gbit/s, about 25 minutes at 100 Mbit/s).
-export const ETA = 'A first start takes about 10 minutes, plus your Steam sign-in. The game download (about 17 GB) '
-  + 'takes longer on a slower connection: about 25 minutes at 100 Mbit/s.';
+// pool path, less on a fast server; the game is 1.9 GB to download (3 minutes at 100 Mbps). The 17 GB is disk space:
+// the game unpacked, the one before it, Steam and the mods.
+export const ETA = 'A first start takes about 10 minutes, plus your Steam sign-in. The game is a download of about 2 GB: '
+  + 'about 3 minutes at 100 Mbps, 10 minutes at 25 Mbps. Everything together takes about 17 GB of disk space.';
 export const ETA_SHFS = 'On /mnt/user, up to about 25 minutes more (see the note below).';
 
 // Shown under a finished step.
@@ -153,7 +154,7 @@ export function duration(seconds) {
 // header of the status reply), so a phone with another time does not change the times shown.
 //   rows: [{ id, label, mark: done|current|waiting|failed|stopped, note }], only up to the run's last step
 //   title, text, elapsed ('' when not counting), usually, slow (a note once the step takes far longer than
-//   usually; then usually is ''), percent (0-100 from a text like "40% of 1.9 GB", else
+//   usually; then usually is ''), percent (0-100 from a text like "40% of 1.9 GB · 240 Mbps · about 40 s left", else
 //   null), stepNo (1-based, 0 for none), total, tone, covered, final, notices ([{ title, text }], the storage
 //   note first), notice (the first of them, or null), eta (the whole first start, under the title; '' once done)
 //   rows[].needs: the step waits for the person at the page (NEEDS_YOU) and is not done yet
