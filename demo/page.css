@@ -31,6 +31,7 @@
 
 /* The page fills the window's height; the bar and the last line take their part of it. */
 html { scroll-padding-top: 60px; }
+#note { top: 60px; }
 body { height: auto; min-height: 100%; }
 @media (min-width: 861px) {
   body.is-setup { display: flex; flex-direction: column; height: 100%; }
@@ -51,4 +52,5 @@ body { height: auto; min-height: 100%; }
   #demo-bar > a { padding: 12px 0; }
   .demo-hint button { min-height: 44px; }
   html { scroll-padding-top: 0; }
+  #note { top: 8px; }
 }

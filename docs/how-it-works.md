@@ -773,7 +773,7 @@ time (`last_timed_at` in `data/.backup-state.json`, else `last_at`; an `activity
 `every` minutes, or null before the first one; the keeper takes
 the backup at the first finished autosave after it. Null while backups are off or only at start and updates.
 `backup_skipped` in `/api/state`, in every state: `{since, at, why}` once a backup that was due could not be made (no room, or
-the folder cannot be used), until one works again; else null.
+the folder cannot be used), until one works again; else null. The page shows it as a banner on every tab.
 
 ### Players and game speed (for the stats plugin)
 
@@ -871,12 +871,24 @@ named save in the Save folder is not: it may stay there). A name that is not val
 the name. When `POST /api/import` is accepted, the page takes that save's finished uploads away (`importStarted`), and a
 line stands where the row was (`importNow`, from `job` in `/api/state`): that it is being imported, then the result.
 While it runs, that save has no row although the folder still holds it; when it failed, its row comes back first and says
-why. The tab has no other card for an import.
+why. With `load_error` in the result ({`error`, `message`}, in place of `load`) the save is imported and only its load was
+refused: the line says so, in amber. The tab has no other card for an import.
 
-**Notes and finished actions.** The note under the tabs goes after 8 s or with a change of tab; an error stays until the
-next action. A finished job that went well shows only on its own tab (import: Saves; backup, restore, verify:
+**Notes and finished actions.** The note under the tabs stays in view while the page scrolls. It goes after 8 s or with a change of tab; an error stays until
+the next action. A finished job that went well shows only on its own tab (import: Saves; backup, restore, verify:
 Backups); running and failed ones, and a backup that was skipped, show on Server, Saves and Backups. A backup asked for
 on the Server tab also gives a note there once it is made.
+
+**No answer.** When three polls in a row, over at least 15 seconds, get no answer (one that takes longer than 15 seconds counts
+as none), the badge says *No answer*, the header leaves out the uptime and the next backup, and a banner over the tabs says from
+when the page is (`lostBanner`). The next answer takes it away, and the lists are read again; a list that got no answer itself
+is asked for again at the next poll, also after a shorter break. A miss more than a minute after
+the one before starts the count anew: a computer that wakes from sleep needs a moment for its own network. The setup view keeps
+its last message instead when nothing more happens on it (`STICKY` in `tracker.js`: *you can close this page*).
+
+**While the server waits with no game** (`needs-attention`, `waiting-for-nebula`) nobody can be connected, so Load, Roll
+back, Import and load and the restart for changed settings have one choice, sent as `now` (`loadDialog`, `restartBits`).
+A restart request left from before the wait is not shown: *Restart now* writes a new one over it.
 
 **The live line** at the end of the Server log card (`liveLine` in `views.js`) comes from `status` in `/api/state` while the
 state is not `server-running`: `detail` (or the state in words) and the time since `since` (since `step_since` for a

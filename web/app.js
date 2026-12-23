@@ -8,7 +8,7 @@ import {
   headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
   liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, setClock, stopDialog,
-  rollBackText,
+  rollBackText, lostBanner, deleteText,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -45,15 +45,17 @@ function svg(tag, attrs, ...kids) {
 // ---- talking to the container
 
 let state = null;          // the last /api/state
-let misses = 0;
+let misses = 0;            // polls in a row without an answer, the first and the last of them (ms, this browser's clock)
+let firstMiss = 0, lastMiss = 0;
+let lost = false;          // no answer for a while (missed), until the next one
 let clockSkew = 0;         // container clock minus this browser's, in seconds (from the Date header)
 const lists = { worlds: null, backups: null, settings: null, scan: null };   // scan: GET /api/import
 const listRev = {};        // the rev each list was read at
 const readAgain = () => { for (const name of ['worlds', 'backups', 'settings', 'import']) listRev[name] = -1; };
 readAgain();
 
-async function getJSON(path) {
-  const res = await fetch(path, { cache: 'no-store', credentials: 'same-origin' });
+async function getJSON(path, signal) {
+  const res = await fetch(path, { cache: 'no-store', credentials: 'same-origin', signal });
   const date = Date.parse(res.headers.get('Date') || '');
   if (Number.isFinite(date)) clockSkew = date / 1000 - Date.now() / 1000;
   const body = await res.json().catch(() => ({ ok: false, error: 'network' }));
@@ -76,22 +78,35 @@ async function post(path, body) {
   return r;
 }
 
+// One miss is nothing yet: it takes three over 15 seconds. When the last one is long ago, this computer slept or the tab was
+// hidden, and the count starts anew: the network needs a moment then.
+function missed() {
+  const at = Date.now();
+  if (!misses || at - lastMiss > 60000) { misses = 0; firstMiss = at; }
+  misses++;
+  lastMiss = at;
+  if (misses >= 3 && at - firstMiss >= 15000) lost = true;
+}
+
 let timer = null;
 async function poll() {
   clearTimeout(timer);
   timer = null;
   try {
-    const s = await getJSON('/api/state');
+    // A server that lost its power or its network never answers: given up after a while.
+    const s = await getJSON('/api/state', AbortSignal.timeout && AbortSignal.timeout(15000));
     if (!s || typeof s !== 'object' || !('v' in s)) throw new Error('bad state');
+    if (lost) readAgain();   // a list asked for meanwhile got no answer
     misses = 0;
+    lost = false;
     state = s;
     importEnded();
     backupEnded();
   } catch (err) {
-    misses++;
+    missed();
   }
   render();
-  const delay = pollDelay(misses >= 3 ? null : state, document.hidden);
+  const delay = pollDelay(lost ? null : state, document.hidden);
   if (delay !== null) timer = setTimeout(poll, delay);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); else clearTimeout(timer); });
@@ -100,7 +115,9 @@ const now = () => Date.now() / 1000 + clockSkew;
 // ---- the whole page
 
 function render() {
-  const m = misses >= 3 && !(state && state.status && STICKY.includes(state.status.state)) ? 'lost' : mode(state);
+  // The setup view keeps its last message ("you can close this page"); the tabs say that it is from before.
+  const keep = state && state.status && STICKY.includes(state.status.state) && mode(state) !== 'tabs';
+  const m = lost && !keep ? 'lost' : mode(state);
   const setup = m === 'setup' || m === 'pin' || (m === 'lost' && (!state || state.webui === 'setup-only'));
   const opens = !setup && $('tabs-view').hidden;
   $('setup-view').hidden = !setup;
@@ -108,7 +125,7 @@ function render() {
   document.body.className = setup ? 'is-setup' : 'is-tabs';
   drawBrand();
   if (setup) renderSetup(m);
-  else { stopVnc(); renderTabs(m); }
+  else { stopVnc(); renderTabs(); }
   if (!setup) drawHeader(m === 'lost');
   if (opens) logPoll();      // it stops while the setup view is on the page
 }
@@ -240,6 +257,7 @@ $('pin-form').addEventListener('submit', async (ev) => {
   const r = await post('/api/login', { pin: $('pin-input').value });
   $('pin-input').value = '';
   $('pin-msg').textContent = r.ok ? '' : errorText(r.error, r.message) + (r.left !== undefined ? ` ${r.left} tries left.` : '');
+  if (r.ok) readAgain();     // the lists were refused before
   poll();
 });
 
@@ -274,7 +292,10 @@ async function refreshLists() {
   // Asked at the same time: the tab draws once, when all of them are in.
   const got = await Promise.all(names.map((name) => getJSON(`/api/${name}`).catch(() => null)));
   let any = false;
-  got.forEach((r, i) => { if (r && r.ok) { lists[names[i] === 'import' ? 'scan' : names[i]] = r; any = true; } });
+  got.forEach((r, i) => {
+    if (r && r.ok) { lists[names[i] === 'import' ? 'scan' : names[i]] = r; any = true; }
+    else if (!r || r.error === 'network') listRev[names[i]] = -1;      // no answer: asked for again at the next poll
+  });
   if (any) drawTab();
   if (names.includes('import')) settle();
 }
@@ -308,7 +329,7 @@ function renderTabs() {
   const a = (state && state.auth) || {};
   $('login-btn').hidden = !(a.pin_set && !a.authed);
   $('logout-btn').hidden = !(a.pin_set && a.authed);
-  drawBanners('banners', banners(state, noticesHidden, Date.now()));
+  drawBanners('banners', [...(lost ? [lostBanner(state, now())] : []), ...banners(state, noticesHidden, Date.now())]);
   // The Server log sits under the Server tab, outside it: the tab is redrawn, the log keeps its place.
   const sl = $('server-log');
   if (!sl.firstChild) sl.append(logCard());
@@ -343,6 +364,7 @@ function drawBanner(b) {
     retry: () => run(() => post('/api/worlds/retry', {})),
     dismiss: () => run(() => post('/api/worlds/dismiss', {})),
     worlds: () => showTab('saves'),
+    backups: () => showTab('backups'),
     login: askPin,
     'hide-notice': (x) => hideUpdate(x.notice),
     'dismiss-stop': () => run(() => post('/api/stop/dismiss', {})),
@@ -626,7 +648,7 @@ function logCard() {
 }
 function drawLive() {
   if (!logLive) return;
-  const v = misses >= 3 ? null : liveLine(state, now());
+  const v = lost ? null : liveLine(state, now());
   logLive.hidden = !v;
   if (!v) return;
   const [, text, time] = logLive.children;
@@ -760,8 +782,9 @@ async function loadWorld(c, imported) {
     if (!(await dialog({ title: 'Players are connected', text: d.confirmNow(r.players || 0), ok: 'Load now' }))) return;
     r = await send(true);
   }
-  const later = state && state.status && state.status.state === 'stopped' ? 'when the server starts' : 'once nobody has been connected for 5 minutes';
-  run(async () => r, v.when === 'now' ? `Loading ${c.id} now.` : `${c.id} loads ${later}.`);
+  const s = state && state.status && state.status.state;
+  const later = ['stopped', 'waiting-for-nebula'].includes(s) ? 'when the server starts' : 'once nobody has been connected for 5 minutes';
+  run(async () => r, v.when === 'now' && s !== 'waiting-for-nebula' ? `Loading ${c.id} now.` : `${c.id} loads ${later}.`);
 }
 
 async function renameWorld(c) {
@@ -771,9 +794,8 @@ async function renameWorld(c) {
 }
 
 async function deleteWorld(c) {
-  const v = await dialog({ title: `Delete ${c.name}`, text: `The save moves to saves/trash and is removed for good after `
-    + `${(lists.worlds && lists.worlds.trash_days) || 14} days. Its backups are kept. Type ${c.id} to confirm.`,
-  fields: [{ name: 'confirm', label: 'Save id', required: true }], ok: 'Delete', danger: true });
+  const v = await dialog({ title: `Delete ${c.name}`, text: deleteText(c.id, lists.worlds && lists.worlds.trash_days),
+    fields: [{ name: 'confirm', label: 'Save id', required: true }], ok: 'Delete', danger: true });
   if (v) run(() => post('/api/worlds/delete', { id: c.id, confirm: v.confirm }), `${c.id} moved to the trash.`);
 }
 
@@ -809,7 +831,7 @@ function importEnded() {
   if (job && job.kind === 'import' && job.running) importing = job.id;
   // An answer asked for before the import started still has an older job, or none.
   if (importing === null || !job || job.id < importing || (job.id === importing && job.running)) return;
-  if (job.id === importing && jobView(job).tone === 'ok') {
+  if (job.id === importing && jobView(job).tone !== 'bad') {
     delete importDrafts[`${job.source}/${job.label}`];
     lists.scan = importStarted([], lists.scan, job.label, job.source).scan;
   }
@@ -1233,15 +1255,21 @@ function importRow(r) {
   if (tick) tick.addEventListener('change', () => keep(''));
   const go = async (load) => {
     if (!validId(idIn.value)) return refuse(ID_RULE);
-    let when = 'no';
+    let when = 'no', force = false;
     if (load) {
       const v = await dialog({ title: `Import and load ${idIn.value}`, choice: { name: 'when',
         options: loadDialog({ id: idIn.value }, state).options }, ok: 'Import and load' });
       if (!v) return;
       when = v.when;
+      // "Now" with players on: asked again, as for Load (the server would import it and then not load it).
+      const n = playerCount(state) || 0;
+      if (when === 'now' && n > 0) {
+        if (!(await dialog({ title: 'Players are connected', text: loadDialog({ id: idIn.value }, state).confirmNow(n), ok: 'Import and load now' }))) return;
+        force = true;
+      }
     }
     const a = await post('/api/import', { name: r.name, source: r.source, id: idIn.value, load: when,
-      ...(tick && tick.checked ? { allow_server_mismatch: true } : {}) });
+      ...(tick && tick.checked ? { allow_server_mismatch: true } : {}), ...(force ? { force: true } : {}) });
     if (!a.ok) return refuse(errorText(a.error, a.message));
     note('');
     // The row makes way for the line that says it is being imported; a redraw of an import that failed says why.
@@ -1561,8 +1589,9 @@ function restartPart(v, c) {
       h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok,
         onclick: () => run(() => post('/api/restart', { when: 'cancel' }), 'Restart cancelled.') }, 'Cancel restart')));
   } else if (v.restartNeeded) {
+    if (v.nowNote) out.push(h('p', { class: 'muted' }, v.nowNote));
     out.push(h('div', { class: 'actions' },
-      h('button', { type: 'button', disabled: !c.ok || !v.canRestartIdle,
+      v.onlyNow ? null : h('button', { type: 'button', disabled: !c.ok || !v.canRestartIdle,
         onclick: () => run(() => post('/api/restart', { when: 'idle' }), 'Restart requested.') }, 'Restart when nobody is on'),
       h('button', { type: 'button', disabled: !c.ok || !v.canRestartNow, title: v.nowWhy || null,
         onclick: () => run(() => post('/api/restart', { when: 'now' }), 'Restarting.') }, 'Restart now')),
@@ -1698,13 +1727,14 @@ async function askPin() {
   if (!v) return;
   const r = await post('/api/login', { pin: v.pin });
   note(r.ok ? 'Signed in.' : errorText(r.error, r.message) + (r.left !== undefined ? ` ${r.left} tries left.` : ''), r.ok ? 'ok' : 'bad');
+  if (r.ok) readAgain();     // the lists were refused before
   poll();
 }
 $('login-btn').addEventListener('click', askPin);
 $('logout-btn').addEventListener('click', () => run(() => post('/api/logout', {}), 'Signed out.'));
 
 // Keep the step's clock ticking between two replies, without asking the container.
-setInterval(() => { if (state && misses < 3 && !document.hidden && !$('setup-view').hidden) drawSteps(state.status || { state: 'checking' }); }, 1000);
+setInterval(() => { if (state && !lost && !document.hidden && !$('setup-view').hidden) drawSteps(state.status || { state: 'checking' }); }, 1000);
 setInterval(() => { if (tab === 'server' && !document.hidden) drawLive(); }, 1000);
 setInterval(() => {      // "4 min ago" moves on by itself
   if (tab === 'backups' && !document.hidden) for (const el of document.querySelectorAll('.b-ago')) el.textContent = fmtAgo(Number(el.dataset.at), now());

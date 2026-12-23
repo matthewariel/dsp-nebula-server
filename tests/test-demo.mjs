@@ -166,6 +166,10 @@ for (const moment of Object.keys(D.MOMENTS)) {
   eq('trouble: try again', 200, (await post(ask, 'worlds/retry')).status);
   await until('trouble: starts', ask, (s) => s.status.state === 'server-loading');
   await until('trouble: and fails again', ask, (s) => s.status.state === 'needs-attention');
+  await post(ask, 'settings', { set: { workers: '6' } });
+  await post(ask, 'restart', { when: 'idle' });
+  await until('trouble: a restart for the settings tries it again, at once', ask, (s) => s.status.state === 'server-loading', 20);
+  await until('trouble: and fails again', ask, (s) => s.status.state === 'needs-attention');
   await post(ask, 'worlds/load', { id: 'amber-lyra-reach' });
   state = await until('trouble: another save loads', ask, running);
   eq('trouble: no banner then', [], V.banners(state, {}, state.now * 1000));
@@ -377,6 +381,117 @@ for (const [moment, seconds] of [['first-start', 120], ['empty', 60]]) {
   page.close();
 }
 
+// ---- the page's own script: the container gives no answer. The tabs say so and that they show what was before; when
+// answers come again all is as before, also a tab opened meanwhile. A computer that slept gets no false alarm.
+{
+  const page = await openPage(D, 'empty'), badge = () => page.$('hdr-badge-text').textContent;
+  const banner = () => page.$('banners').textContent, facts = () => page.$('hdr-facts').textContent;
+  await page.run(5);
+  page.net.down = true;
+  await page.run(12);
+  eq('no answer: not after one miss', ['Running', ''], [badge(), banner()]);
+  await page.run(20);
+  eq('no answer: the badge, the banner, no uptime and no next backup', ['No answer', true, '192.0.2.10 · port 8469'],
+    [badge(), banner().startsWith('No answer from the container'), facts()]);
+  page.$('tabbtn-backups').click();
+  await page.run(5);
+  page.net.down = false;
+  await page.run(5);
+  eq('answers again: as before, and the tab opened meanwhile is there', ['Running', '', true, true],
+    [badge(), banner(), facts().includes(' · up 4h'), page.$('tab-backups').querySelectorAll('.backup').length > 3]);
+  // Its network goes first, then it sleeps, and after it wakes the network needs some seconds.
+  await page.run(5);
+  page.net.down = true;
+  await page.run(14);
+  page.sleep(8 * 3600);
+  await page.run(12);
+  eq('after a sleep: no false alarm', ['Running', ''], [badge(), banner()]);
+  page.net.down = false;
+  await page.run(10);
+  eq('after a sleep: goes on', ['Running', ''], [badge(), banner()]);
+  page.close();
+}
+// Breaks too short for that: between two polls, and with one or two missed. A tab opened meanwhile fills too.
+for (const seconds of [1, 12]) {
+  const page = await openPage(D, 'empty');
+  await page.run(5);
+  page.net.down = true;
+  page.$('tabbtn-settings').click();
+  await page.run(seconds);
+  page.net.down = false;
+  await page.run(12);
+  eq(`no answer for ${seconds} s: the tab opened meanwhile is there`, ['Running', true],
+    [page.$('hdr-badge-text').textContent, page.$('tab-settings').textContent.includes('Worker threads')]);
+  page.close();
+}
+{ // The setup page of a container without the WebUI closes by itself once the setup is done: its last message stays.
+  const page = await openPage(D, 'evening'), handle = page.demo.handle.bind(page.demo);
+  page.demo.handle = async (...x) => {
+    const got = await handle(...x);
+    if (x[1] === '/api/state') got.json = { ...got.json, webui: 'setup-only' };
+    return got;
+  };
+  await page.run(12);
+  page.net.down = true;
+  await page.run(60);
+  eq('setup only: "you can close this page" stays', [false, true], [page.$('setup-view').hidden, page.$('status').textContent.endsWith('You can close this page.')]);
+  page.close();
+}
+{ // While the state changes the page asks every 2 seconds: three misses are only 4 seconds then.
+  const page = await openPage(D, 'trouble'), badge = () => page.$('hdr-badge-text').textContent;
+  await page.demo.handle('POST', '/api/worlds/retry', SENT.post, '{}');
+  await page.run(11);
+  page.net.down = true;
+  await page.run(8);
+  eq('no answer: not within some seconds', 'Starting', badge());
+  await page.run(12);
+  eq('no answer: then it is told', 'No answer', badge());
+  page.close();
+}
+
+// ---- the page's own script: the lists were refused without the PIN. Once it is accepted the open tab fills by itself.
+{
+  const page = await openPage(D, 'evening'), handle = page.demo.handle.bind(page.demo);
+  await handle('POST', '/api/pin', SENT.post, JSON.stringify({ new: '2468' }));
+  await handle('POST', '/api/logout', SENT.post, '{}');
+  let out = true;            // opened by a name that is not local: as need_readable in bin/dsp-web
+  page.demo.handle = async (method, path, ...x) => {
+    if (out && method === 'GET' && ['/api/settings', '/api/worlds', '/api/backups', '/api/import'].includes(path)) return { status: 403, headers: {}, json: { ok: false, error: 'host' } };
+    const got = await handle(method, path, ...x);
+    if (path === '/api/login' && got.status === 200) out = false;
+    if (path === '/api/state') got.json = { ...got.json, rev: 5 };      // signing in changes nothing in it
+    return got;
+  };
+  page.$('tabbtn-settings').click();
+  await page.run(12);
+  eq('without the PIN', 'Loading…', page.$('tab-settings').textContent);
+  page.$('login-btn').click();
+  page.$('dlg').querySelector('input').value = '2468';
+  page.$('dlg').querySelector('form').fire('submit');
+  await page.run(3);
+  eq('with the PIN: the settings are there', true, page.$('tab-settings').textContent.includes('Worker threads'));
+  page.close();
+}
+
+// ---- the page's own script: Import and load, now, with players on: asked once more, then it is loaded
+{
+  const page = await openPage(D, 'evening'), dlg = page.$('dlg');
+  const send = async () => { dlg.querySelector('form').fire('submit'); await page.run(1); };
+  const file = new Blob(D.files.sampleSave({ name: 'Paper Lantern', seed: 7, stars: 32, tick: 2_950_000, version: '0.10.35.29659', savedMs: 1_799_990_000_000, size: 3_000_000 }));
+  await page.demo.handle('POST', '/api/upload?name=Paper%20Lantern.dsv&mtime=1799990000000', SENT.upload, file);
+  page.$('tabbtn-saves').click();
+  await page.run(3);
+  page.$('tab-saves').querySelectorAll('button').find((x) => x.textContent === 'Import and load').click();
+  for (const x of dlg.querySelectorAll('input')) x.checked = x.value === 'now';
+  await send();
+  eq('import and load now: players are on, so it asks', [true, 'Players are connected'], [dlg.open, dlg.querySelector('form').children[0].textContent]);
+  await send();
+  await page.run(10);
+  eq('import and load now: imported, and it loads', ['Imported as save paper-lantern. Loading it was requested.', 'switching'],
+    [page.$('tab-saves').querySelector('.now-text').children[0].textContent, page.demo.status.state]);
+  page.close();
+}
+
 // ---- everything the page can press
 {
   const { demo, ask } = demoAt(D, 'evening');
@@ -423,6 +538,13 @@ for (const [moment, seconds] of [['first-start', 120], ['empty', 60]]) {
   await post(ask, 'import', { name: 'Paper Lantern', id: 'paper-lantern', load: 'no' });
   eq('one long action at a time', 'job-running', (await post(ask, 'backups/now')).json.error);
   eq('import', 'paper-lantern', (await until('import', ask, jobDone)).job.result.id);
+  // The load asked for with an import is refused: players are on. The save is imported all the same.
+  await until('import and load: players are on', ask, (x) => x.players.count > 0, 400);
+  await up('Paper Lantern.dsv', file);
+  await post(ask, 'import', { name: 'Paper Lantern', id: 'lantern-two', load: 'now' });
+  const unloaded = (await until('import, not loaded', ask, jobDone)).job.result;
+  eq('import, not loaded', [true, 'lantern-two', false, 'players-connected', true], [unloaded.ok, unloaded.id, 'load' in unloaded, unloaded.load_error.error,
+    (await read(ask)).worlds.worlds.some((w) => w.id === 'lantern-two')]);
 
   // Backups to keep, and a copy.
   await post(ask, 'settings', { set: { backup_keep: 2, backup_compression: 0 } });

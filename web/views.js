@@ -72,6 +72,8 @@ export function fmtWhen(t) {
 }
 
 const st = (state) => (state && state.status && state.status.state) || '';
+// The server waits and no game runs, so nobody can be connected: whatever is asked for is carried out at once.
+const waits = (state) => ['needs-attention', 'waiting-for-nebula'].includes(st(state));
 
 // The number of connected players, or null (the game does not run). state.players is the players contract
 // { count, list?, source } (docs/how-it-works.md); a bare number from an older dsp-web counts too.
@@ -267,6 +269,12 @@ export function banners(state, hidden, nowMs) {
   out.push(...noticeBanners(state, hidden, nowMs));
   const cut = stopBanner(state, state.now);
   if (cut) out.push(cut);
+  const skip = state.backup_skipped;
+  if (skip) {
+    out.push({ id: 'backup-skipped', tone: 'warn', title: `No backup could be made since ${clock(skip.since, state.now)}`,
+      text: `${skip.why ? `The last one was skipped: ${skip.why}. ` : ''}Free some room, keep fewer backups, or choose another folder for them. `
+        + 'Lowering "Backups to keep" makes room at the next backup.', actions: [{ id: 'backups', label: 'Backups' }] });
+  }
   if (w.switch_failed) {
     const f = w.switch_failed;
     out.push({ id: 'switch-failed', tone: 'warn', title: 'The switch did not work',
@@ -298,6 +306,13 @@ export function banners(state, hidden, nowMs) {
     }
   }
   return out;
+}
+
+// The note over the tabs while the container gives no answer: what they show is from its last one.
+export function lostBanner(state, now) {
+  return { id: 'lost', tone: 'warn', title: 'No answer from the container',
+    text: `This page shows how things were at ${clock(state && state.now, now)}. The container may be stopped or restarting, or the network is down. `
+      + 'The page goes on by itself once there is an answer.', actions: [] };
 }
 
 const TONE = { 'server-running': 'ok', 'needs-attention': 'bad', failed: 'bad', 'steam-stopped': 'bad',
@@ -401,7 +416,8 @@ export function brandView(state) {
     icon: `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'><circle cx='18' cy='18' r='7' fill='${c}'/>${ring(0)}${ring(60)}</svg>` };
 }
 
-// The header: the line under the brand, the versions on the right, and the status badge.
+// The header: the line under the brand, the versions on the right, and the status badge. LOST: the container gives no
+// answer, so how long it has been up and when the next backup comes are not known.
 const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Needs attention', 'bad'],
   failed: ['Needs attention', 'bad'], 'steam-stopped': ['Needs attention', 'bad'], 'rolled-back': ['Starting', 'warn'],
   'waiting-for-nebula': ['Stopped', 'warn'], switching: ['Switching', 'warn'], stopping: ['Stopping', 'warn'],
@@ -409,7 +425,7 @@ const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Nee
 export function headerView(state, now, host, lost) {
   const s = st(state);
   const v = (state && state.versions) || {};
-  const running = s === 'server-running';
+  const running = s === 'server-running' && !lost;
   const facts = [host || ''];
   facts.push(`port ${joinPort(state)}`);
   if (running && state.speed && state.speed.running_since) facts.push(`up ${fmtShort(now - state.speed.running_since)}`);
@@ -420,7 +436,7 @@ export function headerView(state, now, host, lost) {
   }
   let badge = BADGE_OF[s] || (s ? ['Starting', 'warn'] : ['Stopped', 'muted']);
   if (busySwitch(state)) badge = ['Switching', 'warn'];
-  if (lost || !state) badge = ['Stopped', 'muted'];
+  if (lost) badge = ['No answer', 'warn'];
   return {
     facts: facts.filter(Boolean).join(' · '),
     image: v.image ? `dsp-nebula ${v.image}` : 'dsp-nebula',
@@ -891,6 +907,13 @@ export function loadDialog(world, state) {
       { when: 'idle', label: 'Only choose it: it loads when the server is started', checked: false }],
     confirmNow: () => '' };
   }
+  if (waits(state)) {
+    const nebula = st(state) === 'waiting-for-nebula';
+    return { title: `Load ${world.name || world.id}`, text: (nebula ? `No save is running: the server waits for Nebula. It loads ${world.id} once it starts.`
+      : `No save is running. The server starts with ${world.id} now.`) + (world.large ? ' It is a large save: loading takes a few minutes.' : ''),
+    options: [{ when: 'now', label: nebula ? 'Once the server starts (it still waits for Nebula)' : 'Start the server with it now', checked: true }],
+    confirmNow: () => '' };
+  }
   return {
     title: `Load ${world.name || world.id}`,
     text: `The server saves the game it runs now and restarts with ${world.id}.`
@@ -911,9 +934,16 @@ export function rollBackText(b, state, keep) {
   const before = b.running
     ? (keep === 0 ? 'What came after is replaced. Backups are off, so the newest save is not backed up first.'
       : 'What came after is replaced; the newest save is backed up first.')
-      + (st(state) === 'stopped' ? '' : ' This save is running: the server restarts for it.')
+      + (st(state) === 'stopped' || waits(state) ? '' : ' This save is running: the server restarts for it.')
     : "What came after is replaced; a copy of it is kept in the save's previous/ folder.";
   return `This puts ${b.worldName || b.world} back to ${b.when}. ${before} To keep playing the newer save, use Restore as a copy instead.`;
+}
+
+// What the Delete dialog says. DAYS: Deleted saves kept (0: the next start empties the trash).
+export function deleteText(id, days) {
+  const n = finite(days) ? days : 14;
+  return `The save moves to saves/trash and is removed for good ${n ? `after ${n} day${n === 1 ? '' : 's'}` : 'at the next start'}. `
+    + `Its backups are kept. Type ${id} to confirm.`;
 }
 
 const STATUS_TEXT = { ok: 'Ready', warn: 'Ready, with warnings', 'needs-confirm': 'Needs a tick',
@@ -964,7 +994,7 @@ const notImported = (job) => `Not imported: ${jobView(job).text.replace(/([^.!?]
 export function importNow(job, scan) {
   if (!importOf(job)) return null;
   if (job.running) return { tone: 'busy', text: `Importing ${job.save || job.label}...`, id: null };
-  if (jobOk(job)) return { tone: 'ok', text: jobView(job).text, id: job.id };
+  if (jobOk(job)) return (({ tone, text }) => ({ tone, text, id: job.id }))(jobView(job));
   return importRows(scan, job).some((r) => r.error) ? null : { tone: 'bad', text: notImported(job), id: job.id };
 }
 
@@ -1243,8 +1273,11 @@ const MP_PASSWORD_ROWS = [
 // so): NEEDED (something waits for it), REQ (the restart asked for, data/.restart-request.json, or null). The same
 // two buttons on each card: Restart when nobody is on (POST /api/restart idle) and Restart now (only with nobody on).
 // A request is shown, with Cancel, on the cards that need it; SHOW also shows it on a card that does not (when no
-// card needs a restart any more, the Game card still shows it, so it can be cancelled).
+// card needs a restart any more, the Game card still shows it, so it can be cancelled). While the server waits (waits)
+// there is only Restart now (ONLYNOW), and NOWNOTE says what it does.
 export function restartBits(needed, req, state, show = false) {
+  // One from before the wait asks for the restart that led here, so it does not count: Restart now asks anew.
+  if (waits(state)) req = null;
   const running = st(state) === 'server-running';
   const players = playerCount(state);
   return {
@@ -1253,7 +1286,10 @@ export function restartBits(needed, req, state, show = false) {
     restart: req ? { when: req.when, text: st(state) === 'stopped' ? 'The changes apply when the server starts.' : req.when === 'now' ? 'Restarting now.'
       : 'Restart requested: it happens once nobody has been connected for 5 minutes.' } : null,
     canRestartIdle: running && !!needed && !req,
-    canRestartNow: running && !!needed && players === 0 && !(req && req.when === 'now'),
+    canRestartNow: (waits(state) || (running && players === 0)) && !!needed && !(req && req.when === 'now'),
+    onlyNow: waits(state),
+    nowNote: st(state) === 'needs-attention' ? 'Restart now tries the save again with your changes.'
+      : waits(state) ? 'Restart now uses your changes. The server may still wait for Nebula after it.' : '',
     nowWhy: running && players ? `${players} player${players === 1 ? ' is' : 's are'} connected.` : '',
   };
 }
@@ -1309,7 +1345,7 @@ const SERVER_CARDS = [
     ['world_load_timeout_min', 'Save load time-out (minutes)', 'number', 'A save that has not loaded this long '
       + 'after a switch counts as failed; the server switches back to the save before. 0: no limit.'],
     ['trash_days', 'Deleted saves kept (days)', 'number', 'A save deleted here waits this many days in '
-      + 'saves/trash before it is removed for good.'],
+      + 'saves/trash before it is removed for good. 0: until the next start.'],
     ['steam_wait', 'Steam wait (seconds)', 'number', 'How long a start waits for Steam before giving up. Used at '
       + 'the next start.'],
     ['extra_args', 'Extra game arguments', 'text', 'More command line arguments for the game, separated by spaces. '
@@ -1461,11 +1497,11 @@ const KIND = { import: 'Import', backup: 'Back up save now', restore: 'Restore',
 
 // The long action under way or just finished, or null. TAB: the open tab; one that went well shows only on the tab it
 // belongs to (leave TAB out to always get it). A backup that was skipped did not go well: there is none. Nor did a move
-// that left some, or stopped.
+// that left some, or stopped, or an import whose save could not be loaded then (load_error).
 export function jobView(job, tab) {
   if (!job) return null;
   const res = job.result || {};
-  const skipped = !job.running && jobOk(job) && (job.kind === 'backup' ? !res.backup
+  const skipped = !job.running && jobOk(job) && (job.kind === 'backup' ? !res.backup : job.kind === 'import' ? !!res.load_error
     : job.kind === 'move' && !!((res.left || []).length || res.stopped || res.cancelled));
   if (tab && !job.running && jobOk(job) && !skipped
     && tab !== (job.kind === 'import' ? 'saves' : 'backups')) return null;
@@ -1476,7 +1512,7 @@ export function jobView(job, tab) {
   let text;
   if (jobOk(job)) {
     if (job.kind === 'backup') text = r.backup ? `Made ${r.backup}.` : `No backup made: ${r.skipped || 'see the log'}.`;
-    else if (job.kind === 'import') text = `Imported as save ${r.id}.${r.load ? ' Loading it was requested.' : ''}`;
+    else if (job.kind === 'import') text = `Imported as save ${r.id}.${r.load_error ? notLoaded(r.load_error) : r.load ? ' Loading it was requested.' : ''}`;
     else if (job.kind === 'restore') {
       text = !r.world ? `Restored as a copy: the save ${r.id}. Load it from Saves.` : r.done ? `Rolled back ${r.world}.`
         : `Rolling back ${r.world} is requested; the server restarts for it as chosen.`;
@@ -1489,6 +1525,10 @@ export function jobView(job, tab) {
   return { id: job.id, title: what, text: errorText(r.error, r.message), tone: 'bad', running: false,
     canDismiss: true, error: r.error || '', players: r.players };
 }
+
+// The import went well, the load after it was refused (ERR: { error, message }).
+const notLoaded = (err) => ` It was not loaded: ${err.error === 'players-connected' ? 'players are connected'
+  : errorText(err.error, err.message).replace(/[.!?]$/, '')}. You can load it from the list of saves.`;
 
 const ERRORS = {
   'pin-required': 'Enter the PIN first.',

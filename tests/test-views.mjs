@@ -240,6 +240,12 @@ eq('load: now names the players', 'Now (3 players will be disconnected)', ld.opt
 eq('load: large save note', true, ld.text.includes('large save'));
 eq('load: confirm text', '1 player is connected and will be disconnected. Load now anyway?', ld.confirmNow(1));
 eq('load: nobody on', 'Now', V.loadDialog(list.worlds[2], ok).options[1].label);
+// No game runs while the server waits: nothing to wait for or to save first, so there is one choice.
+for (const [state, text, label] of [
+  ['needs-attention', 'No save is running. The server starts with two now.', 'Start the server with it now'],
+  ['waiting-for-nebula', 'No save is running: the server waits for Nebula. It loads two once it starts.', 'Once the server starts (it still waits for Nebula)']]) {
+  eq(`load: ${state}: one choice`, [text, [{ when: 'now', label, checked: true }]], ((d) => [d.text, d.options])(V.loadDialog({ id: 'two' }, S(state))));
+}
 { // what the Roll back dialog promises is what dsp-backup does: previous/ only for a save that is not running, a backup only with backups on
   const b = { world: 'two', worldName: 'Two', when: 'yesterday 10:00' }, end = ' To keep playing the newer save, use Restore as a copy instead.';
   eq('roll back: a save that is not running', "This puts Two back to yesterday 10:00. What came after is replaced; a copy of it is kept in the save's previous/ folder." + end, V.rollBackText(b, ok, 12));
@@ -247,8 +253,13 @@ eq('load: nobody on', 'Now', V.loadDialog(list.worlds[2], ok).options[1].label);
   const run = { ...b, running: true };
   eq('roll back: the running save', 'This puts Two back to yesterday 10:00. What came after is replaced; the newest save is backed up first. This save is running: the server restarts for it.' + end, V.rollBackText(run, ok, 12));
   eq('roll back: the running save, backups off', 'This puts Two back to yesterday 10:00. What came after is replaced. Backups are off, so the newest save is not backed up first. This save is running: the server restarts for it.' + end, V.rollBackText(run, ok, 0));
-  eq('roll back: the server is stopped, no restart is promised', 'This puts Two back to yesterday 10:00. What came after is replaced; the newest save is backed up first.' + end, V.rollBackText(run, S('stopped'), 12));
+  for (const s of ['stopped', 'needs-attention', 'waiting-for-nebula']) {
+    eq(`roll back: ${s}, no restart is promised`, 'This puts Two back to yesterday 10:00. What came after is replaced; the newest save is backed up first.' + end, V.rollBackText(run, S(s), 12));
+  }
 }
+
+eq('delete: how long the trash keeps it', ['after 14 days', 'after 14 days', 'after 1 day', 'at the next start'].map((x) =>
+  `The save moves to saves/trash and is removed for good ${x}. Its backups are kept. Type two to confirm.`), [undefined, 14, 1, 0].map((n) => V.deleteText('two', n)));
 
 // --- import rows
 const scan = { sets: [
@@ -288,6 +299,15 @@ eq('import: nothing', [], V.importRows({ sets: [] }));
   eq('import now: no name typed: the file\'s', 'Importing mm...', V.importNow(J({ running: true, save: '' }), scan).text);
   eq('import now: one of that name in the other folder keeps its row', 5, names({ ...run, source: 'save-folder' }).length);
   eq('import now: done', { tone: 'ok', text: 'Imported as save my-mm.', id: 7 }, V.importNow(J(), scan));
+  // Imported, but the load asked for with it was refused: that is told, never "Not imported".
+  const unloaded = (error, message) => J({ result: { ok: true, id: 'my-mm', load_error: { error, message } } });
+  const players = unloaded('players-connected', '2 player(s) are connected; they are disconnected by a switch now');
+  eq('import now: imported, not loaded', { tone: 'warn', text: 'Imported as save my-mm. It was not loaded: players are connected. You can load it from the list of saves.', id: 7 },
+    V.importNow(players, scan));
+  eq('import now: imported, not loaded: the server\'s reason', 'Imported as save my-mm. It was not loaded: a switch is under way. You can load it from the list of saves.',
+    V.importNow(unloaded('busy', 'a switch is under way'), scan).text);
+  eq('import now: imported, not loaded: on every tab, and no row says it failed', [['warn', 'warn'], ['', '', '', '', '']],
+    [['server', 'saves'].map((t) => V.jobView(players, t).tone), V.importRows(scan, players).map((r) => r.error)]);
   const bad = J({ exit: 2, result: { ok: false, error: 'exists', message: 'there is a save my-mm already' } });
   eq('import now: failed: told on its row, which comes first', [null, ['mm', 'mysave', 'big', 'new', 'old'], 'Not imported: there is a save my-mm already.', ''],
     [V.importNow(bad, scan), names(bad), ...V.importRows(scan, bad).slice(0, 2).map((r) => r.error)]);
@@ -646,7 +666,21 @@ eq('join: note says Join Game', true, /Join Game/.test(V.joinView(null, '10.0.0.
 eq('header: backup due', 'next backup at the next autosave', V.headerView(S('server-running', { backup: { every: 60, due: null } }), now, 'h').facts.split(' · ').pop());
 eq('header: badges', ['Starting', 'Switching', 'Needs attention', 'Stopped', 'Stopped', 'Needs attention'],
   [S('server-loading'), S('switching'), S('needs-attention'), S('waiting-for-nebula'), null, S('failed')].map((x) => V.headerView(x, now, 'h').badge.label));
-eq('header: a lost container is Stopped', 'Stopped', V.headerView(S('server-running'), now, 'h', true).badge.label);
+{ // Backups that were due could not be made: since when, why, and what helps.
+  const skipped = (x) => V.banners(S('server-running', { backup_skipped: x })).map((b) => [b.id, b.tone, b.title, b.text]);
+  const help = 'Free some room, keep fewer backups, or choose another folder for them. Lowering "Backups to keep" makes room at the next backup.';
+  eq('backups skipped: the banner', [['backup-skipped', 'warn', `No backup could be made since ${hhmm}`, `The last one was skipped: the backups disk has only 3.0 GB free. ${help}`]],
+    skipped({ since: now, at: now + 3600, why: 'the backups disk has only 3.0 GB free' }));
+  eq('backups skipped: another day, no reason', [`No backup could be made since ${V.fmtWhen(now - 3 * 86400)}`, help], skipped({ since: now - 3 * 86400, at: now, why: '' })[0].slice(2));
+  eq('backups skipped: none', [[], []], [skipped(null), skipped(undefined)]);
+}
+{ // The container gives no answer: nothing in the header says that it runs, and a banner says from when the page is.
+  const s = S('server-running', { speed: { running_since: now - 7200 }, backup: { every: 60, due: now + 600 } });
+  eq('header: no answer', ['h · port 8469', { label: 'No answer', tone: 'warn' }], ((x) => [x.facts, x.badge])(V.headerView(s, now, 'h', true)));
+  eq('header: no answer during a switch', 'No answer', V.headerView(S('switching'), now, 'h', true).badge.label);
+  eq('lost: the banner names the time of the last answer', ['warn', true], ((b) => [b.tone, b.text.startsWith(`This page shows how things were at ${hhmm}. `)])(V.lostBanner(s, now + 60)));
+  eq('lost: and its date on another day', true, V.lostBanner(s, now + 3 * 86400).text.includes(`were at ${V.fmtWhen(now)}. `));
+}
 eq('header: no versions yet', ['dsp-nebula', ''], ((x) => [x.image, x.nebula])(V.headerView(S('server-starting'), now, 'h')));
 eq('fmtShort', ['1m', '45m', '3h 12m', '2d 4h', ''], [10, 2700, 11520, 187200, -1].map(V.fmtShort));
 eq('server view: the three cards', ['59.9', 'Main world', '2'], ((v) => [v.speedCard.value, v.saveCard.name, v.playersCard.count])(
@@ -903,6 +937,13 @@ eq('server settings: changed mods wait for a restart on the Game card', [true, t
 eq('server settings: status names Extra mods', 'Changed since the server started: Extra mods. Applies at the next restart.', scards[0].status);
 scards = V.serverSettingsView(SRV({ pending: ['workers'] }), S('server-starting'));
 eq('server settings: no restart buttons while it is not running', [true, false, false], [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow]);
+for (const s of ['needs-attention', 'waiting-for-nebula']) {
+  const of = (x) => V.restartBits(true, null, S(x, { players: null }));
+  eq(`restart: ${s}: only now, and what it does`, [true, false, true, true], ((r) => [r.onlyNow, r.canRestartIdle, r.canRestartNow, r.nowNote.startsWith('Restart now ')])(of(s)));
+  // A request from before the wait is still there: a new one takes its place.
+  eq(`restart: ${s}: an old request does not hide it`, [false, true], ((r) => [r.showRequest, r.canRestartNow])(V.restartBits(true, { when: 'now' }, S(s, { players: null }), true)));
+  eq('restart: both while it runs', [false, true, ''], ((r) => [r.onlyNow, r.canRestartIdle, r.nowNote])(of('server-running')));
+}
 // What a card saves: only what changed, checked as dsp-backup checks it.
 scards = V.serverSettingsView(SRV({ values: { workers: '8' }, extra: { fixed: { workers: 'WORKERS' } } }), S('server-running'));
 eq('server settings: fixed by a variable', ['set by WORKERS', 'WORKERS', 'default'], [scards[0].rows[0].badge, scards[0].rows[0].fixed, scards[0].rows[1].badge]);
