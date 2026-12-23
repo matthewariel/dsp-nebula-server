@@ -98,7 +98,7 @@ class Web(unittest.TestCase):
             "DSP_WEB_JOBS": str(b / "jobs"), "DSP_GAME_LOG": str(self.glog), "DSP_GAME_DIR": str(b / "game"),
             "DSP_MODS_DIR": str(b / "mods"), "DSP_BACKUP_LIB": str(BACKUP), "STUB_DIR": str(self.stub_dir),
             "DSP_BACKUP_CMD": str(stub) if self.stub else str(BACKUP), "DSP_IMAGE_VERSION": "1.1.0",
-            "DSP_VNC_WS": "127.0.0.1:1", "DSP_BACKUP_AS_ROOT": "1",
+            "DSP_VNC_WS": "127.0.0.1:1", "DSP_BACKUP_AS_ROOT": "1", "DSP_OLD_BACKUPS": str(b / "old"),
         })
         self.env.update(self.env_extra)
         self.proc = None
@@ -507,6 +507,7 @@ class Actions(Web):
              ["world", "restore", "two/2026-12-20_10-00-00_start_two", "--over", "--by", "web", "--now", "--force", "--json"]),
             ("/api/backups/verify", {"backup": "two/2026-12-20_10-00-00_start_two"},
              ["world", "verify", "two/2026-12-20_10-00-00_start_two", "--json"]),
+            ("/api/backups/move", {}, ["world", "move-backups", "--json"]),
         ]
         for path, body, argv in jobs:
             st, _, out = self.post(path, body)
@@ -978,6 +979,87 @@ class SetupOnly(Web):
         c.close()
         self.assertEqual(self.calls(), [])
         self.assertFalse((self.b / "web.pid").exists())
+
+
+class MoveBackups(RealBackend):
+    """"Move them here": the offer, the job with its progress, Stop, and that it needs what every change needs."""
+    test_switch_request_players_cancel_rename_delete_settings = None  # RealBackend's own
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.b / "old"
+        (self.old / "main").mkdir(parents=True)
+
+    def old_backup(self, hour, size=3000):
+        p = self.old / "main" / f"2026-12-20_{hour:02}-00-00_hourly__autosave_0.tar.zst"
+        with open(p, "wb") as f:
+            f.write(b"backup %d" % hour)
+            f.truncate(size)
+        return p
+
+    def init(self):  # as at every start of the server
+        subprocess.run([sys.executable, "-I", str(BACKUP), "world", "init"], env=self.env, check=True,
+                       stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+    def disk(self):
+        return self.req("GET", "/api/state")[2]["disk"]["backups"]
+
+    def test_offer_move_and_result(self):
+        for h in range(3):
+            self.old_backup(h)
+        self.start(BACKUP_KEEP=3)
+        self.assertIsNone(self.disk()["old"])  # before the server has looked at the folders
+        self.assertFalse(self.disk()["movable"])  # the backups in use are not the old folder
+        self.init()
+        before = sorted(p.name for p in self.b.rglob("*"))
+        d = self.disk()["old"]
+        self.assertEqual((d["count"], d["size"], d["over"], d["over_later"]), (3, 9000, 1, 0))
+        self.assertIn("place", d)
+        self.assertEqual(sorted(p.name for p in self.b.rglob("*")), before)  # asking writes nothing
+        st, _, out = self.post("/api/backups/move", {"x": 1})
+        self.assertEqual((st, out["error"]), (400, "bad-request"))
+        self.assertEqual(self.post("/api/backups/move", headers={"X-DSP-Request": None})[2]["error"], "csrf")
+        st, _, out = self.post("/api/backups/move")
+        self.assertEqual((st, out["job"]["kind"], out["job"]["cancellable"]), (202, "move", True))
+        job = Actions.wait_job(self, out["job"]["id"])
+        self.assertEqual((job["exit"], job["result"]["moved"], job["result"]["left"], job["result"]["over"]), (0, 3, [], 1))
+        self.assertIsNone(self.disk()["old"])
+        self.assertEqual(len(self.req("GET", "/api/backups")[2]["backups"]), 3)
+        self.assertEqual((list(self.old.iterdir()), list((self.b / "jobs").iterdir())), ([], []))
+        self.stop()
+        self.start(DSP_OLD_BACKUPS=self.backups)  # the default: the backups in use are in the old folder
+        self.assertEqual((self.disk()["movable"], self.disk()["old"]), (True, None))
+
+    def test_progress_stop_and_the_end_of_dsp_web(self):
+        for h in range(3):
+            self.old_backup(h, 80 << 20)
+        self.init()
+        self.start()
+        jid = self.post("/api/backups/move")[2]["job"]["id"]
+        self.assertEqual(self.post("/api/backups/now")[2]["error"], "job-running")
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            p = self.req("GET", "/api/state")[2]["job"].get("progress")
+            if p and p["bytes"]:
+                break
+            time.sleep(0.05)
+        self.assertEqual((p["count"], p["size"], p["waiting"]), (3, 240 << 20, False))
+        self.assertEqual(self.post("/api/job/cancel", {"id": jid})[0], 200)
+        job = Actions.wait_job(self, jid)
+        self.assertTrue(job["result"]["cancelled"])
+        self.assertNotIn("progress", job)
+        d = self.disk()["old"]
+        self.assertEqual(d["count"] + job["result"]["moved"], 3)
+        # dsp-web ends during a move: the move stops as well, with nothing half done.
+        self.post("/api/backups/move")
+        deadline = time.time() + 60
+        while time.time() < deadline and not list(self.backups.glob("main/.*.moving")):
+            time.sleep(0.02)
+        self.stop()
+        while time.time() < deadline and list(self.backups.glob("main/.*.moving")):
+            time.sleep(0.05)
+        have = [p.name for d in (self.old, self.backups) for p in (d / "main").iterdir()]
+        self.assertEqual(sorted(have), sorted(f"2026-12-20_{h:02}-00-00_hourly__autosave_0.tar.zst" for h in range(3)))
 
 
 class BackupsPlace(unittest.TestCase):

@@ -14,7 +14,7 @@ Cost: nothing runs while nobody asks. The server blocks in select() until a conn
 watchdog thread blocks with no timeout while no request is being read), runs at nice 19 and the lowest best-effort
 disk priority, answers one request per connection, which must arrive whole within 10 s, at most 16 at once and 8
 from one address (then 503), and reads only small files the server writes anyway, each cached until the file
-changes. Long jobs (import, restore, back up save now, verify) run one at a time as a dsp-backup process that lowers its
+changes. Long jobs (import, restore, back up save now, verify, moving old backups) run one at a time as a dsp-backup process that lowers its
 own priority further. An upload of a save (POST /api/upload) is the one request with a long body: only its headers
 have the 10 s, the body may pause up to 60 s at a time; it is written in 1 MiB pieces at the idle disk priority, one
 upload at a time.
@@ -97,7 +97,7 @@ MAX_RELAYS = 4
 MAX_BODY = 4096
 QUICK_TIMEOUT = 30
 REQUEST_S = float(E.get("DSP_WEB_REQUEST_S") or 10)  # the whole request (line, headers, body) within this
-CANCELLABLE = {"backup", "verify"}  # jobs that stop cleanly on SIGTERM (nothing half-moved)
+CANCELLABLE = {"backup", "verify", "move"}  # jobs that stop cleanly on SIGTERM (nothing half-moved)
 SESSION_S = 30 * 86400
 UPLOAD_MAX = 64 << 30   # the largest save upload (a very late game is about 12 GB)
 UPLOAD_SIDE_MAX = 2 << 30  # a .server, .moddsv or .dsv.<mod> (they are small next to the .dsv)
@@ -838,6 +838,7 @@ class App:
         self.cache, self.cache_lock = {}, threading.Lock()
         self.quick = threading.Lock()
         self.job, self.job_seq, self.job_lock, self.job_proc = None, 0, threading.Lock(), None
+        self.job_progress = None  # the file a job may write how far it is to (dsp-backup's move)
         self.relays = threading.BoundedSemaphore(MAX_RELAYS)
         self.limiter = Limiter()
         self.deadlines = Deadlines()
@@ -1044,9 +1045,27 @@ class App:
                     self.bk.size_of(e[2][1]) for e in self.bk.all_entries(cfg)), max_age=60)
                 out["backups"]["place"] = self.cached("backups-place", str(cfg.backup_root), lambda: backups_place(
                     cfg.worlds, cfg.backup_root), max_age=300)
+                out["backups"]["movable"] = self.cached("backups-movable", str(cfg.backup_root), lambda: self.movable(cfg),
+                                                        max_age=300)
+                out["backups"]["old"] = self.cached("backups-old", (self.counter, stat_key(self.data / ".old-backups.json")),
+                                                    lambda: self.old_backups(cfg), max_age=60)
             except OSError:
                 pass
         return out
+
+    def movable(self, cfg):
+        """The backups in use are the folder a move takes them from (the default one, in Appdata): once Backups points
+        elsewhere, the page can move them. The host's folder is compared: /backups may be another path to it."""
+        old = self.bk.old_root(cfg)
+        a, b = backups_place(cfg.worlds, cfg.backup_root), backups_place(cfg.worlds, old)
+        return old.is_dir() and (os.path.realpath(old) == os.path.realpath(cfg.backup_root)
+                                 or bool(a and b and a["folder"] == b["folder"]))
+
+    def old_backups(self, cfg):
+        """Backups still in the old folder (Appdata) that can be moved: {count, size, over, over_later, stay, place}, or
+        None."""
+        old = self.bk.old_backups(cfg)
+        return old and {**old, "place": backups_place(cfg.worlds, self.bk.old_root(cfg))}
 
     def versions(self):
         vfile = Path(GAME_DIR) / "Updates" / "Versions.txt"
@@ -1081,7 +1100,7 @@ class App:
         port = self.port()
         st.update(world=self.world_status(), players=self.players(status), port=port, join_port=self.join_port(port),
                   disk=self.disk(),
-                  versions=self.versions(), job=self.job, rev=self.rev(), speed=self.speed(status),
+                  versions=self.versions(), job=self.job_now(), rev=self.rev(), speed=self.speed(status),
                   backup=self.backup_next(status))
         return st
 
@@ -1477,8 +1496,9 @@ class App:
             JOBS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             out = JOBS_DIR / f"job-{jid}.json"
             with open(out, "w") as f:
+                self.job_progress = JOBS_DIR / f"progress-{jid}.json"
                 proc = subprocess.Popen([BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                                        stdout=f, stderr=None)
+                                        stdout=f, stderr=None, env={**os.environ, "DSP_JOB_PROGRESS": str(self.job_progress)})
             if stdin:
                 try:
                     proc.stdin.write(stdin.encode())
@@ -1502,10 +1522,11 @@ class App:
         except (OSError, ValueError):
             result = {"ok": False, "error": "io", "message": f"dsp-backup gave no answer (exit {rc}); the container "
                                                              "log says why"}
-        try:
-            out.unlink()
-        except OSError:
-            pass
+        for p in (out, *out.parent.glob(f"progress-{job['id']}.json*")):
+            try:
+                p.unlink()
+            except OSError:
+                pass
         self.changed()  # before the end shows: a list read after it never comes from before it
         done = dict(job, running=False, finished=int(time.time()), exit=rc, result=result)
         with self.job_lock:
@@ -1513,6 +1534,22 @@ class App:
                 self.job = done
         log(f"job {job['kind']} {job['label']} -> " + ("ok" if rc == 0 else str(result.get("error") or rc)))
         self.changed()
+
+    def job_now(self):
+        """The job for the page; a running one with how far it is (progress), when it tells."""
+        job = self.job
+        if job and job.get("running") and self.job_progress:
+            try:
+                return {**job, "progress": json.loads(self.job_progress.read_text())}
+            except (OSError, ValueError):
+                pass
+        return job
+
+    def end_move(self):
+        """dsp-web ends: a move of old backups stops too, at its next safe point (nobody could stop it from the page)."""
+        with self.job_lock:
+            if self.job and self.job.get("running") and self.job.get("kind") == "move":
+                self.job_proc.terminate()
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -1914,6 +1951,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         "/api/backups/now": ("backup", set()),
         "/api/backups/restore": ("restore", {"backup", "mode", "id", "name", "when", "force"}),
         "/api/backups/verify": ("verify", {"backup"}),
+        "/api/backups/move": ("move", set()),
         "/api/settings": ("settings", {"set", "reset"}),
         "/api/pin": ("pin", {"current", "new", "remove"}),
         "/api/multiplayer": ("multiplayer", {"set"}),
@@ -2276,6 +2314,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         backup = self.want_backup(body)
         self.run_job("verify", backup, ["world", "verify", backup, "--json"])
 
+    def act_move(self, body):
+        """The backups left in the old folder go to the one in use. dsp-backup checks everything itself."""
+        self.run_job("move", "now", ["world", "move-backups", "--json"])
+
     def act_settings(self, body):
         payload = {"set": body.get("set", {}), "reset": body.get("reset", [])}
         if not isinstance(payload["set"], dict) or not isinstance(payload["reset"], list):
@@ -2338,8 +2380,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_json(200, result, (("Set-Cookie", cookie),))
 
     def act_job_cancel(self, body):
-        """Stops a backup or a verify (SIGTERM: the partial file is removed). Import and restore move files, so
-        they are never stopped halfway from here."""
+        """Stops a backup, a verify or a move of old backups (SIGTERM: the partial file is removed; a move ends with
+        every backup whole). Import and restore move files, so they are never stopped halfway from here."""
         jid = body.get("id")
         app = self.app
         with app.job_lock:
@@ -2347,7 +2389,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not job or job.get("id") != jid or not job.get("running"):
                 raise Refuse(404, "not-found", "No such running job.")
             if job.get("kind") not in CANCELLABLE:
-                raise Refuse(409, "refused", "Only a backup or a verify can be stopped.")
+                raise Refuse(409, "refused", "Only a backup, a check or a move of old backups can be stopped.")
             try:
                 proc.terminate()
             except OSError:
@@ -2501,6 +2543,7 @@ def main(argv):
     except KeyboardInterrupt:
         pass
     finally:
+        app.end_move()
         server.server_close()
     return 0
 

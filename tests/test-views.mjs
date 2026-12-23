@@ -210,14 +210,41 @@ eq('backups: from 1.0', true, g.rows[1].legacy);
 eq('backups: options', ['main', 'two', 'gone', 'all'], g.options.map((o) => o.id));
 eq('backups: option label with name', 'Main world (main)', g.options[0].label);
 // Where the backups are, and when they take too much of the saves' storage.
-const BP = (used, place, total = 1e12) => { const x = V.backupsPlace({ backups: { used, total, place } }); return [x.big, x.line, x.advice.includes('On Unraid'), x.advice.includes('at /backups')]; };
+const BP = (used, place, total = 1e12) => { const x = V.backupsPlace({ backups: { used, total, place } }); return [x.big, x.line, x.steps.join().includes('On Unraid'), x.steps.join().includes('at /backups')]; };
 const inShare = { folder: '/appdata/dsp-nebula/backups', share: 'appdata', shared: true };
 eq('backups place: the saves\' share, small', [false, `All backups: ${V.fmtBytes(4e9)}, in the Unraid share appdata (/mnt/user/appdata/dsp-nebula/backups), on the same storage as your saves.`, false, false], BP(4e9, inShare));
 eq('backups place: big there', [true, true, false], ((x) => [x[0], x[2], x[3]])(BP(50e9, inShare)));
 eq('backups place: a fifth of a small disk', [true, false, false], [BP(12e9, inShare, 60e9)[0], BP(12e9, inShare, 100e9)[0], BP(9e9, inShare, 20e9)[0]]);
 eq('backups place: another share or disk is never warned about', [false, false], [BP(900e9, { folder: '/backups/x', share: 'backups', shared: null })[0], BP(900e9, { folder: '/srv/b', share: null, shared: false })[0]]);
 eq('backups place: plain Docker gets both ways', [true, true, true], ((x) => [x[0], x[2], x[3]])(BP(60e9, { folder: '/srv/dsp/backups', share: null, shared: true })));
-eq('backups place: not known', { line: '', big: false, advice: '' }, V.backupsPlace({ backups: { used: 9e12, total: 1, place: null } }));
+eq('backups place: not known', { line: '', big: false, advice: '', steps: [] }, V.backupsPlace({ backups: { used: 9e12, total: 1, place: null } }));
+eq('backups place: the last step fits where they are', [true, false], [true, false].map((movable) => V.backupsPlace({ backups: { used: 60e9, total: 1e12, place: inShare, movable } }).steps[2].includes('Move them here')));
+// Old backups that can be moved to the folder in use.
+const OLD = (old, more = {}) => S('server-running', { disk: { backups: { free: 1e12, total: 2e12, place: { folder: '/backups/dsp', share: 'backups', shared: null }, old } }, ...more });
+const old6 = { count: 6, size: 29e9, over: 0, over_later: 0, place: inShare };
+eq('old backups: none', [null, null, null], [V.oldBackups(null), V.oldBackups(OLD(null)), V.oldBackups(OLD({ count: 0, size: 0 }))]);
+eq('old backups: the offer', '6 older backups (29.0 GB) are still in Appdata.', V.oldBackups(OLD(old6), 12).text);
+eq('old backups: one', '1 older backup (5.0 GB) is still in Appdata.', V.oldBackups(OLD({ ...old6, count: 1, size: 5e9 }), 12).text);
+eq('old backups: from and to', '6 older backups (29.0 GB) move from the Unraid share appdata (/mnt/user/appdata/dsp-nebula/backups) to the Unraid share backups (/mnt/user/backups/dsp).', V.oldBackups(OLD(old6), 12).lines[0]);
+eq('old backups: nothing over the limit, nothing said', 3, V.oldBackups(OLD(old6), 12).lines.length);
+eq('old backups: over the limit', ['4 of them are over Backups to keep (12): the next backup deletes them. To keep them, raise Backups to keep first.', '1 of other saves is over it too, and goes once those saves run.'],
+  V.oldBackups(OLD({ ...old6, over: 4, over_later: 1 }), 12).lines.slice(1, 3));
+eq('old backups: some cannot be moved', ['6 older backups (29.0 GB) are still in Appdata.', '1 more backup in Appdata cannot be moved: main/x (it is odd).'],
+  ((o) => [o.text, o.stay])(V.oldBackups(OLD({ ...old6, stay: [{ name: 'main/x', why: 'it is odd' }] }), 12)));
+eq('old backups: only such ones: no offer', ['', '2 backups in Appdata cannot be moved: a (w), b (w).'],
+  ((o) => [o.text, o.stay])(V.oldBackups(OLD({ ...old6, count: 0, size: 0, stay: [{ name: 'a', why: 'w' }, { name: 'b', why: 'w' }] }), 12)));
+eq('old backups: all can be moved', '', V.oldBackups(OLD({ ...old6, stay: [] }), 12).stay);
+eq('old backups: all over', true, V.oldBackups(OLD({ ...old6, over: 6 }), 12).lines[1].startsWith('All of them are over'));
+eq('old backups: no offer while they are moved', [null, false], [V.oldBackups(OLD(old6, { job: { id: 1, kind: 'move', running: true } })), V.oldBackups(OLD(old6, { job: { id: 1, kind: 'verify', running: true } })) === null]);
+const MV = (r, more = {}) => V.jobView({ id: 1, kind: 'move', label: '', running: false, exit: 0, result: { ok: true, moved: 6, bytes: 29e9, left: [], stopped: '', cancelled: false, over: 0, over_later: 0, ...r }, ...more }, 'server');
+eq('move: progress', 'Move old backups | 2 of 6 moved, 9.1 GB of 29.0 GB. Running. You can leave this page. | true', ((j) => [j.title, j.text, j.canCancel].join(' | '))(MV({}, { running: true, cancellable: true, progress: { done: 2, count: 6, bytes: 9.1e9, size: 29e9 } })));
+eq('move: waits', true, MV({}, { running: true, progress: { done: 0, count: 6, bytes: 0, size: 29e9, waiting: true } }).text.includes('Waiting for a backup to finish.'));
+eq('move: went well: on the Backups tab only', [null, 'Moved 6 backups (29.0 GB).', 'ok'], [MV({}), ...((j) => [j.text, j.tone])(V.jobView({ id: 1, kind: 'move', running: false, exit: 0, result: { ok: true, moved: 6, bytes: 29e9, left: [], over: 0 } }, 'backups'))]);
+eq('move: some left: amber, everywhere', ['warn', 'Moved 5 backups (29.0 GB). 1 backup stayed in the old folder: main/x (it is a link).'], ((j) => [j.tone, j.text])(MV({ moved: 5, left: [{ name: 'main/x', why: 'it is a link' }] })));
+eq('move: many left', true, MV({ left: [1, 2, 3, 4, 5].map((x) => ({ name: `b${x}`, why: 'w' })) }).text.includes('b3 (w), and 2 more (see the log).'));
+eq('move: stopped', ['warn', 'No backups were moved. Stopped: no room.'], ((j) => [j.tone, j.text])(MV({ moved: 0, bytes: 0, stopped: 'no room' })));
+eq('move: cancelled', 'Moved 1 backup (1.0 GB). Stopped. Press "Move them here" to go on. 1 of the moved ones is over Backups to keep: the next backup deletes it. To keep it, raise Backups to keep first.', MV({ moved: 1, bytes: 1e9, cancelled: true, over: 1 }).text);
+eq('can: move, as restore', [true, false, false], [V.can(S('server-running'), 'move').ok, V.can(S('server-running', { job: { running: true } }), 'move').ok, V.can({ ...S('server-running'), auth: { writable: false } }, 'move').ok]);
 eq('server: the disk line turns amber', [['Backups', true]], V.serverView(S('server-running', { disk: { backups: { free: 1e12, total: 2e12, same_disk: true, used: 60e9, place: inShare } } }), now, list).disk.map((x) => [x.label, x.low]));
 // Times: this browser's clock, 12 or 24 hours, and how long ago.
 const at0 = new Date(2026, 11, 21, 17, 30).getTime() / 1000, at1 = at0 + 240;

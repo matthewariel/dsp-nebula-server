@@ -641,10 +641,10 @@ export function can(state, action, world) {
   const w = state.world || {};
   const req = w.request;
   const job = state.job && state.job.running;
-  if (['import', 'restore', 'backup', 'verify'].includes(action) && job) {
+  if (['import', 'restore', 'backup', 'verify', 'move'].includes(action) && job) {
     return no('Another long action is running; wait until it is done.');
   }
-  if (busySwitch(state) && ['load', 'delete', 'restore', 'import', 'cancel'].includes(action)) {
+  if (busySwitch(state) && ['load', 'delete', 'restore', 'import', 'cancel', 'move'].includes(action)) {
     return no('A switch is under way.');
   }
   if (action === 'load') {
@@ -827,22 +827,69 @@ export function backupGroups(backups, worlds, filter, now = Date.now() / 1000, h
 }
 
 // Where the backups are and whether they take much of the storage the saves are on. DISK: state.disk (backups: used,
-// total, place). Returns { line, big, advice }: LINE '' when the place is not known. Big: 50 GB, or 10 GB that are a
-// fifth of the disk. Only when they share the saves' storage: whether another Unraid share is on the array or on a
+// total, place, movable). Returns { line, big, advice, steps }: LINE '' when the place is not known. Big: 50 GB, or 10 GB
+// that are a fifth of the disk. Only when they share the saves' storage: whether another Unraid share is on the array or on a
 // pool cannot be seen from inside the container.
 export const BACKUPS_BIG = 50e9;
 export function backupsPlace(disk) {
   const b = (disk && disk.backups) || {}, p = b.place;
-  if (!p || !finite(b.used)) return { line: '', big: false, advice: '' };
-  const where = p.share ? `the Unraid share ${p.share} (/mnt/user${p.folder})` : p.folder;
-  const line = `All backups: ${fmtBytes(b.used)}, in ${where}${p.shared ? ', on the same storage as your saves' : ''}.`;
+  if (!p || !finite(b.used)) return { line: '', big: false, advice: '', steps: [] };
+  const line = `All backups: ${fmtBytes(b.used)}, in ${placeText(p)}${p.shared ? ', on the same storage as your saves' : ''}.`;
   const big = p.shared === true && (b.used >= BACKUPS_BIG || (b.used >= 10e9 && finite(b.total) && b.used >= b.total / 5));
   const unraid = 'On Unraid, set the template\'s Backups path to a share on the array, such as /mnt/user/backups/dsp-nebula.';
   const other = 'With Docker or Compose, mount a folder on another disk at /backups.';
-  const advice = big ? `Your backups take a lot of the storage your saves are on. ${p.share ? unraid : `${unraid} ${other}`} `
-    + 'Then move the old backups there, or keep fewer.' : '';
-  return { line, big, advice };
+  if (!big) return { line, big, advice: '', steps: [] };
+  return { line, big, advice: 'Your backups take a lot of the storage your saves are on. Keep fewer, or move them to another disk:',
+    steps: [p.share ? unraid : `${unraid} ${other}`,
+      p.share ? 'Press Apply. The server restarts.' : 'Press Apply on Unraid, or make the container again with Docker. The server restarts.',
+      b.movable ? 'Come back here and press "Move them here" to bring the old backups along.'
+        : 'Move the old backups by hand: the README says how, under Backups.'] };
 }
+const placeText = (p) => (p.share ? `the Unraid share ${p.share} (/mnt/user${p.folder})` : p.folder);
+
+// Backups still in the old folder (state.disk.backups.old), once Backups points elsewhere: { text, title, lines, stay } for
+// the offer and its dialog, or null (none, or they are being moved now). KEEP: Backups to keep. TEXT '': nothing to
+// offer; STAY: the line on those that cannot be moved, or ''.
+export function oldBackups(state, keep) {
+  const b = (state && state.disk && state.disk.backups) || {}, o = b.old;
+  const job = state && state.job;
+  const stays = (o && o.stay) || [];
+  if (!o || !(o.count || stays.length) || (job && job.running && job.kind === 'move')) return null;
+  const stay = stays.length ? `${stays.length} ${o.count ? 'more ' : ''}backup${stays.length === 1 ? '' : 's'} in Appdata cannot be moved: ${leftNames(stays)}.` : '';
+  if (!o.count) return { text: '', title: '', lines: [], stay };
+  const one = o.count === 1, what = `${o.count} older backup${one ? '' : 's'} (${fmtBytes(o.size)})`;
+  return { stay, text: `${what} ${one ? 'is' : 'are'} still in Appdata.`, title: one ? 'Move the old backup here' : 'Move the old backups here',
+    lines: [
+      `${what} ${one ? 'moves' : 'move'} from ${o.place ? placeText(o.place) : 'the old folder in Appdata'} to ${b.place ? placeText(b.place) : 'the new Backups folder'}.`,
+      ...overKeep(o, keep, `${one ? 'It is' : o.over === o.count ? 'All of them are' : `${o.over} of them ${o.over === 1 ? 'is' : 'are'}`}`),
+      'Each backup is copied and checked before the old one is deleted. Your saves stay where they are.',
+      'The server can keep running, and its own backups go on. Restoring, checking and Back up save now wait until the move ends. You can stop it at any time and go on later.',
+    ] };
+}
+
+// The sentences on moved backups that will be deleted because of Backups to keep. O: over, over_later; WHO: the subject.
+function overKeep(o, keep, who) {
+  const out = [];
+  if (o.over) out.push(`${who} over Backups to keep${finite(keep) ? ` (${keep})` : ''}: the next backup deletes ${o.over === 1 ? 'it' : 'them'}. To keep ${o.over === 1 ? 'it' : 'them'}, raise Backups to keep first.`);
+  if (o.over_later) out.push(`${o.over_later} of other saves ${o.over_later === 1 ? 'is' : 'are'} over it too, and ${o.over_later === 1 ? 'goes' : 'go'} once those saves run.`);
+  return out;
+}
+
+// The backups a move left, with why: the first three. LEFT: [{ name, why }].
+const leftNames = (left) => left.slice(0, 3).map((x) => `${x.name} (${x.why})`).join(', ') + (left.length > 3 ? `, and ${left.length - 3} more (see the log)` : '');
+
+function movedText(r) {
+  const n = (x) => `${x} backup${x === 1 ? '' : 's'}`;
+  const out = [r.moved ? `Moved ${n(r.moved)} (${fmtBytes(r.bytes)}).` : 'No backups were moved.'];
+  if (r.cancelled) out.push('Stopped. Press "Move them here" to go on.');
+  if (r.stopped) out.push(`Stopped: ${r.stopped}.`);
+  const left = r.left || [];
+  if (left.length) {
+    out.push(`${n(left.length)} stayed in the old folder: ${leftNames(left)}.`);
+  }
+  return [...out, ...overKeep(r, NaN, `${r.over} of the moved ones ${r.over === 1 ? 'is' : 'are'}`)].join(' ');
+}
+const moveProgress = (p) => (!p || !p.count ? '' : `${p.done} of ${p.count} moved, ${fmtBytes(p.bytes)} of ${fmtBytes(p.size)}.${p.waiting ? ' Waiting for a backup to finish.' : ''} `);
 
 // How much the backups of the shown save take now, and what KEEP of them would take: the line under Backups to keep.
 // LIST: GET /api/backups' backups; WORLD: the shown save's id, or 'all'; ACTIVE: the running save (only it gets new
@@ -1222,17 +1269,20 @@ export function multiplayerChange(view, fields) {
   return { set };
 }
 
-const KIND = { import: 'Import', backup: 'Back up save now', restore: 'Restore', verify: 'Check file' };
+const KIND = { import: 'Import', backup: 'Back up save now', restore: 'Restore', verify: 'Check file', move: 'Move old backups' };
 
 // The long action under way or just finished, or null. TAB: the open tab; one that went well shows only on the tab it
-// belongs to (leave TAB out to always get it). A backup that was skipped did not go well: there is none.
+// belongs to (leave TAB out to always get it). A backup that was skipped did not go well: there is none. Nor did a move
+// that left some, or stopped.
 export function jobView(job, tab) {
   if (!job) return null;
-  const skipped = job.kind === 'backup' && !job.running && jobOk(job) && !(job.result || {}).backup;
+  const res = job.result || {};
+  const skipped = !job.running && jobOk(job) && (job.kind === 'backup' ? !res.backup
+    : job.kind === 'move' && !!((res.left || []).length || res.stopped || res.cancelled));
   if (tab && !job.running && jobOk(job) && !skipped
     && tab !== (job.kind === 'import' ? 'saves' : 'backups')) return null;
   const what = `${KIND[job.kind] || job.kind}${job.label && job.label !== 'now' ? `: ${job.label}` : ''}`;
-  if (job.running) return { id: job.id, title: what, text: 'Running. You can leave this page.', tone: 'busy',
+  if (job.running) return { id: job.id, title: what, text: `${moveProgress(job.progress)}Running. You can leave this page.`, tone: 'busy',
     running: true, canDismiss: false, canCancel: !!job.cancellable };
   const r = job.result || {};
   let text;
@@ -1244,6 +1294,7 @@ export function jobView(job, tab) {
         : `Rolling back ${r.world} is requested; the server restarts for it as chosen.`;
     }
     else if (job.kind === 'verify') text = `OK: ${r.files} files checked.`;
+    else if (job.kind === 'move') text = movedText(r);
     else text = 'Done.';
     return { id: job.id, title: what, text, tone: skipped ? 'warn' : 'ok', running: false, canDismiss: true };
   }

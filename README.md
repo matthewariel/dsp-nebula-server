@@ -605,10 +605,24 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   extra) can take 60-80 GB. Set *Backups* to a share on the array, such as `/mnt/user/backups/dsp-nebula`. A share
   that writes to the pool first and lets the mover take the files to the array (*Primary storage*: your pool,
   *Secondary storage*: Array) also keeps the array disks from spinning up for every backup. Backups made before the
-  change stay in the old folder: stop the container and move that folder's contents to the new one to see them in the
-  WebUI again. The *Backups* tab shows where they are and how
+  change stay in the old folder: see *Moving old backups* below. The *Backups* tab shows where they are and how
   much space they take, and warns when they take a lot (50 GB, or a fifth of the disk) of the storage your saves are on. It
   cannot see whether another Unraid share is on the array or on a pool.
+- **Moving old backups.** When *Backups* was at its default (the `backups` folder in *Appdata*): set the new path, press
+  *Apply*, then open the *Backups* tab and press *Move them here*. Each backup is copied, read back and compared before
+  the old one is deleted, at the lowest priority and at most 100 MB/s, and your saves are not touched. The server can keep
+  running; a backup that is due waits for the one being moved. Restores, checks and *Back up save now* wait until the
+  move ends. You can stop it (*Stop*, or a restart of the container) and go on later; no backup is lost. It
+  leaves room for all the backups the running save still makes (as many as *Backups to keep* says, and the extra ones)
+  and stops when there is no more, with the rest still in the old folder. New backups never delete those of other saves,
+  so without that room they would stop once the disk is full. To move more, lower *Backups to keep* or free some space.
+  *Backups to keep* counts the moved ones too, so the next backup deletes those over the limit; the page says how many
+  before you start. A backup that cannot be moved, such as one whose name is taken by another backup in the new folder,
+  stays, and the page says why. In the console: `dsp-backup world move-backups`.
+
+  When the old *Backups* path was another folder, the container cannot see it any more. Then stop the container and move
+  what is in the old folder (the folders named after your saves, and any backup files next to them) into the new one
+  yourself. Copy first, and delete the old folder once the WebUI shows the backups.
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
   made (`start`, `hourly`, `activity`, `update`, `restore`, `manual`) and the save's name. It holds the save, Nebula's `.server` file
   for the players, and any file a mod keeps next to the save.
@@ -702,7 +716,7 @@ the clock):
 - *Roll back*: puts that save back to that moment. What came after is replaced (a copy of it goes to the save's
   `previous/` folder). For the running save the newest progress is backed up first, and the server restarts for it, when nobody
   is connected or now, as you choose (*Now* asks again when players would be disconnected).
-- *Check file* reads a backup through to see that it is whole. A backup or a check that runs can be stopped (*Stop*).
+- *Check file* reads a backup through to see that it is whole. A backup, a check or a move of old backups that runs can be stopped (*Stop*).
 - Restores and imports run at the lowest priority while the game runs, at most 100 MB/s, and pause while the game
   saves.
 
