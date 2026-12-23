@@ -470,8 +470,19 @@ start in mode server, before `world init`: each key the file does not have and t
 stored with origin `template`; a stored key the environment now contradicts stays, with one log line
 (`Settings: BACKUP_KEEP=24 in the template is ignored; the WebUI's value 12 is used ...`). Resetting a key deletes it,
 so the environment (or the default) applies at once. Modes that never seed (an image built on this one) keep plain
-environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turns backups off whatever is stored.
+environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turns backups off whatever is stored.
 
+- `ENV_WINS=on` (on, 1, true, yes; default off, because the 1.0 template put nine of these variables into every
+  install): `Settings.fixed` is asked first in `effective`, and a variable with a valid value wins (origin `env`). The
+  seed stores nothing for it and leaves a stored value alone, so that one applies again when the variable is gone.
+  `change` refuses a fixed key (error `fixed`, HTTP 409; a reset too), and `show` lists them as `fixed: {key: variable}`
+  for the page. An empty variable or one that is not valid fixes nothing; `AUTO_UPDATE` then has to be one of the
+  on/off words, and a `MODS` that cannot be read is not passed on. Out of range is moved into it, as always. The
+  seed logs each problem, and one line with the names in use (`Settings: ENV_WINS=on; set by variables, over the WebUI:
+  BACKUP_KEEP, ...`). A value that differs from the stored one gets its own line (`overruled_note`), a WARNING when
+  fewer backups are kept or none. A stored value with origin `template` whose variable is gone still applies, also with
+  `ENV_WINS=on`, with a line that names `dsp-backup settings reset KEY`: dropping it by itself could delete backups or
+  take away mods a save needs. `WEBUI=off` does not turn it on.
 - The keeper re-reads the backup settings when the file changes (one `stat` per 15 s round), so they apply live;
   the worker it starts reads them itself. Compression applies from the next backup.
 - `server.sh` (mode server) runs `settings_load --started` (`bin/lib.sh`) right after the seed, before the setup:
@@ -535,6 +546,25 @@ environment behaviour. A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turn
   `dsp-backup multiplayer apply` after staging, before the game starts: pending values go into the file (a new one
   when there is none: BepInEx adds the other keys with their defaults), and `data/.multiplayer-restart` (a change
   since the game started: "applies at the next restart") and `data/.restart-request.json` are removed.
+- With `ENV_WINS=on` (see Settings) `JOIN_PASSWORD`, `PLAYER_COMMANDS`, `COMMANDS_PASSWORD`, `AUTO_PAUSE` and
+  `INVINCIBLE` fix these five (`MP_ENV`, `mp_fixed`); a password also as `..._FILE`, the full path of a file (its line end is
+  dropped; the plain variable wins when both are set and it can be used). Without `ENV_WINS` they do nothing but one warning in the log.
+  `multiplayer apply` writes them into `nebula.cfg` at every start. That file is also where the WebUI's values live, so
+  apply first keeps the WebUI's own value of each overruled switch in `data/.multiplayer-webui.json` (0600, never a
+  password) and puts it back at the first start without the variable. A password is not put back: the last one stays,
+  so a variable that goes missing never opens the server. Commands on without a password are written as off, with a
+  log line (also a change still waiting in `data/.multiplayer-pending.json` whose password variable is gone).
+- A join password that is asked for but cannot be used, with no other one set, or that could not be written to
+  `nebula.cfg`, stops the start: `multiplayer apply` ends with exit code 3, and `server.sh` stops as after a failed
+  setup (`setup_failed`: one ERROR, the wait of `STEAM_FAIL_HOLD`, exit code 1). A `JOIN_PASSWORD` that is set but empty
+  asks for nothing: a warning when the server is open. The problems name a file's path only when it starts with `/`, and
+  never the value of a switch, as either may be a password in the wrong place.
+- The passwords' variables stay with `entrypoint.sh`, `dsp-web`, `server.sh` itself and the two `dsp-backup` commands
+  that need them (`with_passwords`, `restart_self`): `server.sh` takes them out of its exported variables first, so
+  Steam, Wine, the game and the keeper start without them (`steam-login` mode: `entrypoint.sh`; the `wine --version` of
+  *Download logs*: `dsp-web`). This keeps them out
+  of what Steam, the game or a mod may print about its environment. It does not hide them from a program that looks for
+  them: everything runs as the same user, and `nebula.cfg` holds them too.
 - Restart: `dsp-backup restart [--now|--cancel]` (`POST /api/restart {when: idle|now|cancel}`) writes
   `data/.restart-request.json`. The keeper restarts (SIGHUP to `server.sh`) once the game has loaded and nobody has
   been connected for 5 minutes, as for an idle switch. `--now` is refused while players are connected
@@ -829,6 +859,10 @@ renames it (`_autosave_0` to `_3`); a renamed file is never written again. `_las
 every stop (and by Nebula's save command); the one before is kept as `_lastexit_prev` (see Stop time-outs). Once the game has shown an error (`GameMain.errored`: any exception it
 reports, such as the UI minimap's on some saves on a headless server), it writes every autosave over
 `_autosave_errored` in place instead (`GameSave.AutoSaveAfterErrored`: no `_autosave_tmp`, no rename).
+It writes it once more when it closes (`GameMain.End`), just after Nebula's exit save, and then without a `.server`
+file, since Nebula's session has ended: loaded, every player would be new. So when `_autosave_errored` is the newest
+save, the save of the same moment (3600 ticks and 15 minutes at most apart) with a newer `.server` file is taken in its
+place (`with_players`): at a start, when a switch files the save away, and for backups. 1.0 and 1.1.0 did not do this.
 
 - **Triggers.** The keeper, started by `server.sh` once the game process runs: after `==== Game load completed ====`
   the save that was loaded (when its header identity, the save time and game tick, is not backed up yet); then,
@@ -862,7 +896,8 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
   backup is renamed into place. Measured with a 760 MB save (3 runs per arm): with 16 threads UPS stayed at 60 at levels 2 and 4 (tick p50 12.4 ms, 13.7 ms while compressing at 2, 13.3 ms at 4);
   with 4 cores the game was already CPU-bound and ran 6 % slower while compressing at 2 (34.2 to 32.0 UPS, 0.7 %
   over the whole run). Level 2 took 20-35 s (51 % smaller), level 4 (zstd 19) about 500 s (58 % smaller). That was
-  with one compression thread; what several cost a running game is not measured.
+  with one compression thread; with several threads on a 2 GB save that keeps the server busy: 11 % slower for
+  11 s at 2 with 4 of 16 threads, 5.7 % for 12 s with 8 of 32, 20 % for 20 s at 3 (README, Backups).
 - **Compression threads.** `threads_for`: `auto` is the allowed CPU threads / 4, 1 to 8; a number is capped at the
   allowed threads (`cpus_allowed`, the rules of `bin/lib.sh`: the smaller of the cpu set and the quota). When the quota is
   the smaller one (`cpu_quota_limits`), `auto` is 1: `SCHED_IDLE` threads spend the container's quota like any other, and
