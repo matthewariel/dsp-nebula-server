@@ -703,6 +703,13 @@ class Clock(Base):
             (d / f).write_bytes(b"{")
             os.utime(d / f, (t, t))
         self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=1)), [d.name])
+        # Copied without its time within a day: the name says more. A backup that took an hour to write has its own time.
+        for hours, name in ((5, 5), (1, 0)):
+            p = self.backups / (time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(now - hours * 3600)) + "_hourly_y.tar.zst")
+            p.write_bytes(b"x")
+            os.utime(p, (now, now))
+            self.assertAlmostEqual(bk.entry_time([e for e in bk.entries(self.backups) if e[1] == p][0]), now - name * 3600, delta=1)
+            p.unlink()
         # Copied without their times: the names say more.
         make("2026-01-02_10-00-00_hourly_x", now - 20)
         make("2026-01-01_10-00-00_hourly_x", now - 10)
@@ -718,12 +725,106 @@ class Clock(Base):
         left = sorted(self.backups.iterdir(), key=lambda p: p.stat().st_mtime)
         real = bk.entry_order
 
-        def order(e):
+        def order(*a):
             left[0].unlink(missing_ok=True)
-            return real(e)
+            return real(*a)
         with mock.patch.object(bk, "entry_order", order):
             self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=3)), [])
         self.assertEqual(sorted(self.backups.iterdir()), sorted(left[1:]))
+
+    def test_the_other_one_deletes_it_just_before(self):
+        """Between the open and the lock: the rest is still pruned, and what called it (a restore) goes on."""
+        for kind in ("dir", "file"):
+            for d in (1, 2, 3, 4):
+                p = self.backups / (f"2026-12-0{d}_10-00-00_hourly_x" + (".tar.zst" if kind == "file" else ""))
+                p.mkdir() if kind == "dir" else p.write_bytes(b"x")
+                bk.write_json(bk.meta_path(p), {"order": d})
+            real, gone = bk.fcntl.flock, []
+
+            def flock(fd, how):
+                if not gone:
+                    p = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                    gone.append(p)
+                    shutil.rmtree(p) if kind == "dir" else p.unlink()
+                return real(fd, how)
+            with mock.patch.object(bk.fcntl, "flock", flock):
+                bk.prune(self.cfg(BACKUP_KEEP=2))
+            self.assertEqual(len(gone), 1)
+            self.assertEqual([e[0][:10] for e in bk.entries(self.backups)], ["2026-12-04", "2026-12-03"])
+            self.assertEqual(len(list(self.backups.iterdir())), 4)  # with their small records, and nothing else
+            for e in bk.entries(self.backups):
+                shutil.rmtree(e[1]) if kind == "dir" else e[1].unlink()
+                bk.meta_path(e[1]).unlink()
+
+    def as_1_1_0(self, name, at):
+        """The backup NAME as 1.1.0 writes it at the time AT."""
+        for p in (bk.meta_path(self.backups / name), self.backups / name / "backup.json"):
+            d = json.loads(p.read_text())
+            for k in ("order", "clock", "seen"):
+                d.pop(k, None)
+            d["created"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+            p.write_text(json.dumps(d))
+
+    def newest(self):
+        """The ticks of the backups, newest first."""
+        return [bk.entry_meta(e)["game_tick"] for e in bk.own_entries(self.cfg())]
+
+    def test_1_1_0_again_after_a_clock_that_was_ahead(self):
+        """The orders stay ahead of the time from then on; the backups 1.1.0 makes later are newer all the same."""
+        t = time.time() - 86400
+        self.backup(1, t + 400 * 86400, BACKUP_KEEP="9")
+        self.backup(2, t + 60, BACKUP_KEEP="9")
+        self.backup(3, t + 120, BACKUP_KEEP="9")
+        for tick in (4, 5, 6):
+            self.as_1_1_0(self.backup(tick, t + 60 * tick, BACKUP_KEEP="9"), t + 60 * tick)
+        self.assertEqual(self.newest(), [6, 5, 4, 3, 2, 1])
+        self.backup(7, t + 1000, BACKUP_KEEP="3")
+        self.assertEqual(self.newest(), [7, 6, 5])
+        self.backup(8, t + 1100, BACKUP_KEEP="3")
+        self.assertEqual(self.newest(), [8, 7, 6])
+
+    def test_1_1_0_left_only_the_one_that_was_ahead(self):
+        """1.1.0 keeps by the names: of the backups before it only the one of the clock that was ahead is left."""
+        t = time.time() - 86400
+        self.backup(1, t + 400 * 86400, BACKUP_KEEP="9")
+        for tick in (2, 3, 4):
+            self.as_1_1_0(self.backup(tick, t + 60 * tick, BACKUP_KEEP="9"), t + 60 * tick)
+        self.backup(5, t + 600, BACKUP_KEEP="3")
+        self.assertEqual(self.newest(), [5, 4, 3])
+
+    def test_a_clock_that_is_behind_after_a_file_time_changed_a_little(self):
+        """An archive of 1.0 moved to a disk that keeps times less exactly is still older than what was made after it."""
+        t = time.time() - 7200
+        p = self.backups / (time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(t)) + "_hourly_x.tar.zst")
+        p.write_bytes(b"x")
+        os.utime(p, (t, t))
+        self.backup(2, t + 3600, BACKUP_KEEP="9")
+        os.utime(p, (t + 0.3, t + 0.3))
+        self.backup(3, 1000.0)
+        self.assertEqual(self.newest(), [3, 2])
+
+    def test_an_old_one_that_was_brought_in_without_its_record(self):
+        """By hand, after newer ones were made: its own time counts, also when the orders are ahead of the time."""
+        t = time.time() - 86400
+        for ahead in (0, 400 * 86400):
+            for e in bk.entries(self.backups):
+                shutil.rmtree(e[1])
+            self.backup(1, t + ahead, BACKUP_KEEP="9")
+            self.backup(2, t + 300, BACKUP_KEEP="9")
+            self.backup(3, t + 600, BACKUP_KEEP="9")
+            self.as_1_1_0(self.backup(4, t + 900, BACKUP_KEEP="9"), t + 400)
+            self.assertEqual(self.newest(), [3, 4, 2, 1])
+
+    def test_1_1_0_before_a_clock_that_is_behind(self):
+        """The first backups after the update are made with a clock that is behind: still newer than those of 1.1.0."""
+        t = time.time() - 86400
+        self.as_1_1_0(self.backup(1, t, BACKUP_KEEP="9"), t)
+        (Path(self.tmp.name) / "state.json").unlink()
+        for tick, at in ((2, 1000.0), (3, t - 3600), (4, t + 60)):
+            self.backup(tick, at, BACKUP_KEEP="9")
+        self.assertEqual(self.newest(), [4, 3, 2, 1])
+        self.backup(5, t + 120)
+        self.assertEqual(self.newest(), [5, 4])
 
     def test_without_its_record_and_a_name_that_is_taken(self):
         t = time.time()
@@ -1640,6 +1741,18 @@ class KeeperSteps(Base):
         self.save(tick=9)
         k.step_backup(), k.step_backup()
         self.assertEqual(len(self.spawned), 2)
+
+    def test_a_backup_that_does_not_end_is_told(self):
+        """No other one is made meanwhile, so the log says why: every two hours, by a clock that only goes on."""
+        k = self.keeper()
+        k.worker, t0 = FakeProc(), k.worker_began
+        told = []
+        for h in (1.9, 2, 3.9, 4, 5):
+            with mock.patch.object(bk.time, "monotonic", lambda: t0 + h * 3600):
+                busy, err = quiet(k.busy)
+            self.assertTrue(busy)
+            told.append(err.count("still not done"))
+        self.assertEqual(told, [0, 1, 0, 1, 0])
 
     def test_hourly_errored_autosave(self):
         self.save("mysave")
@@ -4075,6 +4188,19 @@ class RollbackBackups(WBase):
         self.assertEqual(f.exception.code, "refused")
         with self.assertRaises(SystemExit):
             bk.restore(bk.Config(), new)
+
+    def test_a_copy_made_after_the_migration_is_of_the_migrated_save(self):
+        """Old backups that the user copied into the new folder himself, with plain cp: they have the time of the copy."""
+        self.set_of(self.saves, "_lastexit_")
+        now = time.time()
+        quiet(self.w().init)
+        st = self.w().state()
+        bk.write_json(self.data / ".world-state.json", {**st, "migrated_at": now - 600})
+        old = [self.mk(self.backups, now - s) for s in (90000, 20000, 1800)]  # the last one: just before the update
+        for n in old:
+            os.utime(self.backups / f"{n}.tar.zst", None)
+        got = {b["name"]: b["world"] for b in self.w().backups()["backups"]}
+        self.assertEqual(got, dict.fromkeys(old, "main"))
 
     def test_fresh_install_keeps_old_backups_unknown(self):
         old = self.mk(self.backups, time.time() - 86400)

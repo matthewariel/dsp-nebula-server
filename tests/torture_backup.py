@@ -729,7 +729,11 @@ class Scenario:
                 if there is not None or not self.both_write:
                     self.lost(f"backup {b.folder}/{b.name} is gone from the old folder and not in the new one")
             if now is not None:
-                self.lost(f"backup {b.folder}/{b.name} was written over with something else")
+                # Deleted by a backup made during a move, which then brought another one of that name (whether it was its turn is
+                # looked at below).
+                came = before.get(("old", *key[1:])) if key[0] == "new" and moving and self.both_write else None
+                if came is None or came.content != now.content:
+                    self.lost(f"backup {b.folder}/{b.name} was written over with something else")
             world = self.world_of(b.folder)
             # A backup made during a move counts the ones moved so far, and may delete them again.
             both = moving and self.both_write
@@ -1526,7 +1530,24 @@ class Scenario:
             self.check_new(res, "start")
             self.play()
         self.minute, self.wrong = minute, 0
+        if r.random() < 0.7:
+            self.next_backup()
+        if r.random() < 0.5:
+            self.older_version()
         self.next_backup()
+
+    def older_version(self):
+        """1.1.0 ran again for a while: its backups have no order, only "created" in whole seconds."""
+        self.note("  1.1.0 runs for a while")
+        for _ in range(self.rng.randint(1, 3)):
+            self.play()
+            time.sleep(2.1)  # real ones are never that close; "created" has no parts of a second
+            self.next_backup()
+            for b in self.fresh:
+                record = b.path.with_name(f".{b.name}.meta.json")
+                for p in [record] + ([b.path / "backup.json"] if b.path.is_dir() else []):
+                    meta = {k: v for k, v in json.loads(p.read_text()).items() if k not in ("order", "clock", "seen")}
+                    p.write_text(json.dumps(meta))
 
     def do_exitkill(self):
         self.play("exit")

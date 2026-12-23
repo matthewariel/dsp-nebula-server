@@ -1327,6 +1327,7 @@ def entries(folder):
 
 
 ZONES_S = 27 * 3600  # two time zones are at most 26 hours apart
+WRITE_S = 2 * 3600  # longer than a backup takes to write (a large save at the strongest level: over an hour)
 
 
 def entry_meta(entry):
@@ -1335,39 +1336,70 @@ def entry_meta(entry):
     return read_json_checked(meta_path(path))[0] or (read_json_checked(path / "backup.json")[0] if path.is_dir() else {})
 
 
+def created_time(meta):
+    """"created" in a backup's record META, in seconds since 1970, or None."""
+    try:
+        return datetime.datetime.strptime(meta["created"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def name_time(entry):
+    """The time in a backup's name, read as the container's local time of today (0: it is none)."""
+    try:
+        return time.mktime(time.strptime(entry[3], "%Y-%m-%d_%H-%M-%S"))
+    except (ValueError, OverflowError):
+        return 0.0
+
+
 def entry_time(entry, meta=None):
     """When a backup was written, in seconds since 1970. Not from its name when there is better: that has the
     container's local time, which another time zone or the end of summer time puts hours off. "created" in its
     record; 1.0 has no record next to an archive: the file's own time (of a folder whose record is damaged, its oldest
-    file's), as long as it can be the name's in some time zone (a copy made without its times is newer than that).
-    META: its record, when it was read already."""
+    file's), as long as it can be the name's in some time zone. But not when it is more than WRITE_S after the name: a
+    copy made without its times has such a one. (Written in a zone further west it has too; then the name puts it some
+    hours too early, which leaves it older than all that came later.) META: its record, when it was read already."""
     meta = entry_meta(entry) if meta is None else meta
-    try:
-        return datetime.datetime.strptime(meta["created"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
-    except (KeyError, TypeError, ValueError):
-        pass
-    try:
-        named = time.mktime(time.strptime(entry[3], "%Y-%m-%d_%H-%M-%S"))
-    except (ValueError, OverflowError):
-        named = 0.0
+    created, named = created_time(meta), name_time(entry)
+    if created is not None:
+        return created
     try:
         files = list(entry[1].iterdir()) if entry[1].is_dir() else [entry[1]]
         written = min((p.stat().st_mtime for p in files), default=named)
     except OSError:
         return named
-    return written if abs(written - named) < ZONES_S else named
+    return written if -ZONES_S < written - named < WRITE_S else named
 
 
-def entry_order(entry):
-    """What "newest" goes by, wherever it matters: "order" in the record (see next_backup), else its time."""
-    meta = entry_meta(entry)
+def entry_order(entry, meta=None):
+    """What "newest" goes by (newest_first): "order" in the record (see next_backup), else its time."""
+    meta = entry_meta(entry) if meta is None else meta
     return good_order(meta.get("order")) or entry_time(entry, meta)
 
 
 def newest_first(have):
-    """The backups HAVE (entries), by entry_order. Without those that are gone by now (another process deletes too): their
-    record could not be read, so they would take the place of one that is there (prune)."""
-    ranked = sorted(have, key=lambda e: (entry_order(e), e[0]), reverse=True)
+    """The backups HAVE (entries), newest first, wherever that matters: by entry_order. Once a clock was ahead the orders
+    stay ahead of the time. So one without an order (1.1.0 ran again, or its record is lost) that was written later than
+    another one counts as newer, whatever that one's order: its time is after the other one's "clock" and "seen"
+    (next_backup), or only after "seen" when that clock was ahead: a later backup has an earlier one. Without those that
+    are gone by now (another process deletes too): their record could not be read, so they would take the place of one
+    that is there (prune)."""
+    metas = [(e, entry_meta(e)) for e in have]
+    known, earliest = [], float("inf")  # [(time, order)]: what is later than the time was written after that one
+    places = [tuple(good_order(m.get(k)) for k in ("order", "clock", "seen")) for _, m in metas]
+    for order, clock, seen in sorted(places, reverse=True):
+        if order and clock:
+            seen += 1  # another file system may keep the time of a file less exactly
+            known.append((seen if clock > earliest else max(clock, seen), order))
+            earliest = min(earliest, clock)
+
+    def rank(x):
+        e, meta = x
+        order = entry_order(e, meta)
+        if good_order(meta.get("order")):
+            return order, 0, 0, e[0]
+        return max([order] + [o for t, o in known if t < order]), 1, order, e[0]
+    ranked = [e for e, _ in sorted(metas, key=rank, reverse=True)]
     return [e for e in ranked if os.path.lexists(e[1])]
 
 
@@ -1376,28 +1408,34 @@ def good_order(order):
 
 
 def next_backup(cfg, reason, stem):
-    """(name, order) of a backup written now. The name is one no backup of this save has (a clock that went back comes by
-    the same second again). The order is the time, but always after every backup there is: with a clock that went
-    back, or was ahead before, the new one still counts as the newest (prune). After a change of the backups folder the
-    ones before count too, here for "Move them here" later: those still in the old folder, for their names and order,
-    and the last order in the backup state."""
+    """(name, {order, clock, seen}: its place among the others, for its record) of a backup written now. The name is one no
+    backup of this save has (a clock that went back comes by the same second again). The order is the time, but always
+    after every backup there is: with a clock that went back, or was ahead before, the new one still counts as the newest
+    (prune). After a change of the backups folder the ones before count too, here for "Move them here" later: those still
+    in the old folder, for their names and order, and the last order in the backup state. Clock: the time by this clock;
+    seen: that of the latest backup without an order there is (0: none). They tell whether one without an order was written
+    before this one or after it (newest_first)."""
     have, now = own_entries(cfg) + own_entries_left(cfg), time.time()
     taken, when = {e[0] for e in have}, now
     while backup_name(reason, stem, when) in taken:
         when += 1
     order = round(max([now, good_order(state_read(cfg).get("last_order")) + 1] + [entry_order(e) + 1 for e in have]), 3)
+    seen = max([entry_time(e, m) for e, m in ((e, entry_meta(e)) for e in have) if not good_order(m.get("order"))], default=0)
     state_write(cfg, last_order=order)
-    return backup_name(reason, stem, when), order
+    return backup_name(reason, stem, when), {"order": order, "clock": now, "seen": seen}
 
 
 def root_world(cfg, entry):
     """The world a backup in the root of the backups folder belongs to: the world made from the 1.0 saves when it was
     written before that migration; "" (unknown) when there was no migration, or when it is newer (an older version,
-    run again after a switch, backed up whatever world was in the Save folder there)."""
+    run again after a switch, backed up whatever world was in the Save folder there). Without a record the file's time or
+    the name's, whichever is earlier: a copy made after the migration, without its times, is still of that world."""
     if not cfg.legacy_world:
         return ""
-    if cfg.migrated_at is not None and entry_time(entry) >= cfg.migrated_at:
-        return ""
+    if cfg.migrated_at is not None:
+        created = created_time(entry_meta(entry))
+        if (min(entry_time(entry, {}), name_time(entry)) if created is None else created) >= cfg.migrated_at:
+            return ""
     return cfg.legacy_world
 
 
@@ -1518,6 +1556,8 @@ def prune(cfg, spare=()):
                 shutil.rmtree(half)
             else:
                 path.unlink()
+        except FileNotFoundError:
+            pass  # another process that deletes too was faster (it had the lock until just before)
         finally:
             if lock >= 0:
                 os.close(lock)
@@ -1776,7 +1816,7 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
     """Writes one backup of FILES (a save set). Returns (name, size). Raises Stop when it was stopped or a file
     changed while it was read; nothing of it is left then. EXPECT: the header identity the set must still have."""
     cfg.backups.mkdir(parents=True, exist_ok=True)
-    name, order = next_backup(cfg, reason, stem)
+    name, place = next_backup(cfg, reason, stem)
     final = cfg.backups / (name + (".tar.zst" if cfg.level is not None else ""))
     partial = cfg.backups / f".{final.name}.partial"
     opened = open_set(files, live=bool(pause))
@@ -1788,7 +1828,7 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
         if expect is not None and identity(header) != expect:
             raise Stop("the save changed before it was read")
         meta = {"created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "order": order, "reason": reason, "stem": stem, "world": cfg.world,
+                **place, "reason": reason, "stem": stem, "world": cfg.world,
                 "compression": cfg.step, "zstd_level": cfg.level,
                 "game_version": header["version"] if header else "", "game_tick": header["tick"] if header else None,
                 "saved_utc_ticks": header["utc"] if header else None, "files": {}}
@@ -2359,6 +2399,7 @@ class Keeper:
         self.settle = Settle(cfg.saves)
         self.activity_seen = None
         self.worker = None
+        self.worker_began = self.worker_told = time.monotonic()
         self.loaded = False
         self.load_told = False
         now = clock()
@@ -2464,6 +2505,7 @@ class Keeper:
         job = self.cfg.state.with_name(f".backup-job-{reason}-{int(self.clock())}.json")
         job.write_text(json.dumps({"reason": reason, "stem": stem, "identity": ident}))
         self.worker = subprocess.Popen([sys.executable, "-I", self.me, "worker", str(job)])
+        self.worker_began = self.worker_told = time.monotonic()
         self.started_backup(reason)
 
     def started_backup(self, reason):
@@ -2474,6 +2516,10 @@ class Keeper:
     def busy(self):
         if self.worker is not None and self.worker.poll() is not None:
             self.worker = None
+        if self.worker is not None and (now := time.monotonic()) - self.worker_told >= WRITE_S:
+            self.worker_told = now
+            log(f"Backups: the backup that began {(now - self.worker_began) / 3600:.0f} hours ago is still not done, and no other "
+                "one is made until it is. A very busy server, a long move of old backups, or a disk that does not answer?")
         return self.worker is not None
 
     def stop_worker(self):
