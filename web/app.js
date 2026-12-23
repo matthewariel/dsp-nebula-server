@@ -292,7 +292,10 @@ async function refreshLists() {
   // Asked at the same time: the tab draws once, when all of them are in.
   const got = await Promise.all(names.map((name) => getJSON(`/api/${name}`).catch(() => null)));
   let any = false;
-  got.forEach((r, i) => { if (r && r.ok) { lists[names[i] === 'import' ? 'scan' : names[i]] = r; any = true; } });
+  got.forEach((r, i) => {
+    if (r && r.ok) { lists[names[i] === 'import' ? 'scan' : names[i]] = r; any = true; }
+    else if (!r || r.error === 'network') listRev[names[i]] = -1;      // no answer: asked for again at the next poll
+  });
   if (any) drawTab();
   if (names.includes('import')) settle();
 }

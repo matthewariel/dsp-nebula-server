@@ -411,6 +411,19 @@ for (const [moment, seconds] of [['first-start', 120], ['empty', 60]]) {
   eq('after a sleep: goes on', ['Running', ''], [badge(), banner()]);
   page.close();
 }
+// Breaks too short for that: between two polls, and with one or two missed. A tab opened meanwhile fills too.
+for (const seconds of [1, 12]) {
+  const page = await openPage(D, 'empty');
+  await page.run(5);
+  page.net.down = true;
+  page.$('tabbtn-settings').click();
+  await page.run(seconds);
+  page.net.down = false;
+  await page.run(12);
+  eq(`no answer for ${seconds} s: the tab opened meanwhile is there`, ['Running', true],
+    [page.$('hdr-badge-text').textContent, page.$('tab-settings').textContent.includes('Worker threads')]);
+  page.close();
+}
 { // The setup page of a container without the WebUI closes by itself once the setup is done: its last message stays.
   const page = await openPage(D, 'evening'), handle = page.demo.handle.bind(page.demo);
   page.demo.handle = async (...x) => {
