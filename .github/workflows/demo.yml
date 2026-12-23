@@ -1,0 +1,69 @@
+# The public demo of the WebUI (demo/, CONTRIBUTING "The demo"): static files on GitHub Pages.
+#   by hand (Actions > demo > Run workflow, on main): builds main and publishes it.
+#   tag vMAJOR.MINOR.PATCH, once GitHub Pages is on: the same for that release, when it is the newest one.
+# To switch it on (nothing is published before that):
+#   1. Settings > Pages > Source: GitHub Actions.
+#   2. Settings > Environments > github-pages > Deployment branches and tags: add the tag rule v*
+#      (GitHub lets only the default branch publish at first).
+#   3. Run it once by hand on main, then put the link into README.md.
+name: demo
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.has_pages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      publish: ${{ steps.which.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # all tags and main
+      - name: Which version
+        id: which
+        run: |
+          publish=yes
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "DEMO_VERSION=${GITHUB_REF_NAME#v}" >>"$GITHUB_ENV"
+            # As the image's release: only what main has, and a fix for an older line never takes the demo back.
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+            [[ "$(git tag -l | scripts/newest-release.sh)" == "$GITHUB_REF_NAME" ]] || { echo "::notice::not the newest release; the demo stays as it is"; publish=no; }
+          fi
+          echo "publish=$publish" >>"$GITHUB_OUTPUT"
+      - name: Demo
+        run: node tests/test-demo.mjs && python3 tests/test_demo.py
+      - name: Build
+        env:
+          DEMO_URL: ${{ vars.DEMO_URL }}  # only for an address of its own; else scripts/build-demo.sh knows it
+        run: scripts/build-demo.sh "$RUNNER_TEMP/demo-site"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf  # v5.0.1
+        with:
+          path: ${{ runner.temp }}/demo-site
+
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write     # publish the site
+      id-token: write  # GitHub Pages checks with it where the site comes from
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346  # v5.0.1
+        id: deploy

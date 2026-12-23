@@ -81,10 +81,36 @@ node tests/test-tracker.mjs
 node tests/test-views.mjs
 python3 tests/test_web.py
 python3 tests/test_notice.py
+node tests/test-demo.mjs
+python3 tests/test_demo.py
 ```
 
 `scripts/build.sh` builds the image and `scripts/inspect-image.sh IMAGE` checks it without starting it.
 How the scripts work: [docs/how-it-works.md](docs/how-it-works.md).
+
+## The demo
+
+`scripts/build-demo.sh OUTDIR` builds a demo of the WebUI: the page from `web/`, unchanged, with a pretend server from
+`demo/` that runs in the visitor's browser. It needs no container, so it is also a quick way to see a change of the page:
+
+```
+scripts/build-demo.sh /tmp/demo
+python3 -m http.server -b 127.0.0.1 -d /tmp/demo 8000    # then open http://127.0.0.1:8000/
+```
+
+The result is only files with relative paths: any web server can serve it, from any folder. For another address than the
+GitHub Pages one, set `DEMO_URL` when building, so that links to it show their picture.
+
+- **A new route or a new key in an answer of `bin/dsp-web`** makes `tests/test_demo.py` or `tests/test-demo.mjs` fail until
+  `demo/server.js` has it too. The failure names what is missing.
+- `demo/moments.js` holds what is in the *Other moments* menu. Everything in there is made up: no real names, addresses
+  or saves.
+- The demo never shows a place to type a Steam name, password or code.
+- `demo/preview.png` is the picture of a link to the demo, `assets/webui.png` the one in the README. Take them again when
+  the Server tab changes: `chromium --headless --hide-scrollbars --window-size=1200,630 --screenshot=demo/preview.png http://127.0.0.1:8000/`.
+
+`.github/workflows/demo.yml` publishes it to GitHub Pages, by hand or with a release. It does nothing until Pages is switched on; the
+steps are at the top of that file.
 
 ## Licence
 

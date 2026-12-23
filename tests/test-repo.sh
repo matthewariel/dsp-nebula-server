@@ -139,6 +139,9 @@ check "newest release: old tags still compared by number" '[[ "$(newest 0.9.27-r
 check "newest release: dates are not release tags" '[[ "$(newest v1.0.0 2026.12.20 2026.12.20.2)" == v1.0.0 ]]'
 check "newest release: --sorted lists oldest first" '[[ "$(printf "%s\n" v1.0.1 0.9.27-r2 v1.0.0 | scripts/newest-release.sh --sorted | tr "\n" " ")" == "0.9.27-r2 v1.0.0 v1.0.1 " ]]'
 check "newest release: no tags, no output" '[[ -z "$(newest)" ]]'
+demo_on="$(sed -n '/^on:/,/^permissions:/p' .github/workflows/demo.yml)"
+check "demo workflow: only by hand or at a release tag" '[[ "$demo_on" == *"workflow_dispatch:"*"push:"*"tags: ["* && ! "$demo_on" =~ branches|schedule|pull_request|workflow_run ]]'
+check "demo workflow: write access only in the publish job" '! sed "/^  publish:/,\$d" .github/workflows/demo.yml | grep -q ": write"'
 check "workflow: release tags are v-tags only" 'grep -qF "tags: ['"'"'v[0-9]+.[0-9]+.[0-9]+'"'"']" .github/workflows/build.yml && ! grep -qE "^ +tags:.*-r\[0-9\]" .github/workflows/build.yml'
 check "workflow: refuses a tag that is not vMAJOR.MINOR.PATCH" 'grep -qF "is not vMAJOR.MINOR.PATCH (like v1.0.0)" .github/workflows/build.yml'
 check "workflow: release only from main" 'grep -qF "merge-base --is-ancestor \"\$GITHUB_SHA\" origin/main" .github/workflows/build.yml'
@@ -287,6 +290,7 @@ check "Dockerfile copies the new scripts" 'grep -qE "^COPY .*bin/update\.sh.*bin
 check "Dockerfile makes dsp-web executable" 'grep -qE "^ *(RUN chmod 755 .*)?/usr/local/bin/dsp-web( |$|\\\\)" Dockerfile'
 check "inspect-image knows the new scripts" 'grep -qF "update\.sh" scripts/inspect-image.sh && grep -qF "dsp-backup" scripts/inspect-image.sh && grep -qF "dsp-web" scripts/inspect-image.sh'
 check "workflow runs the WebUI tests" 'grep -qF "python3 tests/test_web.py" .github/workflows/build.yml && grep -qF "node tests/test-views.mjs" .github/workflows/build.yml'
+check "workflow and CONTRIBUTING run the demo's tests" '[[ -z "$(for t in "node tests/test-demo.mjs" "python3 tests/test_demo.py"; do grep -LF "$t" .github/workflows/build.yml CONTRIBUTING.md; done)" ]]'
 check "CONTRIBUTING lists the WebUI tests" 'grep -qF "python3 tests/test_web.py" CONTRIBUTING.md && grep -qF "node tests/test-views.mjs" CONTRIBUTING.md'
 
 # --- storage on Unraid: the default is /mnt/user/... (works on every server; Matthew, 1.1.0); the pool path /mnt/cache/...

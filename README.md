@@ -9,6 +9,12 @@ It is a headless server that uses the [Nebula multiplayer mod](https://github.co
 under Wine, next to a real Steam client. Made and tested on Unraid; the same image runs on other Linux
 Docker hosts (see [Other Docker hosts](#other-docker-hosts)).
 
+![The WebUI's Server tab with made-up data: the join address, the game speed, the running save, two players and the server log](assets/webui.png)
+
+<!-- When the demo is online (.github/workflows/demo.yml), put its link here:
+**[Try the WebUI in your browser](https://matthewariel.github.io/dsp-nebula-server/)**: a demo with a pretend server, nothing to install.
+-->
+
 Image: `ghcr.io/matthewariel/dsp-nebula-server` (tag `latest`; each release also has a version tag like `1.0.0`,
 see [Releases](#releases)).
 The game, Nebula and its mods update by themselves (see [Updating](#updating)), and the saves are backed up
