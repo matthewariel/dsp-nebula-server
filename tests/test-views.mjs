@@ -471,7 +471,7 @@ eq('speed: an old measurement has its date', true, V.speedText({ ups: 59.8, paus
 eq('speed: players connected', true, V.speedText({ ups: 59.8, paused: false, at: now }, 2, now).startsWith('about 60 ticks'));
 const idle = V.serverView(S('server-running', { players: 0, speed: { ups: 57, paused: false, at: now - 3600, running_since: now - 7200 } }), now, list);
 eq('server: speed with nobody connected', true, idle.speed.startsWith('paused while nobody is connected (last measured: about 57'));
-// --- the players and game speed contract (docs/how-it-works.md): 1.1 sends the count, the 1.2 stats plugin adds rows.
+// --- the players and game speed contract (docs/how-it-works.md): 1.1 sends the count, a later stats plugin adds rows.
 eq('players: an object counts', 3, V.playerCount({ players: { count: 3, source: 'connections' } }));
 eq('players: a bare number counts', 2, V.playerCount({ players: 2 }));
 eq('players: none while not running', null, V.playerCount({ players: null }));

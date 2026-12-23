@@ -275,7 +275,7 @@ The image cannot update itself, so it tells its owner when an important release 
 the main branch is the source (how to write one: [CONTRIBUTING.md](../CONTRIBUTING.md#update-notices)):
 
 ```
-{"v": 1, "latest": "1.1.2", "notices": [{"id": "2027-01-critical", "level": "critical", "below": "1.1.2",
+{"v": 1, "latest": "1.2.1", "notices": [{"id": "2027-01-critical", "level": "critical", "below": "1.2.1",
   "title": "...", "text": "..."}]}
 ```
 
@@ -544,7 +544,7 @@ environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook'
 - Ticks per second: not a setting (1.0 and the first 1.1 builds had `UPS`, passed as Nebula's `-ups`). Nebula sets
   the game's tick target right after the game starts, but the game puts it back to its own 60 while it loads, so on a
   dedicated server it never held (measured: the target was 0, the game's default, in every window). Holding one
-  needs a plugin, which is planned with the 1.2 stats plugin. A stored `ups` is dropped at the next seed
+  needs a plugin, which is planned with a later stats plugin. A stored `ups` is dropped at the next seed
   (`SETTINGS_RETIRED`) and never read; a `UPS` still set gets one line at each start from `server.sh`
   (`Settings: UPS=... is ignored: ...`), and the game gets no `-ups`.
 - `SAVE` and `RESTORE` stay variables only (one-shot actions, applied once per value); they are not settings, not in
@@ -711,7 +711,7 @@ the backup at the first finished autosave after it. Null while backups are off o
 
 ### Players and game speed (for the stats plugin)
 
-The Server tab is drawn from two fields of `/api/state` that a stats plugin (planned for 1.2) can fill with more
+The Server tab is drawn from two fields of `/api/state` that a stats plugin (planned for a later release) can fill with more
 detail without any change to the page (the player names already come from the game's log); `web/views.js`
 (`playersCard`, `speedCard`) shows whatever rows and values come, and tests/test-views.mjs checks both shapes,
 with and without the optional parts.
