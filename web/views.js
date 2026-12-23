@@ -56,12 +56,19 @@ export function fmtPlayTime(h) {
   return `${h >= 100 ? Math.round(h) : h.toFixed(1)} h`;
 }
 
-// A date and time from seconds, in the browser's own format ("" when there is none).
+// The clock of the whole page, 12 or 24 hours: app.js sets it (this browser's own way, or what the user picked on the
+// Backups tab).
+let clock12 = false;
+export function setClock(h12) { clock12 = !!h12; }
+
+// A date and time from seconds, in this browser's time zone: "2026-12-23 14:05" or "2026-12-23 2:05 PM" ("" when there
+// is none).
 export function fmtWhen(t) {
   if (typeof t !== 'number' || !t) return '';
   const d = new Date(t * 1000);
   const p = (x) => String(x).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${clock12
+    ? `${d.getHours() % 12 || 12}:${p(d.getMinutes())} ${d.getHours() < 12 ? 'AM' : 'PM'}` : `${p(d.getHours())}:${p(d.getMinutes())}`}`;
 }
 
 const st = (state) => (state && state.status && state.status.state) || '';

@@ -762,6 +762,14 @@ eq('error: csrf has its own text', 'Refused: reload the page and try again.', V.
 eq('error: known code', 'Not enough free disk space.', V.errorText('no-room', ''));
 eq('error: unknown', 'Something went wrong; the container log says what.', V.errorText('zzz', ''));
 eq('validId', [true, true, false, false, false, false], ['main', 'a-b_1', '-a', 'A', 'x'.repeat(41), 'a.b'].map(V.validId));
+{
+  const at = (h, m) => new Date(2026, 11, 23, h, m).getTime() / 1000;
+  const all = () => [at(0, 7), at(9, 5), at(12, 0), at(23, 59)].map(V.fmtWhen);
+  eq('fmtWhen: 24 hours', ['2026-12-23 00:07', '2026-12-23 09:05', '2026-12-23 12:00', '2026-12-23 23:59'], all());
+  V.setClock(true);
+  eq('fmtWhen: 12 hours', ['2026-12-23 12:07 AM', '2026-12-23 9:05 AM', '2026-12-23 12:00 PM', '2026-12-23 11:59 PM'], all());
+  V.setClock(false);
+}
 eq('fmtBytes', ['12 kB', '860 MB', '1.2 GB', '12.5 TB', ''], [12345, 860e6, 1.2e9, 12.5e12, -1].map(V.fmtBytes));
 eq('fmtAgo', ['just now', '5 min ago', '3 h ago', '2 days ago', ''], [now - 10, now - 300, now - 3 * 3600, now - 2 * 86400, 0].map((t) => V.fmtAgo(t, now)));
 eq('fmtPlayTime', ['30 min', '1.5 h', '120 h', ''], [0.5, 1.5, 120, null].map(V.fmtPlayTime));

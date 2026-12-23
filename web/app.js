@@ -7,7 +7,7 @@ import {
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
   headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
-  liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, stopDialog,
+  liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, setClock, stopDialog,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -1274,10 +1274,11 @@ function importRow(r) {
 // -- Backups
 
 let backupFilter = '';
-// 12- or 24-hour clock for the backup times: this browser's own way, until the user picks one (kept in this browser).
+// 12- or 24-hour clock for every time on the page: this browser's own way, until the user picks one (kept in this browser).
 let h12 = false;
 try { h12 = !!new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions().hour12; } catch (err) { /* 24 h */ }
 try { const v = localStorage.getItem('dsp-clock'); if (v) h12 = v === '12'; } catch (err) { /* no storage */ }
+setClock(h12);
 function drawBackups() {
   const g = backupGroups(lists.backups, lists.worlds, backupFilter, now(), h12);
   // Without the focus the tab is redrawn at once (drawTab waits for a field that has it); the new list then gets it.
@@ -1292,6 +1293,7 @@ function drawBackups() {
   const clock = h('span', { class: 'seg', role: 'group', 'aria-label': 'Clock' }, [[true, '12 h'], [false, '24 h']].map(([v, text]) =>
     h('button', { type: 'button', 'aria-pressed': String(v === h12), onclick: () => {
       h12 = v;
+      setClock(v);
       try { localStorage.setItem('dsp-clock', v ? '12' : '24'); } catch (err) { /* no storage */ }
       lastTabsKey = '';
       drawTab();
