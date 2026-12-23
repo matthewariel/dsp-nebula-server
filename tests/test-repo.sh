@@ -283,7 +283,7 @@ done
 for what in "## Updates" "## Backups" "swap-1" "update=off" "SCHED_IDLE"; do
   check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
 done
-check "Dockerfile copies the new scripts" 'grep -qE "^COPY .*bin/update\.sh.*bin/dsp-backup bin/dsp-web /usr/local/bin/$" Dockerfile'
+check "Dockerfile copies the new scripts" 'grep -qE "^COPY .*bin/update\.sh.*bin/dsp-backup bin/dsp-stop bin/dsp-web /usr/local/bin/$" Dockerfile'
 check "Dockerfile makes dsp-web executable" 'grep -qE "^ *(RUN chmod 755 .*)?/usr/local/bin/dsp-web( |$|\\\\)" Dockerfile'
 check "inspect-image knows the new scripts" 'grep -qF "update\.sh" scripts/inspect-image.sh && grep -qF "dsp-backup" scripts/inspect-image.sh && grep -qF "dsp-web" scripts/inspect-image.sh'
 check "workflow runs the WebUI tests" 'grep -qF "python3 tests/test_web.py" .github/workflows/build.yml && grep -qF "node tests/test-views.mjs" .github/workflows/build.yml'
@@ -486,12 +486,13 @@ check "entrypoint: the server log for the WebUI" 'grep -qF "export DSP_LOG_FILE=
 for what in "**Server log**" "**Game speed**" "**Uploads**" "Users call a world a **save**"; do
   check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
 done
+check "image: dsp-stop is copied, executable and looked for" 'grep -qE "^COPY .*bin/dsp-stop " Dockerfile && grep -qE "^ +/usr/local/bin/dsp-stop " Dockerfile && grep -qF "usr/local/bin/dsp-stop" scripts/inspect-image.sh'
 
 # --- every script parses
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup bin/dsp-web bin/dsp-notice scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/test_notice.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web bin/dsp-notice bin/dsp-stop scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/test_notice.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse

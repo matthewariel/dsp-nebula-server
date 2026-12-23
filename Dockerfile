@@ -61,10 +61,11 @@ ENV WINEPREFIX=/steam/prefix \
 # server keeps up to date in /tmp).
 COPY web/ /opt/dsp-login/
 
-COPY bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh bin/dsp-mods bin/dsp-notice bin/dsp-backup bin/dsp-web /usr/local/bin/
+COPY bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh bin/dsp-mods bin/dsp-notice bin/dsp-backup bin/dsp-stop bin/dsp-web /usr/local/bin/
 RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/server.sh /usr/local/bin/steam-login.sh /usr/local/bin/dsp-mods \
       /usr/local/bin/dsp-notice \
       /usr/local/bin/dsp-backup \
+      /usr/local/bin/dsp-stop \
       /usr/local/bin/dsp-web \
  && chmod 644 /usr/local/bin/lib.sh /usr/local/bin/firstrun.sh /usr/local/bin/update.sh
 COPY LICENSE THIRD-PARTY-NOTICES.md /usr/share/doc/dsp-nebula-server/

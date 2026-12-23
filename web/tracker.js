@@ -37,6 +37,8 @@ export const STEP_OF = {
   'rolled-back': 'server-start',
   'switching': 'server-start',
   'needs-attention': 'server-start',
+  'stopping': 'server-start',
+  'stopped': 'server-start',
   'server-running': 'server-running',
 };
 
@@ -65,6 +67,9 @@ export const TEXT = {
     'The previous game and mods are back, and the server starts with them. The next Nebula release is tried by itself.'],
   'switching': ['Switching saves', 'Saving the game, then loading the next save. Large saves take a few minutes.'],
   'needs-attention': ['No save could be loaded', 'Pick another save on the Saves tab, or look at the container log.'],
+  // Save and stop, from the Server tab, which draws both itself (stopView in views.js).
+  'stopping': ['Saving and stopping', 'The game is saved, then the game and Steam are closed.'],
+  'stopped': ['The server is stopped', 'Press Start server on the Server tab to start it again.'],
   'server-running': ['Server is running', 'Players can join now. You can close this page.'],
   'failed': ['Setup stopped', 'Look at the container log, then start the container again.'],
   'steam-stopped': ['Steam stopped before anyone signed in',

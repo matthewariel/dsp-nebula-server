@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Stops: "Save and stop" from the WebUI, what is known about the last stop (was it cut off?), and the hint that a stop
+may not get the time it needs.
+
+  dsp-stop save [--by WHO] [--json]   asks server.sh to save, close the game and wait (the WebUI's Save and stop): the
+                                      container and the page stay up. Refused, with the reason, when nothing can be saved.
+  dsp-stop start [--json]             starts the server again after that (Start server).
+  dsp-stop dismiss [--json]           closes the "last stop was cut off" banner.
+  dsp-stop time-set [--json]          "I have set it": hides the hint about Unraid's stop timeout, until a stop is cut off.
+ internal (server.sh, at each start):
+  dsp-stop judge                      reads what the last stop left behind (data/.last-stop.json) before any save moves.
+  dsp-stop loaded STEM [WHY]          the save this start loads, for the banner and one log line. WHY: SAVE or RESTORE.
+
+data/.last-stop.json is written by server.sh at the stop itself (stop_record), whole or not at all, and says how far
+the stop came: {"v": 1, "by": container|webui|switch|restore|restart|update, "docker": a stop request came from outside,
+"requested", "started" (when the game was started), "wait" (Stop wait), "stage": saving | saved | wait-over | failed,
+"saved" (the time of the exit save), "size"}. A kill leaves it at the last stage it reached; no file: no stop was asked
+for (a crash, a power cut), or there was nothing to save. `judge` turns it into data/.stop-state.json and removes it:
+  {"v": 1, "note": the banner or null (see judge), "last_save": {"took", "size", "at"}, "time_set": true}
+bin/dsp-web imports this file for the same facts (state, hint, result). Times are seconds since 1970.
+
+Environment: DSP_DATA (/data), DSP_SAVES, DSP_SERVER_PIDFILE and the rest of dsp-backup's; DSP_STATUS_FILE
+(/tmp/dsp-login/status.json), DSP_STOP_REQUEST (/tmp/dsp-save-stop), DSP_START_REQUEST (/tmp/dsp-start), DSP_BACKUP_LIB,
+HOST_OS (Unraid gives it to its containers).
+"""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+E = os.environ
+HERE = Path(__file__).resolve().parent
+STATUS_FILE = Path(E.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json")
+STOP_REQUEST = Path(E.get("DSP_STOP_REQUEST") or "/tmp/dsp-save-stop")
+START_REQUEST = Path(E.get("DSP_START_REQUEST") or "/tmp/dsp-start")
+BY = ("container", "webui", "switch", "restore", "restart", "update")
+STAGES = ("saving", "saved", "wait-over", "failed")
+# Unraid gives a container this long to stop unless its Docker stop timeout is changed. The hint comes from SLOW_S on
+# (the measured time ends with the save; Docker's also has to cover what comes before it), and for a save whose time is
+# not known from BIG on. Measured: 5-6 s for saves of 660-860 MB, 52 s for 12.5 GB.
+DOCKER_S = 10
+SLOW_S = 8
+BIG = 1.2e9
+# A measured time says something about a save whose size is within this of the measured one's.
+ALIKE = 1.5
+# The stop timeout to set: Stop wait, then up to 45 s to close the game and Steam (server.sh, end_game), and a little
+# room: 150 with the default Stop wait.
+TIMEOUT_S = 150
+AFTER_SAVE_S = 60
+
+
+def load_backup_module():
+    path = E.get("DSP_BACKUP_LIB") or str(HERE / "dsp-backup")
+    loader = importlib.machinery.SourceFileLoader("dsp_backup", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_backup", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def number(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e15 else None
+
+
+def read_small(path):
+    """The JSON object in the small file PATH, or {}: missing, empty, cut short or not an object."""
+    try:
+        with open(path, "rb") as f:
+            d = json.loads(f.read(64 << 10))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def mtime(path):
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+class Stops:
+    """BK: the dsp-backup module; CFG: its Config."""
+
+    def __init__(self, bk, cfg, env=None):
+        self.bk, self.cfg, self.env = bk, cfg, E if env is None else env
+        self.last = cfg.data / ".last-stop.json"
+        self.path = cfg.data / ".stop-state.json"
+        self.lock_path = cfg.data / ".stop.lock"
+
+    # -- the two files
+
+    def last_stop(self):
+        """data/.last-stop.json, checked; None when it is missing or says nothing usable."""
+        d = read_small(self.last)
+        if d.get("by") not in BY or d.get("stage") not in STAGES or number(d.get("requested")) is None:
+            return None
+        return {"by": d["by"], "stage": d["stage"], "docker": d.get("docker") is True,
+                **{k: number(d.get(k)) for k in ("requested", "started", "wait", "saved", "size")}}
+
+    def state(self):
+        d = read_small(self.path)
+        note, last = d.get("note"), d.get("last_save")
+        return {"note": note if isinstance(note, dict) and number(note.get("requested")) is not None else None,
+                "last_save": last if isinstance(last, dict) and number(last.get("took")) is not None
+                and number(last.get("size")) is not None else None, "time_set": d.get("time_set") is True}
+
+    def change(self, fn):
+        """FN(state) changes the state in place; written when it did. One change at a time (the page, a start)."""
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            st = self.state()
+            before = json.dumps(st)
+            fn(st)
+            if json.dumps(st) != before:
+                self.bk.write_json(self.path, {"v": 1, **st})
+        finally:
+            os.close(fd)
+
+    # -- at a start
+
+    def newest(self):
+        """(stem, its time) of the save a start loads when nobody names one; ("", None) when there is none."""
+        stem = self.bk.pick_save(self.cfg.saves)[0]
+        return stem, mtime(self.cfg.saves / f"{stem}.dsv") if stem else None
+
+    def judge(self):
+        """At a start, with the game stopped and before any save moves: did the last stop lose something? The note:
+        {requested, by, why, wait, world, save, save_at, lost, loaded}. why: docker (killed after a stop request from outside),
+        wait (Stop wait ran out), failed (the game ended before the save was whole), interrupted (killed during a restart
+        of its own, by something that did not ask first: a crash or a power cut). lost: seconds of play at most, from
+        the newest whole save (or this run's start, when that is later) to the request. loaded: see loaded()."""
+        raw = self.last_stop()
+        if raw is not None:
+            stem, at = self.newest()
+            took = size = None
+            good = raw["stage"] == "saved"
+            if good:
+                took, size = (raw["saved"] or 0) - raw["requested"], raw["size"]
+            elif at is not None and at >= raw["requested"]:
+                # A whole save from after the request: the kill came between its last byte and server.sh's next look.
+                good = True
+                if stem == self.bk.LAST_EXIT:
+                    took, size = at - raw["requested"], os.path.getsize(self.cfg.saves / f"{stem}.dsv")
+            outside = raw["docker"] or raw["by"] in ("container", "webui")
+
+            def change(st):
+                if took is not None and size and 0 <= took <= 7200:
+                    st["last_save"] = {"took": round(took, 1), "size": int(size), "at": int(raw["requested"])}
+                if good:
+                    if outside:  # a restart of its own says nothing about the time Docker gives
+                        st["note"] = None
+                    return
+                why = {"wait-over": "wait", "failed": "failed"}.get(raw["stage"],
+                                                                   "docker" if raw["docker"] else "interrupted")
+                since = max(x for x in (at, raw["started"], 0) if x is not None)
+                st["note"] = {"requested": int(raw["requested"]), "by": raw["by"], "why": why, "wait": raw["wait"],
+                              "world": self.cfg.world, "save": stem, "save_at": at and int(at),
+                              "lost": int(raw["requested"] - since) if 0 < since <= raw["requested"] else None,
+                              "loaded": None}
+                if why == "docker":
+                    st["time_set"] = False
+            self.change(change)
+        self.last.unlink(missing_ok=True)
+
+    def loaded(self, stem, chosen=""):
+        """The save this start loads: into a new note, and one log line. CHOSEN: SAVE or RESTORE named it, so it is not
+        the save that was missing; switch: another save runs now (told by the world)."""
+        note = self.state()["note"]
+        if not note or note.get("loaded"):
+            return
+        if note.get("world") and self.cfg.world and note["world"] != self.cfg.world:
+            chosen = "switch"
+        elif stem == note.get("save"):
+            chosen = ""
+        at = mtime(self.cfg.saves / f"{stem}.dsv") if stem else None
+        note["loaded"] = {"save": stem, "at": at and int(at), "chosen": chosen}
+
+        def change(st):
+            st["note"] = note
+        self.change(change)
+        self.bk.log("WARNING: " + self.log_line(note))
+
+    def log_line(self, n):
+        when = {"container": "the last stop", "webui": "the last Save and stop"}.get(n["by"], f"the last {n['by']}")
+        out = {"docker": "Stop: the last stop was cut off before the game had finished saving",
+               "wait": f"Stop: the exit save of {when} was not finished when Stop wait ({n.get('wait') or 90:.0f} s) ran out",
+               "failed": f"Stop: the game ended before the exit save of {when} was finished",
+               "interrupted": f"Stop: the server ended while it saved before {when}"}[n["why"]]
+        got = n["loaded"]
+        name = got["save"] or "a new game (there was no whole save)"
+        at = f" from {time.strftime('%Y-%m-%d %H:%M', time.localtime(got['at']))}" if got["at"] else ""
+        if got["chosen"] == "switch":
+            out += f"; {self.cfg.world} is loaded now"
+        elif got["chosen"]:
+            out += f"; loading {name}, as {got['chosen']} asks"
+        else:
+            out += f"; loading {name}{at} instead"
+            if n.get("lost"):
+                out += f", so up to {span(n['lost'])} of play is lost"
+        if n["why"] == "docker":
+            t = self.timeout()
+            unraid = f"Settings > Docker > Docker stop timeout to {t}"
+            out += (f". Set {unraid}." if self.unraid() else f". Give a stop more time: docker stop -t {t}, or "
+                    f"stop_grace_period: {t}s in the compose file (on Unraid, {unraid}).")
+        elif n["why"] == "wait":
+            out += (". Raise Stop wait (WebUI, Settings > Advanced), and keep Docker's stop timeout at least "
+                    f"{AFTER_SAVE_S} s above it.")
+        else:
+            out += "."
+        return out
+
+    # -- for the page
+
+    def unraid(self):
+        return (self.env.get("HOST_OS") or "").strip().lower() == "unraid"
+
+    def timeout(self):
+        """The stop timeout to set, in seconds."""
+        try:
+            wait = self.bk.Settings(self.cfg.data, self.env).effective("stop_wait")[0]
+        except Exception:  # noqa: BLE001 - a settings file that cannot be read: the usual one
+            wait = 0
+        return max(TIMEOUT_S, int(wait) + AFTER_SAVE_S)
+
+    def hint(self, st):
+        """On Unraid: {took (seconds, or None), size} when a stop would likely not fit into its default time, else None.
+        The container cannot read Unraid's setting, so it is only a hint."""
+        if not self.unraid() or st["time_set"] or (st["note"] and st["note"].get("why") == "docker"):
+            return None
+        stem = self.bk.newest_save(self.cfg.saves)
+        try:
+            size = os.path.getsize(self.cfg.saves / f"{stem}.dsv") if stem else 0
+        except OSError:
+            size = 0
+        last = st["last_save"]
+        if not size:
+            return None
+        if last and last["size"] and 1 / ALIKE <= size / last["size"] <= ALIKE:
+            return {"took": round(last["took"]), "size": size} if last["took"] >= SLOW_S else None
+        return {"took": None, "size": size} if size > BIG else None
+
+    def result(self):
+        """How Save and stop ended: {ok, save, at, size} or {ok: false, why, wait}; next: {save, at}, what a start loads."""
+        raw = self.last_stop() or {}
+        stem, at = self.newest()
+        nxt = {"save": stem, "at": at and int(at)}
+        if raw.get("stage") == "saved" and raw.get("saved"):
+            return {"ok": True, "save": self.bk.LAST_EXIT, "at": int(raw["saved"]), "size": raw["size"], "next": nxt}
+        return {"ok": False, "why": "wait" if raw.get("stage") == "wait-over" else "failed", "wait": raw.get("wait"),
+                "next": nxt}
+
+    # -- Save and stop, Start server
+
+    def why_not(self):
+        """(code, message) when Save and stop cannot be done now, or None."""
+        status = read_small(STATUS_FILE).get("state")
+        if status == "needs-attention":
+            return "refused", "No save is running, so there is nothing to save."
+        if status == "switching":
+            return "busy", "A switch is under way; wait until the save has loaded."
+        if status != "server-running":
+            return "refused", "The server has not loaded a save yet, so there is nothing to save."
+        w = self.bk.Worlds(self.cfg, self.env)
+        if not w.server_pid():
+            return "busy", "The server is restarting; try again once it runs."
+        req = w.request()
+        if req and (req.get("journal") or req.get("when") == "now"):
+            return "busy", "A switch is under way; wait until the save has loaded."
+        if read_small(self.cfg.data / ".restart-request.json").get("when") == "now":
+            return "busy", "The server is restarting; try again once it runs."
+        return None
+
+    def ask(self, path, by):
+        """The request file PATH, then the signal server.sh acts on. False when it is not there to hear it."""
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"by": by, "at": int(time.time())}) + "\n")
+        os.replace(tmp, path)
+        if self.bk.Worlds(self.cfg, self.env).signal_server():
+            return True
+        path.unlink(missing_ok=True)
+        return False
+
+    def save(self, by="console"):
+        """Asked twice (two clicks, two pages): once is enough, and it is no error."""
+        fail = self.bk.Fail
+        if read_small(STATUS_FILE).get("state") in ("stopping", "stopped") or STOP_REQUEST.exists():
+            return {"already": True}
+        why = self.why_not()
+        if why:
+            raise fail(*why)
+        if not self.ask(STOP_REQUEST, by):
+            raise fail("busy", "The server is restarting; try again once it runs.")
+        self.bk.log(f"Stop: Save and stop requested by {by}")
+        return {"already": False}
+
+    def start(self, by="console"):
+        if read_small(STATUS_FILE).get("state") != "stopped":
+            if read_small(STATUS_FILE).get("state") == "stopping":
+                raise self.bk.Fail("busy", "The server is still stopping; wait until it has stopped.")
+            return {"already": True}
+        if START_REQUEST.exists() or not self.ask(START_REQUEST, by):
+            return {"already": True}
+        return {"already": False}
+
+
+def span(s):
+    """12 min, 3 h, 2 days: how much play, in round words."""
+    m = max(1, round(s / 60))
+    if m < 120:
+        return f"{m} min"
+    return f"{round(m / 60)} h" if m < 48 * 60 else f"{round(m / 1440)} days"
+
+
+def main(argv):
+    as_json = "--json" in argv
+    args = [a for a in argv if a != "--json"]
+    by = "console"
+    if "--by" in args[:-1]:
+        i = args.index("--by")
+        by = args[i + 1]
+        del args[i:i + 2]
+    bk = load_backup_module()
+    bk.drop_root(argv, __file__)
+    s = Stops(bk, bk.Config())
+    try:
+        if args == ["judge"]:
+            s.judge()
+            return 0
+        if len(args) in (2, 3) and args[0] == "loaded" and (args[2:] or [""])[0] in ("", "SAVE", "RESTORE"):
+            s.loaded(args[1], (args[2:] or [""])[0])
+            return 0
+        if args == ["save"]:
+            r, text = s.save(by), "Saving and stopping; the container stays up. `dsp-stop start` starts the server again."
+        elif args == ["start"]:
+            r, text = s.start(by), "Starting the server"
+        elif args == ["dismiss"]:
+            r, text = {}, "Dismissed"
+            s.change(lambda st: st.update(note=None))
+        elif args == ["time-set"]:
+            r, text = {}, "Noted"
+            s.change(lambda st: st.update(time_set=True))
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+        print(json.dumps({"ok": True, **r}) if as_json else text)
+        return 0
+    except bk.Fail as f:
+        print(json.dumps({"ok": False, "error": f.code, "message": f.message, **f.extra}) if as_json else f.message)
+        return bk.EXIT.get(f.code, 2)
+    except OSError as err:
+        msg = f"{err.strerror or err}" + (f" ({err.filename})" if getattr(err, "filename", None) else "")
+        if as_json:
+            print(json.dumps({"ok": False, "error": "io", "message": msg}))
+        else:
+            bk.log(f"Stop: ERROR: {msg}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

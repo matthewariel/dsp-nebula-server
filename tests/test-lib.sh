@@ -278,7 +278,8 @@ field() { python -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.ar
 for pair in wine-prefix:wine steam-install:steam-install starting:steam-start waiting-for-sign-in:sign-in \
   saving:save-sign-in signed-in:save-sign-in update-check:update backup:update waiting-for-nebula:update \
   game-download:game game-move:game game-update:game mods:mods \
-  server-starting:server-start server-loading:server-start rolled-back:server-start server-running:server-running; do
+  server-starting:server-start server-loading:server-start rolled-back:server-start stopping:server-start stopped:server-start \
+  server-running:server-running; do
   eq "step of ${pair%%:*}" "${pair#*:}" "$(status_step "${pair%%:*}")"
 done
 for s in failed steam-stopped lost ""; do
@@ -286,7 +287,7 @@ for s in failed steam-stopped lost ""; do
 done
 # The page's own table (web/tracker.js, STEP_OF) says the same.
 page_map="$(sed -n "/^export const STEP_OF = {/,/^};/s/^ *'\([a-z-]*\)': '\([a-z-]*\)',\$/\1 \2/p" "$here/../web/tracker.js")"
-eq "page table: every state" 19 "$(wc -l <<<"$page_map")"
+eq "page table: every state" 21 "$(wc -l <<<"$page_map")"
 while read -r s step; do eq "page table: $s" "$(status_step "$s")" "$step"; done <<<"$page_map"
 rm -f "$LOGIN_STATUS_FILE"
 login_status wine-prefix
@@ -650,19 +651,20 @@ stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the lo
     keeper_end() { :; }; follow_end() { :; }; dsp-backup() { :; }; wineserver() { :; }
     steam_up=1; steam_running() { ((steam_up)); }; steam_shutdown() { steam_up=0; }
     restart_self() { exit 0; }; rollback_restart() { exit 0; }
-    eval "$({ sed -n '/^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
+    eval "$({ sed -n '/^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
              if [[ "$1" == ended ]]; then sed -n '/^log "Game process ended/,$p' "$srv"; else
                printf 'restart_for=%s\n' "$1"; sed -n '/^case "\$restart_for" in$/,/^esac$/p' "$srv"; fi; } | sed "s#/data/#$d/#g")" ) 2>&1
 }
 closing="Closing the game...|STATUS %s|Closing the game|Closing Steam...|STATUS %s|Closing Steam|"
 asking="Stop requested: asking the server to save and exit|"
-eq "stop: a switch says every step" "STATUS switching|Saving before the switch|Saves: saving golden-lantern before the switch to personal-game-test1...|${asking}${closing//%s/switching}Saves: the save before the switch did not complete; the newest complete save goes along|Restarting the server to switch saves" \
+slow="${asking}Stop: Stop wait (5 s) ran out before the save was finished|"
+eq "stop: a switch says every step" "STATUS switching|Saving before the switch|Saves: saving golden-lantern before the switch to personal-game-test1...|${slow}${closing//%s/switching}Saves: the save before the switch did not complete; the newest complete save goes along|Restarting the server to switch saves" \
   "$(stop_run switch '{"action": "switch", "to": "personal-game-test1"}' | paste -sd'|')"
 eq "stop: a restore" "STATUS switching|Saving before the restore|Saves: saving golden-lantern before the restore..." \
   "$(stop_run switch '{"action": "restore", "backup": "x"}' | head -n 2 | paste -sd'|')"
-eq "stop: a restart" "STATUS server-starting|Saving before the restart|Saves: saving golden-lantern before the restart...|${asking}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server for the new settings" \
+eq "stop: a restart" "STATUS server-starting|Saving before the restart|Saves: saving golden-lantern before the restart...|${slow}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server for the new settings" \
   "$(stop_run switch | paste -sd'|')"
-eq "stop: an update" "STATUS server-starting|Saving before the update|Saves: saving golden-lantern before the update...|${asking}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server to apply the update" \
+eq "stop: an update" "STATUS server-starting|Saving before the update|Saves: saving golden-lantern before the update...|${slow}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server to apply the update" \
   "$(stop_run update | paste -sd'|')"
 eq "stop: a rollback" "Nebula did not load with this game; ending the game|${closing//%s/server-starting}" "$(stop_run rollback | paste -sd'|')|"
 eq "stop: status.json has state, detail and since" "server-starting|Closing Steam|True" \
@@ -715,7 +717,7 @@ eq "needs attention: a stop ends it" 0 "$rc"
 # status.json carries the world fields, as valid JSON whatever the text
 ( DSP_WORLD=main DSP_SWITCHING=two DSP_SWITCH_FAILED=$'b did not load: "x"\\y\nz' DSP_NEEDS_ATTENTION="" login_status switching "Saving" )
 eq "status: world fields" 'switching|server-start|main|two|b did not load: xy z|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print("|".join(str(d[k]) for k in ("state", "step", "world", "switching", "switch_failed", "needs_attention")))' "$LOGIN_STATUS_FILE")"
-for s in switching needs-attention; do
+for s in switching needs-attention stopping stopped; do
   eq "health check: $s" 1 "$(grep -cE "^ *[a-z|-]*\b$s\b[a-z|-]*\)" "$here/../bin/entrypoint.sh")"
 done
 
@@ -774,7 +776,7 @@ sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone a
 eq "setup page: WebUI on" "websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case on | paste -sd'|')"
 eq "setup page: WebUI off" "dsp-web --setup-only|websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case "" | paste -sd'|')"
 rs_calls="$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$here/../bin/server.sh" | grep -E '\brestart_self "' )"
-eq "setup page: every restart passes both pids on" "8 8" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
+eq "setup page: every restart passes both pids on" "9 9" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
 # The WebUI's loop is a child of server.sh (the same process as entrypoint.sh): a bare wait would wait for it forever.
 bare="$(python3 - "$here/../bin/server.sh" "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" <<'PY'
 import re, sys
@@ -802,7 +804,7 @@ eq "ups: a set UPS is named as ignored in the log" "Settings: UPS=90 is ignored:
   "$(UPS=90 bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
 eq "ups: no line when UPS is not set" "" "$(UPS='' bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
 eq "ups: the line comes in mode server too, before the setup" yes "$(before 'if [[ -n "${UPS:-}" ]]; then' '  first_run')"
-eq "settings: the stop wait is read at the stop" 1 "$(grep -cF 'for _ in $(seq "$(stop_wait_now)"); do' "$srv")"
+eq "settings: the stop wait is read at the stop" 1 "$(grep -A1 -F 'stop_wait="$(stop_wait_now)"' "$srv" | grep -cF 'for _ in $(seq "$stop_wait"); do')"
 # settings_load against the real dsp-backup, in a data folder of its own: the variable seeds the first value, a
 # change in the WebUI wins, "Use template value" takes the variable again; the environment is never written.
 sl="$tmp/sl"; mkdir -p "$sl/bin" "$sl/data"

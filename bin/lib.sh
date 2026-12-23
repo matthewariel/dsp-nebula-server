@@ -195,7 +195,7 @@ status_step() {
     update-check|backup|waiting-for-nebula) echo update ;;
     game-download|game-move|game-update) echo game ;;
     mods) echo mods ;;
-    server-starting|server-loading|rolled-back|switching|needs-attention) echo server-start ;;
+    server-starting|server-loading|rolled-back|switching|needs-attention|stopping|stopped) echo server-start ;;
     server-running) echo server-running ;;
     *) return 1 ;;
   esac

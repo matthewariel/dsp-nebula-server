@@ -7,8 +7,8 @@
                          setup or sign-in needs the page and nothing else serves it (WEBUI=off, other modes).
 
 Python standard library only. It holds no save logic: reads import bin/dsp-backup as a module (the same functions as
-its JSON commands), and everything that changes something runs a `dsp-backup` command (argv as a list, never a
-shell), so locking, logging and the console commands stay in one place. See docs/how-it-works.md, WebUI.
+its JSON commands), and everything that changes something runs a `dsp-backup` command (Save and stop: `dsp-stop`; argv
+as a list, never a shell), so locking, logging and the console commands stay in one place. See docs/how-it-works.md, WebUI.
 
 Cost: nothing runs while nobody asks. The server blocks in select() until a connection comes (no timers; the one
 watchdog thread blocks with no timeout while no request is being read), runs at nice 19 and the lowest best-effort
@@ -31,7 +31,7 @@ with the client's address and with control characters escaped (never the PIN).
 
 Environment (tests change all of these): NOVNC_PORT (6080), DSP_WEB_BIND (0.0.0.0), DSP_WEB_ROOT (/opt/dsp-login),
 DSP_NOVNC_ROOT (/opt/novnc), DSP_STATUS_FILE (/tmp/dsp-login/status.json), DSP_VNC_WS (127.0.0.1:6081, websockify),
-DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_NOTICE_LIB (dsp-notice, too), DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
+DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_NOTICE_LIB (dsp-notice, too), DSP_STOP_CMD and DSP_STOP_LIB (dsp-stop), HOST_OS, DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
 DSP_WEB_PIDFILE (/tmp/dsp-web.pid), DSP_GAME_LOG, DSP_GAME_DIR, DSP_MODS_DIR, DSP_IMAGE_VERSION, DSP_LOG_FILE (the
 server log: data/logs/server.log), DSP_UPLOAD_MARGIN (free room an upload must leave; dsp-backup's 5 GB),
 DSP_UPLOAD_IDLE_S (60), DSP_UPLOAD_GRACE_S (120) and DSP_UPLOAD_MIN_RATE (64 kB/s), and
@@ -84,6 +84,8 @@ VNC_WS = E.get("DSP_VNC_WS") or "127.0.0.1:6081"
 BACKUP_CMD = E.get("DSP_BACKUP_CMD") or str(HERE / "dsp-backup")
 BACKUP_LIB = E.get("DSP_BACKUP_LIB") or str(HERE / "dsp-backup")
 NOTICE_LIB = E.get("DSP_NOTICE_LIB") or str(HERE / "dsp-notice")
+STOP_CMD = E.get("DSP_STOP_CMD") or str(HERE / "dsp-stop")
+STOP_LIB = E.get("DSP_STOP_LIB") or str(HERE / "dsp-stop")
 DATA = Path(E.get("DSP_DATA") or "/data")
 JOBS_DIR = Path(E.get("DSP_WEB_JOBS") or "/tmp/dsp-web")
 PIDFILE = Path(E.get("DSP_WEB_PIDFILE") or "/tmp/dsp-web.pid")
@@ -846,6 +848,11 @@ class App:
         except Exception as err:  # the page works without the update notices
             self.notices = None
             log(f"no update notices: {err!r}")
+        try:
+            self.stops = load_module("dsp_stop", STOP_LIB)
+        except Exception as err:
+            self.stops = None
+            log(f"no Save and stop: {err!r}")
         self.cache, self.cache_lock = {}, threading.Lock()
         self.quick = threading.Lock()
         self.job, self.job_seq, self.job_lock, self.job_proc = None, 0, threading.Lock(), None
@@ -1105,6 +1112,28 @@ class App:
         path = self.data / ".notice.json"
         return self.cached("notice", (stat_key(path), stat_key(self.settings_path)), read)
 
+    def stop_info(self, status):
+        """What the page says about stops (bin/dsp-stop): {note (the last stop was cut off, or None), hint (a stop may
+        not get the time it needs, or None), ended (while stopped: how Save and stop ended), asked (it is about to
+        begin), timeout (the stop timeout to set), unraid}. None when it cannot be told."""
+        if not self.stops:
+            return None
+        state = (status or {}).get("state")
+        try:
+            cfg = self.cfg()
+            s = self.stops.Stops(self.bk, cfg)
+            st = self.cached("stop-state", stat_key(s.path), s.state)
+            # The saves' folder changes with every autosave; one written over in place is seen after a while.
+            hint = self.cached("stop-hint", (stat_key(s.path), stat_key(cfg.saves)), lambda: s.hint(st),
+                               max_age=120) if state == "server-running" else None
+            ended = self.cached("stop-ended", (stat_key(s.last), stat_key(cfg.saves)), s.result,
+                                max_age=30) if state == "stopped" else None
+            return {"note": st["note"], "hint": hint, "ended": ended, "asked": self.stops.STOP_REQUEST.exists(),
+                    "timeout": self.cached("stop-timeout", stat_key(self.settings_path), s.timeout), "unraid": s.unraid()}
+        except Exception as err:  # noqa: BLE001 - the page works without it
+            self.refusals.log("stop-info", f"what is known about stops cannot be read: {err!r}")
+            return None
+
     def rev(self):
         cfg = self.cfg()
         keys = [stat_key(self.data / n) for n in (".world-state.json", ".world-request.json", "settings.json",
@@ -1125,7 +1154,7 @@ class App:
         st.update(world=self.world_status(), players=self.players(status), port=port, join_port=self.join_port(port),
                   disk=self.disk(),
                   versions=self.versions(), job=self.job_now(), rev=self.rev(), speed=self.speed(status),
-                  backup=self.backup_next(status))
+                  backup=self.backup_next(status), stop=self.stop_info(status))
         return st
 
     def speed(self, status):
@@ -1980,6 +2009,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         "/api/pin": ("pin", {"current", "new", "remove"}),
         "/api/multiplayer": ("multiplayer", {"set"}),
         "/api/restart": ("restart", {"when"}),
+        "/api/stop": ("stop", set()),
+        "/api/start": ("start", set()),
+        "/api/stop/dismiss": ("stop-dismiss", set()),
+        "/api/stop/time-set": ("stop-time-set", set()),
         "/api/job/dismiss": ("job-dismiss", {"id"}),
         "/api/job/cancel": ("job-cancel", {"id"}),
     }
@@ -2218,17 +2251,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Refuse(400, "bad-request", "Not a backup name.", field="backup")
         return v
 
-    def run_quick(self, action, target, argv, stdin=None):
+    def run_quick(self, action, target, argv, stdin=None, cmd=None):
+        """ARGV with dsp-backup, or with CMD (dsp-stop)."""
+        name = "dsp-stop" if cmd else "dsp-backup"
         if not self.app.quick.acquire(blocking=False):
             raise Refuse(409, "busy", "Another change is under way; try again in a moment.")
         try:
             try:
-                p = run_backup(argv, stdin)
+                p = run_backup(argv, stdin, cmd)
             except subprocess.TimeoutExpired:
                 log(f"{self.ip} {action} {shown(target) or '-'} -> timeout")
                 raise Refuse(504, "timeout", "That took too long; the container log says what happened.")
             except OSError as err:
-                raise Refuse(500, "io", f"could not run dsp-backup: {err.strerror or err}")
+                raise Refuse(500, "io", f"could not run {name}: {err.strerror or err}")
         finally:
             self.app.quick.release()
             self.app.changed()
@@ -2237,11 +2272,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(result, dict):
                 raise ValueError
         except ValueError:
-            result = {"ok": False, "error": "io", "message": f"dsp-backup gave no answer (exit {p.returncode}); the "
+            result = {"ok": False, "error": "io", "message": f"{name} gave no answer (exit {p.returncode}); the "
                                                              "container log says why"}
         ok = p.returncode == 0 and result.get("ok") is True
         if not ok and result.get("ok") is not False:
-            result = {"ok": False, "error": "io", "message": f"dsp-backup failed (exit {p.returncode})"}
+            result = {"ok": False, "error": "io", "message": f"{name} failed (exit {p.returncode})"}
         status = 200 if ok else ERR_STATUS.get(result.get("error"), 500)
         log(f"{self.ip} {action} {shown(target) or '-'} -> " + ("ok" if ok else shown(result.get("error"))))
         self.send_json(status, result)
@@ -2255,7 +2290,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         log(f"{self.ip} {kind} {shown(label)} -> started")
         self.send_json(202, {"ok": True, "job": job})
 
+    def not_while_stopping(self):
+        """A switch asked for while Save and stop still saves would start the server again right after it."""
+        if (self.app.status() or {}).get("state") == "stopping":
+            raise Refuse(409, "busy", "The server is stopping; wait until it has stopped.")
+
     def act_load(self, body):
+        self.not_while_stopping()
         wid = self.want_id(body)
         when = self.want_choice(body, "when", ("idle", "now"), "idle")
         force = self.want_flag(body, "force")
@@ -2305,6 +2346,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         display = self.want_text(body, "display")
         mismatch = self.want_flag(body, "allow_server_mismatch")
         load = self.want_choice(body, "load", ("no", "idle", "now"), "no")
+        if load != "no":
+            self.not_while_stopping()
         force = self.want_flag(body, "force")
         argv = ["world", "import", name, f"--source={source}"]
         argv += [f"--id={wid}"] if wid else []
@@ -2327,6 +2370,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             argv = ["world", "restore", backup, "--new"] + ([f"--id={wid}"] if wid else []) + (
                 [f"--name={name}"] if name else [])
         else:
+            self.not_while_stopping()
             when = self.want_choice(body, "when", ("idle", "now"), "idle")
             force = self.want_flag(body, "force")
             argv = ["world", "restore", backup, "--over", "--by", "web"]
@@ -2363,8 +2407,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def act_restart(self, body):
         when = self.want_choice(body, "when", ("idle", "now", "cancel"), "idle")
+        if when != "cancel" and (self.app.status() or {}).get("state") in ("stopping", "stopped"):
+            raise Refuse(409, "refused", "The server is stopped; the settings apply when it starts.")
         self.run_quick("restart", when, ["restart", "--by", "web"] + ({"now": ["--now"], "cancel": ["--cancel"]}
                                                                       .get(when, [])) + ["--json"])
+
+    def act_stop(self, body):
+        """Save and stop. dsp-stop checks that there is something to save and no other step under way; an import or a
+        restore is known only here: it may load a save when it is done, which would start the server again."""
+        job = self.app.job
+        if job and job.get("running") and job.get("kind") in ("import", "restore"):
+            raise Refuse(409, "job-running", "An import or a restore is running; wait until it is done.")
+        self.run_quick("stop", "", ["save", "--by", "web", "--json"], cmd=STOP_CMD)
+
+    def act_start(self, body):
+        self.run_quick("start", "", ["start", "--by", "web", "--json"], cmd=STOP_CMD)
+
+    def act_stop_dismiss(self, body):
+        self.run_quick("stop-dismiss", "", ["dismiss", "--json"], cmd=STOP_CMD)
+
+    def act_stop_time_set(self, body):
+        self.run_quick("stop-time-set", "", ["time-set", "--json"], cmd=STOP_CMD)
 
     def act_pin(self, body):
         try:
@@ -2480,9 +2543,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
 
-def run_backup(argv, stdin=None):
-    """A quick dsp-backup command. Past QUICK_TIMEOUT: SIGTERM, 5 s to end, then SIGKILL; TimeoutExpired."""
-    p = subprocess.Popen([BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+def run_backup(argv, stdin=None, cmd=None):
+    """A quick dsp-backup command (CMD: another program's). Past QUICK_TIMEOUT: SIGTERM, 5 s to end, then SIGKILL; TimeoutExpired."""
+    p = subprocess.Popen([cmd or BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=None, text=True)
     try:
         out, _ = p.communicate(stdin, timeout=QUICK_TIMEOUT)
