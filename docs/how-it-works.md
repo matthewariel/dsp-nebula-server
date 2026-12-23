@@ -854,6 +854,10 @@ renames it (`_autosave_0` to `_3`); a renamed file is never written again. `_las
 every stop (and by Nebula's save command); the one before is kept as `_lastexit_prev` (see Stop time-outs). Once the game has shown an error (`GameMain.errored`: any exception it
 reports, such as the UI minimap's on some saves on a headless server), it writes every autosave over
 `_autosave_errored` in place instead (`GameSave.AutoSaveAfterErrored`: no `_autosave_tmp`, no rename).
+It writes it once more when it closes (`GameMain.End`), just after Nebula's exit save, and then without a `.server`
+file, since Nebula's session has ended: loaded, every player would be new. So when `_autosave_errored` is the newest
+save, the save of the same moment (3600 ticks and 15 minutes at most apart) with a newer `.server` file is taken in its
+place (`with_players`): at a start, when a switch files the save away, and for backups. 1.0 and 1.1.0 did not do this.
 
 - **Triggers.** The keeper, started by `server.sh` once the game process runs: after `==== Game load completed ====`
   the save that was loaded (when its header identity, the save time and game tick, is not backed up yet); then,
@@ -887,7 +891,8 @@ reports, such as the UI minimap's on some saves on a headless server), it writes
   backup is renamed into place. Measured with a 760 MB save (3 runs per arm): with 16 threads UPS stayed at 60 at levels 2 and 4 (tick p50 12.4 ms, 13.7 ms while compressing at 2, 13.3 ms at 4);
   with 4 cores the game was already CPU-bound and ran 6 % slower while compressing at 2 (34.2 to 32.0 UPS, 0.7 %
   over the whole run). Level 2 took 20-35 s (51 % smaller), level 4 (zstd 19) about 500 s (58 % smaller). That was
-  with one compression thread; what several cost a running game is not measured.
+  with one compression thread; with several threads on a 2 GB save that keeps the server busy: 11 % slower for
+  11 s at 2 with 4 of 16 threads, 5.7 % for 12 s with 8 of 32, 20 % for 20 s at 3 (README, Backups).
 - **Compression threads.** `threads_for`: `auto` is the allowed CPU threads / 4, 1 to 8; a number is capped at the
   allowed threads (`cpus_allowed`, the rules of `bin/lib.sh`: the smaller of the cpu set and the quota). When the quota is
   the smaller one (`cpu_quota_limits`), `auto` is 1: `SCHED_IDLE` threads spend the container's quota like any other, and

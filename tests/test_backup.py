@@ -285,6 +285,43 @@ class ExitSave(Base):
         self.assertEqual((self.saves / "_lastexit_.dsv").stat().st_size, 1500)  # nothing renamed or deleted
         self.assertTrue((self.saves / "_lastexit_.server").exists())
 
+    def test_the_exit_save_with_the_players_wins(self):
+        """After an error the game saves once more while closing, without Nebula's .server file: that newer save must
+        never take the place of the exit save of the same moment, which has the players."""
+        now = time.time()
+
+        def put(stem, tick, at, server=None):
+            p = dsv(self.saves / f"{stem}.dsv", tick=tick)
+            os.utime(p, (now + at, now + at))
+            s = self.saves / f"{stem}.server"
+            s.unlink(missing_ok=True)
+            if server is not None:
+                s.write_bytes(stem.encode())
+                os.utime(s, (now + server, now + server))
+
+        def picks():
+            return bk.pick_save(self.saves)[0], bk.newest_save(self.saves), bk.newest_complete(self.saves)
+        put("_autosave_0", 40000, -400, -400)
+        put("_lastexit_", 50000, -20, -20)
+        put("_autosave_errored", 50060, -10)                  # no .server at all
+        self.assertEqual(picks(), ("_lastexit_",) * 3)
+        self.assertIn("without the players", bk.pick_save(self.saves)[1][0][1])
+        put("_autosave_errored", 50060, -10, -300)            # the .server of its autosave 5 minutes before
+        self.assertEqual(picks(), ("_lastexit_",) * 3)
+        put("_autosave_errored", 50060, -10, -10)             # written with its own players: the newest wins
+        self.assertEqual(picks(), ("_autosave_errored",) * 3)
+        put("_autosave_errored", 50000 + 60 * 60 * 20, -10)   # 20 minutes further on: progress counts more
+        self.assertEqual(picks(), ("_autosave_errored",) * 3)
+        put("_autosave_errored", 50060, -10)
+        put("named", 50060, -5)                               # any other newest save is taken as it is
+        self.assertEqual(picks(), ("named",) * 3)
+        (self.saves / "named.dsv").unlink()
+        put("_lastexit_", 50000, -20 - 3600, -20 - 3600)      # not of this stop
+        self.assertEqual(picks(), ("_autosave_errored",) * 3)
+        put("_lastexit_", 50000, -20, -20)                    # an exit save cut short never wins
+        dsv(self.saves / "_lastexit_.dsv", tick=50000, complete=False)
+        self.assertEqual(picks(), ("_autosave_errored",) * 3)
+
     def test_newest_complete_wins_and_links_count(self):
         self.save("_autosave_0")
         self.age("_autosave_0", 300)

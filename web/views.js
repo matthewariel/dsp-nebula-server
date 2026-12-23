@@ -906,7 +906,7 @@ export function keepEstimate({ list, world, active, name, keep, extras, compress
 }
 
 const COMPRESSION = ['0: off, full-size copies', '1: fast, 35-75% smaller',
-  '2: balanced (default), 40-80% smaller', '3: strong, 1-2% smaller again',
+  '2: balanced (default), 40-80% smaller', '3: strong, 1-2% smaller, slows the game more',
   '4: smallest, minutes per GB'];
 const SETTING_ROWS = [
   ['backups_on', 'Backups', 'bool', 'While the server runs, at every start and before updates.'],
@@ -915,7 +915,7 @@ const SETTING_ROWS = [
   ['backup_every', 'Back up every (minutes)', 'number', 'Taken right after the game\'s own autosave. 0: only at start '
     + 'and before updates.'],
   ['backup_keep', 'Backups to keep', 'number', 'Per save; the newest one before an update is kept as well.'],
-  ['backup_compression', 'Compression', 'choice', 'Smaller files take more CPU time. 4 is only for small saves or spare cores. '
+  ['backup_compression', 'Compression', 'choice', '2 is best for almost everyone. 3 and 4 slow a busy game more and save little space. '
     + 'Applies from the next backup.'],
   ['backup_threads', 'Compression threads', 'threads', 'More threads finish big saves sooner, at the lowest priority. '
     + 'Auto: a quarter of the container\'s CPU threads, 1 to 8 (1 with a CPU limit). Compression 3 uses at most 16, 4 at most 4.'],

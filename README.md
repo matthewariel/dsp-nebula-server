@@ -637,6 +637,17 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   With only 4 cores, which the game already kept busy, it ran about 6 % slower while a backup compressed at `2` (34.2
   to 32.0 ticks per second; 0.7 % over the whole run). At `4` each backup keeps a core busy about 15 times as long as
   at `2`.
+  With several threads, measured on a 2 GB save that keeps the server busy all the time (median of 3 runs, nobody connected):
+
+  | CPU threads for the container | Compression, threads | Game slower during a backup | For | Game time lost per backup |
+  |---|---|---|---|---|
+  | 16 | `2`, 1 thread | 3.6 % | 31 s | 1.1 s |
+  | 16 | `2`, *Auto* (4) | 11 % | 11 s | 1.2 s |
+  | 32 | `2`, *Auto* (8) | 5.7 % | 12 s | 0.6 s |
+  | 16 | `3`, *Auto* (4) | 20 % | 20 s | 4.0 s |
+
+  So *Auto* costs about the same in all as one thread, only shorter and a little stronger, and `3` costs the game three times as
+  much for a file about 2 % smaller. A server with time to spare (60 ticks per second and idle cores) was not part of this.
 - **Size:** how much smaller a backup is depends far more on the save than on the setting. Measured on five
   saves of 0.3-0.86 GB, one core of a recent desktop CPU (older or low-power CPUs take 2-3 times longer):
 
