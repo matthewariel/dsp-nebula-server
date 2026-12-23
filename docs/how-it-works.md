@@ -451,7 +451,7 @@ carries it out. An update restart pending at the same time is done by the same r
 (`needs-attention`, `waiting-for-nebula`) there is no keeper and nobody can be connected, so `when: idle` is signalled at once
 too (`nobody_can_be_on`; `world load`, `world restore --over`, `restart`).
 
-Docker can start a container with SIGHUP ignored. On an Unraid server about 1 in 6 starts did (7 of 41, December 2026), none of 41 on a PC with
+Docker can start a container with SIGHUP ignored. On two Unraid servers about 1 in 6 starts did (18 of 102, December 2026), none of 41 on a PC with
 Docker as a system service. Bash cannot trap a signal that was ignored when it started, so `server.sh` looks right after its trap
 (`trap -p HUP`) and, when it did not take, starts itself once more with the signal at its default (`DSP_HUP_RESET`). Until 1.1.0
 every restart, switch and roll back was lost in such a container, and the keeper, which ended itself after asking, was gone
