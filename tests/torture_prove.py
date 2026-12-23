@@ -3,8 +3,8 @@
 and runs scenarios until one fails. A copy that is not caught means the runner cannot see that kind of mistake.
 Run it after a change to the runner; it takes up to an hour. bin/dsp-backup itself is never changed.
 
-  python3 tests/torture_prove.py [--jobs 4] [--count 500] [--seed 1] [--only TEXT] [--dsp-backup PATH]
-  --count N   give up on a copy after N scenarios; --only TEXT: the ones whose name holds TEXT
+  python3 tests/torture_prove.py [--jobs 4] [--count 1500] [--seed 1] [--only TEXT] [--dsp-backup PATH]
+  --count N   give up on a copy after N scenarios (one step shows only in about one of 300); --only TEXT: the ones whose name holds TEXT
 
 Then the same numbers run with nothing taken out, and none may fail. So a scenario that fails on a copy fails because of
 what the copy lacks; it is also run once more, to see that its number replays the failure."""
@@ -132,6 +132,9 @@ WITHOUT_MOVE = [
     ("move: the old folders are deleted with what is left in them",
      [("                    folder.rmdir()\n", "                    shutil.rmtree(folder)\n")]),
 ]
+# Only a small disk, or the same folder mounted a second time, shows these (`unshare`, see the runner; not in a container).
+NEED_MOUNT = ("a backup there is no room for deletes one too many", "the room to keep free is not looked at",
+              "move: the same folder by another way is not noticed")
 
 
 def change(text, changes, what):
@@ -146,7 +149,7 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dsp-backup", default=str(Path(__file__).resolve().parent.parent / "bin" / "dsp-backup"))
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
-    ap.add_argument("--count", type=int, default=500)
+    ap.add_argument("--count", type=int, default=1500)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--only", default="")
     a = ap.parse_args(argv)
@@ -159,7 +162,8 @@ def main(argv):
         print("This dsp-backup does not move old backups yet; the steps of the move are left out.")
     steps = [x for x in steps if a.only in x[0]]
     bodies = [change(text, changes, name) for name, changes in steps]  # all of them fit, before the long part
-    base, missed, most = Path(tempfile.mkdtemp(prefix="dsp-prove-")), [], 0
+    base, missed, left_out, most = Path(tempfile.mkdtemp(prefix="dsp-prove-")), [], [], 0
+    mounts = torture.Program(Path(a.dsp_backup)).disk
 
     def run(body, seed=a.seed, count=a.count):
         path = base / "dsp-backup"
@@ -171,6 +175,10 @@ def main(argv):
         return ran, failed, time.monotonic() - t0
     try:
         for (name, _), body in zip(steps, bodies):
+            if name in NEED_MOUNT and not mounts:
+                left_out.append(name)
+                print(f"left out  {name}\n        it takes a mount (`unshare -Urm`), which is not allowed here", flush=True)
+                continue
             ran, failed, s = run(body)
             number, why = failed[0][:2] if failed else (0, "")
             if not failed or why.startswith("the runner itself"):  # a mistake in the runner proves nothing
@@ -189,7 +197,8 @@ def main(argv):
         print(f"nothing taken out: the same {ran} scenarios, {s:.0f} s, nothing was lost")
     finally:
         shutil.rmtree(base)
-    print(f"{len(missed)} not noticed." if missed else "Every step that was taken out was noticed.")
+    print((f"{len(missed)} not noticed." if missed else "Every step that was taken out was noticed.")
+          + (f" {len(left_out)} left out." if left_out else ""))
     return 1 if missed else 0
 
 

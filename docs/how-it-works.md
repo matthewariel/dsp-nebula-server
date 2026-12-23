@@ -1188,7 +1188,8 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
   (only the keeper, and what runs next to a held command, go by the clock). CI runs one minute with new numbers every
   time, on a machine without compression.
   `python3 tests/torture_prove.py` checks the runner: it takes safety steps out of a copy of `dsp-backup`, one at a
-  time, and each has to be caught. How to use them: [CONTRIBUTING.md](../CONTRIBUTING.md).
+  time, and each has to be caught (three of them take a mount; where that is not allowed they are left out, and it says so).
+  How to use them: [CONTRIBUTING.md](../CONTRIBUTING.md).
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
 - `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.
 - `node tests/test-views.mjs`: the WebUI's view module (which view, polling, banners, the tabs' contents, what may be
