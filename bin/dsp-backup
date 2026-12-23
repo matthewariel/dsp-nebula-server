@@ -3335,8 +3335,9 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         return gone
 
     def clean_staging(self):
-        """Staging folders of imports or restores that were cut short (their process is gone)."""
-        for p in list(self.dir.glob(".import-*")) + list(self.dir.glob(".restore-*")):
+        """Staging folders of imports or restores that were cut short (their process is gone), also those of a restore into
+        the Save folder (restore_it)."""
+        for p in [*self.dir.glob(".import-*"), *self.dir.glob(".restore-*"), *self.saves.glob(".restore-[0-9]*")]:
             m = re.search(r"-(\d+)$", p.name)
             if m and pid_alive(int(m.group(1))) and int(m.group(1)) != os.getpid():
                 continue
@@ -3806,17 +3807,35 @@ Backups are in the backups folder, one subfolder per save. Never change anything
 
     def apply_restore(self, req):
         """Restore over the running world: the 1.0 restore (the newest save is backed up first, then the backup goes
-        into the Save folder as restored-<time>, which is the newest save and is loaded)."""
-        self.drop_request()
-        try:
-            new = restore(self.cfg, str(req.get("backup", "")))
-        except SystemExit as err:
-            why = str(err.code if err.code is not None else "")
+        into the Save folder as restored-<time>, which is the newest save and is loaded). When it fails, the save there is
+        loads. The request is marked begun meanwhile: one that is found begun was cut short, and is not tried again by
+        itself (what cut it short, such as too little memory, would do so at every start)."""
+        why = ""
+        if req.get("begun"):
+            self.drop_request()
+            why = "the roll back was cut short by a restart; ask for it again"
+        else:
+            try:
+                self.put_request({**req, "begun": True})
+                new = restore(self.cfg, str(req.get("backup", "")))
+            except (SystemExit, OSError) as err:
+                why = str(err.code or "") if isinstance(err, SystemExit) else f"{err.strerror or err}"
+                why = why or "no reason given"
+            finally:
+                self.drop_request()
+        if why:
             self.set_state(switch_failed={"world": self.active(), "back_to": self.active(), "error": why,
                                           "at": int(time.time())})
             log(f"Saves: ERROR: the restore did not happen: {why}")
             return {"applied": False, "error": why}
+        self.try_again()  # a save that needed attention: the restored one is tried
         return {"applied": True, "restored": new, "to": self.active()}
+
+    def try_again(self):
+        """Under the lock: one more go for the save that needs attention (apply --final). A switch that stopped halfway
+        goes on by itself."""
+        if self.state().get("needs_attention") and not (self.request() or {}).get("journal"):
+            self.set_state(retry=True)
 
     def loaded(self):
         """The game has loaded the running world (the keeper saw it in the log). Under the worlds lock (a Load or a
@@ -3998,14 +4017,14 @@ Backups are in the backups folder, one subfolder per save. Never change anything
             st, req = self.state(), self.request()
             if not st.get("needs_attention") and not (req and req.get("journal")):
                 raise Fail("refused", "there is nothing to try again")
-            if st.get("needs_attention") and not (req and req.get("journal")):
-                self.set_state(retry=True)  # one more go for the world that needs attention (apply --final)
+            self.try_again()
         signalled = self.signal_server()
         log("Saves: trying again" + ("" if signalled else " at the next start (the server is not running)"))
         return {"signalled": signalled}
 
     def load(self, wid, now=False, force=False, by="console"):
-        """Asks for a switch to WID: when nobody is connected (the keeper waits 5 minutes with nobody on), or NOW.
+        """Asks for a switch to WID: when nobody is connected (the keeper waits 5 minutes with nobody on; at once while the
+        server only waits), or NOW.
         With NOW and players on: Fail players-connected unless FORCE."""
         why = id_problem(wid)
         if why:
@@ -4034,6 +4053,7 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                    "created": int(time.time())}
             self.put_request(req)
             self.set_state(switch_failed=None)
+        now = now or nobody_can_be_on()
         signalled = self.signal_server() if now else False
         log(f"Saves: switch to {wid} requested by {by}, " + (
             "now" if now else "once nobody has been connected for 5 minutes")
@@ -4205,6 +4225,8 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                     raise Fail("players-connected", f"{n} player(s) are connected", players=n)
             self.put_request({"action": "restore", "backup": f"{world}/{entry[0]}" if not legacy else entry[0],
                               "when": "now" if now else "idle", "by": by, "created": int(time.time())})
+            self.set_state(switch_failed=None)  # as load does: "ask for it again" is done with
+        now = now or nobody_can_be_on()
         signalled = self.signal_server() if now else False
         log(f"Saves: restore of {entry[0]} over {world} requested by {by}, "
             + ("now" if now else "once nobody has been connected for 5 minutes"))
@@ -5050,6 +5072,12 @@ def status_state(path=None):
     return str(read_json(path or os.environ.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json").get("state") or "")
 
 
+def nobody_can_be_on():
+    """The server waits with no game running (for another save, or for a Nebula release): nobody can be connected and no
+    keeper runs, so what is asked for "once nobody is connected" is due at once."""
+    return status_state() in ("needs-attention", "waiting-for-nebula")
+
+
 def status_reloaded(path=None, now=None):
     """A save was loaded again in the running game: status.json gets loaded_at (the game speed counts from there)."""
     path = Path(path or os.environ.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json")
@@ -5848,11 +5876,14 @@ class Multiplayer:
             n = w.players_now()
             if n:
                 raise Fail("players-connected", f"{n} player(s) are connected; restart once nobody is on.", players=n)
+        now = when == "now" or nobody_can_be_on()
+        if now and w.state().get("needs_attention"):
+            with w.lock():
+                w.try_again()  # or the server would wait again, and never try the changed settings
         req = {"when": when, "by": by, "created": int(time.time())}
         write_json(self.restart_path, req)
-        signalled = w.signal_server() if when == "now" else False
-        log(f"Settings: restart requested by {by}, " + ("now" if when == "now"
-                                                         else "once nobody has been connected for 5 minutes"))
+        signalled = w.signal_server() if now else False
+        log(f"Settings: restart requested by {by}, " + ("now" if now else "once nobody has been connected for 5 minutes"))
         return {"requested": req, "signalled": signalled}
 
 

@@ -47,6 +47,16 @@ trap 'restart_for=switch' HUP
 # ignored when it started, so without it every later switch in this container run would be dropped.
 restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; export JOIN_PASSWORD COMMANDS_PASSWORD; exec env --default-signal=HUP /usr/local/bin/server.sh "$@"; }
 script_args=("$@")
+# A switch or a restart asked for (SIGHUP) before the game runs: this script starts again, which carries it out.
+switch_early() {
+  [[ "$restart_for" == switch ]] || return 0
+  log "A switch or restart was requested; starting again to carry it out"
+  # save-var noted SAVE's save as loaded, and it was not yet: the next run loads it (unless another one was asked for).
+  if [[ -n "$save_stem" && ! -f /data/.world-request.json ]]; then rm -f /data/.save-applied; fi
+  rm -f /data/.restart-request.json  # done with this; the next run may wait again before `multiplayer apply` drops it
+  DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
+    restart_self "${script_args[@]}"
+}
 # The multiplayer passwords (ENV_WINS=on, see dsp-backup's Multiplayer) are only for the dsp-backup commands run
 # through with_passwords and for this script's next run (restart_self): nothing else started from here, Steam, Wine,
 # the game and the mods among them, gets them in its environment. (export of a variable that is not set does nothing.)
@@ -188,6 +198,8 @@ if [[ "$setup" != off && "$update" != off ]] && updates_on; then
   trap - TERM INT
   # Also without the page: the health check then counts the 30 minutes of a start from here, not "updating" for good.
   login_status server-starting "Getting ready to start"
+  # Asked for while it waited for a Nebula release, maybe for days: at once, before the backups and the mods are looked at.
+  switch_early
 else
   rm -f "$UPDATE_PENDING"
 fi
@@ -316,11 +328,7 @@ trap 'log "Stop requested: closing Steam"; steam_shutdown 30 15; exit 0' TERM IN
 if declare -F hook_prepare >/dev/null; then hook_prepare; fi
 
 # A switch asked for while this start was getting ready: start again at once, which carries it out.
-if [[ "$restart_for" == switch ]]; then
-  log "A switch or restart was requested; starting again to carry it out"
-  DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
-    restart_self "$@"
-fi
+switch_early
 # Offline mode and the wait for Steam: the settings (DSP_CFG_*, see the top), else the environment. steam_ready
 # (lib.sh) reads the same value.
 steam_offline="$(steam_offline_want)"

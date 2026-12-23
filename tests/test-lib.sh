@@ -633,7 +633,22 @@ eq "worlds: SAVE before the switch is applied" yes "$(before 'dsp-backup world s
 eq "worlds: applied before the setup (Steam)" yes "$(before '  world_apply' '  first_run')"
 eq "worlds: applied before RESTORE" yes "$(before '  world_apply' 'dsp-backup restore "$RESTORE"')"
 eq "worlds: applied before the save is picked" yes "$(before '  world_apply' 'loaded_stem="$(dsp-backup pick)"')"
-eq "worlds: a request while getting ready restarts before Steam" yes "$(before 'if [[ "$restart_for" == switch ]]; then' 'start_steam "${steam_args[@]}"')"
+eq "worlds: a request while getting ready restarts before Steam" yes "$(awk '/^switch_early$/ { e = NR } /^start_steam / { s = NR } END { print (e && s && e < s) ? "yes" : "no" }' "$srv")"
+# One that ended the wait for a Nebula release: right after it, before the backups, RESTORE and the mods.
+eq "worlds: a request while it waits for Nebula restarts at once" yes "$(awk '/^  update_on_start$/ { u = NR } /^  switch_early$/ { e = NR } /^init_prefix$/ { i = NR } END { print (u && u < e && e < i) ? "yes" : "no" }' "$srv")"
+early() {  # early RESTART_FOR SAVE_STEM [REQUEST]
+  local d="$tmp/early"; rm -rf "$d"; mkdir -p "$d"; : >"$d/.save-applied"; : >"$d/.restart-request.json"
+  if [[ -n "${3:-}" ]]; then : >"$d/.world-request.json"; fi
+  bash -c 'set -euo pipefail; restart_for="$1"; save_stem="$2"; script_args=(); log() { :; }
+    restart_self() { echo "again $DSP_RESTART"; exit 0; }
+'"$(sed -n '/^switch_early() {$/,/^}$/p' "$srv" | sed "s#/data/#$d/#g")"'
+    switch_early; echo on' _ "$1" "$2"
+  (cd "$d" && find . -type f | LC_ALL=C sort | paste -sd' ')
+}
+eq "worlds: no request, the start goes on" "on ./.restart-request.json ./.save-applied" "$(early "" x | paste -sd' ')"
+eq "worlds: a restart then; SAVE's save, not loaded yet, is loaded by the next run" "again switch " "$(early switch x | paste -sd' ')"
+eq "worlds: a restart then, SAVE was applied before" "again switch ./.save-applied" "$(early switch "" | paste -sd' ')"
+eq "worlds: a switch then goes before SAVE" "again switch ./.save-applied ./.world-request.json" "$(early switch x req | paste -sd' ')"
 eq "worlds: SAVE empty clears the marker" 1 "$(grep -c '^    rm -f /data/.save-applied$' "$srv")"
 eq "worlds: a SAVE that cannot load stops the start" 1 "$(grep -cF '((save_rc != 2)) || die' "$srv")"
 eq "worlds: SAVE once comes before the 1.0 SAVE" yes "$(before 'elif [[ -n "$save_stem" ]]; then' 'elif [[ -n "${SAVE:-}" && "$worlds" == off ]]; then')"
@@ -1010,6 +1025,14 @@ eq "update: backups off, none before the update" 0 "$(grep -c 'dsp-backup' <<<"$
 out="$(update_case "$(plan_json wait "The game was updated to 1.0.0.1, and Nebula does not support it yet." 1.0.0.0 0.9.27 0.9.27 false)" "DSP_WAIT_ONCE=1; rc=0; update_on_start || rc=\$?; echo rc=\$rc")"
 eq "update: wait" "PAGE|The game was updated to 1.0.0.1, and Nebula does not support it yet.|rc=2|CALL dsp-mods check" "$(paste -sd'|' <<<"$out")"
 eq "update: wait: the page" "waiting-for-nebula update" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"], d["step"])' "$U/status.json")"
+# A request (SIGHUP) ends the wait, also one from just before it: nothing is built or written, and no sleep is left.
+wait_plan="$(plan_json wait "x" 1.0.0.0 0.9.27 0.9.27 false)"
+hup='unset -f sleep; UPDATE_WAIT_S=20; restart_for=""; trap "restart_for=switch" HUP; me=$BASHPID; t0=$SECONDS
+  ( sleep 15; kill "$me" ) >/dev/null 2>&1 &'
+out="$(update_case "$wait_plan" "$hup"' ( sleep 0.7; kill -HUP "$me" ) & update_on_start; echo "$restart_for $((SECONDS - t0 < 10)) $(pgrep -P "$me" -x sleep || echo none)"')"
+eq "update: wait: a request ends it" "PAGE|x|switch 1 none|CALL dsp-mods check|no" "$(paste -sd'|' <<<"$out")|$([[ -e "$U/pending" ]] && echo yes || echo no)"
+out="$(update_case "$wait_plan" "$hup"' login_status() { kill -HUP "$me"; }; update_on_start; echo "$restart_for $((SECONDS - t0 < 10))"')"
+eq "update: wait: a request before it" "switch 1" "$(grep '^switch' <<<"$out")"
 out="$(update_case 'ERR:Mods: URLError: no network')"
 eq "update: dsp-mods failed" "Updates: could not check (Mods: URLError: no network); starting with what is installed." "$(head -n 1 <<<"$out")"
 out="$(update_case "$(plan_json none x 1.0.0.1 0.9.27 0.9.27 false)" 'rm "$DSP_MODS_DIR/managed.txt"; update_on_start')"

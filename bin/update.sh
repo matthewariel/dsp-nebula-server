@@ -255,7 +255,7 @@ update_pending() {
 
 # update_on_start: the whole start-time step. Never stops the start on a network problem.
 update_on_start() {
-  local plan action text want game nebula from_game from_nebula game_changed mods_changed
+  local plan action text want game nebula from_game from_nebula game_changed mods_changed pid
   game_swap_recover "$GAME_DIR" "$(steam_game_dir)"
   if [[ ! -f "$MODS_DIR/managed.txt" ]]; then
     log "Updates: the mods were not put there by this server (no managed.txt), so nothing is updated."
@@ -280,7 +280,13 @@ update_on_start() {
     log "$text"
     if [[ -n "${DSP_WAIT_ONCE:-}" ]]; then return 2; fi
     sleep "$UPDATE_WAIT_S" &
-    wait $! || true
+    pid=$!
+    # A request (SIGHUP) ends the wait: server.sh starts again, which carries it out and reads the settings anew.
+    # shellcheck disable=SC2064  # the pid is meant to be filled in now
+    trap "restart_for=switch; kill $pid 2>/dev/null || true" HUP
+    if [[ "${restart_for:-}" != switch ]]; then wait "$pid" || true; fi
+    trap 'restart_for=switch' HUP
+    if [[ "${restart_for:-}" == switch ]]; then kill "$pid" 2>/dev/null || true; return 0; fi
   done
   want="$(json_get needs_game <<<"$plan")"; nebula="$(json_get nebula <<<"$plan")"
   from_nebula="$(json_get from_nebula <<<"$plan")"; from_game="$game"

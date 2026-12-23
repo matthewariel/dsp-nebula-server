@@ -2877,6 +2877,50 @@ class WorldCommands(WBase):
         self.pidfile.write_text(f"{os.getpid()}\n")  # a pid that is not server.sh is never signalled
         self.assertEqual(self.w().server_pid(), 0)
 
+    def test_idle_is_now_while_the_server_waits(self):
+        """Without a game nobody can be connected, and no keeper is there to carry out a request later."""
+        status = Path(self.tmp.name) / "status.json"
+        os.environ["DSP_STATUS_FILE"] = str(status)
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")
+        w = self.w()
+        w.make_world("two", "Two", "t")
+        mp = bk.Multiplayer(bk.Config())
+        hups = []
+        with mock.patch.object(bk.Worlds, "signal_server", lambda w: hups.append(1) or True), \
+                mock.patch.object(bk.Worlds, "server_pid", lambda w: 1):
+            for state, now in (("server-running", False), ("needs-attention", True), ("waiting-for-nebula", True)):
+                status.write_text(json.dumps({"state": state}))
+                for ask in (lambda: w.load("two"), lambda: w.restore_over(f"main/{name}"), lambda: mp.restart("idle")):
+                    hups.clear()
+                    r, err = quiet(ask)
+                    self.assertEqual((r["signalled"], len(hups)), (now, int(now)), state)
+                    self.assertIn("by console, now" if now else "once nobody has been connected for 5 minutes", err)
+            # A restart for the settings is one more go for a save that did not load, as Try again is.
+            self.assertNotIn("retry", w.state())
+            w.set_state(needs_attention={"world": "main", "error": "x", "at": 1})
+            quiet(mp.restart, "idle")
+            self.assertTrue(w.state()["retry"])
+
+    def test_stop_while_a_backup_is_checked(self):
+        folder = self.backups / "main" / "2026-12-01_10-00-00_manual_x"
+        folder.mkdir(parents=True)
+        with open(folder / "x.dsv", "wb") as f:
+            f.truncate(3 << 30)  # takes no room, and half a minute to read
+        p = subprocess.Popen([sys.executable, "-I", PATH, "world", "verify", f"main/{folder.name}", "--json"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=dict(os.environ))
+        try:
+            fds = Path(f"/proc/{p.pid}/fd")
+            for _ in range(400):
+                if any(os.path.realpath(x).endswith("x.dsv") for x in fds.iterdir()):
+                    break
+                time.sleep(0.05)
+            p.terminate()
+            out = p.communicate(timeout=20)[0]
+        finally:
+            p.kill()
+            p.wait()
+        self.assertEqual(json.loads(out), {"ok": False, "error": "refused", "message": "The check was stopped."})
+
 
 class KeeperWorlds(WBase):
     def setUp(self):
@@ -3881,6 +3925,56 @@ class WorldExtras(WBase):
         self.assertEqual(w.request()["by"], "web")
         del cfg
 
+    def roll_back(self):
+        """A roll back of the running save that waits; the backup's name and the save's bytes."""
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")
+        was = (self.saves / "_lastexit_.dsv").read_bytes()
+        quiet(self.w().restore_over, f"main/{name}", now=True)
+        return name, was
+
+    def test_a_roll_back_that_fails_loads_the_save_there_is(self):
+        """No room, or a backup that cannot be read: the current save is untouched, so the server goes on with it."""
+        for err, why in ((OSError(28, "No space left on device"), "No space left on device"), (SystemExit("damaged"), "damaged")):
+            _, was = self.roll_back()
+            with mock.patch.object(bk, "unpack", side_effect=err):
+                r, log = quiet(self.w().apply)
+            self.assertEqual((r["applied"], r["error"]), (False, why))
+            self.assertIn(f"the restore did not happen: {why}", log)
+            w = self.w()
+            self.assertEqual(w.state()["switch_failed"]["error"], why)
+            self.assertIsNone(w.request())
+            self.assertEqual(quiet(w.apply, True)[0], {"applied": False})  # it starts
+            self.assertEqual((bk.newest_save(self.saves), (self.saves / "_lastexit_.dsv").read_bytes()), ("_lastexit_", was))
+
+    def test_a_roll_back_cut_short_is_said_and_not_repeated(self):
+        self.roll_back()
+        # Killed while it unpacks (nothing of Python's own end runs then).
+        code = ("import importlib.machinery, importlib.util, os, sys\n"
+                "l = importlib.machinery.SourceFileLoader('b', sys.argv[1])\n"
+                "b = importlib.util.module_from_spec(importlib.util.spec_from_loader('b', l)); l.exec_module(b)\n"
+                "b.unpack_it = lambda *a: os.kill(os.getpid(), 9)\n"
+                "b.lower_priority = lambda: None\n"
+                "b.main(['world', 'apply', '--json'])\n")
+        p = subprocess.run([sys.executable, "-B", "-c", code, PATH], env=dict(os.environ, DSP_AT_START="1"),
+                           stderr=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, -9)
+        left = list(self.saves.glob(".restore-*"))
+        self.assertEqual((len(left), self.w().request()["begun"]), (1, True))
+        (self.saves / f".restore-{os.getppid()}").mkdir()  # one that is at work
+        quiet(self.w().init)
+        self.assertEqual([p.name for p in self.saves.glob(".restore-*")], [f".restore-{os.getppid()}"])
+        r, _ = quiet(self.w().apply)
+        self.assertEqual((r["applied"], self.w().request()), (False, None))
+        self.assertIn("cut short", self.w().state()["switch_failed"]["error"])
+        self.assertIn("ask for it again", self.w().state()["switch_failed"]["error"])
+        self.assertEqual(bk.newest_save(self.saves), "_lastexit_")
+        # Asked for again, it is done, and nothing is said about it at the next start.
+        self.roll_back()
+        r, _ = quiet(self.w().apply)
+        self.assertEqual((r["applied"], bk.newest_save(self.saves), self.w().request()), (True, r["restored"], None))
+        quiet(self.w().apply, True)
+        self.assertNotIn("switch_failed", self.w().state())
+
 
 
 class SwitchSafety(Switch):
@@ -4057,6 +4151,13 @@ class SwitchSafety(Switch):
         self.assertEqual(quiet(self.w().failed, "still")[0], 3)  # fails again: waits, no loop
         r, _ = quiet(self.w().apply, True)
         self.assertIn("still", r["needs_attention"])
+        # A roll back meanwhile is one more go too, for what it restored; when that fails as well, it waits again.
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", bk.newest_save(self.saves))
+        quiet(self.w().restore_over, f"main/{name}", now=True)
+        self.assertTrue(quiet(self.w().apply)[0]["applied"])
+        self.assertNotIn("needs_attention", quiet(self.w().apply, True)[0])
+        self.assertEqual(quiet(self.w().failed, "the old one too")[0], 3)
+        self.assertIn("the old one too", quiet(self.w().apply, True)[0]["needs_attention"])
         self.w().loaded()
         self.assertNotIn("needs_attention", self.w().state())
 

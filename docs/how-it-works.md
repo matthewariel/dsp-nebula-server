@@ -311,7 +311,9 @@ for from `/mods/state.json`.
    start of the container (not `DSP_UNATTENDED`) clears that record and tries at once.
    When Steam asks for a sign-in: at a start by the user, the sign-in page opens as at the first start; at the
    server's own restart (`DSP_UNATTENDED`), the update is dropped and the note `steam-sign-in` is set.
-   `wait`: the setup page shows `waiting-for-nebula`, the game is not started, and the check runs again every hour.
+   `wait`: the setup page shows `waiting-for-nebula`, the game is not started, and the check runs again every hour. A
+   request (SIGHUP) ends the wait: `server.sh` starts again at once (`switch_early`), which carries it out and reads the
+   settings anew.
 4. When the pair that starts changed, or is not known to load, `/data/.update-pending` is written and the first load
    is watched: `Nebula Multiplayer Mod is incompatible with game version` or `Unhandled exception occurred while
    patching the game` in BepInEx's log (SIGUSR2 to `server.sh`), or the game ending before `==== Game load completed
@@ -388,7 +390,7 @@ running world only.
 | `saves/trash/<time>_<id>/` | deleted worlds, purged at a start after `TRASH_DAYS` (14) days |
 | `backups/<id>/` | that world's backups (the 1.0 ones stay in `backups/` and count as `legacy_world`'s, `main`, when they are older than `migrated_at`; newer ones there, or any on an install without a migration, belong to no known world: listed with world `""`, never pruned, restored only with `--new`) |
 | `data/.world-state.json` | `{active, since, previous, legacy_world, migrated_at, pending_load, switch_failed, needs_attention, retry}`; like the request, written to a temporary file that is fsynced, renamed over, and the folder fsynced |
-| `data/.world-request.json` | the pending request, `{action: switch, to, when: idle\|now, by, created}` or `{action: restore, backup, when}`; plus `journal` once `world apply` has begun |
+| `data/.world-request.json` | the pending request, `{action: switch, to, when: idle\|now, by, created}` or `{action: restore, backup, when}`; plus `journal` once `world apply` has begun (for a restore: `begun`) |
 | `data/.save-applied` | `{value, identity}`: SAVE applies once per value and file |
 | `data/.worlds.lock` | `flock`: every command that changes worlds takes it (10 s, then `busy`); `world apply` waits for it |
 | `/tmp/dsp-server.pid` | `server.sh`'s pid (the same across its `exec`s); `world load --now` sends SIGHUP to it, only when `/proc/<pid>/cmdline` names `server.sh` |
@@ -438,12 +440,16 @@ stay),
 state (`active`, `pending_load`), the request deleted. A container stopped at any point, or a disk error (exit 3:
 `server.sh` waits on needs-attention; the next try goes on), resumes from the journal. Renames only; across file
 systems (EXDEV) a copy checked by sha256, then the source is deleted. A world with no `.dsv` starts a new game.
+A restore over the running world has no journal: when it fails (no room, a damaged backup) or was cut short (`begun` is
+found at a start), the request is dropped, the save there is loads, and `switch_failed` says why.
 
 **Signals.** `world load ID --now` writes the request and sends SIGHUP to `server.sh`; `when: idle` leaves it to the
 keeper (world loaded, nobody connected for 5 minutes, a backup under way finishes first). SIGHUP sets
 `restart_for=switch` (trapped at the very top of `server.sh`): before Steam starts the script starts again at once;
 once the game runs, the switch branch does `keeper_end`, `save_and_stop`, then `exec server.sh`, whose `world apply`
-carries it out. An update restart pending at the same time is done by the same restart.
+carries it out. An update restart pending at the same time is done by the same restart. While `server.sh` only waits
+(`needs-attention`, `waiting-for-nebula`) there is no keeper and nobody can be connected, so `when: idle` is signalled at once
+too (`nobody_can_be_on`; `world load`, `world restore --over`, `restart`).
 
 **A world that does not load.** After a switch, `pending_load` is set until the keeper sees
 `==== Game load completed ====` (`world loaded`; status.json then says `server-running`). The game ending before
@@ -451,7 +457,7 @@ that (`server.sh` greps the log) or `WORLD_LOAD_TIMEOUT_MIN` (30) passing (the k
 request back to the world before (`back: true`), `switch_failed` with the log's last error line. When the world gone
 back to fails too, or there was none: `needs_attention`, and once the game has ended (after a time-out it is left running) `server.sh` waits (no cpu, no restart loop) for a new
 request (SIGHUP) or a stop; a restart or reboot keeps it waiting (`world apply --final`), and *Try again* (`world
-retry`) gives the world one more go. The health check stays healthy while it waits (an autoheal restart would only
+retry`) gives the world one more go, as do a restore over it and a restart for new settings. The health check stays healthy while it waits (an autoheal restart would only
 land there again).
 
 **SAVE** (`world save-var`): never while a request is pending (it waits for the next start, and is not recorded);
@@ -671,7 +677,7 @@ environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook'
 - Restart: `dsp-backup restart [--now|--cancel]` (`POST /api/restart {when: idle|now|cancel}`) writes
   `data/.restart-request.json`. The keeper restarts (SIGHUP to `server.sh`) once the game has loaded and nobody has
   been connected for 5 minutes, as for an idle switch. `--now` is refused while players are connected
-  (`players-connected`) and signals `server.sh` at once. With no switch request, `server.sh` takes the HUP as a plain
+  (`players-connected`) and signals `server.sh` at once, as does either while `server.sh` only waits (see Worlds, Signals). With no switch request, `server.sh` takes the HUP as a plain
   restart (exit save, then itself again with `DSP_RESTART=restart`).
 
 ### /server load (Nebula's chat command)
