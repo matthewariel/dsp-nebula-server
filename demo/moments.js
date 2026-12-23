@@ -3,18 +3,18 @@
 import { human, stamp } from './server.js';
 
 const HOUR = 3600, DAY = 24 * HOUR, TICKS = 60 * HOUR;       // ticks of play in an hour
-const MAIN = 'amber-lyra-reach';
+const MAIN = 'big-team-factory';
 
 // The saves of a server that has been used for some weeks.
 function saves(s) {
   const at = (hoursAgo) => s.seconds - Math.round(hoursAgo * HOUR);
-  s.addSave(MAIN, { name: 'Amber Lyra Reach', source: 'imported from amber lyra.dsv', created: at(38 * 24), played: at(0.03), size: 742e6, tick: 96.4 * TICKS,
+  s.addSave(MAIN, { name: 'Big Team Factory', source: 'imported from big team factory.dsv', created: at(38 * 24), played: at(0.03), size: 742e6, tick: 96.4 * TICKS,
     seed: 41870263, stars: 64, file: '_autosave_0.dsv' });
-  s.addSave('fog-frontier', { name: 'Fog Frontier', source: 'imported from fog.dsv', created: at(21 * 24), played: at(4.2 * 24), size: 214e6, tick: 31.7 * TICKS,
-    seed: 70250418, stars: 48, fog: true, resources: 2, gameName: 'Distant Corvus' });
-  s.addSave('cygnus-drift', { created: at(50), played: at(47), size: 8.6e6, tick: 1.8 * TICKS, seed: 15503977, stars: 64 });
+  s.addSave('fog-of-warthog', { name: 'Fog of Warthog', source: 'imported from fog of warthog.dsv', created: at(21 * 24), played: at(4.2 * 24), size: 214e6, tick: 31.7 * TICKS,
+    seed: 70250418, stars: 48, fog: true, resources: 2, gameName: 'Silent Cartographer' });
+  s.addSave('ancient-halo', { created: at(50), played: at(47), size: 8.6e6, tick: 1.8 * TICKS, seed: 15503977, stars: 64 });
   // Imported and never loaded here: this server would have written a .server file next to it.
-  s.addSave('first-galaxy', { name: 'First Galaxy (solo)', source: 'imported from First Galaxy.dsv', created: at(37 * 24), size: 2.31e9, tick: 212 * TICKS,
+  s.addSave('legendary-solo', { name: 'Legendary Solo', source: 'imported from Legendary Solo.dsv', created: at(37 * 24), size: 2.31e9, tick: 212 * TICKS,
     seed: 90817, stars: 64, server: false, mods: ['.moddsv'] });
 }
 
@@ -35,8 +35,8 @@ function allBackups(s, latest) {
     ...[0, 1.02].map((i) => [latest + i, 'hourly', latest + i]), [latest + 1.4, 'activity', latest + 1.4], [latest + 2.17, 'start', latest + 2.17],
     [22.4, 'hourly', 4.1], [23.4, 'hourly', 5.1], [24.4, 'hourly', 6.1], [24.9, 'activity', 6.6], [25.4, 'hourly', 7.1], [25.6, 'manual', 7.3],
     [26.4, 'hourly', 8.1], [47.2, 'hourly', 9.2], [48.2, 'hourly', 10.2], [71.5, 'hourly', 12.9], [71.9, 'update', 13.3]]);
-  backups(s, 'fog-frontier', [[4.2 * 24, 'hourly', 0.1], [4.3 * 24, 'hourly', 1.1], [4.35 * 24, 'activity', 1.6], [4.4 * 24, 'start', 2.1], [8 * 24, 'hourly', 5.4]]);
-  backups(s, 'cygnus-drift', [[47.1, 'hourly', 0.2], [48.3, 'hourly', 1.2]]);
+  backups(s, 'fog-of-warthog', [[4.2 * 24, 'hourly', 0.1], [4.3 * 24, 'hourly', 1.1], [4.35 * 24, 'activity', 1.6], [4.4 * 24, 'start', 2.1], [8 * 24, 'hourly', 5.4]]);
+  backups(s, 'ancient-halo', [[47.1, 'hourly', 0.2], [48.3, 'hourly', 1.2]]);
 }
 
 // The log of the start this run began with, SINCE seconds ago.
@@ -87,7 +87,7 @@ export const MOMENTS = {
     start(s) {
       saves(s);
       s.active = MAIN;
-      s.friends = ['Tin Pelican', 'vega_nine', 'Kolibri', 'Moss & Copper'];
+      s.friends = ['xX_Sierra118_Xx', 'WortWortWort', 'ODSTeve', 'Grunts & Ammo', 'FloodInsurance'];
       s.social = true;
       // The hour of the timed backup is over at the first autosave, so one is made while somebody looks.
       const last = 59.6;
@@ -95,18 +95,18 @@ export const MOMENTS = {
       startLog(s, 3.2 * HOUR);
       runs(s, 3.2 * HOUR, 85, [...SPEEDS]);
       s.lastTimed = s.now - last * 60;
-      for (const [name, minutes] of [['Tin Pelican', 148], ['vega_nine', 36]]) {
+      for (const [name, minutes] of [['xX_Sierra118_Xx', 148], ['WortWortWort', 36]]) {
         s.join(name);
         s.arrive(s.people.at(-1), name, s.seconds - minutes * 60);
       }
       s.drop('run-people', 'autosave');
       s.after(35, 'autosave', () => s.autosave());
-      s.after(18, 'people', () => { s.join('Kolibri'); s.comeAndGo(); });
+      s.after(18, 'people', () => { s.join('ODSTeve'); s.comeAndGo(); });
     } },
 
   'first-start': { label: 'First start', note: 'The first start, with its minutes made into seconds.',
     start(s) {
-      s.friends = ['Tin Pelican', 'vega_nine'];
+      s.friends = ['xX_Sierra118_Xx', 'WortWortWort'];
       s.active = 'pale-orion-reach';
       s.addSave(s.active);
       s.mp.file = false;
@@ -148,15 +148,15 @@ export const MOMENTS = {
       startLog(s, 4.5 * HOUR);
       runs(s, 4.5 * HOUR, 1.4 * HOUR, [...SPEEDS]);
       s.lastTimed = s.now - 2.3 * HOUR;
-      s.game('Client2 - Tin Pelican joined');
-      s.game('Client2 - Tin Pelican left');
+      s.game('Client2 - xX_Sierra118_Xx joined');
+      s.game('Client2 - xX_Sierra118_Xx left');
     } },
 
   'cut-off': { label: 'After a cut-off stop', note: 'The container was stopped before the game had finished saving.',
     start(s) {
       saves(s);
       s.active = MAIN;
-      s.friends = ['Tin Pelican', 'vega_nine', 'Kolibri'];
+      s.friends = ['xX_Sierra118_Xx', 'WortWortWort', 'ODSTeve'];
       s.social = true;
       allBackups(s, 0.6);
       // The stop came some minutes ago, a while after the last autosave; the server is up again since then.
@@ -171,7 +171,7 @@ export const MOMENTS = {
         + `${whole.save} from ${stamp(whole.at).slice(0, 16).replace('_', ' ').replace(/-(?=\d\d$)/, ':')} instead, so up to ${Math.round(lost / 60)} min of play is lost. Set Settings > Docker > Docker stop timeout to 150.` });
       runs(s, since, 60, [59.6, 59.8]);
       s.lastTimed = s.now - since + 6;
-      for (const [name, minutes] of [['Tin Pelican', 6], ['vega_nine', 4]]) {
+      for (const [name, minutes] of [['xX_Sierra118_Xx', 6], ['WortWortWort', 4]]) {
         s.join(name);
         s.arrive(s.people.at(-1), name, s.seconds - minutes * 60);
       }
@@ -183,9 +183,9 @@ export const MOMENTS = {
   trouble: { label: 'Something went wrong', note: 'A save that did not load. Load another one, or roll it back to a backup.',
     start(s) {
       saves(s);
-      s.friends = ['Tin Pelican', 'vega_nine', 'Kolibri'];
+      s.friends = ['xX_Sierra118_Xx', 'WortWortWort', 'ODSTeve'];
       s.social = true;
-      s.active = 'fog-frontier';
+      s.active = 'fog-of-warthog';
       s.activeSince = s.seconds - 260;
       s.previous = MAIN;
       Object.assign(s.saves.get(MAIN), { file: `${MAIN}.dsv`, played: s.seconds - 9 * HOUR });

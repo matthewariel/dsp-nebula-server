@@ -174,10 +174,10 @@ class Words(unittest.TestCase):
             files = [up("alone.dsv", alone, old), up("late.dsv", late, old), up("late.server", late, old + 86_400_000), up("pair.dsv", pair, old),
                      up("pair.server", pair, old), up("pair.moddsv", pair, old), up("new.dsv", pair, 1_800_000_000_000)]
             newest = fake({"moment": "evening", "steps": [{"path": "/api/backups"}]})["runs"][0][0]["json"]["backups"][0]["name"]
-            bk = f"amber-lyra-reach/{newest}"
+            bk = f"big-team-factory/{newest}"
             steps = [*files, *look, post("backups/now"), *look, post("backups/verify", backup=bk), *look, post("import", name="alone", load="no"), *look,
                      post("backups/restore", backup=bk, mode="over"), *look, post("worlds/cancel"), post("settings", set={"workers": "3"}), post("restart", when="idle"), *look,
-                     post("worlds/load", id="fog-frontier", when="now", force=True), *look * 18]
+                     post("worlds/load", id="fog-of-warthog", when="now", force=True), *look * 18]
             runs = [{"moment": "evening", "steps": steps}, {"moment": "empty", "steps": [post("backups/move"), *look, post("restart", when="now"), *look]},
                     {"moment": "trouble", "steps": look}]
             used = {}
@@ -327,11 +327,11 @@ class Answers(T.RealBackend):
         st, _, out = self.post("/api/backups/now")
         backup = self.job(out["job"])["result"]["backup"]
         self.look()
-        # In the demo the running save is amber-lyra-reach, here main; fog-frontier stands in for a second one.
-        other = "fog-frontier"
+        # In the demo the running save is big-team-factory, here main; fog-of-warthog stands in for a second one.
+        other = "fog-of-warthog"
         self.assertEqual(self.post("/api/worlds/new", {"id": other})[0], 200)
         full_dsv(self.worlds / "worlds" / other / f"{other}.dsv", name="Fog")
-        self.assertEqual(self.post("/api/worlds/new", {"id": "cygnus-drift"})[0], 200)
+        self.assertEqual(self.post("/api/worlds/new", {"id": "ancient-halo"})[0], 200)
         run, bk = "{run}", "{run}/{b}"
         steps = [
             ("worlds/new", {"id": "import"}), ("worlds/new", {"id": "Bad Id"}), ("worlds/new", {"id": "third", "name": "Third"}),
@@ -375,7 +375,7 @@ class Answers(T.RealBackend):
         listing = {"path": "/api/backups"}
         uploads = [{"method": "POST", "path": f"/api/upload?name={n}&mtime=1700000000000", "file": str(src)} for n, (src, _) in fake_file.items()]
         before = {"moment": "evening", "steps": [*uploads, listing]}
-        run_id = "amber-lyra-reach"
+        run_id = "big-team-factory"
         got = fake(before)["runs"][0]
         name = next(b["name"] for b in got[-1]["json"]["backups"] if b["world"] == run_id)
         asked, where = [], []
@@ -391,7 +391,7 @@ class Answers(T.RealBackend):
             self.assertEqual(up, {"status": 200, "json": body})
         mine, tail = mine[len(uploads):-len(rest)], mine[-len(rest):]
 
-        plain = lambda out: re.sub(r"\b(main|amber-lyra-reach)\b", "RUN", json.dumps(out)).replace(backup, "BACKUP").replace(name, "BACKUP") \
+        plain = lambda out: re.sub(r"\b(main|big-team-factory)\b", "RUN", json.dumps(out)).replace(backup, "BACKUP").replace(name, "BACKUP") \
             .replace(str(self.backups), "/backups").replace("no backup named \\\"", "no backup named '")
         players = re.compile(r"\b\d player|\"players\": \d")
         for i, (path, body) in enumerate(steps):
@@ -444,7 +444,7 @@ class Answers(T.RealBackend):
                     last(stage="saved", saved=time.time() - 2, size=6000)
                 self.look()
                 before = state
-            st, _, out = self.post(f"/api/{path}", json.loads(json.dumps(body).replace("{run}", "main").replace("{other}", "fog-frontier")))
+            st, _, out = self.post(f"/api/{path}", json.loads(json.dumps(body).replace("{run}", "main").replace("{other}", "fog-of-warthog")))
             self.stop_answers.append((st, out))
         # A stop that was cut off, and the start after it.
         last(stage="saving", by="container", docker=True, wait=None)
@@ -461,12 +461,12 @@ class Answers(T.RealBackend):
             wait = 3 if i and state != self.STOPS[i - 1][0] else 0
             if state == "stopped" and wait:
                 wait = 12
-            steps.append({"method": "POST", "path": f"/api/{path}", "body": json.loads(json.dumps(body).replace("{run}", "amber-lyra-reach").replace("{other}", "fog-frontier")),
+            steps.append({"method": "POST", "path": f"/api/{path}", "body": json.loads(json.dumps(body).replace("{run}", "big-team-factory").replace("{other}", "fog-of-warthog")),
                           "wait": 0.2 if state == "server-starting" and wait else 8 if state == "server-loading" else wait})
         looks = [x for s in steps for x in (s, {"path": "/api/state"})]
         got = fake({"moment": "evening", "steps": looks}, {"moment": "trouble", "steps": [{"method": "POST", "path": "/api/stop", "body": {}}]})["runs"]
         mine, states = [*got[0][::2], *got[1]], [a["json"]["status"]["state"] for a in got[0][1::2]]
-        plain = lambda out: json.dumps(out).replace("amber-lyra-reach", "main")
+        plain = lambda out: json.dumps(out).replace("big-team-factory", "main")
         for (state, path, body), (st, want), answer, after in zip(self.STOPS, self.stop_answers, mine, [*states, "needs-attention"], strict=True):
             with self.subTest(state=state, path=path, body=body):
                 self.assertEqual("server-starting" if (state, path) == ("stopped", "start") else state, after)
@@ -483,21 +483,21 @@ class Answers(T.RealBackend):
         # More real states: a start, a switch that works, one that does not, and one that needs somebody.
         w = SwitchStates.collect(self)
         steps = [{"path": p, "wait": 3} for _ in range(12) for p in self.LISTS]
-        load_now = {"method": "POST", "path": "/api/worlds/load", "body": {"id": "fog-frontier", "when": "now", "force": True}}
-        idle = {"method": "POST", "path": "/api/worlds/load", "body": {"id": "cygnus-drift"}}
+        load_now = {"method": "POST", "path": "/api/worlds/load", "body": {"id": "fog-of-warthog", "when": "now", "force": True}}
+        idle = {"method": "POST", "path": "/api/worlds/load", "body": {"id": "ancient-halo"}}
         change = {"method": "POST", "path": "/api/settings", "body": {"set": {"mods": ["Author-Mod"], "stop_wait": 100, "workers": "8"}}}
         runs = [{"moment": m, "steps": steps} for m in ("evening", "first-start", "empty", "cut-off", "trouble")]
         press = lambda path: {"method": "POST", "path": f"/api/{path}", "body": {}}
         runs += [{"moment": "evening", "steps": [press("stop"), *steps[:30], press("start"), *steps[:30]]},
                  {"moment": "evening", "steps": [change, idle, *steps[:6], load_now, *steps]},
-                 {"moment": "trouble", "steps": [{**load_now, "body": {"id": "amber-lyra-reach"}}, *steps[:30], load_now, *steps]}]
+                 {"moment": "trouble", "steps": [{**load_now, "body": {"id": "big-team-factory"}}, *steps[:30], load_now, *steps]}]
         # Every second of a switch that goes back, and of a roll back.
         watch = [{"path": "/api/state", "wait": 1}] * 40
         listing = {"moment": "trouble", "steps": [{"path": "/api/backups"}]}
-        name = next(b["name"] for b in fake(listing)["runs"][0][0]["json"]["backups"] if b["world"] == "amber-lyra-reach")
-        roll = {"method": "POST", "path": "/api/backups/restore", "body": {"backup": f"amber-lyra-reach/{name}", "mode": "over", "when": "now", "force": True}}
+        name = next(b["name"] for b in fake(listing)["runs"][0][0]["json"]["backups"] if b["world"] == "big-team-factory")
+        roll = {"method": "POST", "path": "/api/backups/restore", "body": {"backup": f"big-team-factory/{name}", "mode": "over", "when": "now", "force": True}}
         take = {"method": "POST", "path": "/api/import", "body": {"name": "Sample", "load": "idle"}}
-        runs += [{"moment": "trouble", "steps": [{**load_now, "body": {"id": "amber-lyra-reach"}}, *watch, load_now, *watch, *watch, roll, *watch]},
+        runs += [{"moment": "trouble", "steps": [{**load_now, "body": {"id": "big-team-factory"}}, *watch, load_now, *watch, *watch, roll, *watch]},
                  {"moment": "evening", "steps": [*uploads, take, *watch[:10]]}]
         found = {p: Shape() for p in self.LISTS}
         for run, answers in zip(runs, fake(*runs)["runs"], strict=True):
@@ -528,13 +528,13 @@ class SwitchStates:
         t.cli("settings", "seed")
         t.say("server-loading", "Loading the save main (6 kB)")
         t.look()
-        t.cli("world", "load", "fog-frontier", "--now")
+        t.cli("world", "load", "fog-of-warthog", "--now")
         t.look()
         # A switch under way: its journal, as `world apply` writes it first.
         code = ("import importlib.machinery as m, importlib.util as u, sys; l = m.SourceFileLoader('bk', sys.argv[1]); bk = u.module_from_spec(u.spec_from_loader('bk', l)); "
                 "l.exec_module(bk); w = bk.Worlds(bk.Config()); w.layout(); w.lock(); w.switch_begin(w.request())")
         subprocess.run([sys.executable, "-I", "-c", code, str(T.BACKUP)], env=t.env, check=True, capture_output=True)
-        t.say("switching", "Switching saves to fog-frontier", DSP_SWITCHING="fog-frontier")
+        t.say("switching", "Switching saves to fog-of-warthog", DSP_SWITCHING="fog-of-warthog")
         t.look()
         assert t.found["/api/state"][-1]["world"]["request"]["journal"]
         t.cli("world", "apply")

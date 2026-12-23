@@ -54,9 +54,9 @@ const STEP_OF = { 'wine-prefix': 'wine', 'steam-install': 'steam-install', start
   saving: 'save-sign-in', 'game-download': 'game', 'game-move': 'game', mods: 'mods', 'server-running': 'server-running' };
 const STARS = ['altair', 'antares', 'auriga', 'capella', 'carina', 'cepheus', 'corvus', 'cygnus', 'deneb', 'draco', 'hydra', 'lyra',
   'mira', 'orion', 'pavo', 'perseus', 'polaris', 'rigel', 'spica', 'vega'];
-const ADJ = ['amber', 'azure', 'cobalt', 'distant', 'faint', 'golden', 'hidden', 'jade', 'pale', 'quiet', 'silent', 'silver', 'swift', 'violet'];
+const ADJ = ['amber', 'ancient', 'azure', 'cobalt', 'distant', 'faint', 'golden', 'hidden', 'jade', 'pale', 'quiet', 'silent', 'silver', 'swift', 'violet'];
 const NOUNS = ['arc', 'belt', 'cascade', 'crossing', 'drift', 'expanse', 'frontier', 'gate', 'harbor', 'horizon', 'lantern', 'passage',
-  'reach', 'rift', 'spur', 'verge'];
+  'reach', 'rift', 'spur', 'verge', 'halo'];
 
 const two = (n) => String(n).padStart(2, '0');
 const clockText = (t) => { const d = new Date(t * 1000); return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`; };
