@@ -4335,8 +4335,14 @@ class MoveOld(WBase):
     def test_a_record_that_cannot_be_read(self):
         """The backup moves; the record, which is nowhere else, stays, also at the next move."""
         p = self.archive("main", "2026-12-20_10-00-00_hourly__autosave_0")
-        bk.meta_path(p).chmod(0)
-        self.assertEqual([self.move()[0]["moved"] for _ in range(2)], [1, 0])
+        real = bk.Path.read_bytes
+
+        def read(path):  # not chmod: root reads those too, and CI runs this file as root in the image
+            if path.name == bk.meta_path(p).name:
+                raise PermissionError(13, "no")
+            return real(path)
+        with mock.patch.object(bk.Path, "read_bytes", read):
+            self.assertEqual([self.move()[0]["moved"] for _ in range(2)], [1, 0])
         self.assertEqual(self.everything(self.old), ["main", f"main/{bk.meta_path(p).name}"])
         (self.backups / "main" / p.name).unlink()  # its backup is gone: so may the record
         self.move()
