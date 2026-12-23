@@ -641,7 +641,7 @@ stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the lo
   printf '%s\n' "${3-==== Game load completed ====}" >"$d/BepInEx/LogOutput.log"
   if [[ -n "${2:-}" ]]; then printf '%s\n' "$2" >"$d/.world-request.json"; fi
   ( set -euo pipefail
-    LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" game="$d" worlds=on UPDATE_PENDING="$d/none" tail_pid=""
+    LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" game="$d" worlds=on UPDATE_PENDING="$d/none" tail_pid="" save_stop_request="$d/none"
     page_was_open=""; follow_pid=""; script_args=()
     sleep 60 & game_pid=$!
     if [[ "$1" == ended ]]; then kill "$game_pid"; wait "$game_pid" 2>/dev/null || true; rc=3; fi
@@ -653,7 +653,7 @@ stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the lo
     restart_self() { exit 0; }; rollback_restart() { exit 0; }
     eval "$({ sed -n '/^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
              if [[ "$1" == ended ]]; then sed -n '/^log "Game process ended/,$p' "$srv"; else
-               printf 'restart_for=%s\n' "$1"; sed -n '/^case "\$restart_for" in$/,/^esac$/p' "$srv"; fi; } | sed "s#/data/#$d/#g")" ) 2>&1
+               printf 'restart_for=%s\n' "$1"; sed -n '/^next_step="$restart_for"$/,/^esac$/p' "$srv"; fi; } | sed "s#/data/#$d/#g")" ) 2>&1
 }
 closing="Closing the game...|STATUS %s|Closing the game|Closing Steam...|STATUS %s|Closing Steam|"
 asking="Stop requested: asking the server to save and exit|"
@@ -727,6 +727,14 @@ rc=0; out="$(na_twice HUP)" || rc=$?
 eq "needs attention: a second HUP does not end it" "0 again" "$rc $(tail -n 1 <<<"$out")"
 rc=0; na_twice TERM >/dev/null || rc=$?
 eq "needs attention: a stop right after a HUP ends it with 0" 0 "$rc"
+# A save picked while it was still getting there (here: as the page is told) is not lost. (The TERM is for when it is.)
+rc=0; out="$( ( set -euo pipefail
+  script_args=(); restart_for=""; trap 'restart_for=switch' HUP
+  eval "$na"; me=$BASHPID
+  login_status() { kill -HUP "$me"; }; ( trap - HUP; sleep 20; kill -TERM "$me" ) >/dev/null 2>&1 & late=$!
+  restart_self() { kill "$late"; echo again; exit 0; }
+  needs_attention "x" ) 2>/dev/null)" || rc=$?
+eq "needs attention: a HUP before it waits is not lost" "0 again" "$rc $(tail -n 1 <<<"$out")"
 # status.json carries the world fields, as valid JSON whatever the text
 ( DSP_WORLD=main DSP_SWITCHING=two DSP_SWITCH_FAILED=$'b did not load: "x"\\y\nz' DSP_NEEDS_ATTENTION="" login_status switching "Saving" )
 eq "status: world fields" 'switching|server-start|main|two|b did not load: xy z|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print("|".join(str(d[k]) for k in ("state", "step", "world", "switching", "switch_failed", "needs_attention")))' "$LOGIN_STATUS_FILE")"

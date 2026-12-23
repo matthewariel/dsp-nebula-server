@@ -87,7 +87,6 @@ needs_attention() {
   log "Saves: waiting. Load another save (WebUI, or \`dsp-backup world load <id> --now\` in the console), or stop the container."
   DSP_NEEDS_ATTENTION="$1"; export DSP_NEEDS_ATTENTION
   login_status needs-attention "$1"
-  restart_for=""
   sleep infinity &
   pid=$!
   # `|| true`: after another signal the sleep is gone already, and a failed kill would end this script (set -e).
@@ -95,8 +94,10 @@ needs_attention() {
   trap "kill $pid 2>/dev/null || true; exit 0" TERM INT
   # shellcheck disable=SC2064
   trap "restart_for=switch; kill $pid 2>/dev/null || true" HUP
+  # A request that came before this trap (the trap at the top noted it) is not waited past: it would be lost.
+  if [[ "${restart_for:-}" == switch ]]; then kill "$pid" 2>/dev/null || true; fi
   wait "$pid" 2>/dev/null || true
-  if [[ "$restart_for" == switch ]]; then
+  if [[ "${restart_for:-}" == switch ]]; then
     DSP_NEEDS_ATTENTION="" DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "${script_args[@]}"
   fi
@@ -608,12 +609,15 @@ while [[ -z "$restart_for" ]]; do
   [[ -z "$restart_for" ]] || break
   kill -0 "$game_pid" 2>/dev/null || break
 done
-# Save and stop wins over an update or a switch that is waiting: both are carried out at the next start.
-if [[ -n "$restart_for" && "$restart_for" != rollback && -f "$save_stop_request" ]]; then restart_for=save-stop; fi
-case "$restart_for" in
+# Save and stop wins over an update or a switch that is waiting: both are carried out at the next start. Kept in its own
+# variable: a HUP that comes right now sets restart_for again, and Save and stop would become a restart.
+next_step="$restart_for"
+if [[ -n "$next_step" && "$next_step" != rollback && -f "$save_stop_request" ]]; then next_step=save-stop; fi
+case "$next_step" in
   save-stop)
     stop_begin webui
-    rm -f "$save_stop_request"
+    # A Start server from before this stop (pressed twice at the last start) must not undo it.
+    rm -f "$save_stop_request" "$start_request"
     stop_state=stopping; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the stop")"
     keeper_end
     if save_and_stop; then stop_text="Saved and stopped"; else stop_text="Stopped, but the game was not saved"; fi

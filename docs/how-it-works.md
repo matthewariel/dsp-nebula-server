@@ -245,7 +245,8 @@ updates are looked for). A stop of the container ends it with exit code 0.
 
 - An `idle` switch, restore or restart stays in its file and is carried out at that start, once. Save and stop wins over an
   update or switch signalled at the same moment.
-- The two files in `/tmp` are removed at every start, so a restarted container starts the server.
+- The two files in `/tmp` are removed at every start, so a restarted container starts the server. A `/tmp/dsp-start` left
+  from an earlier start is removed when Save and stop begins, so it cannot start the server again.
 - A stop of the container that comes while any save is under way (Save and stop, a restart, a switch) lets that one
   finish, Steam closed properly too, and then ends (`stop`, `stop_end`) instead of asking the game a second time. One
   that comes after the save, just before the script starts again, ends it too (`stop_end` sets that trap first).

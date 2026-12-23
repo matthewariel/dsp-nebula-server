@@ -2662,20 +2662,36 @@ class SaveAndStop(WholeServer):
             time.sleep(0.15)
             self.assertIsNone(self.server.poll(), (gap, self.server.returncode))
         self.assertEqual(self.state_now(), "stopped")
-        # The container's stop right after Start server.
+        # The container's stop together with Start server: both are there when it goes on.
         (self.b / "run" / "dsp-start").write_text("{}")
-        os.kill(self.server.pid, signal.SIGHUP)
-        time.sleep(0.005)
-        self.term()
+        for sig in (signal.SIGSTOP, signal.SIGHUP, signal.SIGTERM, signal.SIGCONT):
+            os.kill(self.server.pid, sig)
         self.assertEqual(self.ends()[0], 0)
         self.assertEqual(len(self.loads()), 1)
+
+    def test_nothing_turns_it_into_a_restart(self):
+        """A restart or a switch signalled at the moment Save and stop begins, and a Start server left from before."""
+        p = self.b / "bin" / "server.sh"
+        s, at = p.read_text(), '\ncase "$next_step" in\n'
+        self.assertEqual(s.count(at), 1)
+        p.write_text(s.replace(at, "\nkill -HUP $$" + at))
+        self.start()
+        self.boot()
+        (self.b / "run" / "dsp-start").write_text("{}")
+        self.assertEqual(self.post("/api/stop")[0], 200)
+        self.until(lambda: "Saved and stopped" in self.output() or len(self.loads()) > 1)
+        time.sleep(1)
+        self.assertEqual((self.state_now(), len(self.loads())), ("stopped", 1))
+        self.assertEqual(self.post("/api/start")[2], {"ok": True, "already": False})
+        self.until(lambda: len(self.loads()) == 2)
+        self.until("server-running")
 
     def test_no_record_of_the_stop(self):
         """The note about the stop cannot be written (a full disk), but the save was: neither "saved" nor "not saved"."""
         self.start()
         tmp = self.data / ".last-stop.json.tmp"
         for when in ("from the start", "after its first stage"):
-            self.game(save=1.5)
+            self.game(save=4)
             self.boot()
             if when == "from the start":
                 tmp.mkdir()
