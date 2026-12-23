@@ -229,6 +229,7 @@ export class Demo {
       notice: null, world: this.worldStatus(), players: run ? this.players() : null, port,
       join_port: 'join_port' in this.settings.stored ? this.settings.get('join_port') : port,
       disk: this.disk(), versions: this.versions, job: this.jobNow(), rev: this.rev, speed: run ? this.speed() : null,
+      backup_skipped: null,
       backup: run && this.settings.get('backups_on') && this.every ? { every: this.every,
         due: this.lastTimed ? Math.floor(this.lastTimed + this.every * 60) : null } : null, stop: this.stopInfo() };
   }

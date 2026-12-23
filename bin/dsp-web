@@ -1040,6 +1040,18 @@ class App:
         due = last + cfg.every * 60 if isinstance(last, (int, float)) and last > 0 else None
         return {"every": cfg.every, "due": int(due) if due else None}
 
+    def backup_skipped(self):
+        """{since, at, why}: backups were due but could not be made (no room, or the folder cannot be used): the first
+        one since the last backup that worked, the latest one, and its reason. None when the last one worked, and while
+        backups are off. dsp-backup keeps it ("skipped" in its state)."""
+        cfg = self.cfg()
+        if not cfg.on:
+            return None
+        s = self.cached("backup-skipped", stat_key(cfg.state), lambda: self.bk.state_read(cfg).get("skipped"))
+        if not isinstance(s, dict) or not all(isinstance(s.get(k), (int, float)) and 0 < s[k] < 1e12 for k in ("since", "at")):
+            return None
+        return {"since": int(s["since"]), "at": int(s["at"]), "why": str(s.get("why") or "")[:300]}
+
     def disk(self):
         cfg = self.cfg()
         out = {}
@@ -1155,7 +1167,7 @@ class App:
         st.update(world=self.world_status(), players=self.players(status), port=port, join_port=self.join_port(port),
                   disk=self.disk(),
                   versions=self.versions(), job=self.job_now(), rev=self.rev(), speed=self.speed(status),
-                  backup=self.backup_next(status), stop=self.stop_info(status))
+                  backup=self.backup_next(status), backup_skipped=self.backup_skipped(), stop=self.stop_info(status))
         return st
 
     def speed(self, status):

@@ -772,6 +772,8 @@ brackets) with it, and *Copy* (the clipboard API needs HTTPS: on plain HTTP the 
 time (`last_timed_at` in `data/.backup-state.json`, else `last_at`; an `activity` backup does not move it) plus
 `every` minutes, or null before the first one; the keeper takes
 the backup at the first finished autosave after it. Null while backups are off or only at start and updates.
+`backup_skipped` in `/api/state`, in every state: `{since, at, why}` once a backup that was due could not be made (no room, or
+the folder cannot be used), until one works again; else null.
 
 ### Players and game speed (for the stats plugin)
 
