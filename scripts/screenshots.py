@@ -79,7 +79,7 @@ def the_list(page):
 PICTURES = {
     "setup": ("first-start", "", 1536, setup),
     "server": ("evening", "server", 1472, evening),
-    "saves": ("evening", "saves", 1636, evening),
+    "saves": ("evening", "saves", 1666, evening),
     "backups": ("evening", "backups", 1545, the_list),
     "settings": ("evening", "settings", 1361, evening),
 }
@@ -113,7 +113,7 @@ def main(names):
             window = {"width": width, "height": round(width * SIZE[1] / SIZE[0])}
             context = browser.new_context(viewport=window, device_scale_factor=SIZE[0] / width, locale="en-US", timezone_id="UTC", color_scheme="dark")
             page = context.new_page()
-            page.clock.install(time=EVENING)
+            page.clock.install(time=EVENING.replace("T20:", "T19:"))    # an hour before: it goes on until it is stopped, on a slow PC for some seconds
             page.clock.pause_at(EVENING.replace(":00Z", ":01Z"))
             page.goto(f"{base}?moment={moment}#{tab}")
             page.add_style_tag(content=CSS)

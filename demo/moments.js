@@ -3,18 +3,18 @@
 import { human, stamp } from './server.js';
 
 const HOUR = 3600, DAY = 24 * HOUR, TICKS = 60 * HOUR;       // ticks of play in an hour
-const MAIN = 'big-team-factory';
+const MAIN = 'ancient-halo';
 
 // The saves of a server that has been used for some weeks.
 function saves(s) {
   const at = (hoursAgo) => s.seconds - Math.round(hoursAgo * HOUR);
-  s.addSave(MAIN, { name: 'Big Team Factory', source: 'imported from big team factory.dsv', created: at(38 * 24), played: at(0.03), size: 742e6, tick: 96.4 * TICKS,
+  s.addSave(MAIN, { created: at(38 * 24), played: at(0.03), size: 742e6, tick: 96.4 * TICKS,
     seed: 41870263, stars: 64, file: '_autosave_0.dsv' });
-  s.addSave('fog-of-warthog', { name: 'Fog of Warthog', source: 'imported from fog of warthog.dsv', created: at(21 * 24), played: at(4.2 * 24), size: 214e6, tick: 31.7 * TICKS,
-    seed: 70250418, stars: 48, fog: true, resources: 2, gameName: 'Silent Cartographer' });
-  s.addSave('ancient-halo', { created: at(50), played: at(47), size: 8.6e6, tick: 1.8 * TICKS, seed: 15503977, stars: 64 });
+  s.addSave('quarantine-zone', { source: 'imported from quarantine zone.dsv', created: at(21 * 24), played: at(4.2 * 24), size: 214e6, tick: 31.7 * TICKS,
+    seed: 70250418, stars: 48, fog: true, resources: 2, gameName: 'Delta Halo' });
+  s.addSave('silent-cartographer', { created: at(50), played: at(47), size: 8.6e6, tick: 1.8 * TICKS, seed: 15503977, stars: 64 });
   // Imported and never loaded here: this server would have written a .server file next to it.
-  s.addSave('legendary-solo', { name: 'Legendary Solo', source: 'imported from Legendary Solo.dsv', created: at(37 * 24), size: 2.31e9, tick: 212 * TICKS,
+  s.addSave('lone-wolf', { source: 'imported from lone wolf.dsv', created: at(37 * 24), size: 2.31e9, tick: 212 * TICKS,
     seed: 90817, stars: 64, server: false, mods: ['.moddsv'] });
 }
 
@@ -35,8 +35,8 @@ function allBackups(s, latest) {
     ...[0, 1.02].map((i) => [latest + i, 'hourly', latest + i]), [latest + 1.4, 'activity', latest + 1.4], [latest + 2.17, 'start', latest + 2.17],
     [22.4, 'hourly', 4.1], [23.4, 'hourly', 5.1], [24.4, 'hourly', 6.1], [24.9, 'activity', 6.6], [25.4, 'hourly', 7.1], [25.6, 'manual', 7.3],
     [26.4, 'hourly', 8.1], [47.2, 'hourly', 9.2], [48.2, 'hourly', 10.2], [71.5, 'hourly', 12.9], [71.9, 'update', 13.3]]);
-  backups(s, 'fog-of-warthog', [[4.2 * 24, 'hourly', 0.1], [4.3 * 24, 'hourly', 1.1], [4.35 * 24, 'activity', 1.6], [4.4 * 24, 'start', 2.1], [8 * 24, 'hourly', 5.4]]);
-  backups(s, 'ancient-halo', [[47.1, 'hourly', 0.2], [48.3, 'hourly', 1.2]]);
+  backups(s, 'quarantine-zone', [[4.2 * 24, 'hourly', 0.1], [4.3 * 24, 'hourly', 1.1], [4.35 * 24, 'activity', 1.6], [4.4 * 24, 'start', 2.1], [8 * 24, 'hourly', 5.4]]);
+  backups(s, 'silent-cartographer', [[47.1, 'hourly', 0.2], [48.3, 'hourly', 1.2]]);
 }
 
 // The log of the start this run began with, SINCE seconds ago.
@@ -107,7 +107,7 @@ export const MOMENTS = {
   'first-start': { label: 'First start', note: 'The first start, with its minutes made into seconds.',
     start(s) {
       s.friends = ['xX_Sierra118_Xx', 'WortWortWort'];
-      s.active = 'pale-orion-reach';
+      s.active = 'ancient-halo';
       s.addSave(s.active);
       s.mp.file = false;
       const download = [[3], [17, 236], [29, 241], [42, 243], [58, 240], [71, 238], [86, 242], [97, 239]].map(([n, mbps], i) => [i ? 1.6 : 2, () => {
@@ -117,7 +117,7 @@ export const MOMENTS = {
       }]);
       s.log(`Container started (image ${s.versions.image})`);
       s.log('WebUI: listening on port 6080');
-      s.log('Saves: no save yet; the new game is the save pale-orion-reach');
+      s.log('Saves: no save yet; the new game is the save ancient-halo');
       s.log('Setup: open the WebUI of this container (port 6080 inside the container) and sign in to Steam (QR code or password).');
       s.log('Creating Wine prefix at /data/wine');
       s.say('wine-prefix');
@@ -185,7 +185,7 @@ export const MOMENTS = {
       saves(s);
       s.friends = ['xX_Sierra118_Xx', 'WortWortWort', 'ODSTeve'];
       s.social = true;
-      s.active = 'fog-of-warthog';
+      s.active = 'quarantine-zone';
       s.activeSince = s.seconds - 260;
       s.previous = MAIN;
       Object.assign(s.saves.get(MAIN), { file: `${MAIN}.dsv`, played: s.seconds - 9 * HOUR });

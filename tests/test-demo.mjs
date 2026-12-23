@@ -170,24 +170,24 @@ for (const moment of Object.keys(D.MOMENTS)) {
   await post(ask, 'restart', { when: 'idle' });
   await until('trouble: a restart for the settings tries it again, at once', ask, (s) => s.status.state === 'server-loading', 20);
   await until('trouble: and fails again', ask, (s) => s.status.state === 'needs-attention');
-  await post(ask, 'worlds/load', { id: 'big-team-factory' });
+  await post(ask, 'worlds/load', { id: 'ancient-halo' });
   state = await until('trouble: another save loads', ask, running);
   eq('trouble: no banner then', [], V.banners(state, {}, state.now * 1000));
-  await post(ask, 'worlds/load', { id: 'fog-of-warthog', when: 'now', force: true });
+  await post(ask, 'worlds/load', { id: 'quarantine-zone', when: 'now', force: true });
   await until('trouble: the broken one does not', ask, (s) => s.world.switch_failed);
   state = await until('trouble: back to the save before', ask, running);
-  eq('trouble: back to the save before', ['big-team-factory', ['switch-failed']], [state.world.active, V.banners(state, {}, state.now * 1000).map((b) => b.id)]);
+  eq('trouble: back to the save before', ['ancient-halo', ['switch-failed']], [state.world.active, V.banners(state, {}, state.now * 1000).map((b) => b.id)]);
   await post(ask, 'worlds/dismiss');
-  const bad = (await ask({ path: '/api/backups' })).json.backups.find((b) => b.world === 'fog-of-warthog');
-  await post(ask, 'backups/restore', { backup: `fog-of-warthog/${bad.name}`, mode: 'over' });
+  const bad = (await ask({ path: '/api/backups' })).json.backups.find((b) => b.world === 'quarantine-zone');
+  await post(ask, 'backups/restore', { backup: `quarantine-zone/${bad.name}`, mode: 'over' });
   eq('trouble: rolled back', true, (await until('trouble: rolled back', ask, jobDone)).job.result.done);
-  await post(ask, 'worlds/load', { id: 'fog-of-warthog', when: 'now', force: true });
-  await until('trouble: switches', ask, (s) => s.world.active === 'fog-of-warthog');
+  await post(ask, 'worlds/load', { id: 'quarantine-zone', when: 'now', force: true });
+  await until('trouble: switches', ask, (s) => s.world.active === 'quarantine-zone');
   await until('trouble: it loads after the roll back', ask, running);
 }
 
 // ---- Save and stop
-const SAVED = 'Saved and stopped', MAIN = 'big-team-factory';
+const SAVED = 'Saved and stopped', MAIN = 'ancient-halo';
 const isStopped = (s) => s.status.state === 'stopped';
 {
   const { ask, now } = demoAt(D, 'evening');
@@ -202,9 +202,9 @@ const isStopped = (s) => s.status.state === 'stopped';
     const v = V.stopView(s, s.now);
     if (s.status.state === 'stopping') {
       steps.push(v.steps.findIndex((x) => x.mark === 'current'));
-      for (const [path, body] of [['start'], ['worlds/load', { id: 'fog-of-warthog' }]]) eq(`stop: ${path} meanwhile`, 'busy', (await post(ask, path, body)).json.error);
+      for (const [path, body] of [['start'], ['worlds/load', { id: 'quarantine-zone' }]]) eq(`stop: ${path} meanwhile`, 'busy', (await post(ask, path, body)).json.error);
       eq('stop: restart meanwhile', 'refused', (await post(ask, 'restart', { when: 'now' })).json.error);
-      eq('stop: no Load meanwhile', false, V.can(s, 'load', { id: 'fog-of-warthog' }).ok);
+      eq('stop: no Load meanwhile', false, V.can(s, 'load', { id: 'quarantine-zone' }).ok);
     }
   }
   eq('stop: its three steps', [0, 1, 2], [...new Set(steps)]);
@@ -226,24 +226,24 @@ const isStopped = (s) => s.status.state === 'stopped';
   const { ask } = demoAt(D, 'evening');
   const stop = async () => { await post(ask, 'stop'); return until('stop', ask, isStopped); };
   await stop();
-  await post(ask, 'worlds/load', { id: 'fog-of-warthog' });
+  await post(ask, 'worlds/load', { id: 'quarantine-zone' });
   let s = (await ask({ wait: 120, path: '/api/state' })).json;
-  eq('stopped: a save only chosen waits', [true, 'Switch to fog-of-warthog: when the server starts.'], [isStopped(s), V.serverView(s, s.now, null).pending.text]);
+  eq('stopped: a save only chosen waits', [true, 'Switch to quarantine-zone: when the server starts.'], [isStopped(s), V.serverView(s, s.now, null).pending.text]);
   await post(ask, 'start');
   s = await until('stopped: the chosen save', ask, running);
-  eq('stopped: the chosen save', ['fog-of-warthog', null], [s.world.active, s.world.request]);
+  eq('stopped: the chosen save', ['quarantine-zone', null], [s.world.active, s.world.request]);
   await stop();
-  await post(ask, 'worlds/load', { id: 'ancient-halo', when: 'now' });
-  eq('stopped: load now', 'ancient-halo', (await until('stopped: load now', ask, running)).world.active);
+  await post(ask, 'worlds/load', { id: 'silent-cartographer', when: 'now' });
+  eq('stopped: load now', 'silent-cartographer', (await until('stopped: load now', ask, running)).world.active);
   await stop();
-  const { backups } = (await ask({ path: '/api/backups' })).json, b = backups.find((x) => x.world === 'ancient-halo');
-  await post(ask, 'backups/restore', { backup: `ancient-halo/${b.name}`, mode: 'over', when: 'now' });
+  const { backups } = (await ask({ path: '/api/backups' })).json, b = backups.find((x) => x.world === 'silent-cartographer');
+  await post(ask, 'backups/restore', { backup: `silent-cartographer/${b.name}`, mode: 'over', when: 'now' });
   await until('stopped: roll back', ask, running);
   const w = (await ask({ path: '/api/worlds' })).json.worlds.find((x) => x.running);
   yes('stopped: rolled back', w.save.file.startsWith('restored-'));
 }
 // Asked for in the second before the stop begins, or waiting already: Save and stop wins, and the start does it.
-for (const [path, body, ends] of [['worlds/load', { id: 'fog-of-warthog', when: 'now', force: true }, running], ['worlds/load', { id: 'fog-of-warthog' }, isStopped],
+for (const [path, body, ends] of [['worlds/load', { id: 'quarantine-zone', when: 'now', force: true }, running], ['worlds/load', { id: 'quarantine-zone' }, isStopped],
   ['restart', { when: 'idle' }, isStopped]]) {
   for (const first of [true, false]) {
     if (first && ends === running) continue;           // refused then, see below
@@ -267,7 +267,7 @@ for (const [path, body, ends] of [['worlds/load', { id: 'fog-of-warthog', when: 
   await refused('no save runs', demoAt(D, 'trouble').ask, 'refused');
   await refused('first start', demoAt(D, 'first-start').ask, 'refused');
   const { ask } = demoAt(D, 'evening');
-  await post(ask, 'worlds/load', { id: 'fog-of-warthog', when: 'now', force: true });
+  await post(ask, 'worlds/load', { id: 'quarantine-zone', when: 'now', force: true });
   await refused('a switch asked for', ask, 'busy');
   await until('switching', ask, (s) => s.status.state === 'switching');
   await refused('switching', ask, 'busy');
@@ -296,14 +296,14 @@ for (const [path, body, ends] of [['worlds/load', { id: 'fog-of-warthog', when: 
 // ---- in the middle of a switch
 for (const wait of [0, 0.6, 1, 1.6, 2.2, 3, 4]) {
   const { ask } = demoAt(D, 'trouble'), name = `try again ${wait} s after Load`;
-  await post(ask, 'worlds/load', { id: 'big-team-factory', when: 'now' });
+  await post(ask, 'worlds/load', { id: 'ancient-halo', when: 'now' });
   eq(name, 200, (await ask({ wait, method: 'POST', path: '/api/worlds/retry', body: {} })).status);
   const s = await until(name, ask, running);
-  eq(name, ['big-team-factory', null, null], [s.world.active, s.world.request, s.world.needs_attention]);
+  eq(name, ['ancient-halo', null, null], [s.world.active, s.world.request, s.world.needs_attention]);
 }
 {
   const { ask } = demoAt(D, 'evening');
-  await post(ask, 'worlds/load', { id: 'fog-of-warthog' });
+  await post(ask, 'worlds/load', { id: 'quarantine-zone' });
   await ask({ wait: 13, method: 'POST', path: '/api/worlds/cancel', body: {} });
   for (let i = 0; i < 200; i++) {
     const { speed } = (await ask({ wait: 3, path: '/api/state' })).json;
@@ -311,8 +311,8 @@ for (const wait of [0, 0.6, 1, 1.6, 2.2, 3, 4]) {
   }
 }
 // Cancel at every second: before the stop and during it nothing is switched, later it is refused.
-for (const [moment, when, active] of [['empty', 'idle', 'big-team-factory'], ['evening', 'now', 'big-team-factory'], ['trouble', 'now', 'fog-of-warthog']]) {
-  const to = active === 'fog-of-warthog' ? 'ancient-halo' : 'fog-of-warthog', answers = new Set();
+for (const [moment, when, active] of [['empty', 'idle', 'ancient-halo'], ['evening', 'now', 'ancient-halo'], ['trouble', 'now', 'quarantine-zone']]) {
+  const to = active === 'quarantine-zone' ? 'silent-cartographer' : 'quarantine-zone', answers = new Set();
   for (let wait = 0; wait < 30; wait++) {
     const { ask } = demoAt(D, moment), name = `${moment}: cancel ${wait} s after Load`;
     await post(ask, 'worlds/load', { id: to, when, force: true });
@@ -495,7 +495,7 @@ for (const seconds of [1, 12]) {
 // ---- everything the page can press
 {
   const { demo, ask } = demoAt(D, 'evening');
-  await post(ask, 'worlds/load', { id: 'fog-of-warthog' });
+  await post(ask, 'worlds/load', { id: 'quarantine-zone' });
   let s = (await ask({ path: '/api/state' })).json;
   eq('load when idle: waits, with Cancel', ['idle', true], [s.world.request.when, V.can(s, 'cancel').ok]);
   await post(ask, 'worlds/cancel');
@@ -503,18 +503,18 @@ for (const seconds of [1, 12]) {
   // A restart and a switch asked for together: the one start does both, and nothing stays pending.
   await post(ask, 'settings', { set: { workers: '6', mods: ['Author-ModName'] } });
   await post(ask, 'restart', { when: 'idle' });
-  await post(ask, 'worlds/load', { id: 'fog-of-warthog' });
+  await post(ask, 'worlds/load', { id: 'quarantine-zone' });
   const seen = new Set();
-  s = await until('load when idle', ask, (x) => { seen.add(x.status.state); return x.world.active === 'fog-of-warthog' && running(x); }, 200);
+  s = await until('load when idle', ask, (x) => { seen.add(x.status.state); return x.world.active === 'quarantine-zone' && running(x); }, 200);
   yes('load when idle: steps', ['switching', 'server-starting', 'mods', 'server-loading'].every((x) => seen.has(x)));
   let set = (await ask({ path: '/api/settings' })).json;
   eq('a restart takes the settings over', [[], false, null, ['Author-ModName']], [set.pending_restart, set.restart_needed, set.restart, set.mods_installed]);
   // A switch while the server is still starting.
-  await post(ask, 'worlds/load', { id: 'ancient-halo', when: 'now', force: true });
+  await post(ask, 'worlds/load', { id: 'silent-cartographer', when: 'now', force: true });
   await until('switch: starts', ask, (x) => x.status.state === 'server-starting');
-  await post(ask, 'worlds/load', { id: 'legendary-solo' });
-  s = await until('switch asked for during a start', ask, (x) => x.world.active === 'legendary-solo' && running(x), 200);
-  eq('switch: the way it came', 'ancient-halo', s.world.previous);
+  await post(ask, 'worlds/load', { id: 'lone-wolf' });
+  s = await until('switch asked for during a start', ask, (x) => x.world.active === 'lone-wolf' && running(x), 200);
+  eq('switch: the way it came', 'silent-cartographer', s.world.previous);
 
   const made = await post(ask, 'worlds/new');
   yes('new save: a galaxy name', V.validId(made.json.id));
