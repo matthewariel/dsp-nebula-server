@@ -123,6 +123,12 @@ if [[ "$mode" == server && "${WEBUI:-on}" != [Oo][Ff][Ff] ]]; then
       n=$((n + 1)); sleep $((n < 6 ? 5 : 60))
     done ) &
 fi
+# Update notices (bin/dsp-notice): one small loop per container, also with WEBUI=off, that looks twice a day for an
+# important release. Started here for the same reasons as the WebUI; it does nothing in a dev build or with the setting off.
+# It gets no copy of the multiplayer passwords.
+if [[ "$mode" == server ]]; then
+  ( trap '' HUP; unset JOIN_PASSWORD COMMANDS_PASSWORD; exec nice -n 19 "${DSP_NOTICE_CMD:-/usr/local/bin/dsp-notice}" loop ) &
+fi
 case "$mode" in
   shell)       start_display; exec bash "$@" ;;
   # Steam gets no copy of the multiplayer passwords (server.sh does the same).

@@ -277,7 +277,8 @@ The user in `PUID` must be able to read `join_password.txt`. If you made it as r
   `echo '{"set":{"join_password":""}}' | dsp-backup multiplayer set` (or `commands_password`), and restart.
 - **Updates:** with `AUTO_UPDATE=on` the game, Nebula and the mods update by themselves (see [Updating](#updating)). The
   image itself updates with `docker compose -f docker-compose.headless.yml pull`, then `up -d`. A tool that does this
-  for you must give the container its 150 seconds to stop.
+  for you must give the container its 150 seconds to stop. The log says when an
+  [important release](#important-updates) is out.
 
 ## Folders
 
@@ -329,7 +330,8 @@ Every setting is set in the WebUI:
   that one here: the container cannot see it. It changes only the address the page shows; it is a WebUI setting with no variable.
 - *Settings > Multiplayer*: join password, player commands, pause, invincibility (see
   [Player commands and passwords](#player-commands-and-passwords)).
-- *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned).
+- *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned),
+  and whether to tell you about [important updates](#important-updates) of the image.
 - *Settings > Advanced*: stop wait, save load time-out, how long deleted saves are kept, Steam wait, extra game
   arguments.
 - *Settings > Access*: the PIN (see [PIN](#pin)).
@@ -355,7 +357,7 @@ start, or the first start after an update to 1.1), which is stored and shown as 
 is then ignored, and the log says so at the next start. To take the variable's value again, press *Use template
 value* next to the setting (the WebUI shows *Template says ... (ignored)* there). A number out of range is moved
 into it (a value above 0 never becomes 0) and a fraction is rounded, with a line in the log. Any other value that
-is not valid is ignored with a line in the log, and the default applies.
+is not valid is ignored with a line in the log, and the default applies (for `UPDATE_NOTICES`: `off`).
 
 *First value only* below: with `ENV_WINS=on` it is the value at every start instead.
 
@@ -395,6 +397,7 @@ is not valid is ignored with a line in the log, and the default applies.
 | `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`. |
 | `STEAM_WAIT` | First value only. Seconds a start waits for Steam before giving up, default `180`. |
 | `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
+| `UPDATE_NOTICES` | First value only (*Settings > Updates*). `on` (default): the WebUI and the log say when an important release of this image is out. `off`, or a word it does not know: never asks. See [Important updates](#important-updates). |
 | `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
 
 `SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Restore*
@@ -828,13 +831,34 @@ game or Nebula is updated.
   the version that Nebula is made for. *Automatic updates* off turns all of this off (the server then never looks,
   as in older releases).
 - **The image itself** (the server's own scripts): on Unraid use the Docker tab and *apply update*. With Compose:
-  `docker compose pull && docker compose up -d`.
+  `docker compose pull && docker compose up -d` (with `docker-compose.headless.yml`: see
+  [Without the WebUI](#without-the-webui)).
 
 The log says at every start which versions run:
 
 ```
 Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matching pair; this image was tested with the same pair)
 ```
+
+### Important updates
+
+The container never updates itself, so from release 1.1.1 on it tells you when it should be updated. Twice a day
+it reads one small file, [notices.json](notices.json), from this project's page on GitHub.
+
+- **An update you need** (a critical fix): a banner on every tab and on the setup page says what it fixes and how to
+  update, and the log has a `WARNING: Update needed` line at every start. *Hide for 7 days* hides the banner in that
+  browser; the next notice shows again.
+- **Any other newer release:** one quiet line on the *Server* tab and in *Settings > About*, and one in the log.
+- With `WEBUI=off` only the log says so (and the setup page, while a sign-in needs it).
+- **What GitHub sees:** a request for that file, with your server's IP address, as with any download. Nothing about
+  you, your server or its version is sent.
+- **What it can do:** show words, nothing else. It never updates, restarts or changes anything.
+- **Turn it off:** *Settings > Updates > Tell me about important updates*, or start with `UPDATE_NOTICES=off` (a
+  first value, as with the other settings; with `ENV_WINS=on` it counts at every start). Then
+  nothing is asked and nothing is shown. It is separate from *Automatic updates*, which is about the game, Nebula
+  and the mods.
+
+Test images (`dev`) and images you build yourself never ask.
 
 ## Troubleshooting
 

@@ -64,6 +64,34 @@ eq('banners: none when all is well', [], V.banners(S('server-running')));
 const na = V.banners(S('needs-attention', { world: { active: 'b', needs_attention: { world: 'b', error: 'b did not load: x' } } }));
 eq('banners: needs attention first, red, try again and worlds', ['needs-attention', 'bad', ['retry', 'worlds']], [na[0].id, na[0].tone, na[0].actions.map((a) => a.id)]);
 eq('banners: needs attention names the error', true, na[0].text.startsWith('b did not load: x'));
+// Update notices (state.notice, bin/dsp-notice)
+{
+  const DAY = 86400e3, t = 1_800_000_000_000;
+  const crit = { id: 'c1', title: 'saves could be lost', text: 'Fixed in 1.1.2 <b>x</b>' };
+  const up = (notice, x = {}) => S('server-running', { versions: { image: '1.1.1' }, notice, ...x });
+  const one = up({ critical: [crit], info: [], latest: '1.1.2' });
+  const [b] = V.banners(one, {}, t);
+  eq('notice: a critical one is a red banner', ['update-c1', 'bad', 'Update needed: saves could be lost', crit.text], [b.id, b.tone, b.title, b.text]);
+  eq('notice: how to update, on Unraid and with Docker', [true, true], [b.how.some((x) => x.where === 'Unraid:' && x.text.includes('update ready')),
+    b.how.some((x) => x.code === 'docker compose pull && docker compose up -d')]);
+  eq('notice: the headless file has its own command', true, b.how.some((x) => x.where.includes('docker-compose.headless.yml')
+    && x.code === 'docker compose -f docker-compose.headless.yml pull && docker compose -f docker-compose.headless.yml up -d'));
+  eq('notice: the link is the fixed releases page', 'https://github.com/matthewariel/dsp-nebula-server/releases', b.link);
+  eq('notice: with the banner open, no quiet line on the Server tab', [], V.noticeLines(one, {}, t));
+  const hid = V.hideNotice({}, 'c1', t);
+  eq('notice: hidden for 7 days, then back', [0, 0, 1], [t, t + 7 * DAY - 1, t + 7 * DAY].map((x) => V.noticeBanners(one, hid, x).length));
+  eq('notice: hidden, its quiet line stays', ['Update needed: saves could be lost. Fixed in 1.1.2 <b>x</b>', 'Release 1.1.2 is out; this server runs 1.1.1.'], V.noticeLines(one, hid, t));
+  eq('notice: a new id shows again', ['update-c2'], ids(V.noticeBanners(up({ critical: [crit, { ...crit, id: 'c2' }] }), hid, t)));
+  eq('notice: a time too far off does not hide it (a wrong clock)', 1, V.noticeBanners(one, { c1: t + 8 * DAY }, t).length);
+  eq('notice: junk in the storage does not hide it', [1, 1, 1], [null, { c1: 'x' }, []].map((x) => V.noticeBanners(one, x, t).length));
+  eq('notice: hiding one drops those that ran out', { c2: t + 7 * DAY }, V.hideNotice({ c1: t - 1 }, 'c2', t));
+  eq('notice: info is a quiet line, no banner', [[], ['New: a thing']], ((s) => [V.banners(s, {}, t), V.noticeLines(s, {}, t)])(up({ critical: [], info: [{ id: 'i', title: 'New', text: 'a thing' }], latest: '' })));
+  eq('notice: only a newer release is a quiet line', [[], ['Release 1.1.2 is out; this server runs 1.1.1.']],
+    ((s) => [V.banners(s, {}, t), V.noticeLines(s, {}, t)])(up({ critical: [], info: [], latest: '1.1.2' })));
+  eq('notice: About shows everything', 2, V.noticeLines(one, {}, t, true).length);
+  eq('notice: none (also from an older dsp-web)', [[], [], []], [V.banners(up(null), {}, t), V.noticeLines(up(null), {}, t), V.noticeLines(null, {}, t)]);
+  eq('notice: on the setup page too', 1, V.noticeBanners(S('waiting-for-sign-in', { webui: 'setup-only', notice: { critical: [crit] } }), {}, t).length);
+}
 const sf = V.banners(S('server-running', { world: { active: 'a', switch_failed: { world: 'b', back_to: 'a', error: 'b did not load' } } }));
 eq('banners: switch failed with dismiss', ['switch-failed', 'warn', ['dismiss']], [sf[0].id, sf[0].tone, sf[0].actions.map((a) => a.id)]);
 eq('banners: switch failed says where it went back to', true, sf[0].text.includes('went back to a'));
@@ -709,7 +737,7 @@ eq('mp: fixed ones are never sent', { set: { invincible: true } },
 // --- Settings > Game, Updates, Advanced (the settings that moved from the template)
 const SRV_DEFAULTS = { auto_update: true, update_check_hours: 6, nebula_version: '', workers: 'auto',
   steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, extra_args: '',
-  join_port: 8469 };
+  update_notices: true, join_port: 8469 };
 const SRV = (x = {}) => {
   const values = { ...SRV_DEFAULTS, ...(x.values || {}) };
   const origin = Object.fromEntries(Object.keys(SRV_DEFAULTS).map((k) => [k, { from: 'default', stored: false }]));
@@ -746,7 +774,7 @@ eq('server settings: no ticks per second field', [false, false, 'ups'],
     V.settingLabel('ups')]);
 eq('server settings: an old ups in the values shows nothing', ['workers', 'steam_offline', 'join_port'],
   V.serverSettingsView(SRV({ values: { ups: 90 } }), S('server-running'))[0].rows.map((r) => r.key));
-eq('server settings: updates rows', ['auto_update', 'update_check_hours', 'nebula_version'], scards[1].rows.map((r) => r.key));
+eq('server settings: updates rows', ['auto_update', 'update_check_hours', 'nebula_version', 'update_notices'], scards[1].rows.map((r) => r.key));
 eq('server settings: advanced rows', ['stop_wait', 'world_load_timeout_min', 'trash_days', 'steam_wait', 'extra_args'], scards[2].rows.map((r) => r.key));
 eq('server settings: every row has a one-line help', true, scards.every((c) => c.rows.every((r) => r.help && !r.help.includes('\n'))));
 eq('server settings: restart rows say so', ['workers', 'steam_offline', 'nebula_version', 'extra_args'],

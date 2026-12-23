@@ -744,6 +744,16 @@ eq "webui: on" "started DSP_WEBUI=on args=" "$(webui_case server on)"
 eq "webui: off" none "$(webui_case server off)"
 eq "webui: OFF" none "$(webui_case server OFF)"
 eq "webui: not in other modes" none "$(webui_case steam-login on)"
+# --- update notices (bin/dsp-notice): one loop per container in mode server, whatever WEBUI says, started like the
+# WebUI (after the drop to PUID, before server.sh takes over the process, so its restarts keep it)
+nblk="$(sed -n "/^  ( trap '' HUP; unset .*; exec nice .*dsp-notice/p" "$ep")"
+eq "notices: one loop, in mode server only" 1 "$(grep -c "^  ( trap '' HUP; unset JOIN_PASSWORD COMMANDS_PASSWORD; exec nice -n 19 .*dsp-notice}\" loop ) &\$" "$ep")"
+eq "notices: behind the mode check alone" 'if [[ "$mode" == server ]]; then' "$(grep -B1 "exec nice .*dsp-notice" "$ep" | head -n 1)"
+eq "notices: started after setpriv and before the modes" yes "$(awk '/exec setpriv/ { s = NR } /exec nice .*dsp-notice/ { l = NR } /^case "\$mode" in$/ { c = NR } END { print (s && l && c && s < l && l < c) ? "yes" : "no" }' "$ep")"
+eq "notices: server.sh never starts a loop, it only logs" "dsp-notice log" "$(grep -v '^#' "$here/../bin/server.sh" | grep -o 'dsp-notice [a-z]*')"
+printf '#!/bin/bash\necho "$* ${JOIN_PASSWORD-none} ${COMMANDS_PASSWORD-none}" >"%s"\n' "$tmp/notice-out" >"$tmp/noticestub"; chmod +x "$tmp/noticestub"
+( export JOIN_PASSWORD=x COMMANDS_PASSWORD=y; DSP_NOTICE_CMD="$tmp/noticestub"; eval "$nblk"; wait "$!" )
+eq "notices: runs dsp-notice loop, without the multiplayer passwords" "loop none none" "$(cat "$tmp/notice-out")"
 # setup_page_start/stop: websockify on 127.0.0.1:6081 always; dsp-web --setup-only only when the WebUI is not running.
 sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone after setup_page_stop
   ( mkdir -p "$tmp/sp-bin"; : >"$tmp/sp-calls"

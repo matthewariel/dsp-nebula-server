@@ -211,6 +211,11 @@
   .banner.warn, .banner.busy { border-left-color: var(--wait); }
   .banner .actions { margin: 0; }
   .banner .steps { flex-basis: 100%; margin: 0; padding-left: 20px; }
+  .banner > b, .banner > span { min-width: 0; overflow-wrap: anywhere; }
+  .banner .how { flex: 1 1 100%; margin: 4px 0; padding: 0; list-style: none; color: var(--soft); }
+  .banner .how li { margin: 2px 0; }
+  .banner .how code { user-select: all; overflow-wrap: anywhere; }
+  .notice-line { margin: 0 0 12px; overflow-wrap: anywhere; }
   .note-line { padding: 8px 12px; border-radius: 8px; margin: 0 0 12px; font-size: 14px; background: var(--panel); border: 1px solid var(--line); }
   .note-line.bad { color: var(--bad); border-color: var(--bad-line); }
   .note-line.ok { color: var(--ok-text); border-color: var(--ok-line); }
@@ -423,6 +428,7 @@
 <div id="setup-view" hidden>
 <aside>
   <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="#38c8ff"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg><div class="brand-name">DSP SERVER</div></div>
+  <div id="setup-banners"></div>
   <h1>Set up the server</h1>
   <p id="setup-eta" class="muted eta" hidden></p>
 

@@ -31,6 +31,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Release tags (notices.json may only name a published release)
+        run: git fetch -q --depth=1 origin '+refs/tags/v*:refs/tags/v*' || echo "::warning::could not fetch the tags"
       - name: Repository checks
         run: tests/test-repo.sh
       - name: Shell helpers
@@ -45,6 +47,8 @@ jobs:
         run: node tests/test-views.mjs
       - name: WebUI server
         run: python3 tests/test_web.py
+      - name: Update notices
+        run: python3 tests/test_notice.py
 
   # Pull requests and main: build and look inside, nothing is pushed.
   build:

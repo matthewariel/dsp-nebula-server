@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Update notices: tells the owner of a server that an important release is out. It only shows words; it never updates,
+restarts or changes anything.
+
+  dsp-notice loop    checks a minute after the container started, then about every 12 hours. entrypoint.sh starts one
+                     per container in mode server (also with WEBUI=off); it ends with the container.
+  dsp-notice check   one check: fetches notices.json from this project's main branch and keeps it in data/.notice.json
+                     (whole or not at all). Any failure is silent, exit code 1, and the last good answer stays.
+  dsp-notice log     the log lines for what is known now (server.sh, at each start of the server).
+
+Only a release (DSP_IMAGE_VERSION x.y.z) checks and shows anything. With the setting update_notices off nothing is
+asked and nothing is shown. The request carries nothing about the server: a fixed User-Agent and no version, id or name.
+The answer is not trusted: https only, no redirect, 10 s, 64 KB, strict types and lengths, control
+characters out, and never a link from it. bin/dsp-web imports this file to show the same notices on the page.
+How to write a notice: CONTRIBUTING.md, Update notices.
+
+Environment (tests change these): DSP_NOTICE_URL (plain http only for this machine), DSP_NOTICE_FIRST_S (60),
+DSP_NOTICE_EVERY_S (43200), DSP_NOTICE_RETRY_S (600), DSP_BACKUP_CMD, DSP_DATA (/data), DSP_LOG_FILE.
+"""
+import json
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+E = os.environ
+URL = E.get("DSP_NOTICE_URL") or "https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/notices.json"
+RELEASES = "https://github.com/matthewariel/dsp-nebula-server/releases"
+AGENT = "update-notice"
+DATA = Path(E.get("DSP_DATA") or "/data")
+STORE = DATA / ".notice.json"
+TIMEOUT_S = 10
+MAX_BYTES = 64 << 10
+TITLE_MAX, TEXT_MAX, NOTICES_MAX = 80, 400, 5
+LOG_MAX = 4 << 20  # the server log moves to .1 past this (as in dsp-backup)
+VERSION = re.compile(r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
+NOTICE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def version(text):
+    """'1.10.0' -> (1, 10, 0), compared as numbers; None for anything else (dev builds, own builds)."""
+    m = VERSION.fullmatch(text) if isinstance(text, str) else None
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def plain(text, limit):
+    """TEXT on one line, without control and other invisible characters, cut at LIMIT; "" when it is not text."""
+    if not isinstance(text, str):
+        return ""
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def clean(raw):
+    """notices.json (or data/.notice.json) as it may be shown: {"latest": "x.y.z" or "", "notices": [{id, level,
+    below, title, text}]}, or None when it is not such a file. An entry that is not right is left out alone, and
+    unknown fields are ignored, so a later file still works here."""
+    if not isinstance(raw, dict) or type(raw.get("v")) is not int or raw["v"] != 1 or not isinstance(raw.get("notices"), list):
+        return None
+    out = {"latest": raw.get("latest") if version(raw.get("latest")) else "", "notices": []}
+    for n in raw["notices"]:
+        if len(out["notices"]) == NOTICES_MAX:
+            break
+        if not isinstance(n, dict) or n.get("level") not in ("critical", "info") or not version(n.get("below")):
+            continue
+        if not isinstance(n.get("id"), str) or not NOTICE_ID.fullmatch(n["id"]):
+            continue
+        title, text = plain(n.get("title"), TITLE_MAX), plain(n.get("text"), TEXT_MAX)
+        if title and text and all(n["id"] != x["id"] for x in out["notices"]):
+            out["notices"].append({"id": n["id"], "level": n["level"], "below": n["below"], "title": title, "text": text})
+    return out
+
+
+def stored(path=STORE):
+    """The last good answer (clean), or None."""
+    try:
+        with open(path, "rb") as f:
+            return clean(json.loads(f.read(MAX_BYTES * 2)))
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def applying(data, image):
+    """What DATA (clean) says to release IMAGE: {"critical": [{id, title, text}], "info": [...], "latest": a newer
+    release or ""}, or None when there is nothing to say (also when IMAGE is not a release)."""
+    mine = version(image)
+    if not mine or not data:
+        return None
+    out = {level: [{k: n[k] for k in ("id", "title", "text")} for n in data["notices"]
+                   if n["level"] == level and mine < version(n["below"])] for level in ("critical", "info")}
+    out["latest"] = data["latest"] if data["latest"] and version(data["latest"]) > mine else ""
+    return out if any(out.values()) else None
+
+
+def enabled():
+    """The setting update_notices, as dsp-backup reads it (its variable first with ENV_WINS=on). Off when that cannot be
+    told. What dsp-backup says about a settings file it cannot read is in the server log already, from the start."""
+    cmd = E.get("DSP_BACKUP_CMD") or str(Path(__file__).resolve().parent / "dsp-backup")
+    try:
+        p = subprocess.run([cmd, "settings", "get", "update_notices"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=60, check=False,
+                           env={k: v for k, v in E.items() if k != "DSP_LOG_FILE"})
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return p.returncode == 0 and p.stdout.strip() == b"on"
+
+
+def fetch(url=URL):
+    """The file behind URL, clean. Raises on anything that is not right."""
+    import urllib.request
+    from urllib.parse import urlsplit
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # before urllib reads the body, without a limit
+            raise ValueError("redirect")
+
+    class TooSlow(Exception):  # not an OSError: after one of those the next address of the host is tried
+        pass
+
+    def too_long(*_):
+        raise TooSlow
+    u = urlsplit(url)
+    if u.scheme != "https" and not (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost")):
+        raise ValueError("https only")
+    # The whole request within TIMEOUT_S: the socket's own time-out starts again with every byte.
+    signal.signal(signal.SIGALRM, too_long)
+    signal.setitimer(signal.ITIMER_REAL, TIMEOUT_S)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": AGENT})
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=TIMEOUT_S) as r:
+            if r.status != 200:
+                raise ValueError(f"status {r.status}")
+            body = r.read(MAX_BYTES + 1)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    if len(body) > MAX_BYTES:
+        raise ValueError("too large")
+    data = clean(json.loads(body))
+    if data is None:
+        raise ValueError("not a notices file")
+    return data
+
+
+def check():
+    """One check, exit code. No request unless this is a release and the setting is on."""
+    if not version(E.get("DSP_IMAGE_VERSION")) or not enabled():
+        return 0
+    tmp = STORE.with_name(".notice.json.tmp")
+    try:
+        data = fetch()
+        with open(tmp, "w") as f:
+            f.write(json.dumps({"v": 1, "at": int(time.time()), **data}) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STORE)
+    except Exception:  # noqa: BLE001 - offline, blocked, a bad file: silent, the last good answer stays
+        return 1
+    return 0
+
+
+def log(msg):
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line, file=sys.stderr, flush=True)
+    path = E.get("DSP_LOG_FILE")
+    if path:
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > LOG_MAX:
+                os.replace(path, path + ".1")
+            with open(path, "ab", buffering=0) as f:
+                f.write((line + "\n").encode("utf-8", "replace"))
+        except OSError:
+            pass
+
+
+def log_lines(told=()):
+    """{key: log line} for what applies now, without the keys in TOLD: one WARNING per critical notice, else one plain
+    line for a newer release (once per start, whichever release it is)."""
+    image = E.get("DSP_IMAGE_VERSION")
+    now = applying(stored(), image) if version(image) else None
+    if not now or not enabled():
+        return {}
+    lines = {n["id"]: f"WARNING: Update needed: {n['title']}. Update the container (Unraid: Docker tab, dsp-nebula, "
+                      f"\"update ready\"; Docker: docker compose pull && docker compose up -d; if you started it with "
+                      f"docker-compose.headless.yml, put -f docker-compose.headless.yml after both \"docker compose\"). "
+                      f"{RELEASES} {n['text']}"
+             for n in now["critical"]}
+    if not lines and now["latest"]:
+        lines[""] = f"Release {now['latest']} is out; this server runs {image}. {RELEASES}"
+    return {k: v for k, v in lines.items() if k not in told}
+
+
+def seconds(name, default):
+    try:
+        return max(float(E.get(name) or default), 0.05)
+    except ValueError:
+        return default
+
+
+def loop():
+    if not version(E.get("DSP_IMAGE_VERSION")):
+        return 0
+    every, retry = seconds("DSP_NOTICE_EVERY_S", 12 * 3600), seconds("DSP_NOTICE_RETRY_S", 600)
+    told = set(log_lines())  # server.sh logs these at its start (dsp-notice log)
+    time.sleep(seconds("DSP_NOTICE_FIRST_S", 60))
+    seen, asked = None, 0.0
+    while True:
+        # While the setting is off, only its file is looked at now and then, so turning it on works without a restart.
+        try:
+            st = os.stat(DATA / "settings.json")
+            key = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            key = ()
+        if key == seen and time.monotonic() - asked < every:
+            time.sleep(retry)
+            continue
+        asked = time.monotonic()
+        if not enabled():
+            seen = key
+            continue
+        seen = None
+        try:  # a process of its own: this one stays small, and a name lookup that hangs is ended too
+            subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "check"], stdin=subprocess.DEVNULL,
+                           timeout=120, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        for k, line in log_lines(told).items():
+            told.add(k)
+            log(line)
+        time.sleep(every * random.uniform(0.9, 1.1))
+
+
+def main(argv):
+    if argv == ["check"]:
+        return check()
+    if argv == ["log"]:
+        for line in log_lines().values():
+            log(line)
+        return 0
+    if argv == ["loop"]:
+        return loop()
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

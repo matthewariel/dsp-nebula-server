@@ -7,7 +7,7 @@ import {
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
   headerView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
-  liveLine, importStarted, importNow, keepEstimate,
+  liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -110,6 +110,7 @@ function render() {
 
 let spoken = '', drawn = '';
 function renderSetup(m) {
+  drawBanners('setup-banners', noticeBanners(state, noticesHidden, Date.now()));
   let status = state && state.status ? state.status : { state: 'checking' };
   if (m === 'lost') {
     const last = state && state.status;
@@ -291,7 +292,7 @@ function renderTabs() {
   const a = (state && state.auth) || {};
   $('login-btn').hidden = !(a.pin_set && !a.authed);
   $('logout-btn').hidden = !(a.pin_set && a.authed);
-  $('banners').replaceChildren(...banners(state).map(drawBanner));
+  drawBanners('banners', banners(state, noticesHidden, Date.now()));
   // The Server log sits under the Server tab, outside it: the tab is redrawn, the log keeps its place.
   const sl = $('server-log');
   if (!sl.firstChild) sl.append(logCard());
@@ -301,16 +302,39 @@ function renderTabs() {
   refreshLists();
 }
 
+// Critical update notices hidden in this browser, by id, until when (views.hideNotice). Without storage: until a reload.
+let noticesHidden = {};
+try { noticesHidden = Object(JSON.parse(localStorage.getItem('dsp-notice-hidden'))); } catch (err) { /* none */ }
+function hideUpdate(id) {
+  noticesHidden = hideNotice(noticesHidden, id, Date.now());
+  try { localStorage.setItem('dsp-notice-hidden', JSON.stringify(noticesHidden)); } catch (err) { /* no storage */ }
+  lastTabsKey = '';
+  render();
+}
+const releasesLink = () => h('a', { class: 'touch', href: RELEASES, target: '_blank', rel: 'noopener noreferrer' }, 'Release notes');
+
+// Drawn again only when they changed: a poll keeps the focus and the selected text, and an alert is read out once.
+const bannersDrawn = {};
+function drawBanners(id, list) {
+  const key = JSON.stringify(list);
+  if (bannersDrawn[id] === key) return;
+  bannersDrawn[id] = key;
+  $(id).replaceChildren(...list.map(drawBanner));
+}
+
 function drawBanner(b) {
   const act = {
     retry: () => run(() => post('/api/worlds/retry', {})),
     dismiss: () => run(() => post('/api/worlds/dismiss', {})),
     worlds: () => showTab('saves'),
     login: askPin,
+    'hide-notice': (x) => hideUpdate(x.notice),
   };
   return h('div', { class: `banner ${b.tone}`, role: b.tone === 'bad' ? 'alert' : null },
     h('b', {}, b.title), h('span', {}, b.text),
-    b.actions.length ? h('span', { class: 'actions' }, b.actions.map((x) => h('button', { type: 'button', onclick: act[x.id] }, x.label))) : null);
+    b.how ? h('ul', { class: 'how' }, b.how.map((x) => h('li', {}, x.where ? h('b', {}, `${x.where} `) : null, x.text, x.code ? h('code', {}, x.code) : null))) : null,
+    b.link ? releasesLink() : null,
+    b.actions.length ? h('span', { class: 'actions' }, b.actions.map((x) => h('button', { type: 'button', onclick: () => act[x.id](x) }, x.label))) : null);
 }
 
 // Redraws the open tab when what it shows changed, unless an input in it has the focus (the next poll does it then).
@@ -432,8 +456,13 @@ function drawServer() {
   out.push(jobCard());
   out.push(joinCard());
   out.push(h('div', { class: 'cards3' }, speedCardEl(v.speedCard), saveCardEl(v), playersCardEl(v.playersCard)));
+  out.push(...noticeEls());
   return out.filter(Boolean);
 }
+
+// The quiet lines about newer releases (views.noticeLines).
+const noticeEls = (all) => noticeLines(state, noticesHidden, Date.now(), all).map((text) =>
+  h('p', { class: 'muted small notice-line' }, text, ' ', releasesLink()));
 
 // JOIN: the address players type, big, with Copy (views.joinView). The port is Settings > Game, Game port.
 function joinCard() {
@@ -1379,6 +1408,7 @@ function drawSettings() {
         + 'after that this page wins, unless ENV_WINS is on (README, Without the WebUI). "Use template value" goes back to what the variable says. The backup settings '
         + 'are on the Backups tab.'),
       h('p', { class: 'muted' }, serverView(state, now(), null).versions || ''),
+      noticeEls(true),
       h('p', {}, h('a', { class: 'touch', href: 'https://github.com/matthewariel/dsp-nebula-server#readme', target: '_blank', rel: 'noopener noreferrer' }, 'README and help'))),
   ];
 }

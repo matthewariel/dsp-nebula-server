@@ -6,7 +6,8 @@ Thanks for helping. Bug reports and pull requests are welcome on
 ## Branches
 
 - **main** holds released code only. Community Applications reads the Unraid template from main, so whatever is on
-  main is what Unraid users install. Nothing is committed to main directly.
+  main is what Unraid users install. Nothing is committed to main directly, except `notices.json`
+  ([Update notices](#update-notices)).
 - **dev** is where changes come together before a release. Every push to dev builds and pushes the image
   `ghcr.io/matthewariel/dsp-nebula-server:dev` (and `:dev-<commit>`), for testers only.
 - **Feature branches** start from dev, for anything bigger than a small fix: `feat/...`, `fix/...`.
@@ -31,6 +32,40 @@ release of that line), and makes the GitHub release. Its notes start with the ga
 before tagging. Then come the Wine version and the changes: the tag's message when it is an annotated tag
 (`git tag -a v1.0.1`), otherwise the commit subjects since the previous release (`scripts/release-notes.sh`).
 
+**After** the image is published, never before, set `latest` in `notices.json` on main to the new version.
+
+### Update notices
+
+`notices.json` on main is what running servers (1.1.1 and later) read to tell their owner about a release.
+**Every change of it on main reaches all servers within about 12 hours**, so treat it like a release: a pull request, checked by
+`tests/test-repo.sh`. Make the same change on dev, so the next merge does not undo it.
+
+```json
+{
+  "v": 1,
+  "latest": "1.1.2",
+  "notices": [
+    {
+      "id": "2027-01-save-loss",
+      "level": "critical",
+      "below": "1.1.2",
+      "title": "saves could be lost at a stop",
+      "text": "Releases before 1.1.2 can lose the last save when the container stops. Release 1.1.2 fixes it."
+    }
+  ]
+}
+```
+
+- `latest`: the newest published release. Servers on an older one get a quiet line.
+- `level`: `critical` puts a banner on every page and a warning in the log, so keep it for lost saves, a server that
+  does not start, or a security hole. `info` is a quiet line.
+- `below`: the release that has the fix. Every older release shows the notice, and it goes away by itself after
+  the update. It cannot be newer than `latest`: people must be able to get it.
+- `id`: new for every notice. *Hide for 7 days* goes by it, so a new `id` shows again to everyone.
+- `title` (80 characters at most, no full stop at the end; the page puts "Update needed:" before it) and `text` (400): plain words, no
+  links or formatting. The page adds how to update and a link to the releases.
+- At most 5 notices. Remove old ones when hardly anybody can still run those releases. To take a notice back, remove it.
+
 The older tags `0.9.27-r1` and `0.9.27-r2` stay as they are; no new tags of that form are made.
 
 ## Checks
@@ -45,6 +80,7 @@ python3 tests/test_mods.py
 node tests/test-tracker.mjs
 node tests/test-views.mjs
 python3 tests/test_web.py
+python3 tests/test_notice.py
 ```
 
 `scripts/build.sh` builds the image and `scripts/inspect-image.sh IMAGE` checks it without starting it.
