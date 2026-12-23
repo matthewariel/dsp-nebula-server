@@ -105,8 +105,5 @@ function hints() {
   const waiting = document.querySelector('.card.pending > p');
   if (waiting && waiting.textContent.includes('once nobody')) place(waiting, () => note('the players leave in a moment, and the 5 minutes pass in seconds.'));
 }
-// app.js opens the question "Players are connected" (Roll back, now) while the dialog before it still closes, and takes
-// that late close for the answer. Kept from it here; this can go once app.js looks at it itself.
-document.addEventListener('close', (ev) => { if (ev.target.open) ev.stopImmediatePropagation(); }, true);
 
 new MutationObserver(hints).observe(document.body, { childList: true, subtree: true });

@@ -45,7 +45,7 @@ function startLog(s, since) {
   s.log(`Container started (image ${image})`, t - 74);
   s.log('WebUI: listening on port 6080', t - 73);
   s.log(`Versions: game ${game}, Nebula ${nebula} (made for game ${game}: a matching pair; this image was tested with the same pair)`, t - 70);
-  s.log(`Backups: 15 kept in /backups/${save.id}; keeping 12, every 60 min while the server runs, compression 2 (zstd 3), 4 threads`, t - 70);
+  s.log(`Backups: ${s.backups.filter((b) => b.world === save.id && b.at < t).length} kept in /backups/${save.id}; keeping 12, every 60 min while the server runs, compression 2 (zstd 3), 4 threads`, t - 70);
   s.log(`Workers: ${s.workers()}`, t - 69);
   s.log('Starting Steam (-silent)', t - 69);
   s.log('Waiting for Steam (offline mode)', t - 69);
@@ -72,6 +72,14 @@ function runs(s, since, ago, speeds) {
   Object.assign(s.status, { since: s.seconds - since, step_since: s.seconds - since });
 }
 const SPEEDS = [59.8, 59.9, 59.7, 59.9, 60, 59.8, 59.6, 59.9, 59.8, 59.1, 58.6, 58.9, 59.4, 59.7, 59.9, 59.8, 59.9, 60, 59.7, 59.8, 59.9, 59.5, 59.7, 59.8];
+
+// The download's speed and the time left, as game_speed in bin/lib.sh writes them: none at the first reading, no time
+// for the last seconds.
+function speedText(percent, mbps) {
+  if (!mbps) return '';
+  const left = (100 - percent) / 100 * 1.9e9 * 8 / (mbps * 1e6);
+  return ` · ${mbps} Mbps${left < 5 ? '' : ` · about ${Math.max(10, Math.round(left / 10) * 10)} s left`}`;
+}
 
 export const MOMENTS = {
   evening: { label: 'Normal evening',
@@ -100,9 +108,10 @@ export const MOMENTS = {
       s.active = 'pale-orion-reach';
       s.addSave(s.active);
       s.mp.file = false;
-      const download = [3, 17, 29, 42, 58, 71, 86, 97].map((n, i) => [i ? 1.6 : 2, () => {
-        s.say('game-download', `${n}% of 1.9 GB`);
-        s.log(`Game: ${n}% of 1.9 GB`);
+      const download = [[3], [17, 236], [29, 241], [42, 243], [58, 240], [71, 238], [86, 242], [97, 239]].map(([n, mbps], i) => [i ? 1.6 : 2, () => {
+        const text = `${n}% of 1.9 GB${speedText(n, mbps)}`;
+        s.say('game-download', text);
+        s.log(`Game: ${text}`);
       }]);
       s.log(`Container started (image ${s.versions.image})`);
       s.log('WebUI: listening on port 6080');

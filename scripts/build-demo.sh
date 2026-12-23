@@ -4,7 +4,7 @@
 #   web/app.js, views.js, tracker.js and fonts/ are copied as they are; index.html gets demo/head.html, bar.html,
 #   foot.html and demo/page.js.
 # DEMO_URL: the address it will have, for the link's picture (Discord wants a full one). DEMO_VERSION: the image version
-# to show (default: the newest release in notices.json). The game and Nebula versions are the Dockerfile's.
+# to show, a release x.y.z (default: the newest one in notices.json). The game and Nebula versions are the Dockerfile's.
 # Usage: scripts/build-demo.sh OUTDIR
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,13 +27,13 @@ root, out, url, version = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys
 docker = (root / "Dockerfile").read_text()
 pin = lambda name: re.search(rf"^ARG {name}=(\S+)$", docker, re.M).group(1)
 version = version or json.loads((root / "notices.json").read_text())["latest"]
-if not re.fullmatch(r"https?://[A-Za-z0-9.:/_-]+/", url) or not re.fullmatch(r"[A-Za-z0-9._-]+", version):
-    sys.exit("DEMO_URL or DEMO_VERSION is not a plain address or version")
+if not re.fullmatch(r"https?://[A-Za-z0-9.:/_-]+/", url) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    sys.exit("DEMO_URL is not a plain address, or DEMO_VERSION is not a release (x.y.z)")
 part = lambda name: (root / "demo" / name).read_text()
 head = part("head.html").replace("@URL@", url).replace("@VERSIONS@", f"{version} {pin('DSP_GAME_VERSION')} {pin('NEBULA_VERSION')}")
 page = (root / "web" / "index.html").read_text()
 # Each place must be there exactly once: a change of index.html that moves one stops the build.
-for old, new in (("<title>DSP server</title>\n", head), ("<body>\n", "<body>\n" + part("bar.html")),
+for old, new in (("<title>DSP Nebula server</title>\n", head), ("<body>\n", "<body>\n" + part("bar.html")),
                  ('<dialog id="dlg">', part("foot.html") + '<dialog id="dlg">'),
                  ('<script type="module" src="app.js">', '<script type="module" src="demo/page.js"></script>\n<script type="module" src="app.js">')):
     if page.count(old) != 1:
