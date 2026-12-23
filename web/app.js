@@ -1360,11 +1360,10 @@ function backupSettings(g) {
     size.className = e.low ? 'warn-text' : 'muted';
   };
   estimate();
-  const save = async () => {
+  const save = () => {
     const ch = serverSettingsChange({ rows: v.backups }, Object.fromEntries(Object.entries(gets).map(([k, get]) => [k, get()])));
     if (ch.error !== undefined) return note(ch.error || 'Nothing changed.', ch.error ? 'bad' : '');
-    const r = await run(() => post('/api/settings', { set: ch.set }), 'Saved. Backup settings apply within 15 seconds.');
-    if (r && r.ok) for (const k of Object.keys(gets)) delete drafts[k];
+    sendTyped('/api/settings', { set: ch.set }, Object.keys(gets), 'Saved. Backup settings apply within 15 seconds.');
   };
   const place = backupsPlace(state && state.disk), old = oldBackups(state, lists.backups && lists.backups.keep);
   return h('section', { class: 'card', oninput: estimate }, h('h2', {}, 'Backup settings'),
@@ -1422,9 +1421,10 @@ function drawSettings() {
   const c = can(state, 'settings');
   const cards = serverSettingsView(lists.settings, state);
   const card = (id) => serverCard(cards.find((x) => x.id === id), c, id === 'game' ? modsPart(v, c) : null);
-  const pinCur = h('input', { type: 'password', autocomplete: 'current-password', 'aria-label': 'Current PIN' });
-  const pinNew = h('input', { type: 'password', autocomplete: 'new-password', 'aria-label': 'New PIN', minlength: 4, maxlength: 64 });
-  const pinBody = (extra) => ({ ...(v.pin.set ? { current: pinCur.value } : {}), ...extra });
+  const pinCur = kept('pin:current', h('input', { type: 'password', autocomplete: 'current-password', 'aria-label': 'Current PIN' }));
+  const pinNew = kept('pin:new', h('input', { type: 'password', autocomplete: 'new-password', 'aria-label': 'New PIN', minlength: 4, maxlength: 64 }));
+  const setPin = (change, done) => sendTyped('/api/pin', { ...(v.pin.set ? { current: pinCur.value } : {}), ...change },
+    ['pin:current', 'pin:new'], done);
   const mp = multiplayerView(lists.settings, state) || {};
   const fixed = fixedLine([...cards.flatMap((x) => x.rows), v.mods, ...(mp.passwords || []), ...(mp.switches || [])]);
   return [
@@ -1441,8 +1441,8 @@ function drawSettings() {
         + 'with TLS in front.'),
       h('div', { class: 'pin-fields' }, v.pin.set ? h('label', {}, 'Current PIN ', pinCur) : null, h('label', {}, 'New PIN ', pinNew)),
       h('div', { class: 'actions' },
-        h('button', { type: 'button', disabled: !c.ok, onclick: () => run(() => post('/api/pin', pinBody({ new: pinNew.value })), 'PIN saved.') }, v.pin.set ? 'Change PIN' : 'Set PIN'),
-        v.pin.set ? h('button', { type: 'button', class: 'danger', disabled: !c.ok, onclick: () => run(() => post('/api/pin', pinBody({ remove: true })), 'PIN removed.') }, 'Remove PIN') : null),
+        h('button', { type: 'button', disabled: !c.ok, onclick: () => setPin({ new: pinNew.value }, 'PIN saved.') }, v.pin.set ? 'Change PIN' : 'Set PIN'),
+        v.pin.set ? h('button', { type: 'button', class: 'danger', disabled: !c.ok, onclick: () => setPin({ remove: true }, 'PIN removed.') }, 'Remove PIN') : null),
       h('p', { class: 'muted' }, 'Forgot it? In the container\'s console: dsp-backup settings reset pin (it removes the PIN; '
         + 'set a new one here).')),
     h('section', { class: 'card' }, h('h2', {}, 'About'),
@@ -1462,10 +1462,10 @@ const THUNDERSTORE = 'https://thunderstore.io/c/dyson-sphere-program/';
 // Extra mods, inside the Game card: a list of its own with its own Save (mods change when the server builds them).
 function modsPart(v, c) {
   const off = !c.ok || !!v.mods.fixed;
-  const mods = h('textarea', { rows: 5, disabled: off, spellcheck: 'false', 'aria-label': 'Extra mods',
-    placeholder: MODS_EXAMPLE });
-  mods.value = v.mods.text;
-  const saveMods = () => run(() => post('/api/settings', { set: { mods: mods.value.split(/[\s,]+/).filter(Boolean) } }),
+  if (v.mods.fixed) forget('mods');
+  const mods = kept('mods', h('textarea', { rows: 5, disabled: off, spellcheck: 'false', 'aria-label': 'Extra mods',
+    placeholder: MODS_EXAMPLE, value: v.mods.text }));
+  const saveMods = () => sendTyped('/api/settings', { set: { mods: mods.value.split(/[\s,]+/).filter(Boolean) } }, ['mods'],
     'Saved. The mods change at the next restart.');
   return h('div', { class: `setting${v.mods.fixed ? ' fixed' : ''}` }, h('h3', {}, 'Extra mods'),
     h('p', { class: 'muted' }, 'One Thunderstore package per line: Author-Name (kept at the newest version) or '
@@ -1473,15 +1473,31 @@ function modsPart(v, c) {
     h('p', {}, h('a', { class: 'touch', href: THUNDERSTORE, target: '_blank', rel: 'noopener noreferrer' }, 'Browse DSP mods on Thunderstore')),
     h('label', {}, mods), h('span', { class: 'badge' }, v.mods.badge),
     v.mods.templateSays ? h('p', { class: 'warn-text' }, v.mods.templateSays, ' ',
-      h('button', { type: 'button', disabled: !c.ok, onclick: () => run(() => post('/api/settings', { reset: ['mods'] }), 'Template value applied.') }, 'Use template value')) : null,
+      h('button', { type: 'button', disabled: !c.ok, onclick: () => { forget('mods'); run(() => post('/api/settings', { reset: ['mods'] }), 'Template value applied.'); } }, 'Use template value')) : null,
     h('p', { class: 'muted' }, `Installed now: ${v.mods.installed.join(', ') || 'none'}`
       + (v.mods.restartNeeded ? '. The list above applies at the next restart.' : '')),
     h('div', { class: 'actions' }, h('button', { type: 'button', disabled: off, onclick: saveMods }, 'Save mods')));
 }
 
-// What was typed into a server or backup setting and not saved yet, by key: a redraw (a poll) keeps it. Cleared when its
-// card is saved.
+// What was typed into a setting and not saved yet, by key: a redraw (a poll) keeps it. Cleared when its card is saved.
 const drafts = {};
+const forget = (...keys) => { for (const k of keys) delete drafts[k]; };
+// Sends what was typed. It stays in its fields until the page has read the new values, so nothing flips back for a moment.
+// Then the tab is drawn without it, also when the values look the same: a saved password must not stay in its field.
+async function sendTyped(path, body, keys, done) {
+  const r = await run(() => post(path, body), done);
+  if (!r || !r.ok) return;
+  forget(...keys);
+  lastTabsKey = '';
+}
+
+// EL, a field or a box to tick, that keeps what was typed or ticked under KEY in the drafts.
+function kept(key, el) {
+  const [what, event] = el.type === 'checkbox' ? ['checked', 'change'] : ['value', 'input'];
+  if (key in drafts) el[what] = drafts[key];
+  el.addEventListener(event, () => { drafts[key] = el[what]; });
+  return el;
+}
 
 // The line that says why settings are greyed out (Settings: at the top; Backups: in the settings card), or null.
 function fixedLine(rows) {
@@ -1492,7 +1508,7 @@ function fixedLine(rows) {
 // The input(s) of one server setting row; GET() reads them back in the form views.settingValue takes.
 function settingInput(r, c) {
   const off = !c.ok || !!r.fixed;
-  if (r.fixed) delete drafts[r.key];
+  if (r.fixed) forget(r.key);
   const d = drafts[r.key];
   const remember = (get) => () => { drafts[r.key] = get(); };
   if (r.type === 'bool') {
@@ -1566,7 +1582,7 @@ function settingEl(r, c, inp, more) {
     r.live ? h('p', { class: 'live-value' }, r.live) : null,
     more,
     r.templateSays ? h('p', { class: 'warn-text' }, r.templateSays, ' ',
-      h('button', { type: 'button', disabled: !c.ok, onclick: () => { delete drafts[r.key]; run(() => post('/api/settings', { reset: [r.key] }), 'Template value applied.'); } }, 'Use template value')) : null);
+      h('button', { type: 'button', disabled: !c.ok, onclick: () => { forget(r.key); run(() => post('/api/settings', { reset: [r.key] }), 'Template value applied.'); } }, 'Use template value')) : null);
 }
 
 // Settings > Game, Updates, Advanced: one card of server settings (views.serverSettingsView), with one Save.
@@ -1577,13 +1593,12 @@ function serverCard(v, c, extra) {
     gets[r.key] = inp.get;
     return settingEl(r, c, inp);
   });
-  const save = async () => {
+  const save = () => {
     const fields = Object.fromEntries(Object.entries(gets).map(([k, get]) => [k, get()]));
     const ch = serverSettingsChange(v, fields);
     if (ch.error !== undefined) return note(ch.error || 'Nothing changed.', ch.error ? 'bad' : '');
     const later = v.rows.some((r) => r.restart && r.key in ch.set);
-    const r = await run(() => post('/api/settings', { set: ch.set }), later ? 'Saved. Marked settings apply at the next restart.' : 'Saved.');
-    if (r && r.ok) for (const k of Object.keys(gets)) delete drafts[k];
+    sendTyped('/api/settings', { set: ch.set }, Object.keys(gets), later ? 'Saved. Marked settings apply at the next restart.' : 'Saved.');
   };
   return h('section', { class: 'card', id: `card-${v.id}` }, h('h2', {}, v.title), rows,
     h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok || v.rows.every((r) => r.fixed), onclick: save }, `Save ${v.title.toLowerCase()} settings`)),
@@ -1598,20 +1613,25 @@ function multiplayerCard(c) {
   if (!v) return h('section', { class: 'card' }, title, h('p', { class: 'muted' }, 'Loading…'));
   if (v.error) return h('section', { class: 'card' }, title, h('p', { class: 'warn-text' }, v.error));
   const els = {};
+  // One input of this card, which keeps what was typed; not while a variable fixes the setting, or when it is not shown.
+  const field = (key, fixed, el) => {
+    if (fixed || !el) forget(`mp:${key}`);
+    els[key] = el && kept(`mp:${key}`, el);
+    return el;
+  };
   const pwRows = v.passwords.map((r) => {
     const input = h('input', { type: 'password', autocomplete: 'new-password', maxlength: 64, disabled: !c.ok || !!r.fixed,
       placeholder: r.fixed ? 'Set by a variable' : r.set ? 'Type to change' : 'Type to set', 'aria-label': r.label });
     const remove = r.set && !r.fixed ? h('input', { type: 'checkbox', disabled: !c.ok, 'aria-label': `Remove the ${r.label.toLowerCase()}` }) : null;
-    els[r.key] = input;
-    els[`${r.key}_remove`] = remove;
+    field(r.key, r.fixed, input);
+    field(`${r.key}_remove`, r.fixed, remove);
     return h('div', { class: `setting${r.fixed ? ' fixed' : ''}` },
       h('label', {}, h('span', { class: 'label' }, r.label), input, h('span', { class: `badge${r.set ? ' ok' : ''}` }, r.badge)),
       remove ? h('label', { class: 'check' }, remove, ' Remove it') : null,
       h('p', { class: 'muted' }, r.help, r.unsetText ? ` ${r.unsetText}` : ''));
   });
   const swRows = v.switches.map((r) => {
-    const input = h('input', { type: 'checkbox', checked: r.value, disabled: !c.ok || !!r.fixed });
-    els[r.key] = input;
+    const input = field(r.key, r.fixed, h('input', { type: 'checkbox', checked: r.value, disabled: !c.ok || !!r.fixed }));
     return h('div', { class: `setting${r.fixed ? ' fixed' : ''}` }, h('label', {}, h('span', { class: 'label' }, r.label), input,
       r.badge ? h('span', { class: 'badge' }, r.badge) : null),
       r.warn ? h('p', { class: 'warn-text' }, r.warn) : null,
@@ -1625,7 +1645,7 @@ function multiplayerCard(c) {
     }
     const ch = multiplayerChange(v, fields);
     if (ch.error !== undefined) return note(ch.error || 'Nothing changed.', ch.error ? 'bad' : '');
-    run(() => post('/api/multiplayer', { set: ch.set }), 'Saved. Changes apply at the next restart.');
+    sendTyped('/api/multiplayer', { set: ch.set }, Object.keys(els).map((k) => `mp:${k}`), 'Saved. Changes apply at the next restart.');
   };
   return h('section', { class: 'card' }, title,
     h('p', { class: 'muted' }, 'Nebula has no admins. These are its own settings; the game reads them when it starts.'),

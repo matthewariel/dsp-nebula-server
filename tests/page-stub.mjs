@@ -10,7 +10,7 @@ const web = fileURLToPath(new URL('../web/', import.meta.url));
 
 class Node {
   constructor(tag, text = null) {
-    Object.assign(this, { tagName: tag.toUpperCase(), kids: [], attrs: {}, dataset: {}, style: {}, className: '', hidden: false, value: '', own: text,
+    Object.assign(this, { tagName: tag.toUpperCase(), kids: [], attrs: {}, dataset: {}, style: {}, className: '', hidden: false, value: '', checked: false, own: text,
       scrollTop: 0, scrollHeight: 0, clientHeight: 0, parentElement: null });
     const words = () => this.className.split(' ').filter(Boolean);
     this.classList = { contains: (c) => words().includes(c), add: (c) => this.classList.toggle(c, true), remove: (c) => this.classList.toggle(c, false),
@@ -29,7 +29,13 @@ class Node {
   setAttribute(k, v) { this.attrs[k] = v; if (k === 'id') this.id = v; if (k === 'class') this.className = v; if (k === 'hidden') this.hidden = true; }
   getAttribute(k) { return this.attrs[k] ?? null; }
   removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener() {}
+  addEventListener(event, fn) { (this.heard ||= []).push([event, fn]); }
+  // What a person does: click() a button, enter('text') into a field, tick(true) a box.
+  fire(event) { for (const [e, fn] of this.heard || []) if (e === event) fn({ target: this, preventDefault() {} }); }
+  click() { if (!('disabled' in this.attrs)) this.fire('click'); }
+  enter(text) { this.value = text; this.fire('input'); }
+  tick(on) { this.checked = on; this.fire('change'); }
+  get type() { return this.attrs.type || ''; }
   focus() {}
   scrollIntoView() {}
   getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
@@ -44,7 +50,7 @@ class Node {
 }
 
 let pages = 0;
-// Opens the page at a moment of the demo D: { demo, $, find, run, close }. run(SECONDS) lets the time go on.
+// Opens the page at a moment of the demo D: { demo, $, find, all, run, close }. run(SECONDS) lets the time go on.
 export async function openPage(D, moment) {
   let now = 1_800_000_000, timers = [], ids = 0;
   const demo = new D.Demo({ clock: () => now, moment });
@@ -95,5 +101,5 @@ export async function openPage(D, moment) {
       await settle();
     }
   };
-  return { demo, $, find: (selector) => body.querySelector(selector), run, close };
+  return { demo, $, find: (selector) => body.querySelector(selector), all: (selector) => body.querySelectorAll(selector), run, close };
 }

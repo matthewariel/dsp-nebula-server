@@ -338,6 +338,45 @@ for (const [moment, seconds] of [['first-start', 120], ['empty', 60]]) {
   page.close();
 }
 
+// ---- the page's own script: what is typed into a setting stays through the redraws until it is saved, also after a refusal
+{
+  const page = await openPage(D, 'evening');
+  const shown = () => page.$('tab-settings');
+  const labelled = (text) => shown().querySelectorAll('input').concat(shown().querySelectorAll('textarea')).find((x) => x.attrs['aria-label'] === text);
+  const boxOf = (text) => shown().querySelectorAll('.setting').find((x) => x.querySelector('.label')?.textContent === text).querySelector('input');
+  const press = async (text) => { shown().querySelectorAll('button').find((x) => x.textContent === text).click(); await page.run(3); };
+  const redrawn = async () => { const old = labelled('Extra mods'); await page.run(130); return labelled('Extra mods') !== old; };
+  const refused = () => page.$('note').className.includes('bad');
+  page.$('tabbtn-settings').click();
+  await page.run(3);
+  const pause = boxOf('Pause when nobody is on').checked;
+  labelled('Extra mods').enter('Author-Typed');
+  labelled('Join password').enter('typed-pass');
+  boxOf('Pause when nobody is on').tick(!pause);
+  labelled('New PIN').enter('2468');
+  const fields = () => [labelled('Extra mods').value, labelled('Join password').value, boxOf('Pause when nobody is on').checked, labelled('New PIN').value];
+  const typed = fields();
+  eq('typed settings: still there after a redraw', [true, typed], [await redrawn(), fields()]);
+  labelled('Extra mods').enter('not a mod');
+  await press('Save mods');
+  eq('typed settings: a refused list stays, to be put right', [true, true, 'not a mod'], [refused(), await redrawn(), labelled('Extra mods').value]);
+  labelled('Extra mods').enter('Author-One  Author-Two');
+  await press('Save mods');
+  eq('typed settings: a saved list is shown as it was saved', [false, 'Author-One\nAuthor-Two'], [refused(), labelled('Extra mods').value]);
+  await page.demo.handle('POST', '/api/settings', SENT.post, JSON.stringify({ set: { mods: ['Author-Three'] } }));
+  await page.run(10);
+  eq('typed settings: and follows a change made elsewhere', 'Author-Three', labelled('Extra mods').value);
+  await press('Save multiplayer settings');
+  eq('typed settings: a saved password leaves its field, a saved switch stays', [false, '', !pause],
+    [refused(), labelled('Join password').value, boxOf('Pause when nobody is on').checked]);
+  labelled('Join password').enter('another-pass');
+  await press('Save multiplayer settings');
+  eq('typed settings: a changed password too, though the page looks the same', [false, ''], [refused(), labelled('Join password').value]);
+  await press('Set PIN');
+  eq('typed settings: a saved PIN leaves its field', [false, ''], [refused(), labelled('New PIN').value]);
+  page.close();
+}
+
 // ---- everything the page can press
 {
   const { demo, ask } = demoAt(D, 'evening');
