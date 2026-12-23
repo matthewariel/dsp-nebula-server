@@ -99,6 +99,8 @@ WITHOUT = [
        "                os.rename(stage, self.dir / wid)\n                fsync_dir(self.dir)\n", "                pass\n")]),
     ("two commands change the saves at the same time",
      [("                fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait is None else fcntl.LOCK_NB))\n", "")]),
+    ("a backup there is no room for deletes one too many",
+     [("(gone := prune(cfg, (spare,)))", '(gone := [setattr(cfg, "keep", cfg.keep - 1), prune(cfg, (spare,))][1])')]),
     ("the room to keep free is not looked at",
      [("    if free_b - size < backups_floor(disk_backups):\n", "    if False:\n")]),
 ]

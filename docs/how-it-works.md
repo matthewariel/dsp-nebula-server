@@ -296,6 +296,7 @@ for from `/mods/state.json`.
    | the same, after N did not load with A | `wait` | `The game was updated to A, and Nebula does not support it yet (newest: N, made for B). ...` |
    | B unknown | `mods`, watched | `Could not tell which game build Nebula N needs; trying it.` |
    | a pair that did not load before | `keep` | `Nebula N did not load with game A before; staying on Nebula P ...` |
+   | the same with N = P: another mod is newer or was added, and with it the server did not load | `keep` | `The last change of the mods did not load; staying with the ones installed. Held back: ...` |
    | Thunderstore not reachable | `offline` | `Updates: could not reach Thunderstore (...); starting with what is installed.` |
 
 3. `mods`: a backup (`dsp-backup now update`), then `dsp-mods build`. `game`: a backup; Steam downloads the newest
@@ -310,14 +311,19 @@ for from `/mods/state.json`.
    start of the container (not `DSP_UNATTENDED`) clears that record and tries at once.
    When Steam asks for a sign-in: at a start by the user, the sign-in page opens as at the first start; at the
    server's own restart (`DSP_UNATTENDED`), the update is dropped and the note `steam-sign-in` is set.
-   `wait`: the setup page shows `waiting-for-nebula`, the game is not started, and the check runs again every hour.
+   `wait`: the setup page shows `waiting-for-nebula`, the game is not started, and the check runs again every hour. A
+   request (SIGHUP) ends the wait: `server.sh` starts again at once (`switch_early`), which carries it out and reads the
+   settings anew.
 4. When the pair that starts changed, or is not known to load, `/data/.update-pending` is written and the first load
    is watched: `Nebula Multiplayer Mod is incompatible with game version` or `Unhandled exception occurred while
    patching the game` in BepInEx's log (SIGUSR2 to `server.sh`), or the game ending before `==== Game load completed
    ====`, roll back (`dsp-mods rollback`, the game from `/game/.previous` when it changed), record the pair as `bad`,
    and run `server.sh` once more (`DSP_ROLLED_BACK=1`; a second failure ends as usual). A load that completes records
    the pair as `good`. A game that ended before the load without Nebula's words is recorded with `why: crash` and
-   counts as bad for 24 h only (it may have been memory or another one-off).
+   counts as bad for 24 h only (it may have been memory or another one-off). When the mods had changed, the record also has
+   the list of them (`mods`). A list changed in the settings is built earlier, by `first_run`; that build is watched and
+   rolled back the same way, and `first_run` leaves the old mods in place while the list is still the one that did not load
+   (`mods_held`). A load of the old mods does not take that list off the record, a load of changed ones does.
 
 While the server runs, the keeper (`dsp-backup keeper`) runs the same check every `UPDATE_CHECK_HOURS` (the first one
 hour after the start; `UPDATE_CHECK_SECONDS` overrides it for tests). When it would update, it downloads the new mods
@@ -384,7 +390,7 @@ running world only.
 | `saves/trash/<time>_<id>/` | deleted worlds, purged at a start after `TRASH_DAYS` (14) days |
 | `backups/<id>/` | that world's backups (the 1.0 ones stay in `backups/` and count as `legacy_world`'s, `main`, when they are older than `migrated_at`; newer ones there, or any on an install without a migration, belong to no known world: listed with world `""`, never pruned, restored only with `--new`) |
 | `data/.world-state.json` | `{active, since, previous, legacy_world, migrated_at, pending_load, switch_failed, needs_attention, retry}`; like the request, written to a temporary file that is fsynced, renamed over, and the folder fsynced |
-| `data/.world-request.json` | the pending request, `{action: switch, to, when: idle\|now, by, created}` or `{action: restore, backup, when}`; plus `journal` once `world apply` has begun |
+| `data/.world-request.json` | the pending request, `{action: switch, to, when: idle\|now, by, created}` or `{action: restore, backup, when}`; plus `journal` once `world apply` has begun (for a restore: `begun`) |
 | `data/.save-applied` | `{value, identity}`: SAVE applies once per value and file |
 | `data/.worlds.lock` | `flock`: every command that changes worlds takes it (10 s, then `busy`); `world apply` waits for it |
 | `/tmp/dsp-server.pid` | `server.sh`'s pid (the same across its `exec`s); `world load --now` sends SIGHUP to it, only when `/proc/<pid>/cmdline` names `server.sh` |
@@ -434,12 +440,16 @@ stay),
 state (`active`, `pending_load`), the request deleted. A container stopped at any point, or a disk error (exit 3:
 `server.sh` waits on needs-attention; the next try goes on), resumes from the journal. Renames only; across file
 systems (EXDEV) a copy checked by sha256, then the source is deleted. A world with no `.dsv` starts a new game.
+A restore over the running world has no journal: when it fails (no room, a damaged backup) or was cut short (`begun` is
+found at a start), the request is dropped, the save there is loads, and `switch_failed` says why.
 
 **Signals.** `world load ID --now` writes the request and sends SIGHUP to `server.sh`; `when: idle` leaves it to the
 keeper (world loaded, nobody connected for 5 minutes, a backup under way finishes first). SIGHUP sets
 `restart_for=switch` (trapped at the very top of `server.sh`): before Steam starts the script starts again at once;
 once the game runs, the switch branch does `keeper_end`, `save_and_stop`, then `exec server.sh`, whose `world apply`
-carries it out. An update restart pending at the same time is done by the same restart.
+carries it out. An update restart pending at the same time is done by the same restart. While `server.sh` only waits
+(`needs-attention`, `waiting-for-nebula`) there is no keeper and nobody can be connected, so `when: idle` is signalled at once
+too (`nobody_can_be_on`; `world load`, `world restore --over`, `restart`).
 
 **A world that does not load.** After a switch, `pending_load` is set until the keeper sees
 `==== Game load completed ====` (`world loaded`; status.json then says `server-running`). The game ending before
@@ -447,7 +457,7 @@ that (`server.sh` greps the log) or `WORLD_LOAD_TIMEOUT_MIN` (30) passing (the k
 request back to the world before (`back: true`), `switch_failed` with the log's last error line. When the world gone
 back to fails too, or there was none: `needs_attention`, and once the game has ended (after a time-out it is left running) `server.sh` waits (no cpu, no restart loop) for a new
 request (SIGHUP) or a stop; a restart or reboot keeps it waiting (`world apply --final`), and *Try again* (`world
-retry`) gives the world one more go. The health check stays healthy while it waits (an autoheal restart would only
+retry`) gives the world one more go, as do a restore over it and a restart for new settings. The health check stays healthy while it waits (an autoheal restart would only
 land there again).
 
 **SAVE** (`world save-var`): never while a request is pending (it waits for the next start, and is not recorded);
@@ -473,7 +483,7 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world list` | `active`, `since`, `worlds_folder`, `save_override` (SAVE as set), `request`, `pending_load`, `switch_failed`, `needs_attention`, `ignored` [{`name`, `why`}], `worlds` [{`id`, `name`, `running`, `created`, `source`, `last_played`, `size`, `large` (>= 1 GB), `has_save`, `has_server`, `mod_files`, `galaxy_seed` and `star_count` (without a save: from `world.json`), `backups` (count), `save`: {`file`, `game_name`, `saved_with`, `game_tick`, `play_time_h`, `save_time_utc`, `galaxy_seed`, `star_count`, `dark_fog`, `resource_multiplier`, `length_ok`} or null}] |
 | `world status` | `active`, `since`, `previous`, `request`, `pending_load`, `switch_failed` {`world`, `back_to`, `error`, `at`}, `needs_attention` {`world`, `error`, `at`}, `save_override`, `server_running` |
 | `world scan` | `folder`, `installed_game`, `ignored`, `sets` [{`name`, `source` (import or save-folder), `files`, `size`, `save` {header fields}, `status` (ok, warn, needs-confirm, copying, refused), `refused` [text], `warnings` [{`code` (older, no-server, server-mismatch, mods), `text`}], `mod_files`, `suggested_id`}] |
-| `world import NAME [--id ID] [--name TEXT] [--source import\|save-folder] [--allow-server-mismatch] [--load [--now [--force]]]` | `id`, `name`, `warnings`, `load` (as `world load`). The display name: TEXT, else ID when it is given and is not the `suggested_id`, else the in-game name (which stays in `save.game_name`) |
+| `world import NAME [--id ID] [--name TEXT] [--source import\|save-folder] [--allow-server-mismatch] [--load [--now [--force]]]` | `id`, `name`, `warnings`, `load` (as `world load`) or, when the import is done but the load was refused, `load_error` {`error`, `message`} (`ok` stays true). The display name: TEXT, else ID when it is given and is not the `suggested_id`, else the in-game name (which stays in `save.game_name`) |
 | `world load ID [--now [--force]] [--by web]` | `requested` (the request), `signalled` |
 | `world cancel` | `cancelled`, `request` |
 | `world new ID [--name TEXT]` / `world rename ID TEXT` | `id` (, `name`) |
@@ -667,7 +677,7 @@ environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook'
 - Restart: `dsp-backup restart [--now|--cancel]` (`POST /api/restart {when: idle|now|cancel}`) writes
   `data/.restart-request.json`. The keeper restarts (SIGHUP to `server.sh`) once the game has loaded and nobody has
   been connected for 5 minutes, as for an idle switch. `--now` is refused while players are connected
-  (`players-connected`) and signals `server.sh` at once. With no switch request, `server.sh` takes the HUP as a plain
+  (`players-connected`) and signals `server.sh` at once, as does either while `server.sh` only waits (see Worlds, Signals). With no switch request, `server.sh` takes the HUP as a plain
   restart (exit save, then itself again with `DSP_RESTART=restart`).
 
 ### /server load (Nebula's chat command)
@@ -914,7 +924,7 @@ accepted only for a `Host` that is an IP address, `localhost`, a single-label na
 `.lan`, `.home`, `.home.arpa`, `.internal`, `.localdomain` or `.fritz.box` (else read-only, `why_readonly: host`),
 and only from a client address on a home network: private, loopback, link-local, ULA or CGNAT `100.64.0.0/10`
 (else `why_readonly: outside`: a port forwarded from the internet). The `/api/*` lists (all but `/api/state`)
-follow the same `Host` rule, or need a session. A `settings.json` that cannot be read makes every request
+follow the same `Host` rule, or need a session. `/api/state` leaves out the player names (`players.list`) for a page that may not read those. A `settings.json` that cannot be read makes every request
 read-only (`why_readonly: settings`, 503 `settings-unreadable`), never cached. With a PIN,
 every POST but the sign-in and the relay need the session cookie `dsp_session_<port>`
 (`expiry ‖ HMAC-SHA256(key, expiry ‖ ver ‖ salt)`, key in `data/.web-secret`, `HttpOnly; SameSite=Strict`, 30 days;
@@ -997,7 +1007,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   server never triggers it; an older save loaded (a smaller tick) never does either. The timed backups count from
   the last backup that was not an `activity` one (`last_timed_at`), so extra backups never push them back. After a
   backup was skipped (no room, the folder unusable, a write error) `activity_held` is set in the backup state and no
-  extra backup is tried until a backup works again (the next timed one), not every 15 minutes.
+  extra backup is tried until a backup works again (the next timed one), not every 15 minutes. `skipped` there (`since`,
+  `at`, `why`; not for an extra backup) is what the page shows until then (`note_skip`).
   `server.sh` also runs `dsp-backup now update` before an update and `restore` before a restore. Nothing at a stop:
   its time is the game's.
 - **Not slowing the game.** The worker opens all files of the set at once and reads through them, so a rename or
@@ -1011,8 +1022,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   It runs with nice 19, `SCHED_IDLE`, `ionice -c3` (every thread: they are all
   started after that and inherit it), compresses in-process (`compression.zstd`) on `backup_threads` threads, reads at
   most 100 MB/s per thread and 400 MB/s in all in 4 MB chunks dropped from the page cache, writes with
-  `fdatasync` and a cache drop every 64 MB, and pauses while `_autosave_tmp.*` exists or `_autosave_errored` is
-  being written over (changed in the last minute, header incomplete). A file that changes stops the read at the
+  `fdatasync` and a cache drop every 64 MB, and pauses while `_autosave_tmp.*` (changed in the last two minutes) or `_autosave_errored` is
+  being written (changed in the last minute, header incomplete). A file that changes stops the read at the
   next chunk. `_autosave_errored` at compression 1-4 is first copied the same way into `.stage-<name>.partial` in
   the backups folder (room for the copy and the backup is checked) and compressed from that copy, so the game's next
   autosave over it cannot spoil a long compression. The keeper ends it first at every stop (5 s, then a kill, and 5 s
@@ -1076,7 +1087,8 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the
   page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
   disk the game saves to, or less than a tenth of the backups disk's size (at least 1 GB, at most 10 GB) free there:
-  on Unraid that disk is often a pool other containers write to as well. A Backups folder that does not exist yet is
+  on Unraid that disk is often a pool other containers write to as well. Before it is skipped, what is over
+  `BACKUP_KEEP` (it was lowered) is deleted, by the rules above, and the room is looked at once more. A Backups folder that does not exist yet is
   made; one that cannot be written gives one log line, not a traceback.
 - **Moving old backups** (`MoveBackups`, `world move-backups`). From `/appdata/backups` (`DSP_OLD_BACKUPS` in tests) to the
   folder in use: backups and their `.meta.json`, from the top folder (1.0) and the saves' folders, to the same place,
@@ -1114,7 +1126,7 @@ place (`with_players`): at a start, when a switch files the save away, and for b
     places) is kept in that file as well (`stay`), with the time of the old backup and whether the name is in the new folder.
     While neither changes, the page names it with the reason and does not offer it again. Every move tries it again.
 - **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`, at
-  normal priority, as the start waits for it), checks the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
+  normal priority, as the start waits for it), checks the backup (only plain files named `<name>.<ext>`, in any language, every sha256), and links the files into the Save folder as
   `restored-<YYYY-MM-DD_HHMM>.<ext>` (never over a file); `server.sh` loads it with `-load` and writes the name to
   `/data/.restored`, so the same `RESTORE` is not applied again. `dsp-backup list`, `verify NAME`, `extract NAME DIR`
   work in the container's console.

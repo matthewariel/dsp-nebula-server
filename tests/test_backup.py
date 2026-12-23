@@ -24,7 +24,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -477,6 +477,10 @@ class Settled(Base):
         (self.saves / "_autosave_tmp.server").write_bytes(b"x")
         self.assertIsNone(s.poll(now))
         self.assertIsNone(s.poll(now))
+        # One a kill or a crash left there an hour ago is no autosave under way: a backup would wait for it for ever.
+        self.assertTrue(bk.saving_now(self.saves))
+        os.utime(self.saves / "_autosave_tmp.server", (now - 3600, now - 3600))
+        self.assertFalse(bk.saving_now(self.saves))
         (self.saves / "_autosave_tmp.server").unlink()
         s.poll(now)
         self.assertIsNotNone(s.poll(now))
@@ -939,6 +943,60 @@ class Disk(Base):
         self.assertIn("Backups: skipped a backup of _autosave_0: it would leave less than 5.0 GB free", err)
         self.assertEqual(list(self.backups.iterdir()), [])
 
+    def test_a_skip_is_noted_for_the_page(self):
+        """"skipped" in the state: the first skip since the last backup that worked, the latest one, its reason."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        noted = lambda: bk.state_read(cfg).get("skipped")
+        no_room = mock.patch.object(bk, "room_for", lambda *a, **kw: "no room")
+        with no_room:
+            quiet(bk.backup_set, cfg, "activity", stem)
+            self.assertIsNone(noted())  # it was not due
+            t0 = time.time()
+            quiet(bk.backup_set, cfg, "hourly", stem)
+            first = noted()
+            self.assertEqual((first["why"], first["since"]), ("no room", first["at"]))
+            self.assertTrue(t0 <= first["at"] <= time.time())
+        with mock.patch.object(bk, "write_backup", side_effect=OSError(28, "No space left on device")):
+            quiet(bk.backup_set, cfg, "manual", stem)
+        self.assertEqual((noted()["since"], noted()["why"]), (first["since"], "No space left on device"))
+        self.assertGreater(noted()["at"], first["at"])
+        with mock.patch.object(bk, "room_for", side_effect=OSError(5, "Input/output error")):
+            quiet(bk.backup_set, cfg, "start", stem)
+        self.assertEqual(noted()["why"], "cannot use the backups folder (Input/output error)")
+        # One that was stopped, or whose save changed meanwhile, is no skip and clears nothing.
+        before = noted()
+        with mock.patch.object(bk, "write_backup", side_effect=bk.Stop("the save changed")):
+            with self.assertRaises(bk.Stop):
+                quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertEqual(noted(), before)
+        self.assertTrue(quiet(bk.backup_set, cfg, "hourly", stem)[0])
+        self.assertIsNone(noted())
+
+    def test_keeping_fewer_makes_room(self):
+        """No room, and more backups than Backups to keep (it was lowered): those go, by the rules of every prune, and
+        the backup is made when that is enough."""
+        stem = self.save()
+        cfg = self.cfg(BACKUP_COMPRESSION=0, BACKUP_KEEP=6)
+        have = []
+        for n in range(6):
+            with mock.patch.object(bk.time, "time", lambda n=n: 1_800_000_000 + 60 * n):
+                have.append(quiet(bk.backup_set, cfg, "hourly", stem)[0])
+        there = lambda: sorted(p.name for p in self.backups.iterdir() if not p.name.startswith("."))
+        self.assertEqual(there(), have)
+        bk.disk_bytes = lambda path: 10 * bk.GB
+        bk.free_bytes = lambda path: 5 * bk.GB + 100_000 * (3 - len(there()))  # room for one more with two left
+        # Nothing is over the number: nothing goes.
+        name, err = quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertEqual((name, there()), ("", have))
+        # Not enough yet: the ones over it go, the ones to keep stay, and so does the one a restore is about to read.
+        name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=4), "restore", stem, spare=self.backups / have[0])
+        self.assertEqual((name, there()), ("", have[:1] + have[2:]))
+        self.assertIn("Backups: removed 1 older (keeping 4), as it would leave less than 5.0 GB free", err)
+        self.assertIn("Backups: skipped a backup of _autosave_0", err)
+        name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=2), "hourly", stem)
+        self.assertEqual(there(), sorted([have[5], name]))
+        self.assertIn("removed 3 older (keeping 2)", err)
+
 
 @needs_zstd
 class RoundTrip(Base):
@@ -960,6 +1018,21 @@ class RoundTrip(Base):
         for n in ("mysave.dsv", "mysave.server", "mysave.moddsv"):
             self.assertEqual((out / n).read_bytes(), (self.saves / n).read_bytes())
         self.assertEqual(json.loads(Path(self.tmp.name, "state.json").read_text())["last_name"], name)
+
+    def test_names_in_any_language(self):
+        """A save's name may hold what a file name can: its backups are restorable too, packed or plain."""
+        for step in (2, 0):
+            for stem in ("M\u00fcll", "\u6211\u7684\u5b58\u6863", "My Save [v2]"):
+                with self.subTest(step=step, stem=stem):
+                    self.save(stem)
+                    name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=step), "manual", stem)
+                    out = Path(tempfile.mkdtemp(dir=self.tmp.name))
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(bk.main(["verify", name]), 0)
+                        self.assertEqual(bk.main(["extract", name, str(out)]), 0)
+                    self.assertEqual((out / f"{stem}.dsv").read_bytes(), (self.saves / f"{stem}.dsv").read_bytes())
+                    new, _ = quiet(bk.restore, bk.Config(), name)
+                    self.assertEqual((self.saves / f"{new}.server").read_bytes(), b"side.server")
 
     def test_plain_folder_at_0(self):
         stem = self.save("mysave")
@@ -1337,6 +1410,9 @@ class Damaged(Base):
         good = {"stem": "x", "files": {"x.dsv": {"size": 3, "sha256": __import__("hashlib").sha256(b"abc").hexdigest()}}}
         self.refused(self.archive([self.file("../x.dsv")], good), "not a plain file")
         self.refused(self.archive([self.file("/etc/x.dsv")], good), "not a plain file")
+        for bad in ("", ".", "..", ".x.dsv", "a/x.dsv", "a\\x.dsv", "x\n.dsv", "x\x1b[31m.dsv", "x\x7f.dsv", "x\udcff.dsv",
+                    "x" * 201):
+            self.assertFalse(bk.safe_name(bad), bad)
         link = tarfile.TarInfo("x.dsv")
         link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
         self.refused(self.archive([(link, None)], good), "not a plain file")
@@ -2137,6 +2213,16 @@ class SaveDetails(Base):
         old = bk.save_details(full_dsv(self.saves / "c.dsv", hv=5, dv=5, version=(0, 9, 27)))
         self.assertEqual((old["saved_with"], old["created_with"], old["dark_fog"]), ("0.9.27", "build 0", False))
 
+    def test_numbers_json_cannot_hold(self):
+        """A resource multiplier that is no number would make the whole answer of /api/import and /api/worlds unreadable."""
+        good = full_dsv(self.saves / "a.dsv").read_bytes()
+        self.assertEqual(good.count(struct.pack("<f", 1.5)), 1)
+        for bad in ("nan", "inf", "-inf"):
+            (self.saves / "a.dsv").write_bytes(good.replace(struct.pack("<f", 1.5), struct.pack("<f", float(bad))))
+            d = bk.save_details(self.saves / "a.dsv")
+            self.assertEqual((d["resource_multiplier"], d["dark_fog"], "error" in d), (None, True, False))
+            json.dumps(d, allow_nan=False)
+
     def test_bad_files(self):
         (self.saves / "x.dsv").write_bytes(b"PK\3\4 nothing like a save")
         self.assertFalse(bk.save_details(self.saves / "x.dsv")["magic_ok"])
@@ -2360,6 +2446,34 @@ class Import(WBase):
         for bad in ("../x", ".hidden", "a/b", ""):
             with self.assertRaises(bk.Fail):
                 self.w_.import_set(bad)
+
+    def test_a_time_ahead_of_the_clock(self):
+        """A save from a PC whose clock is ahead is not "still being copied" until the server's clock gets there."""
+        self.set_of(self.imp, "ahead", age=-3 * 3600)
+        os.utime(self.imp / "ahead.server", (time.time() + 3 * 3600,) * 2)
+        status = lambda: self.w_.scan()["sets"][0]["status"]
+        self.assertEqual(status(), "ok")
+        os.utime(self.imp / "ahead.server")  # one of its files is being written
+        self.assertEqual(status(), "copying")
+
+    def test_load_refused_after_the_import(self):
+        """import --load: the import is done, so its answer stays, and says why the save was not loaded."""
+        for flags in (["--json"], []):
+            self.set_of(self.imp, "mine", name="Mine")
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(bk.Worlds, "players_now", lambda w: 2):
+                rc, _ = quiet(bk.main, ["world", "import", "mine", f"--id=mine-{len(flags)}", "--load", "--now", *flags])
+            self.assertEqual(rc, 0)
+            self.assertIn(f"mine-{len(flags)}", self.w_.ids())
+            why = "2 player(s) are connected; they are disconnected by a switch now"
+            if flags:
+                r = json.loads(out.getvalue())
+                self.assertEqual((r["ok"], r["id"], r["load_error"]),
+                                 (True, "mine-1", {"error": "players-connected", "message": why}))
+                self.assertNotIn("load", r)
+            else:
+                self.assertEqual(out.getvalue(), f"Imported as save mine-0. It was not loaded: {why}\n")
+        self.assertIsNone(self.w_.request())
 
     def test_old_named_save_in_save_folder(self):
         self.set_of(self.saves, "_lastexit_")
@@ -2816,6 +2930,50 @@ class WorldCommands(WBase):
             proc.kill()
         self.pidfile.write_text(f"{os.getpid()}\n")  # a pid that is not server.sh is never signalled
         self.assertEqual(self.w().server_pid(), 0)
+
+    def test_idle_is_now_while_the_server_waits(self):
+        """Without a game nobody can be connected, and no keeper is there to carry out a request later."""
+        status = Path(self.tmp.name) / "status.json"
+        os.environ["DSP_STATUS_FILE"] = str(status)
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")
+        w = self.w()
+        w.make_world("two", "Two", "t")
+        mp = bk.Multiplayer(bk.Config())
+        hups = []
+        with mock.patch.object(bk.Worlds, "signal_server", lambda w: hups.append(1) or True), \
+                mock.patch.object(bk.Worlds, "server_pid", lambda w: 1):
+            for state, now in (("server-running", False), ("needs-attention", True), ("waiting-for-nebula", True)):
+                status.write_text(json.dumps({"state": state}))
+                for ask in (lambda: w.load("two"), lambda: w.restore_over(f"main/{name}"), lambda: mp.restart("idle")):
+                    hups.clear()
+                    r, err = quiet(ask)
+                    self.assertEqual((r["signalled"], len(hups)), (now, int(now)), state)
+                    self.assertIn("by console, now" if now else "once nobody has been connected for 5 minutes", err)
+            # A restart for the settings is one more go for a save that did not load, as Try again is.
+            self.assertNotIn("retry", w.state())
+            w.set_state(needs_attention={"world": "main", "error": "x", "at": 1})
+            quiet(mp.restart, "idle")
+            self.assertTrue(w.state()["retry"])
+
+    def test_stop_while_a_backup_is_checked(self):
+        folder = self.backups / "main" / "2026-12-01_10-00-00_manual_x"
+        folder.mkdir(parents=True)
+        with open(folder / "x.dsv", "wb") as f:
+            f.truncate(3 << 30)  # takes no room, and half a minute to read
+        p = subprocess.Popen([sys.executable, "-I", PATH, "world", "verify", f"main/{folder.name}", "--json"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=dict(os.environ))
+        try:
+            fds = Path(f"/proc/{p.pid}/fd")
+            for _ in range(400):
+                if any(os.path.realpath(x).endswith("x.dsv") for x in fds.iterdir()):
+                    break
+                time.sleep(0.05)
+            p.terminate()
+            out = p.communicate(timeout=20)[0]
+        finally:
+            p.kill()
+            p.wait()
+        self.assertEqual(json.loads(out), {"ok": False, "error": "refused", "message": "The check was stopped."})
 
 
 class KeeperWorlds(WBase):
@@ -3821,6 +3979,56 @@ class WorldExtras(WBase):
         self.assertEqual(w.request()["by"], "web")
         del cfg
 
+    def roll_back(self):
+        """A roll back of the running save that waits; the backup's name and the save's bytes."""
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")
+        was = (self.saves / "_lastexit_.dsv").read_bytes()
+        quiet(self.w().restore_over, f"main/{name}", now=True)
+        return name, was
+
+    def test_a_roll_back_that_fails_loads_the_save_there_is(self):
+        """No room, or a backup that cannot be read: the current save is untouched, so the server goes on with it."""
+        for err, why in ((OSError(28, "No space left on device"), "No space left on device"), (SystemExit("damaged"), "damaged")):
+            _, was = self.roll_back()
+            with mock.patch.object(bk, "unpack", side_effect=err):
+                r, log = quiet(self.w().apply)
+            self.assertEqual((r["applied"], r["error"]), (False, why))
+            self.assertIn(f"the restore did not happen: {why}", log)
+            w = self.w()
+            self.assertEqual(w.state()["switch_failed"]["error"], why)
+            self.assertIsNone(w.request())
+            self.assertEqual(quiet(w.apply, True)[0], {"applied": False})  # it starts
+            self.assertEqual((bk.newest_save(self.saves), (self.saves / "_lastexit_.dsv").read_bytes()), ("_lastexit_", was))
+
+    def test_a_roll_back_cut_short_is_said_and_not_repeated(self):
+        self.roll_back()
+        # Killed while it unpacks (nothing of Python's own end runs then).
+        code = ("import importlib.machinery, importlib.util, os, sys\n"
+                "l = importlib.machinery.SourceFileLoader('b', sys.argv[1])\n"
+                "b = importlib.util.module_from_spec(importlib.util.spec_from_loader('b', l)); l.exec_module(b)\n"
+                "b.unpack_it = lambda *a: os.kill(os.getpid(), 9)\n"
+                "b.lower_priority = lambda: None\n"
+                "b.main(['world', 'apply', '--json'])\n")
+        p = subprocess.run([sys.executable, "-B", "-c", code, PATH], env=dict(os.environ, DSP_AT_START="1"),
+                           stderr=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, -9)
+        left = list(self.saves.glob(".restore-*"))
+        self.assertEqual((len(left), self.w().request()["begun"]), (1, True))
+        (self.saves / f".restore-{os.getppid()}").mkdir()  # one that is at work
+        quiet(self.w().init)
+        self.assertEqual([p.name for p in self.saves.glob(".restore-*")], [f".restore-{os.getppid()}"])
+        r, _ = quiet(self.w().apply)
+        self.assertEqual((r["applied"], self.w().request()), (False, None))
+        self.assertIn("cut short", self.w().state()["switch_failed"]["error"])
+        self.assertIn("ask for it again", self.w().state()["switch_failed"]["error"])
+        self.assertEqual(bk.newest_save(self.saves), "_lastexit_")
+        # Asked for again, it is done, and nothing is said about it at the next start.
+        self.roll_back()
+        r, _ = quiet(self.w().apply)
+        self.assertEqual((r["applied"], bk.newest_save(self.saves), self.w().request()), (True, r["restored"], None))
+        quiet(self.w().apply, True)
+        self.assertNotIn("switch_failed", self.w().state())
+
 
 
 class SwitchSafety(Switch):
@@ -3997,6 +4205,13 @@ class SwitchSafety(Switch):
         self.assertEqual(quiet(self.w().failed, "still")[0], 3)  # fails again: waits, no loop
         r, _ = quiet(self.w().apply, True)
         self.assertIn("still", r["needs_attention"])
+        # A roll back meanwhile is one more go too, for what it restored; when that fails as well, it waits again.
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", bk.newest_save(self.saves))
+        quiet(self.w().restore_over, f"main/{name}", now=True)
+        self.assertTrue(quiet(self.w().apply)[0]["applied"])
+        self.assertNotIn("needs_attention", quiet(self.w().apply, True)[0])
+        self.assertEqual(quiet(self.w().failed, "the old one too")[0], 3)
+        self.assertIn("the old one too", quiet(self.w().apply, True)[0]["needs_attention"])
         self.w().loaded()
         self.assertNotIn("needs_attention", self.w().state())
 

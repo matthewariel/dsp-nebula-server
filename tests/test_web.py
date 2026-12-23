@@ -30,13 +30,14 @@ import unittest
 from importlib.machinery import SourceFileLoader
 import urllib.parse
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "bin" / "dsp-web"
 BACKUP = ROOT / "bin" / "dsp-backup"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_backup import dsv, full_dsv  # noqa: E402  (a save with every header field)
+from test_backup import bk, dsv, full_dsv  # noqa: E402  (a save with every header field)
 
 STUB = r'''#!/usr/bin/env python3
 import json, os, sys, time
@@ -252,7 +253,8 @@ class State(Web):
         st, h, s = self.req("GET", "/api/state")
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
         self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "join_port", "disk",
-                                  "versions", "job", "auth", "vnc", "rev", "speed", "backup", "notice", "stop"})
+                                  "versions", "job", "auth", "vnc", "rev", "speed", "backup", "backup_skipped",
+                                  "notice", "stop"})
         self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["join_port"], s["job"]),
                          ("on", None, False, None, 8469, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
@@ -281,6 +283,9 @@ class State(Web):
                          {"count": 0, "source": "log", "log": {"playing": 1, "joining": 1}})
         self.assertEqual([(r["name"], r["status"]) for r in p["list"]], [("Matt", "playing")])
         self.assertTrue(all(isinstance(r["since"], int) for r in p["list"]))
+        # A page that may not read the lists (another web site's name for this server) gets no names, only the numbers.
+        q = self.req("GET", "/api/state", host=f"evil.example:{self.port}")[2]["players"]
+        self.assertEqual(q, {k: v for k, v in p.items() if k != "list"})
         # Not set: players join on the game's own port. Set (Settings > Game, Game port): that port, at once.
         self.assertEqual(s["join_port"], 8471)
         p = subprocess.run([sys.executable, "-I", str(BACKUP), "settings", "set", "--json"],
@@ -297,6 +302,13 @@ class State(Web):
         (self.data / ".backup-state.json").write_text(json.dumps({"last_at": 1_800_001_200,
                                                                   "last_timed_at": 1_800_000_000}))
         self.assertEqual(self.req("GET", "/api/state")[2]["backup"], {"every": 60, "due": 1_800_003_600})
+        # Backups that could not be made (dsp-backup note_skip): since when, the latest one and why.
+        self.assertIsNone(self.req("GET", "/api/state")[2]["backup_skipped"])
+        cfg = SimpleNamespace(state=self.data / ".backup-state.json", last_skip="")
+        bk.note_skip(cfg, "hourly", "no room")
+        s = self.req("GET", "/api/state")[2]
+        self.assertEqual((s["backup_skipped"]["why"], s["backup_skipped"]["since"]), ("no room", s["backup_skipped"]["at"]))
+        self.assertLess(abs(s["backup_skipped"]["at"] - time.time()), 60)
         rev = s["rev"]
         self.post("/api/worlds/cancel")
         self.assertNotEqual(self.req("GET", "/api/state")[2]["rev"], rev)
@@ -690,6 +702,14 @@ class RealBackend(Web):
             st, _, out = self.post("/api/worlds/load", {"id": "two", "when": "now"})
             self.assertEqual((st, out["error"], out["players"]), (409, "players-connected", 1))
             self.assertFalse((self.data / ".world-request.json").exists())
+            # Import and load now, with the player on: imported all the same, and the answer says both.
+            full_dsv(self.worlds / "import" / "third.dsv")
+            st, _, out = self.post("/api/import", {"name": "third", "id": "third", "load": "now"})
+            job = Actions.wait_job(self, out["job"]["id"])
+            self.assertEqual((job["exit"], job["result"]["ok"], job["result"]["id"]), (0, True, "third"))
+            self.assertEqual(job["result"]["load_error"], {"error": "players-connected", "message":
+                             "1 player(s) are connected; they are disconnected by a switch now"})
+            self.assertIn("third", [x["id"] for x in self.req("GET", "/api/worlds")[2]["worlds"]])
             st, _, out = self.post("/api/worlds/load", {"id": "two"})
             self.assertEqual((st, out["requested"]["when"], out["requested"]["by"], out["signalled"]), (200, "idle", "web", False))
             s = self.req("GET", "/api/state")[2]
@@ -759,6 +779,14 @@ class RealBackend(Web):
             self.assertEqual((job["exit"], job["result"]["stem"]), (0, "_lastexit_"))
             st, _, scan = self.req("GET", "/api/import")
             self.assertEqual((st, scan["sets"]), (200, []))
+            # A backup whose save has a name of its own, in any language: checked and restored by its name.
+            full_dsv(self.saves / "\u6211\u7684 [v2].dsv", age=0)
+            job = Actions.wait_job(self, self.post("/api/backups/now")[2]["job"]["id"])
+            name = f"main/{job['result']['backup']}"
+            self.assertTrue(name.endswith("_manual_\u6211\u7684 [v2]"), name)
+            for path, body in (("verify", {}), ("restore", {"mode": "new", "id": "fourth"})):
+                job = Actions.wait_job(self, self.post(f"/api/backups/{path}", {"backup": name, **body})[2]["job"]["id"])
+                self.assertEqual((path, job["exit"]), (path, 0), job)
         finally:
             player.close()
             conn.close()

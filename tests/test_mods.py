@@ -464,6 +464,26 @@ class Plan(unittest.TestCase):
         rec = {"bad": [{"game": B, "nebula": "0.9.28", "at": 1e9 - 3600}]}
         self.assertEqual(self.p(nebula="0.9.28", needs=B, record=rec, now=1e9 + 30 * 24 * 3600)["action"], "keep")
 
+    def test_a_change_of_the_other_mods_that_did_not_load(self):
+        """The rollback put the old mods back: the server runs with them (never "wait": Nebula does support the game), and
+        starts as usual once the change is taken back."""
+        for why in ({"why": "crash", "at": 1e9 - 3600}, {}):
+            rec = {"bad": [{"game": A, "nebula": "0.9.27", **why}]}
+            r = self.p(others=["X-Y none \u2192 1.0.0"], record=rec)
+            self.assertEqual((r["action"], r["text"]), ("keep", "The last change of the mods did not load; staying with the "
+                                                       "ones installed. Held back: X-Y none \u2192 1.0.0"))
+            self.assertEqual(self.p(record=rec)["action"], "none")
+        rec["bad"][0].update(why="crash", at=1e9 - 25 * 3600)
+        self.assertEqual(self.p(others=["X-Y none \u2192 1.0.0"], record=rec)["action"], "mods")
+        # The same where Nebula is made for an older game and ran with this one; "mods": noted by the rollback.
+        behind = dict(game=B, needs=A)
+        rec = {"bad": [{"game": B, "nebula": "0.9.27", "mods": "nebula-NebulaMultiplayerMod X-Y"}]}
+        self.assertEqual(self.p(**behind, others=["X-Y none \u2192 1.0.0"], record=rec)["action"], "keep")
+        self.assertEqual([self.p(**behind, record=rec)[k] for k in ("action", "watch")], ["none", True])
+        # Without a change of the mods it was Nebula itself.
+        del rec["bad"][0]["mods"]
+        self.assertEqual(self.p(**behind, others=["X-Y none \u2192 1.0.0"], record=rec)["action"], "wait")
+
     def test_failed_game_update_waits_a_day(self):
         # No room, a sign-in needed, no download: not tried again at every check (each one is a restart).
         rec = {"steam": {"wanted": B, "had": "", "why": "Steam needs a new sign-in", "at": 1e9 - 3600}}

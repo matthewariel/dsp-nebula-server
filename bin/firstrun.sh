@@ -239,6 +239,8 @@ mods_install() {
   login_status mods
   # shellcheck disable=SC2086  # the spec is a list of package names
   if dsp-mods build /mods $spec; then
+    # The mods from before are kept: the first load of the new ones is watched (update_on_start).
+    if [[ -f /mods/.previous/managed.txt ]]; then mods_rebuilt=true; fi
     mkdir -p /mods/user
     [[ -e "$MODS_KEEP_NOTE" ]] || printf '%s\n' "Your own mods go in this folder: Thunderstore zip files as downloaded, plugin folders, or single .dll files." \
       "They are added at every server start. Players need the same mods." >"$MODS_KEEP_NOTE"
@@ -253,7 +255,12 @@ first_run() {
   local need_login=0 need_game=0 need_mods=0
   [[ -n "$(steam_exe)" && -f "$STEAM_DIR/config/loginusers.vdf" && ! -e "$SIGN_IN_MARK" ]] || need_login=1
   game_present || need_game=1
-  if mods_needed; then need_mods=1; fi
+  if mods_needed; then
+    if updates_on && mods_held; then
+      log "Mods: the server did not load with the mods set now, so it starts with the ones from before. Change back" \
+        "what you changed last (WebUI, Settings > Game > Extra mods, or Settings > Updates > Nebula version)."
+    else need_mods=1; fi
+  fi
   ((need_login + need_game + need_mods)) || return 0
   if ((need_game)) && [[ ! -w /game ]]; then die "No game in /game, and the folder is read-only, so Steam cannot download it there. Mount /game writable."; fi
   if ((need_mods)) && [[ ! -w /mods ]]; then die "No mods in /mods, and the folder is read-only, so they cannot be downloaded there. Mount /mods writable."; fi
