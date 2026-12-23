@@ -113,10 +113,29 @@ demo only once that release is out: otherwise visitors install less than they sa
 - `demo/moments.js` holds what is in the *Other moments* menu. Everything in there is made up: no real names, addresses
   or saves.
 - The demo never shows a place to type a Steam name, password or code.
-- `demo/preview.png` is the picture of a link to the demo, `assets/webui.png` the one in the README. Take them again when
-  the Server tab changes: `chromium --headless --hide-scrollbars --window-size=1200,630 --screenshot=demo/preview.png http://127.0.0.1:8000/demo/`.
+- `demo/preview.png` is the picture of a link to the demo. Take it again when the top of the Server tab changes:
+  `chromium --headless --hide-scrollbars --window-size=1200,630 --screenshot=demo/preview.png http://127.0.0.1:8000/demo/`.
 
-`.github/workflows/demo.yml` publishes it to GitHub Pages, by hand or with a release. It does nothing until Pages is switched on; the
+### The pictures in `docs/screenshots/`
+
+`scripts/screenshots.py` takes them from the demo, without its bar and notes, always with the same made-up evening. Run it when
+the page looks different, look at the five pictures, and commit them:
+
+```
+uv run --with playwright==1.66.1 playwright install chromium    # once
+uv run scripts/screenshots.py                                   # or only some: ... server saves
+```
+
+- **Never change their names or their size (1280x900).** A forum post shows them from the main branch and keeps the width and
+  height they had when it was written. `tests/test-repo.sh` checks it.
+- On the same PC only what changed on the page is different. Another version of the browser draws letters slightly
+  differently, which changes all five files.
+- The script stops when the edge of a picture cuts through a line of text: give that picture another window width in `PICTURES`.
+- The version in the header is `VERSION` in the script.
+
+### Publishing it
+
+`.github/workflows/demo.yml` publishes the demo to GitHub Pages, by hand or with a release. It does nothing until Pages is switched on; the
 steps are at the top of that file.
 
 ## Licence

@@ -72,6 +72,28 @@ check "compose uses the image" 'grep -q "image: $image:latest" docker-compose.ym
 old="$(git ls-files -z --cached --others --exclude-standard 2>/dev/null | xargs -0 grep -l -E 'dsp-nebula-docker|matthewariel/dsp-server|ghcr\.io/[a-z]+/dsp-server' -- 2>/dev/null | grep -v '^tests/test-repo.sh$' || true)"
 check "no old repository or image names (${old//$'\n'/ })" '[[ -z "$old" ]]'
 
+# --- docs/screenshots (scripts/screenshots.py): a forum post shows these five files live from the main branch and keeps the
+# width and height they had when it was written. Another name leaves a hole there, another size shows them squeezed.
+shots_problem="$(python3 - <<'PY'
+import struct
+from pathlib import Path
+names, folder, out = ["backups", "saves", "server", "settings", "setup"], Path("docs/screenshots"), []
+got = sorted(p.name for p in folder.glob("*"))
+if got != [f"{n}.png" for n in names]:
+    out.append(f"the files are {', '.join(got) or 'missing'}, not {', '.join(names)} (.png)")
+for p in sorted(folder.glob("*.png")):
+    d = p.read_bytes()
+    size = struct.unpack(">II", d[16:24]) if d[:8] == b"\x89PNG\r\n\x1a\n" else "no PNG"
+    if size != (1280, 900):
+        out.append(f"{p.name} is {size}, not 1280x900")
+    if len(d) >= 300_000:
+        out.append(f"{p.name} has {len(d)} bytes, not below 300000")
+print("; ".join(out))
+PY
+)"
+check "docs/screenshots: five names, 1280x900, below 300 kB. They must never change: a forum post shows these files from main and keeps the size of its first day${shots_problem:+ ($shots_problem)}" '[[ -z "$shots_problem" ]]'
+check "README shows the five screenshots" '[[ "$(grep -oE "\(docs/screenshots/[a-z]+\.png\)" README.md | sort -u | wc -l)" == 5 ]]'
+
 # --- icon: assets/icon.png (see assets/ICON.md): a PNG, square, 256x256, small, not animated (no acTL chunk).
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 icon_size() { python3 -c 'import struct, sys; d = open(sys.argv[1], "rb").read(24); print("%dx%d" % struct.unpack(">II", d[16:24]))' "$1"; }
@@ -496,7 +518,7 @@ check "image: dsp-stop is copied, executable and looked for" 'grep -qE "^COPY .*
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup bin/dsp-web bin/dsp-notice bin/dsp-stop scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/test_notice.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web bin/dsp-notice bin/dsp-stop scripts/check-icon.py scripts/screenshots.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/test_notice.py tests/test_demo.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse

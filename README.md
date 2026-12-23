@@ -9,7 +9,28 @@ It is a headless server that uses the [Nebula multiplayer mod](https://github.co
 under Wine, next to a real Steam client. Made and tested on Unraid; the same image runs on other Linux
 Docker hosts (see [Other Docker hosts](#other-docker-hosts)).
 
-![The WebUI's Server tab with made-up data: the join address, the game speed, the running save, two players and the server log](assets/webui.png)
+![The WebUI's Server tab: the join address, the game speed, the running save, two players and the server log](docs/screenshots/server.png)
+
+<details>
+<summary>More pictures: setup, saves, backups, settings</summary>
+
+The first start: every step is listed, and the game download shows its speed and the time left.
+
+![The setup page in the middle of the game download](docs/screenshots/setup.png)
+
+Saves: load another one, start a new one, rename or delete.
+
+![The Saves tab with three saves, the running one on top](docs/screenshots/saves.png)
+
+Backups: go back to one, or restore it as a separate copy.
+
+![The Backups tab with the list of a save's backups](docs/screenshots/backups.png)
+
+Settings: change them here instead of in the container's template.
+
+![The Settings tab: worker threads, Steam offline mode, the game port and extra mods](docs/screenshots/settings.png)
+
+</details>
 
 <!-- When the demo is online (.github/workflows/demo.yml), put its link here:
 **[Try the WebUI in your browser](https://matthewariel.github.io/dsp-nebula-server/demo/)**: a demo with a pretend server, nothing to install.
