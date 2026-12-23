@@ -59,7 +59,7 @@ failed start. With the WebUI on, "closes" means the Steam window's relay ends an
 | Field | Meaning |
 |---|---|
 | `state` | What happens now, see below. |
-| `detail` | An optional short text, such as `40% of 1.9 GB`. Never an account name. |
+| `detail` | An optional short text, such as `40% of 1.9 GB · 240 Mbps · about 40 s left` (the speed is worked out from how the download folder grew in the last 15 seconds; Steam logs none). Never an account name. |
 | `since` | When the line was written (seconds since 1970). |
 | `step` | The step of the page's list the state belongs to. For `failed` and `steam-stopped`: the step that was under way. |
 | `step_since` | When that step began. The page shows the time spent in it; the health check reads it. |
@@ -864,7 +864,7 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 
 | Endpoint | Body | Runs |
 |---|---|---|
-| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed}` |
+| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions {image, game, nebula}, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed}`. An `image` that starts with `dev-` makes the page gold with a DEV BUILD tag; `--setup-only` sends only that version |
 | `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups` (+ `at`: each backup's time in seconds since 1970), `world scan`, `settings show`, in-process |
 | `GET /api/log` | | the server log and the game's key lines (see Server log) |
 | `GET /api/logs.tar.gz` | | the support bundle, streamed (see Support bundle) |

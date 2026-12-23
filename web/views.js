@@ -289,6 +289,17 @@ export function joinView(state, host) {
   };
 }
 
+// A dev build (its image version is dev-<commit>; releases are x.y.z): the page then has a gold name with a DEV BUILD tag.
+// title and icon are the browser tab's: the orbit mark in the page's colour.
+export function brandView(state) {
+  const image = state && state.versions && state.versions.image;
+  const dev = typeof image === 'string' && image.startsWith('dev-');
+  const c = dev ? '%23ffd75e' : '%2338c8ff';
+  const ring = (turn) => `<ellipse cx='18' cy='18' rx='16' ry='6' fill='none' stroke='${c}' stroke-width='2.4' transform='rotate(${turn} 18 18)'/>`;
+  return { dev, title: `${dev ? 'DEV · ' : ''}DSP Nebula server`,
+    icon: `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'><circle cx='18' cy='18' r='7' fill='${c}'/>${ring(0)}${ring(60)}</svg>` };
+}
+
 // The header: the line under the brand, the versions on the right, and the status badge.
 const BADGE_OF = { 'server-running': ['Running', 'ok'], 'needs-attention': ['Needs attention', 'bad'],
   failed: ['Needs attention', 'bad'], 'steam-stopped': ['Needs attention', 'bad'], 'rolled-back': ['Starting', 'warn'],

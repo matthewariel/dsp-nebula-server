@@ -1027,7 +1027,8 @@ class SetupOnly(Web):
         self.assertEqual(self.req("GET", "/status.json")[2]["state"], "waiting-for-sign-in")
         st, _, s = self.req("GET", "/api/state")
         self.assertEqual((st, s["webui"], s["vnc"], set(s)), (200, "setup-only", True,
-                                                              {"v", "now", "webui", "status", "auth", "vnc", "rev", "notice"}))
+                                                              {"v", "now", "webui", "status", "auth", "vnc", "rev", "notice", "versions"}))
+        self.assertEqual(set(s["versions"]), {"image"})
         for p in ("/api/worlds", "/api/backups", "/api/import", "/api/settings"):
             self.assertEqual(self.req("GET", p)[0], 404, p)
         for p in ("/api/worlds/new", "/api/worlds/load", "/api/backups/now", "/api/settings", "/api/pin"):

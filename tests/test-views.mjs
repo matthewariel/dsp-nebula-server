@@ -548,6 +548,12 @@ const hv = V.headerView(S('server-running', { versions: { image: '1.1.0', game: 
   speed: { running_since: now - 3 * 3600 - 12 * 60 }, backup: { every: 60, due: now + 22 * 60 } }), now, 'tower');
 eq('header: facts, versions, badge', { facts: 'tower · port 8469 · up 3h 12m · next backup in 22 min', image: 'dsp-nebula 1.1.0', nebula: 'Nebula 0.9.27 · for DSP 0.10.35.29659', badge: { label: 'Running', tone: 'ok' } }, hv);
 // The game port: the setting (state.join_port) wins over the game's own port; the header and the Server tab use it.
+eq('brand: only dev-... is a dev build', [true, false, false, false, false, false],
+  ['dev-cc0893c', '1.2.0', '', 'my-dev-build', null, 7].map((image) => V.brandView({ versions: { image } }).dev));
+eq('brand: before the first answer', false, V.brandView(null).dev);
+eq('brand: the tab says it too', ['DEV · DSP Nebula server', 'DSP Nebula server'], ['dev-1', '1.2.0'].map((image) => V.brandView({ versions: { image } }).title));
+eq('brand: gold and blue marks', [true, true], [['dev-1', 'ffd75e'], ['1.2.0', '38c8ff']].map(([image, c]) => {
+  const i = V.brandView({ versions: { image } }).icon; return i.startsWith('data:image/svg+xml,') && i.includes(`%23${c}`) && !/[#"\n]/.test(i); }));
 eq('header: the game port', 'tower · port 8460', V.headerView(S('server-starting', { port: 8469, join_port: 8460 }), now, 'tower').facts);
 eq('game port: setting, game port, default', [8460, 8470, 8469, 8469],
   [V.joinPort({ port: 8469, join_port: 8460 }), V.joinPort({ port: 8470 }), V.joinPort(null), V.joinPort({ port: 0, join_port: 'x' })]);
