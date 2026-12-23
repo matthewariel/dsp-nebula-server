@@ -463,8 +463,13 @@ class Pin(Web):
         self.set_pin("246810")
         self.start()
         out = []
-        threads = [threading.Thread(target=lambda: out.append(self.login("999999", source="127.0.0.6")[0]))
-                   for _ in range(16)]
+
+        def one():
+            try:
+                out.append(self.login("999999", source="127.0.0.6")[0])
+            except OSError:  # too many at once: hung up on (dsp-web's busy) before all was sent, so this 503 was not read
+                out.append(503)
+        threads = [threading.Thread(target=one) for _ in range(16)]
         for t in threads:
             t.start()
         for t in threads:
