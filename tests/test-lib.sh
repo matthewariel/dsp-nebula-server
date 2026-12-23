@@ -716,13 +716,16 @@ na="$(sed -n '/^needs_attention() {$/,/^}$/p' "$srv")"
 fake_bin="$tmp/na-bin"; mkdir -p "$fake_bin"
 out="$( (
   LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=()
+  mkdir -p "$tmp/na"; echo '{"state":"server-loading","step":"server-start","step_since":1000}' >"$LOGIN_STATUS_FILE"
   eval "$na"; restart_self() { exec "$fake_bin/again" "$@"; }
   printf '#!/bin/bash\necho "again attention=[$DSP_NEEDS_ATTENTION] restart=$DSP_RESTART"\n' >"$fake_bin/again"; chmod +x "$fake_bin/again"
-  me=$BASHPID; ( sleep 0.5; kill -HUP "$me" ) &
+  me=$BASHPID; ( sleep 0.5; cp "$LOGIN_STATUS_FILE" "$tmp/na/waiting.json"; kill -HUP "$me" ) &
   needs_attention "world x did not load"
 ) 2>&1)"
 eq "needs attention: HUP starts again" "again attention=[] restart=switch" "$(tail -n 1 <<<"$out")"
-eq "needs attention: on the page" "needs-attention|world x did not load|world x did not load" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"] + "|" + d["needs_attention"])' "$tmp/na/status.json")"
+eq "needs attention: on the page" "needs-attention|world x did not load|world x did not load" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"] + "|" + d["needs_attention"])' "$tmp/na/waiting.json")"
+eq "needs attention: the start after it counts its time from now, not from before the wait" "server-starting||yes" \
+  "$(python -c 'import json, sys, time; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["needs_attention"] + "|" + ("yes" if time.time() - d["step_since"] < 60 else "no"))' "$tmp/na/status.json")"
 rc=0; ( LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=(); eval "$na"; me=$BASHPID; ( sleep 0.5; kill -TERM "$me" ) & needs_attention "x" ) >/dev/null 2>&1 || rc=$?
 eq "needs attention: a stop ends it" 0 "$rc"
 # Two signals close together: the sleep is gone when the second one ends it (this kill says so every time), and that

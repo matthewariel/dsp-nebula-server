@@ -98,6 +98,8 @@ needs_attention() {
   if [[ "${restart_for:-}" == switch ]]; then kill "$pid" 2>/dev/null || true; fi
   wait "$pid" 2>/dev/null || true
   if [[ "${restart_for:-}" == switch ]]; then
+    # The wait may have taken hours: step_since starts anew, or the page and the health check count them to this start.
+    DSP_NEEDS_ATTENTION=""; rm -f "$LOGIN_STATUS_FILE"; login_status server-starting "Getting ready to start"
     DSP_NEEDS_ATTENTION="" DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "${script_args[@]}"
   fi
