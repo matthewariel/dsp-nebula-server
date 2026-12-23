@@ -188,6 +188,7 @@ export function stopBanner(state, now) {
   const newest = n.save ? ` The newest complete save from before is ${n.save}${at(n.save_at)}.` : '';
   let then;
   if (got.chosen === 'switch') then = `Another save runs now.${n.world ? newest.replace('save from before', `save of ${n.world}`) : newest}`;
+  else if (got.chosen === 'NEW') then = `A new game was started, as the NEW_GAME variable asks.${newest}`;
   else if (got.chosen) then = `The server loaded ${got.save}, as the ${got.chosen} variable asks.${newest}`;
   else if (!got.save) then = 'There was no complete save, so a new game was started.';
   else {
@@ -790,6 +791,8 @@ export function can(state, action, world) {
     if (s === 'stopping' || stopOf(state).asked) return no('The server is stopping already.');
     if (s === 'stopped') return no('The server is stopped.');
     if (busySwitch(state) || (req && req.when === 'now')) return no('A switch is under way; wait until the save has loaded.');
+    // The save and the end of the game before a restart of its own (server.sh, stop_step).
+    if (s === 'server-starting' && /^(Saving|Closing)/.test(state.status.detail || '')) return no('The server is restarting; try again once it runs.');
     if (s !== 'server-running') return no('No save is loaded, so there is nothing to save.');
     if (job && ['import', 'restore'].includes(state.job.kind)) return no('An import or a restore is running; wait until it is done.');
     return { ok: true, why: '' };

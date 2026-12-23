@@ -222,8 +222,8 @@ outcome in `data/.stop-state.json` (under `data/.stop.lock`):
   request (killed between the save's last byte and the next look). `why`: `docker` (`saving` with a stop of the container),
   `wait`, `failed`, or `interrupted` (killed during a restart of its own, without a stop request: no advice about Docker).
   `lost`: at most so many seconds of play, from the newest whole save, or this run's start when that is later, to the request.
-  Then `dsp-stop loaded STEM [SAVE|RESTORE]`, once the save is chosen, adds `loaded` {`save`, `at`, `chosen`} and logs
-  one line. A `note` goes with *Dismiss*, or with the next stop of the container or *Save and stop* that saved; a restart of the
+  Then `dsp-stop loaded STEM [SAVE|RESTORE|NEW]`, once the save is chosen, adds `loaded` {`save`, `at`, `chosen`} and logs
+  one line (`NEW`: a new game although there are saves, `NEW_GAME_FORCE=1`). A `note` goes with *Dismiss*, or with the next stop of the container or *Save and stop* that saved; a restart of the
   server's own that saved leaves it, since it says nothing about Docker's time.
 - `time_set`: *I have set it*. A `docker` note clears it.
 
@@ -247,7 +247,8 @@ updates are looked for). A stop of the container ends it with exit code 0.
   update or switch signalled at the same moment.
 - The two files in `/tmp` are removed at every start, so a restarted container starts the server.
 - A stop of the container that comes while any save is under way (Save and stop, a restart, a switch) lets that one
-  finish, Steam closed properly too, and then ends (`stop`, `stop_end`) instead of asking the game a second time.
+  finish, Steam closed properly too, and then ends (`stop`, `stop_end`) instead of asking the game a second time. One
+  that comes after the save, just before the script starts again, ends it too (`stop_end` sets that trap first).
 - Refused: while an import or a restore job runs (it may load a save when it is done), and a load or roll back while the
   state is `stopping`.
 
@@ -921,7 +922,7 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 
 | Endpoint | Body | Runs |
 |---|---|---|
-| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed, stop}`. `stop`: `{note, hint, ended, asked, timeout, unraid}` (see [Stop time-outs](#stop-time-outs)); `ended` only in the state `stopped`: `{ok, save, at, size, next}` or `{ok: false, why, wait, next}`, `next` being the save a start loads |
+| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed, stop}`. `stop`: `{note, hint, ended, asked, timeout, unraid}` (see [Stop time-outs](#stop-time-outs)); `ended` only in the state `stopped`: `{ok, save, at, size, next}` or `{ok: false, why, wait, next}`, `next` being the save a start loads; null when `.last-stop.json` has no final stage (it could not be written), and the page then points to the log |
 | `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups` (+ `at`: each backup's time in seconds since 1970), `world scan`, `settings show`, in-process |
 | `GET /api/log` | | the server log and the game's key lines (see Server log) |
 | `GET /api/logs.tar.gz` | | the support bundle, streamed (see Support bundle) |

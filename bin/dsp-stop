@@ -9,7 +9,8 @@ may not get the time it needs.
   dsp-stop time-set [--json]          "I have set it": hides the hint about Unraid's stop timeout, until a stop is cut off.
  internal (server.sh, at each start):
   dsp-stop judge                      reads what the last stop left behind (data/.last-stop.json) before any save moves.
-  dsp-stop loaded STEM [WHY]          the save this start loads, for the banner and one log line. WHY: SAVE or RESTORE.
+  dsp-stop loaded STEM [WHY]          the save this start loads, for the banner and one log line. WHY: SAVE or RESTORE
+                                      (named by that variable), or NEW: a new game, though there are saves (NEW_GAME).
 
 data/.last-stop.json is written by server.sh at the stop itself (stop_record), whole or not at all, and says how far
 the stop came: {"v": 1, "by": container|webui|switch|restore|restart|update, "docker": a stop request came from outside,
@@ -170,8 +171,8 @@ class Stops:
         self.last.unlink(missing_ok=True)
 
     def loaded(self, stem, chosen=""):
-        """The save this start loads: into a new note, and one log line. CHOSEN: SAVE or RESTORE named it, so it is not
-        the save that was missing; switch: another save runs now (told by the world)."""
+        """The save this start loads: into a new note, and one log line. CHOSEN: SAVE or RESTORE named it, or NEW_GAME
+        asked for a new game (NEW), so it is not for want of a save; switch: another save runs now (told by the world)."""
         note = self.state()["note"]
         if not note or note.get("loaded"):
             return
@@ -198,6 +199,8 @@ class Stops:
         at = f" from {time.strftime('%Y-%m-%d %H:%M', time.localtime(got['at']))}" if got["at"] else ""
         if got["chosen"] == "switch":
             out += f"; {self.cfg.world} is loaded now"
+        elif got["chosen"] == "NEW":
+            out += "; starting a new game, as NEW_GAME asks"
         elif got["chosen"]:
             out += f"; loading {name}, as {got['chosen']} asks"
         else:
@@ -247,24 +250,30 @@ class Stops:
         return {"took": None, "size": size} if size > BIG else None
 
     def result(self):
-        """How Save and stop ended: {ok, save, at, size} or {ok: false, why, wait}; next: {save, at}, what a start loads."""
+        """How Save and stop ended: {ok, save, at, size} or {ok: false, why, wait}; next: {save, at}, what a start loads.
+        None when there is no final record (it could not be written: a full disk): the save may still be good."""
         raw = self.last_stop() or {}
         stem, at = self.newest()
         nxt = {"save": stem, "at": at and int(at)}
         if raw.get("stage") == "saved" and raw.get("saved"):
             return {"ok": True, "save": self.bk.LAST_EXIT, "at": int(raw["saved"]), "size": raw["size"], "next": nxt}
-        return {"ok": False, "why": "wait" if raw.get("stage") == "wait-over" else "failed", "wait": raw.get("wait"),
-                "next": nxt}
+        if raw.get("stage") in ("wait-over", "failed"):
+            return {"ok": False, "why": "wait" if raw["stage"] == "wait-over" else "failed", "wait": raw["wait"], "next": nxt}
+        return None
 
     # -- Save and stop, Start server
 
     def why_not(self):
         """(code, message) when Save and stop cannot be done now, or None."""
-        status = read_small(STATUS_FILE).get("state")
+        now = read_small(STATUS_FILE)
+        status = now.get("state")
         if status == "needs-attention":
             return "refused", "No save is running, so there is nothing to save."
         if status == "switching":
             return "busy", "A switch is under way; wait until the save has loaded."
+        if status == "server-starting" and str(now.get("detail")).startswith(("Saving", "Closing")):
+            # The save and the end of the game before a restart of its own (server.sh, stop_step).
+            return "busy", "The server is restarting; try again once it runs."
         if status != "server-running":
             return "refused", "The server has not loaded a save yet, so there is nothing to save."
         w = self.bk.Worlds(self.cfg, self.env)
@@ -333,7 +342,7 @@ def main(argv):
         if args == ["judge"]:
             s.judge()
             return 0
-        if len(args) in (2, 3) and args[0] == "loaded" and (args[2:] or [""])[0] in ("", "SAVE", "RESTORE"):
+        if len(args) in (2, 3) and args[0] == "loaded" and (args[2:] or [""])[0] in ("", "SAVE", "RESTORE", "NEW"):
             s.loaded(args[1], (args[2:] or [""])[0])
             return 0
         if args == ["save"]:

@@ -2559,6 +2559,45 @@ class StopCutOff(WholeServer):
         self.assertEqual((self.last()["by"], self.last()["docker"], self.last()["stage"]), ("restart", True, "saved"))
         self.assertEqual(len(self.loads()), 1)  # not started again
 
+    def test_docker_stop_at_the_last_moment_of_an_own_restart(self):
+        """The save is done and the server is about to start itself again: a stop that comes then still ends it."""
+        # restart_self removes the pid file last: this rm sends the stop at that moment, once.
+        (self.b / "bin" / "rm").write_text(f'''#!/bin/bash
+if [[ "$*" == *dsp-server.pid && -f "$FAKE/term" ]]; then {shutil.which("rm")} "$FAKE/term"; kill -TERM "$PPID"; fi
+exec {shutil.which("rm")} "$@"
+''')
+        (self.b / "bin" / "rm").chmod(0o755)
+        self.start()
+        for n, (what, ask) in enumerate((
+                ("new settings", lambda: self.post("/api/restart", {"when": "now"})),
+                ("apply the update", lambda: os.kill(self.server.pid, signal.SIGUSR1)),
+                ("switch saves", lambda: self.post("/api/worlds/load", {"id": "two", "when": "now"}))), 1):
+            self.boot()
+            (self.fake / "term").write_text("")
+            ask()
+            self.assertEqual(self.ends()[0], 0, what)
+            self.assertFalse((self.fake / "term").exists())
+            self.assertIn(what, self.output())
+            self.assertEqual(len(self.loads()), n, what)  # not started again
+        self.boot()
+        self.assertEqual((self.loads()[-1], self.info()["note"]), ("two", None))  # the switch was not lost
+
+    def test_new_game_on_purpose_after_a_cut_off_stop(self):
+        self.start()
+        self.game(save=6)
+        self.boot()
+        self.term()
+        self.until(self.write_begun)
+        self.kill()
+        self.game()
+        self.boot(NEW_GAME="1", NEW_GAME_FORCE="1")
+        self.assertEqual(self.loads()[-1], "(new)")
+        note = self.info()["note"]
+        self.assertEqual((note["save"], note["loaded"]["save"], note["loaded"]["chosen"]), ("_autosave_0", "", "NEW"))
+        line = next(x for x in self.output().splitlines() if "WARNING: Stop" in x)
+        self.assertIn("starting a new game, as NEW_GAME asks", line)
+        self.assertNotIn("no whole save", line)
+
 
 class SaveAndStop(WholeServer):
     wait_job = Actions.wait_job
@@ -2578,6 +2617,8 @@ class SaveAndStop(WholeServer):
         self.assertEqual((end["ok"], end["save"], end["size"]), (True, "_lastexit_", 60000))
         self.assertLess(abs(end["at"] - time.time()), 30)
         self.assertFalse((self.fake / "steam.pid").exists())
+        self.assertIn("Stop requested: asking the game to save\n", self.output())  # the container does not exit
+        self.assertNotIn("save and exit", self.output())
         # Nothing starts it by surprise: the signals of the keeper and of a restart, and what is refused with a reason.
         for sig in (signal.SIGHUP, signal.SIGUSR1, signal.SIGUSR2):
             os.kill(self.server.pid, sig)
@@ -2607,6 +2648,48 @@ class SaveAndStop(WholeServer):
         self.boot()
         self.assertEqual(self.loads()[-1], "_lastexit_")
         self.assertEqual(len(self.loads()), 4)
+
+    def test_signals_close_together_do_not_end_it(self):
+        self.start()
+        self.boot()
+        self.post("/api/stop")
+        self.until("stopped")
+        time.sleep(0.3)
+        for gap in (0.0005, 0.0005, 0.0005, 0.001, 0, 0.0003, 0.0007, 0.002):
+            for sig in (signal.SIGHUP, signal.SIGHUP, signal.SIGUSR1):
+                os.kill(self.server.pid, sig)
+                time.sleep(gap)
+            time.sleep(0.15)
+            self.assertIsNone(self.server.poll(), (gap, self.server.returncode))
+        self.assertEqual(self.state_now(), "stopped")
+        # The container's stop right after Start server.
+        (self.b / "run" / "dsp-start").write_text("{}")
+        os.kill(self.server.pid, signal.SIGHUP)
+        time.sleep(0.005)
+        self.term()
+        self.assertEqual(self.ends()[0], 0)
+        self.assertEqual(len(self.loads()), 1)
+
+    def test_no_record_of_the_stop(self):
+        """The note about the stop cannot be written (a full disk), but the save was: neither "saved" nor "not saved"."""
+        self.start()
+        tmp = self.data / ".last-stop.json.tmp"
+        for when in ("from the start", "after its first stage"):
+            self.game(save=1.5)
+            self.boot()
+            if when == "from the start":
+                tmp.mkdir()
+            self.post("/api/stop")
+            if when != "from the start":
+                self.until(self.write_begun)
+                tmp.mkdir()
+            self.until("stopped")
+            self.assertEqual(json.loads(self.status.read_text())["detail"], "Saved and stopped")
+            self.assertEqual((self.last() or {}).get("stage"), None if when == "from the start" else "saving", when)
+            self.assertIsNone(self.info()["ended"], when)
+            self.term()
+            self.assertEqual(self.ends()[0], 0)
+            tmp.rmdir()
 
     def test_pending_requests_wait_for_the_start(self):
         self.env["UPDATE_IDLE_SECONDS"] = "600"
@@ -2675,6 +2758,10 @@ class SaveAndStop(WholeServer):
         self.assertEqual(self.ends()[0], 0)
         last = self.last()
         self.assertEqual((last["by"], last["docker"], last["stage"]), ("webui", True, "saved"))
+        # It ends, so nothing says that it stays up.
+        self.assertIn("Stop requested: not starting again", self.output())
+        self.assertNotIn("stay up", self.output())
+        self.assertEqual(self.state_now(), "stopping")
         self.assertFalse((self.fake / "steam.pid").exists())
         self.boot()
         self.assertEqual((self.loads(), self.info()["note"]), (["_autosave_0", "_lastexit_"], None))
@@ -2848,6 +2935,13 @@ class StopFacts(Web):
             self.set_status(state)
             out = json.loads(self.run_stop("save", "--json", DSP_STATUS_FILE=str(self.status)).stdout)
             self.assertEqual((out["ok"], out["error"]), (False, code), state)
+        # A restart of its own is saving right now: "nothing to save" would be wrong.
+        for detail, code, word in (("Saving before the update", "busy", "is restarting"), ("Closing Steam", "busy", "is restarting"),
+                                   ("Starting Steam", "refused", "nothing to save"), ("Stopping the load", "refused", "nothing to save")):
+            self.set_status("server-starting", detail=detail)
+            out = json.loads(self.run_stop("save", "--json", DSP_STATUS_FILE=str(self.status)).stdout)
+            self.assertEqual(out["error"], code, detail)
+            self.assertIn(word, out["message"])
         self.assertFalse((self.b / "save-stop").exists())
         self.assertEqual(self.run_stop("nonsense").returncode, 2)
 

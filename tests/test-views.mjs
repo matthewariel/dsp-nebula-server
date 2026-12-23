@@ -128,6 +128,8 @@ eq('banners: order', ['needs-attention', 'switch-failed', 'readonly'], ids(V.ban
     .endsWith(`The server loaded mine, as the SAVE variable asks. The newest complete save from before is _autosave_0 from ${at}.`));
   eq('cut off: another save runs now', true, ban(note({ loaded: { save: 'two', at: 5, chosen: 'switch' } })).text.endsWith(`Another save runs now. The newest complete save of main is _autosave_0 from ${at}.`));
   eq('cut off: no save at all', true, ban(note({ save: '', loaded: { save: '', at: null, chosen: '' } })).text.endsWith('There was no complete save, so a new game was started.'));
+  eq('cut off: a new game was asked for', true, ban(note({ loaded: { save: '', at: null, chosen: 'NEW' } })).text
+    .endsWith(`A new game was started, as the NEW_GAME variable asks. The newest complete save from before is _autosave_0 from ${at}.`));
   for (const [why, by, word] of [['wait', 'container', 'Stop wait (90 s)'], ['failed', 'restart', 'at the last restart'], ['interrupted', 'update', 'at the last update']]) {
     b = ban(note({ why, by, wait: 90 }));
     eq(`not saved (${why}): says so, no advice to change Docker`, [true, false], [b.text.includes(word), JSON.stringify(b.how || '').includes('Docker stop timeout')]);
@@ -154,6 +156,8 @@ eq('banners: order', ['needs-attention', 'switch-failed', 'readonly'], ids(V.ban
   eq('save and stop: not otherwise, with the reason', ['No save is loaded, so there is nothing to save.', 'No save is loaded, so there is nothing to save.', 'No save is loaded, so there is nothing to save.',
     'A switch is under way; wait until the save has loaded.', 'The server is stopping already.', 'The server is stopped.'],
   ['game-download', 'waiting-for-sign-in', 'server-loading', 'switching', 'stopping', 'stopped'].map((s) => why(s).why));
+  eq('save and stop: a restart that is saving right now says so', ['The server is restarting; try again once it runs.', 'The server is restarting; try again once it runs.', 'No save is loaded, so there is nothing to save.'],
+    ['Saving before the update', 'Closing Steam', 'Starting Steam'].map((detail) => why('server-starting', { status: { state: 'server-starting', detail } }).why));
   eq('save and stop: not twice, not during a switch or an import', [false, false, false, true], [why('server-running', { stop: stop({ asked: true }) }).ok,
     why('server-running', { world: { active: 'a', request: { to: 'b', when: 'now' } } }).ok, why('server-running', { job: { running: true, kind: 'import' } }).ok,
     why('server-running', { job: { running: true, kind: 'backup' }, world: { active: 'a', request: { to: 'b', when: 'idle' } } }).ok]);

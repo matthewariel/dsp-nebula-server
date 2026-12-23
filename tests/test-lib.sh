@@ -714,6 +714,19 @@ eq "needs attention: HUP starts again" "again attention=[] restart=switch" "$(ta
 eq "needs attention: on the page" "needs-attention|world x did not load|world x did not load" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"] + "|" + d["needs_attention"])' "$tmp/na/status.json")"
 rc=0; ( LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=(); eval "$na"; me=$BASHPID; ( sleep 0.5; kill -TERM "$me" ) & needs_attention "x" ) >/dev/null 2>&1 || rc=$?
 eq "needs attention: a stop ends it" 0 "$rc"
+# Two signals close together: the sleep is gone when the second one ends it (this kill says so every time), and that
+# must not end the script (set -e).
+na_twice() {
+  ( set -euo pipefail
+    LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=(); eval "$na"; restart_self() { echo again; exit 0; }
+    me=$BASHPID; ( sleep 0.5; command kill "-$1" "$me" ) &
+    kill() { command kill "$@"; return 1; }
+    needs_attention "x" ) 2>/dev/null
+}
+rc=0; out="$(na_twice HUP)" || rc=$?
+eq "needs attention: a second HUP does not end it" "0 again" "$rc $(tail -n 1 <<<"$out")"
+rc=0; na_twice TERM >/dev/null || rc=$?
+eq "needs attention: a stop right after a HUP ends it with 0" 0 "$rc"
 # status.json carries the world fields, as valid JSON whatever the text
 ( DSP_WORLD=main DSP_SWITCHING=two DSP_SWITCH_FAILED=$'b did not load: "x"\\y\nz' DSP_NEEDS_ATTENTION="" login_status switching "Saving" )
 eq "status: world fields" 'switching|server-start|main|two|b did not load: xy z|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print("|".join(str(d[k]) for k in ("state", "step", "world", "switching", "switch_failed", "needs_attention")))' "$LOGIN_STATUS_FILE")"

@@ -90,10 +90,11 @@ needs_attention() {
   restart_for=""
   sleep infinity &
   pid=$!
+  # `|| true`: after another signal the sleep is gone already, and a failed kill would end this script (set -e).
   # shellcheck disable=SC2064  # the pid is meant to be filled in now
-  trap "kill $pid 2>/dev/null; exit 0" TERM INT
+  trap "kill $pid 2>/dev/null || true; exit 0" TERM INT
   # shellcheck disable=SC2064
-  trap "restart_for=switch; kill $pid 2>/dev/null" HUP
+  trap "restart_for=switch; kill $pid 2>/dev/null || true" HUP
   wait "$pid" 2>/dev/null || true
   if [[ "$restart_for" == switch ]]; then
     DSP_NEEDS_ATTENTION="" DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
@@ -232,7 +233,8 @@ fi
 # After a stop that was cut off, the banner and one log line name the save that loads instead.
 if [[ "$mode" == server && -f /data/.stop-state.json ]]; then
   chosen=""
-  if [[ -n "$restored" ]]; then chosen=RESTORE; elif [[ -n "$save_stem" ]]; then chosen=SAVE; fi
+  if [[ -n "$restored" ]]; then chosen=RESTORE; elif [[ -n "$save_stem" ]]; then chosen=SAVE
+  elif [[ -z "$loaded_stem" ]] && compgen -G "$saves/*.dsv" >/dev/null; then chosen=NEW; fi  # NEW_GAME_FORCE
   dsp-stop loaded "$loaded_stem" "$chosen" || true
 fi
 read -ra extra <<<"${DSP_CFG_EXTRA_ARGS-${EXTRA_ARGS:-}}"; args+=("${extra[@]}")
@@ -475,7 +477,8 @@ save_and_stop() {
   if game_loaded; then
     loaded=1
     log "Saves: saving ${DSP_WORLD:-the save} ${1:-before the stop}..."
-    log "Stop requested: asking the server to save and exit"
+    if [[ "$stop_by" == webui ]]; then log "Stop requested: asking the game to save"
+    else log "Stop requested: asking the server to save and exit"; fi
   else
     log "Saves: ${DSP_WORLD:-the save} had not finished loading; nothing to save"
     log "Stop requested: asking the server to exit"
@@ -554,26 +557,29 @@ stop() {
   keeper_end; follow_end; save_and_stop || true
   exit 0
 }
-stop_end() { if [[ -n "$stop_docker" ]]; then log "Stop requested: not starting again"; exit 0; fi; }
+# stop_end: after the save of Save and stop, a restart or a switch. Ends the container when its stop came meanwhile; one
+# that comes from here on (just before the script starts again) ends it too, so the trap goes first.
+stop_end() { trap 'log "Stop requested: not starting again"; exit 0' TERM INT; if [[ -n "$stop_docker" ]]; then log "Stop requested: not starting again"; exit 0; fi; }
 trap stop TERM INT
 
 # stopped TEXT: the end of Save and stop. The game and Steam are closed; the container stays, without using the cpu,
 # until Start server or a save loaded "now" (then this script starts again), or a stop of the container (it ends at
-# once, exit code 0). Any other signal changes nothing. Nothing of it is kept: a restarted container starts the server.
+# once, exit code 0; also when that came during the save: stop_end). Any other signal changes nothing. Nothing of it is
+# kept: a restarted container starts the server.
 stopped() {
   local pid
+  stop_end
   login_status stopped "$1"
   log "Stop: $1. The container and the WebUI stay up: press Start server there, or stop the container now or later."
   while :; do
     sleep infinity &
     pid=$!
     # Every signal ends this sleep, so one that comes before the wait below is not missed. None is ignored: an ignored
-    # signal stays ignored in the run after Start server (see restart_self).
+    # signal stays ignored in the run after Start server (see restart_self). `|| true`: see needs_attention.
     # shellcheck disable=SC2064  # the pid is meant to be filled in now
-    trap "kill $pid 2>/dev/null; log 'Stop requested: the server had stopped already'; exit 0" TERM INT
+    trap "kill $pid 2>/dev/null || true; log 'Stop requested: the server had stopped already'; exit 0" TERM INT
     # shellcheck disable=SC2064
-    trap "kill $pid 2>/dev/null" HUP USR1 USR2
-    if [[ -n "$stop_docker" ]]; then kill "$pid" 2>/dev/null || true; stop_end; fi
+    trap "kill $pid 2>/dev/null || true" HUP USR1 USR2
     if [[ -f "$start_request" ]] || { [[ -f /data/.world-request.json ]] && [[ "$(json_get when </data/.world-request.json)" == now ]]; }; then
       kill "$pid" 2>/dev/null || true
       return 0
