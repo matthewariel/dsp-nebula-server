@@ -62,6 +62,7 @@ const findAll = (place) => [...document.querySelectorAll(PLACES[place])];
 
 const note = (...kids) => el('p', { className: 'demo-hint' }, el('b', { textContent: 'Demo: ' }), ...kids);
 const SAMPLE = 'Paper Lantern';
+const SOON = 'the players leave in a moment, and the 5 minutes pass in seconds.';
 let sampleAt = 0;                          // when the sample was asked for; a moment later its files are on the page
 const sampleBusy = () => Date.now() - sampleAt < 1000 || demo.imports.has(`${SAMPLE}.dsv`)
   || findAll('sending').some((b) => b.parentElement.textContent.includes(SAMPLE));
@@ -94,11 +95,14 @@ function hints() {
     sample.disabled = sampleBusy();
     sample.title = sample.disabled ? 'The sample save is in the list already.' : '';
   }
-  const soon = 'the players leave in a moment, and the 5 minutes pass in seconds.';
+  const soon = (box) => {
+    if (demo.idleSoon) place(box, () => note(SOON));
+    else if (box && box.nextElementSibling && box.nextElementSibling.classList.contains('demo-hint')) box.nextElementSibling.remove();
+  };
   const waiting = find('pending');
-  if (waiting && waiting.textContent.includes('once nobody')) place(waiting, () => note(soon));
+  if (waiting && waiting.textContent.includes('once nobody')) soon(waiting);
   // Every card with a changed setting tells of the restart: the note once.
-  place(findAll('settings').find((x) => x.textContent.startsWith('Restart requested') && x.textContent.includes('once nobody')), () => note(soon));
+  soon(findAll('settings').find((x) => x.textContent.startsWith('Restart requested') && x.textContent.includes('once nobody')));
 }
 new MutationObserver(hints).observe(document.body, { childList: true, subtree: true });
 hints();

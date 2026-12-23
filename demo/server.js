@@ -163,6 +163,8 @@ export class Demo {
   get stopped() { return this.status.state === 'stopped'; }
   // From the press of Save and stop to its end: nothing else may stop or start the server then.
   get ending() { return this.stopAsked || this.status.state === 'stopping'; }
+  // What waits for nobody to be on comes in seconds (whenIdle), but after Save and stop only at the next start.
+  get idleSoon() { return !this.ending && !this.stopped; }
 
   // ---- answers
 

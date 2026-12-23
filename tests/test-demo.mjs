@@ -243,10 +243,11 @@ for (const [path, body, ends] of [['worlds/load', { id: 'fog-frontier', when: 'n
   ['restart', { when: 'idle' }, isStopped]]) {
   for (const first of [true, false]) {
     if (first && ends === running) continue;           // refused then, see below
-    const { ask } = demoAt(D, 'evening'), name = `stop ${first ? 'after' : 'before'} ${path} ${body.when || 'idle'}`;
+    const { ask, demo } = demoAt(D, 'evening'), name = `stop ${first ? 'after' : 'before'} ${path} ${body.when || 'idle'}`;
     if (first) await post(ask, path, body);
     eq(name, 200, (await post(ask, 'stop')).status);
     if (!first) eq(name, 200, (await post(ask, path, body)).status);
+    eq(`${name}: no note that it comes in a moment`, false, demo.idleSoon);
     let s = await until(name, ask, (x) => isStopped(x) || x.world.active === body.id);    // asked for "now": it starts at once
     s = (await ask({ wait: 60, path: '/api/state' })).json;
     eq(name, true, ends(s));
