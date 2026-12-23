@@ -54,14 +54,14 @@ function show(raw) {
   const now = raw.state.now, ms = now * 1000;
   V.mode(state); V.pollDelay(state, false); V.banners(state, {}, ms); V.noticeLines(state, {}, ms, true);
   V.serverView(state, now, worlds); V.headerView(state, now, '192.0.2.10', false); V.joinView(state, '192.0.2.10');
-  V.liveLine(state, now); V.logView(log, 'server'); V.logView(log, 'game');
+  V.stopView(state, now, 'x'); V.stopHint(state); V.stopDialog(state); V.liveLine(state, now); V.logView(log, 'server'); V.logView(log, 'game');
   V.worldCards(worlds, state).forEach((c) => V.loadDialog(c, state));
   V.importRows(scan, state.job); V.importNow(state.job, scan); V.jobView(state.job);
   const rows = V.backupGroups(backups, worlds, 'all', now).rows;
   V.backupsPlace(state.disk); V.oldBackups(state, 12);
   V.keepEstimate({ list: backups.backups, world: raw.worlds.active, active: raw.worlds.active, name: 'x', keep: 12, extras: true, compressed: true, free: 1e12, reserve: 1e10 });
   V.settingsView(settings); V.serverSettingsView(settings, state); V.multiplayerView(settings, state);
-  for (const action of ['load', 'delete', 'backup', 'import', 'cancel', 'move', 'settings', 'upload', 'logs']) V.can(state, action, worlds.worlds[0]);
+  for (const action of ['load', 'delete', 'backup', 'import', 'cancel', 'move', 'settings', 'upload', 'logs', 'save-stop', 'start-server']) V.can(state, action, worlds.worlds[0]);
   return rows.length;
 }
 const LISTS = { worlds: '/api/worlds', backups: '/api/backups', scan: '/api/import', settings: '/api/settings', log: '/api/log' };
@@ -86,7 +86,7 @@ const running = (s) => s.status.state === 'server-running';
 const jobDone = (s) => s.job && !s.job.running;
 
 // ---- the moments
-eq('the menu', ['Normal evening', 'First start', 'Nobody online', 'Something went wrong'], Object.values(D.MOMENTS).map((m) => m.label));
+eq('the menu', ['Normal evening', 'First start', 'Nobody online', 'After a cut-off stop', 'Something went wrong'], Object.values(D.MOMENTS).map((m) => m.label));
 for (const moment of ['constructor', '__proto__', 'nope', '']) eq(`a moment that is none: '${moment}'`, 'evening', demoAt(D, moment).demo.moment);
 for (const moment of Object.keys(D.MOMENTS)) {
   const { ask } = demoAt(D, moment), { worlds, backups } = await read(ask);
@@ -176,6 +176,112 @@ for (const moment of Object.keys(D.MOMENTS)) {
   await post(ask, 'worlds/load', { id: 'fog-frontier', when: 'now', force: true });
   await until('trouble: switches', ask, (s) => s.world.active === 'fog-frontier');
   await until('trouble: it loads after the roll back', ask, running);
+}
+
+// ---- Save and stop
+const SAVED = 'Saved and stopped', MAIN = 'amber-lyra-reach';
+const isStopped = (s) => s.status.state === 'stopped';
+{
+  const { ask, now } = demoAt(D, 'evening');
+  let s = (await ask({ path: '/api/state' })).json;
+  eq('stop: the dialog names the players', true, V.stopDialog(s).text[1].startsWith('2 players are connected'));
+  eq('stop: asked twice', [false, true], [(await post(ask, 'stop')).json.already, (await post(ask, 'stop')).json.already]);
+  s = (await ask({ path: '/api/state' })).json;
+  eq('stop: no second press', [true, false], [s.stop.asked, V.can(s, 'save-stop').ok]);
+  const steps = [];
+  for (let i = 0; i < 40 && !isStopped(s); i++) {
+    s = (await ask({ wait: 0.5, path: '/api/state' })).json;
+    const v = V.stopView(s, s.now);
+    if (s.status.state === 'stopping') {
+      steps.push(v.steps.findIndex((x) => x.mark === 'current'));
+      for (const [path, body] of [['start'], ['worlds/load', { id: 'fog-frontier' }]]) eq(`stop: ${path} meanwhile`, 'busy', (await post(ask, path, body)).json.error);
+      eq('stop: restart meanwhile', 'refused', (await post(ask, 'restart', { when: 'now' })).json.error);
+      eq('stop: no Load meanwhile', false, V.can(s, 'load', { id: 'fog-frontier' }).ok);
+    }
+  }
+  eq('stop: its three steps', [0, 1, 2], [...new Set(steps)]);
+  const { state, worlds, log } = await read(ask), card = V.stopView(state, state.now, 'Amber'), save = worlds.worlds.find((w) => w.running);
+  eq('stop: saved', [SAVED, true, '_lastexit_', '_lastexit_.dsv', save.size, null, null], [card.title, card.start, state.stop.ended.save, save.save.file, state.stop.ended.size,
+    state.players, state.speed]);
+  yes('stop: when', now() - state.stop.ended.at < 10 && card.lines[0].includes('742 MB'));
+  yes('stop: in the log', log.server.some((x) => x.includes('Stop: Saved and stopped')));
+  yes('stop: stays so', isStopped((await ask({ wait: 7200, path: '/api/state' })).json));
+  eq('stopped: no restart', 'The server is stopped; the settings apply when it starts.', (await post(ask, 'restart', { when: 'idle' })).json.message);
+  await post(ask, 'backups/now');
+  await until('stopped: a backup', ask, jobDone);
+  eq('start: pressed twice', [false, true], [(await post(ask, 'start')).json.already, (await post(ask, 'start')).json.already]);
+  s = await until('start', ask, running);
+  eq('start: the same save', [MAIN, null], [s.world.active, s.stop.ended]);
+  await until('start: players come back', ask, (x) => x.players.count > 1, 400);
+}
+{ // another save: chosen only (it loads at Start server), and at once; and a roll back
+  const { ask } = demoAt(D, 'evening');
+  const stop = async () => { await post(ask, 'stop'); return until('stop', ask, isStopped); };
+  await stop();
+  await post(ask, 'worlds/load', { id: 'fog-frontier' });
+  let s = (await ask({ wait: 120, path: '/api/state' })).json;
+  eq('stopped: a save only chosen waits', [true, 'Switch to fog-frontier: when the server starts.'], [isStopped(s), V.serverView(s, s.now, null).pending.text]);
+  await post(ask, 'start');
+  s = await until('stopped: the chosen save', ask, running);
+  eq('stopped: the chosen save', ['fog-frontier', null], [s.world.active, s.world.request]);
+  await stop();
+  await post(ask, 'worlds/load', { id: 'cygnus-drift', when: 'now' });
+  eq('stopped: load now', 'cygnus-drift', (await until('stopped: load now', ask, running)).world.active);
+  await stop();
+  const { backups } = (await ask({ path: '/api/backups' })).json, b = backups.find((x) => x.world === 'cygnus-drift');
+  await post(ask, 'backups/restore', { backup: `cygnus-drift/${b.name}`, mode: 'over', when: 'now' });
+  await until('stopped: roll back', ask, running);
+  const w = (await ask({ path: '/api/worlds' })).json.worlds.find((x) => x.running);
+  yes('stopped: rolled back', w.save.file.startsWith('restored-'));
+}
+// Asked for in the second before the stop begins, or waiting already: Save and stop wins, and the start does it.
+for (const [path, body, ends] of [['worlds/load', { id: 'fog-frontier', when: 'now', force: true }, running], ['worlds/load', { id: 'fog-frontier' }, isStopped],
+  ['restart', { when: 'idle' }, isStopped]]) {
+  for (const first of [true, false]) {
+    if (first && ends === running) continue;           // refused then, see below
+    const { ask } = demoAt(D, 'evening'), name = `stop ${first ? 'after' : 'before'} ${path} ${body.when || 'idle'}`;
+    if (first) await post(ask, path, body);
+    eq(name, 200, (await post(ask, 'stop')).status);
+    if (!first) eq(name, 200, (await post(ask, path, body)).status);
+    let s = await until(name, ask, (x) => isStopped(x) || x.world.active === body.id);    // asked for "now": it starts at once
+    s = (await ask({ wait: 60, path: '/api/state' })).json;
+    eq(name, true, ends(s));
+    if (isStopped(s)) { await post(ask, 'start'); s = await until(name, ask, running); }
+    eq(name, [body.id || MAIN, null, null], [s.world.active, s.world.request, (await ask({ path: '/api/settings' })).json.restart]);
+  }
+}
+{ // refused, with the same reason as the page's
+  const refused = async (name, ask, code) => {
+    const r = await post(ask, 'stop'), s = (await ask({ path: '/api/state' })).json;
+    eq(`stop, ${name}`, [409, code, false], [r.status, r.json.error, V.can(s, 'save-stop').ok]);
+  };
+  await refused('no save runs', demoAt(D, 'trouble').ask, 'refused');
+  await refused('first start', demoAt(D, 'first-start').ask, 'refused');
+  const { ask } = demoAt(D, 'evening');
+  await post(ask, 'worlds/load', { id: 'fog-frontier', when: 'now', force: true });
+  await refused('a switch asked for', ask, 'busy');
+  await until('switching', ask, (s) => s.status.state === 'switching');
+  await refused('switching', ask, 'busy');
+  await until('loading', ask, (s) => s.status.state === 'server-loading');
+  await refused('loading', ask, 'refused');
+  await until('runs', ask, running);
+  const [b] = (await ask({ path: '/api/backups' })).json.backups;
+  await post(ask, 'backups/restore', { backup: `${b.world}/${b.name}`, mode: 'new', id: 'a-copy' });
+  await refused('a restore runs', ask, 'job-running');
+}
+{ // the banner after a stop that was cut off
+  const { ask } = demoAt(D, 'cut-off'), banner = (s) => V.banners(s, {}, s.now * 1000).map((b) => b.id);
+  const { state, log } = await read(ask), n = state.stop.note;
+  eq('cut off: the banner', [['stop-cut'], true], [banner(state), running(state)]);
+  yes('cut off: its times fit', n.save_at < n.requested && n.requested < state.speed.running_since && n.requested - n.save_at === n.lost);
+  yes('cut off: in the log', log.server.some((x) => x.includes('the last stop was cut off')));
+  await post(ask, 'stop');
+  await until('cut off: stopped', ask, isStopped);
+  await post(ask, 'start');
+  eq('cut off: gone after a stop that saved', [], banner(await until('cut off: starts', ask, running)));
+  const { ask: again } = demoAt(D, 'cut-off');
+  await post(again, 'stop/dismiss');
+  eq('cut off: dismissed', [], banner((await again({ path: '/api/state' })).json));
 }
 
 // ---- in the middle of a switch

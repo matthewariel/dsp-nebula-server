@@ -240,6 +240,7 @@ class Answers(T.RealBackend):
         while not ready.exists():
             time.sleep(0.02)
         (b / "server.pid").write_text(f"{self.server.pid}\n")
+        self.env.update(HOST_OS="Unraid", DSP_STOP_REQUEST=str(b / "save-stop"), DSP_START_REQUEST=str(b / "start"))
         self.lsock = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(self.lsock.close)
         self.conns = []
@@ -351,10 +352,12 @@ class Answers(T.RealBackend):
             ("multiplayer", {"set": {}}), ("multiplayer", {"set": {"commands_on": True}}), ("multiplayer", {"set": {"join_password": " x"}}),
             ("multiplayer", {"set": {"invincible": "yes"}}), ("multiplayer", {"set": {"join_password": "example", "invincible": True}}),
             ("restart", {"when": "never"}), ("restart", {"when": "cancel"}), ("restart", {"when": "now"}), ("restart", {"when": "idle"}), ("restart", {"when": "cancel"}),
+            ("stop", {"now": True}), ("start", {}), ("stop/dismiss", {}), ("stop/time-set", {}),
             ("job/dismiss", {"id": 999}), ("job/cancel", {"id": 999}), ("nothing", {}),
             ("login", {"pin": "x"}), ("pin", {}), ("pin", {"new": "12"}), ("pin", {"new": "13579"}),
         ]
         put = lambda body, **names: json.loads(re.sub(r"\{(run|b)\}", lambda m: names[m[1]], json.dumps(body)))
+        self.stops()
         real = []
         for path, body in steps:
             st, h, out = self.post(f"/api/{path}", put(body, run="main", b=backup))
@@ -412,7 +415,66 @@ class Answers(T.RealBackend):
         # The PIN: wrong, needed, needed for the log, changed without the old one, no such page.
         self.assertEqual([(w[0], w[2]) for w in (wrong[0], wrong[1], wrong[2], wrong[5], wrong[3], wrong[6])],
                          [(t["status"], t["json"]) for t in (tail[0], tail[2], tail[3], tail[4], tail[5], tail[6])])
+        self.compare_stops()
         self.compare_lists(uploads)
+
+    # Save and stop, and what is refused around it: [what the server does, path, body]. {other}: a save that does not run.
+    STOPS = [("server-running", "stop", {}), ("server-running", "stop", {}), ("stopping", "stop", {}), ("stopping", "start", {}),
+             ("stopping", "worlds/load", {"id": "{other}"}), ("stopping", "restart", {"when": "now"}), ("stopping", "import", {"name": "x", "load": "now"}),
+             ("stopped", "stop", {}), ("stopped", "restart", {"when": "idle"}), ("stopped", "restart", {"when": "cancel"}),
+             ("stopped", "worlds/load", {"id": "{run}"}), ("stopped", "worlds/load", {"id": "{other}"}), ("stopped", "worlds/cancel", {}),
+             ("stopped", "start", {}), ("server-starting", "start", {}), ("server-starting", "stop", {}), ("server-loading", "stop", {}),
+             ("needs-attention", "stop", {})]
+
+    def stops(self):
+        """The real answers around Save and stop, and its states, from the real dsp-stop; server.sh's part is played here."""
+        self.stop_answers = []
+        asked, start = Path(self.env["DSP_STOP_REQUEST"]), Path(self.env["DSP_START_REQUEST"])
+        tool = lambda *a: subprocess.run([sys.executable, "-I", str(T.STOP), *a], env=self.env, check=True, capture_output=True)
+        last = lambda **more: (self.data / ".last-stop.json").write_text(json.dumps(
+            {"v": 1, "by": "webui", "docker": False, "requested": time.time() - 8, "started": time.time() - 900, "wait": 90, **more}))
+        before = ""
+        for state, path, body in self.STOPS:
+            if state != before:
+                self.look()                        # asked for: server.sh has not begun yet
+                asked.unlink(missing_ok=True)
+                start.unlink(missing_ok=True)
+                self.say(state, {"stopping": "Saving before the stop", "stopped": "Saved and stopped"}.get(state, ""))
+                if state == "stopped":
+                    last(stage="saved", saved=time.time() - 2, size=6000)
+                self.look()
+                before = state
+            st, _, out = self.post(f"/api/{path}", json.loads(json.dumps(body).replace("{run}", "main").replace("{other}", "fog-frontier")))
+            self.stop_answers.append((st, out))
+        # A stop that was cut off, and the start after it.
+        last(stage="saving", by="container", docker=True, wait=None)
+        tool("judge")
+        tool("loaded", "_autosave_0")
+        self.say("server-running", since=1200)
+        self.look()
+        self.assertTrue(self.found["/api/state"][-1]["stop"]["note"]["loaded"])
+        tool("dismiss")
+
+    def compare_stops(self):
+        steps = []
+        for i, (state, path, body) in enumerate(self.STOPS[:-1]):
+            wait = 3 if i and state != self.STOPS[i - 1][0] else 0
+            if state == "stopped" and wait:
+                wait = 12
+            steps.append({"method": "POST", "path": f"/api/{path}", "body": json.loads(json.dumps(body).replace("{run}", "amber-lyra-reach").replace("{other}", "fog-frontier")),
+                          "wait": 0.2 if state == "server-starting" and wait else 8 if state == "server-loading" else wait})
+        looks = [x for s in steps for x in (s, {"path": "/api/state"})]
+        got = fake({"moment": "evening", "steps": looks}, {"moment": "trouble", "steps": [{"method": "POST", "path": "/api/stop", "body": {}}]})["runs"]
+        mine, states = [*got[0][::2], *got[1]], [a["json"]["status"]["state"] for a in got[0][1::2]]
+        plain = lambda out: json.dumps(out).replace("amber-lyra-reach", "main")
+        for (state, path, body), (st, want), answer, after in zip(self.STOPS, self.stop_answers, mine, [*states, "needs-attention"], strict=True):
+            with self.subTest(state=state, path=path, body=body):
+                self.assertEqual("server-starting" if (state, path) == ("stopped", "start") else state, after)
+                self.assertEqual(answer["status"], st, (answer["json"], want))
+                if st == 200 and path not in ("stop", "start"):
+                    self.assertEqual(Shape(answer["json"]).differs(Shape(want), path), [])
+                else:
+                    self.assertEqual(plain(answer["json"]), plain(want))
 
     def compare_lists(self, uploads):
         """The GET answers: the real ones collected above (and in test_switches), the demo's of every moment over some minutes."""
@@ -424,8 +486,10 @@ class Answers(T.RealBackend):
         load_now = {"method": "POST", "path": "/api/worlds/load", "body": {"id": "fog-frontier", "when": "now", "force": True}}
         idle = {"method": "POST", "path": "/api/worlds/load", "body": {"id": "cygnus-drift"}}
         change = {"method": "POST", "path": "/api/settings", "body": {"set": {"mods": ["Author-Mod"], "stop_wait": 100, "workers": "8"}}}
-        runs = [{"moment": m, "steps": steps} for m in ("evening", "first-start", "empty", "trouble")]
-        runs += [{"moment": "evening", "steps": [change, idle, *steps[:6], load_now, *steps]},
+        runs = [{"moment": m, "steps": steps} for m in ("evening", "first-start", "empty", "cut-off", "trouble")]
+        press = lambda path: {"method": "POST", "path": f"/api/{path}", "body": {}}
+        runs += [{"moment": "evening", "steps": [press("stop"), *steps[:30], press("start"), *steps[:30]]},
+                 {"moment": "evening", "steps": [change, idle, *steps[:6], load_now, *steps]},
                  {"moment": "trouble", "steps": [{**load_now, "body": {"id": "amber-lyra-reach"}}, *steps[:30], load_now, *steps]}]
         # Every second of a switch that goes back, and of a roll back.
         watch = [{"path": "/api/state", "wait": 1}] * 40

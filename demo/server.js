@@ -6,7 +6,7 @@
 // Long things (a start, a switch, a backup) take seconds here instead of minutes.
 //
 // A new route in bin/dsp-web: add it to GETS or POSTS, write its method, and give the new keys of its answer (or of
-// state()) a value. The tests name what is missing. A new way to stop or start: a list for play(), as in stopping().
+// state()) a value. The tests name what is missing. A new way to stop or start: a list for play(), as in goStop().
 import { Refuse } from './refuse.js';
 import { Settings, Multiplayer, MP_KEYS, DEFAULTS, printable } from './settings.js';
 import { saveDetails, hours, utcText, tarGz } from './files.js';
@@ -34,6 +34,10 @@ export const POSTS = {
   '/api/pin': ['pinSet', ['current', 'new', 'remove']],
   '/api/multiplayer': ['multiplayerSet', ['set']],
   '/api/restart': ['restart', ['when']],
+  '/api/stop': ['saveStop', []],
+  '/api/start': ['startServer', []],
+  '/api/stop/dismiss': ['stopDismiss', []],
+  '/api/stop/time-set': ['stopTimeSet', []],
   '/api/job/dismiss': ['jobDismiss', ['id']],
   '/api/job/cancel': ['jobCancel', ['id']],
 };
@@ -90,6 +94,9 @@ export class Demo {
     this.pending = null;       // the save that is being loaded after a switch
     this.switchFailed = null;
     this.attention = null;
+    this.stopAsked = false;    // Save and stop was pressed; it begins in a moment
+    this.stopNote = null;      // the last stop was cut off (note in bin/dsp-stop)
+    this.ended = null;         // while stopped: how Save and stop ended
     this.job = null;
     this.jobs = 0;
     this.run = null;           // while the game runs: { since, tick, at, speeds, saves }
@@ -153,6 +160,9 @@ export class Demo {
       switch_failed: '', needs_attention: state === 'needs-attention' ? detail : '' };
   }
   get running() { return this.status.state === 'server-running'; }
+  get stopped() { return this.status.state === 'stopped'; }
+  // From the press of Save and stop to its end: nothing else may stop or start the server then.
+  get ending() { return this.stopAsked || this.status.state === 'stopping'; }
 
   // ---- answers
 
@@ -218,7 +228,12 @@ export class Demo {
       join_port: 'join_port' in this.settings.stored ? this.settings.get('join_port') : port,
       disk: this.disk(), versions: this.versions, job: this.jobNow(), rev: this.rev, speed: run ? this.speed() : null,
       backup: run && this.settings.get('backups_on') && this.every ? { every: this.every,
-        due: this.lastTimed ? Math.floor(this.lastTimed + this.every * 60) : null } : null };
+        due: this.lastTimed ? Math.floor(this.lastTimed + this.every * 60) : null } : null, stop: this.stopInfo() };
+  }
+  // stop_info in bin/dsp-web. No hint about slow saves here: the demo's own save takes a few seconds.
+  stopInfo() {
+    return { note: this.stopNote, hint: null, ended: this.stopped ? this.ended : null, asked: this.stopAsked,
+      timeout: Math.max(150, this.settings.get('stop_wait') + 60), unraid: true };
   }
   get every() { return this.settings.get('backup_every'); }
   worldStatus() {
@@ -392,7 +407,8 @@ export class Demo {
         { players: n });
     }
     this.request = { ...fields, when: now ? 'now' : 'idle', by: 'web', created: this.seconds };
-    if (now || this.attention) this.play([[0, () => this.goSwitch()]]);
+    if (this.ending) return this.request;         // it waits for the end of that stop (goStop)
+    if (now || this.attention) this.play([[0, () => (this.stopped ? this.startAgain() : this.goSwitch())]]);
     else if (this.running) this.whenIdle();       // else loaded() goes on with it
     return this.request;
   }
@@ -412,7 +428,9 @@ export class Demo {
     this.comeAndGo();
   }
 
+  notWhileStopping() { if (this.status.state === 'stopping') fail(409, 'busy', 'The server is stopping; wait until it has stopped.'); }
   load(body) {
+    this.notWhileStopping();
     const id = this.wantId(body), when = this.wantChoice(body, 'when', ['idle', 'now'], 'idle'), force = this.wantFlag(body, 'force');
     this.wantSave(id);
     return this.done('load', `${id} (${when})`, this.askLoad(id, when === 'now', force));
@@ -564,6 +582,7 @@ export class Demo {
       const id = this.wantId(body, false, true), name = this.wantText(body, 'name');
       return this.start('restore', ref, 5, () => this.restoreCopy(ref, id, name));
     }
+    this.notWhileStopping();
     const when = this.wantChoice(body, 'when', ['idle', 'now'], 'idle'), force = this.wantFlag(body, 'force');
     return this.start('restore', ref, 3, () => this.restoreOver(ref, when === 'now', force));
   }
@@ -639,7 +658,9 @@ export class Demo {
     const set = this.scan().sets.find((s) => s.name === name && s.source === source)
       || fail(404, 'not-found', `${name} is not in the import folder (any more).`, { field: 'name' });
     const wanted = this.wantId(body, false, true), display = this.wantText(body, 'display'), anyway = this.wantFlag(body, 'allow_server_mismatch');
-    const load = this.wantChoice(body, 'load', ['no', 'idle', 'now'], 'no'), force = this.wantFlag(body, 'force');
+    const load = this.wantChoice(body, 'load', ['no', 'idle', 'now'], 'no');
+    if (load !== 'no') this.notWhileStopping();
+    const force = this.wantFlag(body, 'force');
     return this.start('import', name, 5, () => {
       if (set.status === 'copying') fail(409, 'copying', `${name}.dsv changed in the last minute; it may still be being copied`);
       if (set.status === 'refused') fail(409, 'refused', `${name}.dsv was not imported: ${set.refused.join('; ')}`, { check: set });
@@ -679,6 +700,7 @@ export class Demo {
   }
   restart(body) {
     const when = this.wantChoice(body, 'when', ['idle', 'now', 'cancel'], 'idle');
+    if (when !== 'cancel' && (this.stopped || this.status.state === 'stopping')) fail(409, 'refused', 'The server is stopped; the settings apply when it starts.');
     if (when === 'cancel') {
       const had = !!this.settings.restart;
       this.settings.restart = null;
@@ -800,7 +822,52 @@ export class Demo {
 
   // ---- stops and starts, minutes made into seconds
 
-  // The steps of a stop that starts the server again. STATE: what the page shows it as; WHY: "before the ...".
+  // Save and stop, and what refuses it: act_stop in bin/dsp-web, why_not in bin/dsp-stop.
+  saveStop() {
+    if (this.job && this.job.running && ['import', 'restore'].includes(this.job.kind)) {
+      fail(409, 'job-running', 'An import or a restore is running; wait until it is done.');
+    }
+    if (this.ending || this.stopped) return this.done('stop', '', { already: true });
+    const { state, detail } = this.status, { request } = this;
+    if (state === 'needs-attention') fail(409, 'refused', 'No save is running, so there is nothing to save.');
+    if (state === 'switching') fail(409, 'busy', 'A switch is under way; wait until the save has loaded.');
+    if (state === 'server-starting' && /^(Saving|Closing)/.test(detail)) fail(409, 'busy', 'The server is restarting; try again once it runs.');
+    if (!this.running) fail(409, 'refused', 'The server has not loaded a save yet, so there is nothing to save.');
+    if (request && (request.journal || request.when === 'now')) fail(409, 'busy', 'A switch is under way; wait until the save has loaded.');
+    if (this.settings.restart && this.settings.restart.when === 'now') fail(409, 'busy', 'The server is restarting; try again once it runs.');
+    this.stopAsked = true;
+    this.after(1, 'stop', () => this.goStop());
+    this.log('Stop: Save and stop requested by web');
+    return this.done('stop', '', { already: false });
+  }
+  startServer() {
+    if (this.status.state === 'stopping') fail(409, 'busy', 'The server is still stopping; wait until it has stopped.');
+    const already = !this.stopped;
+    if (!already) this.startAgain();
+    return this.done('start', '', { already });
+  }
+  stopDismiss() { this.stopNote = null; return this.done('stop-dismiss', '', {}); }
+  stopTimeSet() { return this.done('stop-time-set', '', {}); }
+  goStop() {
+    this.stopAsked = false;
+    this.play([...this.stopping('stopping', 'stop'), [2, () => {
+      const { file, savedAt, size } = this.save, save = file.slice(0, -4), at = Math.floor(savedAt);
+      this.ended = { ok: true, save, at, size, next: { save, at } };
+      this.say('stopped', 'Saved and stopped');
+      this.log('Stop: Saved and stopped. The container and the WebUI stay up: press Start server there, or stop the container now or later.');
+      if (this.request && this.request.when === 'now') this.startAgain();     // asked for just before the stop began
+    }]]);
+  }
+  // Start server, or a save loaded now, after Save and stop. What waited for nobody to be on is carried out too.
+  startAgain() {
+    this.stopNote = null;              // that stop had saved
+    this.status = null;
+    this.log('Starting the server again');
+    this.say('server-starting', 'Getting ready to start');
+    this.play([[1, () => (this.request ? this.goSwitch(true) : this.goAgain())]]);
+  }
+
+  // The steps of a stop: before a start (a switch, a restart), or for Save and stop. STATE: what the page shows it as; WHY: "before the ...".
   stopping(state, why, more = '') {
     const s = this.save, playing = !!this.run;
     this.drop('people', 'run-people', 'autosave', 'idle', 'backup');
@@ -808,11 +875,11 @@ export class Demo {
     this.say(state, playing ? `Saving before the ${why}` : 'Stopping the load');
     return [[0, () => {
       if (playing) this.log(`Saves: saving ${s.id} before the ${why}${more}...`);
-      this.log(`Stop requested: asking the server to ${playing ? 'save and exit' : 'exit'}`);
+      this.log(`Stop requested: asking the ${state === 'stopping' ? 'game to save' : `server to ${playing ? 'save and exit' : 'exit'}`}`);
     }], [3, () => {
       if (playing) {
         this.settle();
-        if (this.run.tick > s.tick) this.writeSave(s, '_lastexit_.dsv');
+        this.writeSave(s, '_lastexit_.dsv');
         this.log('Shutdown save is complete');
       }
       this.run = null;
@@ -822,19 +889,21 @@ export class Demo {
     }], [2, () => { this.log('Closing Steam...'); this.say(state, 'Closing Steam'); }]];
   }
   goRestart() {
+    if (this.ending) return;           // Save and stop wins
     this.play([...this.stopping('server-starting', 'restart'), [2, () => { this.log('Restarting the server for the new settings'); this.goAgain(); }]]);
   }
-  goSwitch() {
+  // STOPPED: after Save and stop, so nothing runs any more.
+  goSwitch(stopped = false) {
     const req = this.request;
-    if (!req) return;                  // cancelled just before
+    if (!req || this.ending) return;   // cancelled just before, or Save and stop wins
     const { to } = req, waiting = !!this.attention, copy = req.action === 'restore';
     // Without a game that runs (it needs attention) there is nothing to save and close first.
-    const stop = waiting || req.back ? [] : this.stopping('switching', copy ? 'restore' : 'switch', to ? ` to ${to}` : '');
+    const stop = waiting || req.back || stopped ? [] : this.stopping('switching', copy ? 'restore' : 'switch', to ? ` to ${to}` : '');
     const text = copy ? 'Restoring the backup' : `Switching saves to ${to}`;
     if (!stop.length) this.say('switching', text);
     this.play([...stop, [2, () => {
       if (this.request !== req) { this.say('server-starting', 'Getting ready to start'); return; }
-      this.log('Restarting the server to switch saves');
+      if (!stopped) this.log('Restarting the server to switch saves');
       this.say('switching', text);
       if (!copy) req.journal = { from: this.active, set: this.save && this.save.size ? this.save.file.slice(0, -4) : '', files: ['.dsv', '.server'], step: 'picked', kept: [], keep_previous: false, aside: '' };
       this.changed();

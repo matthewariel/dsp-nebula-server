@@ -1,6 +1,6 @@
 // What the demo starts from: one entry per moment in the bar's menu. Everything in here is made up: the saves, the
 // players, the sizes. Addresses are ones reserved for examples (192.0.2.x).
-import { human } from './server.js';
+import { human, stamp } from './server.js';
 
 const HOUR = 3600, DAY = 24 * HOUR, TICKS = 60 * HOUR;       // ticks of play in an hour
 const MAIN = 'amber-lyra-reach';
@@ -40,12 +40,13 @@ function allBackups(s, latest) {
 }
 
 // The log of the start this run began with, SINCE seconds ago.
-function startLog(s, since) {
-  const t = s.now - since, { image, game, nebula } = s.versions, save = s.save, size = human(save.size), file = '_lastexit_';
+function startLog(s, since, { file = '_lastexit_', warning = '' } = {}) {
+  const t = s.now - since, { image, game, nebula } = s.versions, save = s.save, size = human(save.size);
   s.log(`Container started (image ${image})`, t - 74);
   s.log('WebUI: listening on port 6080', t - 73);
   s.log(`Versions: game ${game}, Nebula ${nebula} (made for game ${game}: a matching pair; this image was tested with the same pair)`, t - 70);
   s.log(`Backups: ${s.backups.filter((b) => b.world === save.id && b.at < t).length} kept in /backups/${save.id}; keeping 12, every 60 min while the server runs, compression 2 (zstd 3), 4 threads`, t - 70);
+  if (warning) s.log(warning, t - 69);
   s.log(`Workers: ${s.workers()}`, t - 69);
   s.log('Starting Steam (-silent)', t - 69);
   s.log('Waiting for Steam (offline mode)', t - 69);
@@ -149,6 +150,33 @@ export const MOMENTS = {
       s.lastTimed = s.now - 2.3 * HOUR;
       s.game('Client2 - Tin Pelican joined');
       s.game('Client2 - Tin Pelican left');
+    } },
+
+  'cut-off': { label: 'After a cut-off stop', note: 'The container was stopped before the game had finished saving.',
+    start(s) {
+      saves(s);
+      s.active = MAIN;
+      s.friends = ['Tin Pelican', 'vega_nine', 'Kolibri'];
+      s.social = true;
+      allBackups(s, 0.6);
+      // The stop came some minutes ago, a while after the last autosave; the server is up again since then.
+      const since = 420, asked = s.seconds - since - 170, lost = 120, { save } = s;
+      const whole = { save: '_autosave_0', at: asked - lost };
+      s.stopNote = { requested: asked, by: 'container', why: 'docker', wait: null, world: MAIN, save: whole.save, save_at: whole.at, lost,
+        loaded: { ...whole, chosen: '' } };
+      const played = (since - 20) / HOUR;
+      s.addBackup(s.backups, { reason: 'start', at: s.now - since + 6, tick: Math.floor(save.tick - played * TICKS), size: save.size * 0.36, saveSize: save.size });
+      startLog(s, since, { file: whole.save, warning: 'WARNING: Stop: the last stop was cut off before the game had finished saving; loading '
+        + `${whole.save} from ${stamp(whole.at).slice(0, 16).replace('_', ' ').replace(/-(?=\d\d$)/, ':')} instead, so up to ${Math.round(lost / 60)} min of play is lost. Set Settings > Docker > Docker stop timeout to 150.` });
+      runs(s, since, 60, [59.6, 59.8]);
+      s.lastTimed = s.now - since + 6;
+      for (const [name, minutes] of [['Tin Pelican', 6], ['vega_nine', 4]]) {
+        s.join(name);
+        s.arrive(s.people.at(-1), name, s.seconds - minutes * 60);
+      }
+      s.drop('run-people', 'autosave');
+      s.after(60, 'autosave', () => s.autosave());
+      s.comeAndGo();
     } },
 
   trouble: { label: 'Something went wrong', note: 'A save that did not load. Load another one, or roll it back to a backup.',
