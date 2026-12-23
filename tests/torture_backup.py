@@ -286,6 +286,10 @@ def group_ends(pg, wait):
     t0 = time.monotonic()
     while time.monotonic() - t0 < wait:
         try:
+            os.waitpid(-pg, os.WNOHANG)  # as process 1 of a container: the worker is ours to clear away then
+        except ChildProcessError:
+            pass
+        try:
             os.killpg(pg, 0)
         except ProcessLookupError:
             return True
