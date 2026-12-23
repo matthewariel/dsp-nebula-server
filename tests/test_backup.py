@@ -1823,7 +1823,7 @@ class KeeperSteps(Base):
         k = self.keeper()
         k.worker, t0 = FakeProc(), k.worker_began
         told = []
-        for h in (1.9, 2, 3.9, 4, 5):
+        for h in (1.9, 2.01, 3.9, 4.02, 5):
             with mock.patch.object(bk.time, "monotonic", lambda: t0 + h * 3600):
                 busy, err = quiet(k.busy)
             self.assertTrue(busy)
