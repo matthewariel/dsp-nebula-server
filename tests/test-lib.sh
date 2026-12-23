@@ -636,19 +636,21 @@ eq "worlds: applied before the save is picked" yes "$(before '  world_apply' 'lo
 eq "worlds: a request while getting ready restarts before Steam" yes "$(awk '/^switch_early$/ { e = NR } /^start_steam / { s = NR } END { print (e && s && e < s) ? "yes" : "no" }' "$srv")"
 # One that ended the wait for a Nebula release: right after it, before the backups, RESTORE and the mods.
 eq "worlds: a request while it waits for Nebula restarts at once" yes "$(awk '/^  update_on_start$/ { u = NR } /^  switch_early$/ { e = NR } /^init_prefix$/ { i = NR } END { print (u && u < e && e < i) ? "yes" : "no" }' "$srv")"
-early() {  # early RESTART_FOR SAVE_STEM [REQUEST]
+early() {  # early RESTART_FOR SAVE_STEM [REQUEST] [RESTORED]
   local d="$tmp/early"; rm -rf "$d"; mkdir -p "$d"; : >"$d/.save-applied"; : >"$d/.restart-request.json"
   if [[ -n "${3:-}" ]]; then : >"$d/.world-request.json"; fi
   bash -c 'set -euo pipefail; restart_for="$1"; save_stem="$2"; script_args=(); log() { :; }
     restart_self() { echo "again $DSP_RESTART"; exit 0; }
 '"$(sed -n '/^switch_early() {$/,/^}$/p' "$srv" | sed "s#/data/#$d/#g")"'
-    switch_early; echo on' _ "$1" "$2"
+    if [[ -n "$3" ]]; then restored="$3"; fi
+    switch_early; echo on' _ "$1" "$2" "${4:-}"
   (cd "$d" && find . -type f | LC_ALL=C sort | paste -sd' ')
 }
 eq "worlds: no request, the start goes on" "on ./.restart-request.json ./.save-applied" "$(early "" x | paste -sd' ')"
 eq "worlds: a restart then; SAVE's save, not loaded yet, is loaded by the next run" "again switch " "$(early switch x | paste -sd' ')"
 eq "worlds: a restart then, SAVE was applied before" "again switch ./.save-applied" "$(early switch "" | paste -sd' ')"
 eq "worlds: a switch then goes before SAVE" "again switch ./.save-applied ./.world-request.json" "$(early switch x req | paste -sd' ')"
+eq "worlds: a restart then, RESTORE goes before SAVE" "again switch ./.save-applied" "$(early switch x "" restored-1 | paste -sd' ')"
 eq "worlds: SAVE empty clears the marker" 1 "$(grep -c '^    rm -f /data/.save-applied$' "$srv")"
 eq "worlds: a SAVE that cannot load stops the start" 1 "$(grep -cF '((save_rc != 2)) || die' "$srv")"
 eq "worlds: SAVE once comes before the 1.0 SAVE" yes "$(before 'elif [[ -n "$save_stem" ]]; then' 'elif [[ -n "${SAVE:-}" && "$worlds" == off ]]; then')"
@@ -1092,9 +1094,13 @@ for needs in 1.0.0.2 1.0.0.1; do  # Nebula made for this game, and for the one b
   out="$(add_case a-B "$needs" 'update_rollback crash')"
   eq "a mod added that crashes ($needs): built, and gone after the rollback" "1 1 The server did not load with the changed mods (game 1.0.0.2, Nebula 1.0.0); went back to the mods from before. nebula-NebulaMultiplayerMod-1.0.0" \
     "$(grep -c '^CALL build' <<<"$out") $(grep -c '^CALL rollback' <<<"$out") $(tail -n 1 <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
-  out="$(add_case a-B "$needs" 'echo starts')"
+  out="$(add_case a-B "$needs" 'update_loaded; echo starts')"
   eq "a mod added that crashes ($needs): the next start has the old mods and says what is held back" "0 1 1 starts nebula-NebulaMultiplayerMod-1.0.0" \
-    "$(grep -c '^CALL build' <<<"$out") $(grep -c '^Mods: the server did not load with the mods set now' <<<"$out") $(grep -c 'Held back: a-B none -> 1.0.0$' <<<"$out") $(tail -n 1 <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c '^Mods: the server did not load with the mods set now.* Extra mods, or Settings > Updates > Nebula version' <<<"$out") $(grep -c 'Held back: a-B none -> 1.0.0$' <<<"$out") $(tail -n 1 <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
+  # That start loaded, which says nothing about the mod: still held, at the next start and for the keeper's check.
+  out="$(add_case a-B "$needs" 'echo starts')"
+  eq "a mod added that crashes ($needs): still held after a good load with the old mods" "0 1 keep" \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c 'Held back: a-B none -> 1.0.0$' <<<"$out") $(json_get action <"$am/plan")"
   out="$(add_case "" "$needs" 'echo starts; update_loaded')"
   eq "a mod added that crashes ($needs): taken out again, as before" "0 0 starts" \
     "$(grep -c '^CALL build' <<<"$out") $(grep -c 'Held back\|did not load' <<<"$out") $(tail -n 1 <<<"$out")"

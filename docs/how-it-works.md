@@ -323,7 +323,7 @@ for from `/mods/state.json`.
    counts as bad for 24 h only (it may have been memory or another one-off). When the mods had changed, the record also has
    the list of them (`mods`). A list changed in the settings is built earlier, by `first_run`; that build is watched and
    rolled back the same way, and `first_run` leaves the old mods in place while the list is still the one that did not load
-   (`mods_held`).
+   (`mods_held`). A load of the old mods does not take that list off the record, a load of changed ones does.
 
 While the server runs, the keeper (`dsp-backup keeper`) runs the same check every `UPDATE_CHECK_HOURS` (the first one
 hour after the start; `UPDATE_CHECK_SECONDS` overrides it for tests). When it would update, it downloads the new mods

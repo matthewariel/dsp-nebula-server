@@ -41,7 +41,8 @@ updates_on() {
 #                            this pair did not load: never tried again when Nebula said so; "crash" (the game ended
 #                            before it had loaded, which can also be a one-off) is tried again after 24 hours.
 #                            MODS: the list of mods it did not load with, when that had changed (mods_held)
-#   good GAME NEBULA         this pair loaded
+#   good GAME NEBULA ["" MODS] this pair loaded. MODS: the list of mods in the settings, when they had not changed: the
+#                            list it did not load with stays noted then (it was held back, and did not load now either)
 #   steam WANTED HAD [WHY]   the game update to WANTED did not happen: Steam delivered build HAD, or WHY (no room,
 #                            a sign-in needed, no download); not tried again for 24 hours on its own
 #   clear-steam              forget the last steam try (a start of the container tries again at once)
@@ -61,11 +62,12 @@ if event in ("bad", "good"):
     entry = {"game": a, "nebula": b, "at": int(time.time())}
     if why:
         entry["why"] = why
-    if mods:
+    if mods and event == "bad":
         entry["mods"] = mods
     data[event] = (pairs + [entry])[-20:]
     other = "good" if event == "bad" else "bad"
-    data[other] = [p for p in data.get(other) or [] if isinstance(p, dict) and (p.get("game"), p.get("nebula")) != (a, b)]
+    data[other] = [p for p in data.get(other) or [] if isinstance(p, dict) and ((p.get("game"), p.get("nebula")) != (a, b)
+                   or event == "good" and mods and p.get("mods") == mods)]
 elif event == "steam":
     data["steam"] = {"wanted": a, "had": b, "at": int(time.time())}
     if why:
@@ -333,11 +335,13 @@ update_watch() {
   done
 }
 
-# update_loaded: the watched pair loaded; it is remembered as good.
+# update_loaded: the watched pair loaded; it is remembered as good. When the mods had not changed, that says nothing
+# about a list of mods that is held back (mods_held).
 update_loaded() {
   [[ -f "$UPDATE_PENDING" ]] || return 0
-  local p; p="$(<"$UPDATE_PENDING")"
-  update_record good "$(json_get game <<<"$p")" "$(json_get nebula <<<"$p")"
+  local p mods=""; p="$(<"$UPDATE_PENDING")"
+  if [[ "$(json_get mods_changed <<<"$p")" != true ]]; then mods="$(mods_spec)"; fi
+  update_record good "$(json_get game <<<"$p")" "$(json_get nebula <<<"$p")" "" "$mods"
   if [[ "$(json_get game_changed <<<"$p")" == true || "$(json_get mods_changed <<<"$p")" == true ]]; then
     log "Update done: game $(json_get game <<<"$p"), Nebula $(json_get nebula <<<"$p")"
   fi

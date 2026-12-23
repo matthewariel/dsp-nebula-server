@@ -257,8 +257,8 @@ first_run() {
   game_present || need_game=1
   if mods_needed; then
     if updates_on && mods_held; then
-      log "Mods: the server did not load with the mods set now, so it starts with the ones from before. Take out the one" \
-        "you added last, or set another version of it (WebUI, Settings > Game > Extra mods)."
+      log "Mods: the server did not load with the mods set now, so it starts with the ones from before. Change back" \
+        "what you changed last (WebUI, Settings > Game > Extra mods, or Settings > Updates > Nebula version)."
     else need_mods=1; fi
   fi
   ((need_login + need_game + need_mods)) || return 0
