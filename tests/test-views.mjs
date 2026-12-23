@@ -64,6 +64,34 @@ eq('banners: none when all is well', [], V.banners(S('server-running')));
 const na = V.banners(S('needs-attention', { world: { active: 'b', needs_attention: { world: 'b', error: 'b did not load: x' } } }));
 eq('banners: needs attention first, red, try again and worlds', ['needs-attention', 'bad', ['retry', 'worlds']], [na[0].id, na[0].tone, na[0].actions.map((a) => a.id)]);
 eq('banners: needs attention names the error', true, na[0].text.startsWith('b did not load: x'));
+// Update notices (state.notice, bin/dsp-notice)
+{
+  const DAY = 86400e3, t = 1_800_000_000_000;
+  const crit = { id: 'c1', title: 'saves could be lost', text: 'Fixed in 1.1.2 <b>x</b>' };
+  const up = (notice, x = {}) => S('server-running', { versions: { image: '1.1.1' }, notice, ...x });
+  const one = up({ critical: [crit], info: [], latest: '1.1.2' });
+  const [b] = V.banners(one, {}, t);
+  eq('notice: a critical one is a red banner', ['update-c1', 'bad', 'Update needed: saves could be lost', crit.text], [b.id, b.tone, b.title, b.text]);
+  eq('notice: how to update, on Unraid and with Docker', [true, true], [b.how.some((x) => x.where === 'Unraid:' && x.text.includes('update ready')),
+    b.how.some((x) => x.code === 'docker compose pull && docker compose up -d')]);
+  eq('notice: the headless file has its own command', true, b.how.some((x) => x.where.includes('docker-compose.headless.yml')
+    && x.code === 'docker compose -f docker-compose.headless.yml pull && docker compose -f docker-compose.headless.yml up -d'));
+  eq('notice: the link is the fixed releases page', 'https://github.com/matthewariel/dsp-nebula-server/releases', b.link);
+  eq('notice: with the banner open, no quiet line on the Server tab', [], V.noticeLines(one, {}, t));
+  const hid = V.hideNotice({}, 'c1', t);
+  eq('notice: hidden for 7 days, then back', [0, 0, 1], [t, t + 7 * DAY - 1, t + 7 * DAY].map((x) => V.noticeBanners(one, hid, x).length));
+  eq('notice: hidden, its quiet line stays', ['Update needed: saves could be lost. Fixed in 1.1.2 <b>x</b>', 'Release 1.1.2 is out; this server runs 1.1.1.'], V.noticeLines(one, hid, t));
+  eq('notice: a new id shows again', ['update-c2'], ids(V.noticeBanners(up({ critical: [crit, { ...crit, id: 'c2' }] }), hid, t)));
+  eq('notice: a time too far off does not hide it (a wrong clock)', 1, V.noticeBanners(one, { c1: t + 8 * DAY }, t).length);
+  eq('notice: junk in the storage does not hide it', [1, 1, 1], [null, { c1: 'x' }, []].map((x) => V.noticeBanners(one, x, t).length));
+  eq('notice: hiding one drops those that ran out', { c2: t + 7 * DAY }, V.hideNotice({ c1: t - 1 }, 'c2', t));
+  eq('notice: info is a quiet line, no banner', [[], ['New: a thing']], ((s) => [V.banners(s, {}, t), V.noticeLines(s, {}, t)])(up({ critical: [], info: [{ id: 'i', title: 'New', text: 'a thing' }], latest: '' })));
+  eq('notice: only a newer release is a quiet line', [[], ['Release 1.1.2 is out; this server runs 1.1.1.']],
+    ((s) => [V.banners(s, {}, t), V.noticeLines(s, {}, t)])(up({ critical: [], info: [], latest: '1.1.2' })));
+  eq('notice: About shows everything', 2, V.noticeLines(one, {}, t, true).length);
+  eq('notice: none (also from an older dsp-web)', [[], [], []], [V.banners(up(null), {}, t), V.noticeLines(up(null), {}, t), V.noticeLines(null, {}, t)]);
+  eq('notice: on the setup page too', 1, V.noticeBanners(S('waiting-for-sign-in', { webui: 'setup-only', notice: { critical: [crit] } }), {}, t).length);
+}
 const sf = V.banners(S('server-running', { world: { active: 'a', switch_failed: { world: 'b', back_to: 'a', error: 'b did not load' } } }));
 eq('banners: switch failed with dismiss', ['switch-failed', 'warn', ['dismiss']], [sf[0].id, sf[0].tone, sf[0].actions.map((a) => a.id)]);
 eq('banners: switch failed says where it went back to', true, sf[0].text.includes('went back to a'));
@@ -79,6 +107,70 @@ eq('banners: SAVE not applied yet', true, V.banners(S('server-running', { world:
 const notes = V.banners(S('server-running', { status: { state: 'server-running', storage: 'shfs', notices: ['backup-space', 'steam-sign-in', 'bogus'] } }));
 eq('banners: tracker notices (storage first, unknown dropped)', ['Slower on /mnt/user', 'Backups need more room', 'Steam needs a new sign-in'], notes.map((b) => b.title));
 eq('banners: order', ['needs-attention', 'switch-failed', 'readonly'], ids(V.banners(S('needs-attention', { world: { active: 'a', needs_attention: { error: 'x' }, switch_failed: { error: 'y' } }, auth: auth({ writable: false, why_readonly: 'host' }) }))));
+
+// --- stops: Save and stop, the banner after a stop that was cut off, the hint (state.stop, bin/dsp-stop)
+{
+  const stop = (x) => ({ note: null, hint: null, ended: null, asked: false, timeout: 150, unraid: true, ...x });
+  const note = (x = {}) => ({ requested: now - 100, by: 'container', why: 'docker', wait: null, world: 'main', save: '_autosave_0', save_at: now - 820,
+    lost: 720, loaded: { save: '_autosave_0', at: now - 820, chosen: '' }, ...x });
+  const ban = (n, x = {}) => V.banners(S('server-running', { stop: stop({ note: n, ...x }) })).find((b) => b.id === 'stop-cut') || null;
+  const at = V.fmtWhen(now - 820).slice(11);
+  let b = ban(note());
+  eq('cut off: amber, with Dismiss', ['warn', 'The last stop was cut off', ['dismiss-stop']], [b.tone, b.title, b.actions.map((a) => a.id)]);
+  eq('cut off: which save, from when, how much', `The container was ended before the game had finished saving. The server loaded _autosave_0 from ${at} instead; up to 12 min of play is lost.`, b.text);
+  eq('cut off: on Unraid only its own setting', [true, false], [b.how.some((x) => x.text.includes('Docker stop timeout to 150')), b.how.some((x) => x.code)]);
+  b = ban(note(), { unraid: false, timeout: 260 });
+  eq('cut off: elsewhere both ways, and a longer Stop wait counts', ['docker stop -t 260 <container>', 'stop_grace_period: 260s'], b.how.filter((x) => x.code).map((x) => x.code));
+  eq('cut off: nothing before the start has chosen its save', null, ban(note({ loaded: null })));
+  eq('cut off: an idle server lost less', true, ban(note({ lost: 90000 })).text.endsWith('up to 1 day 1 h of play is lost. Less if nobody was playing: the game is paused then.'));
+  eq('cut off: no number when it is not known', true, ban(note({ lost: null })).text.endsWith(`from ${at} instead.`));
+  eq('cut off: SAVE named another', true, ban(note({ loaded: { save: 'mine', at: 5, chosen: 'SAVE' } })).text
+    .endsWith(`The server loaded mine, as the SAVE variable asks. The newest complete save from before is _autosave_0 from ${at}.`));
+  eq('cut off: another save runs now', true, ban(note({ loaded: { save: 'two', at: 5, chosen: 'switch' } })).text.endsWith(`Another save runs now. The newest complete save of main is _autosave_0 from ${at}.`));
+  eq('cut off: no save at all', true, ban(note({ save: '', loaded: { save: '', at: null, chosen: '' } })).text.endsWith('There was no complete save, so a new game was started.'));
+  eq('cut off: a new game was asked for', true, ban(note({ loaded: { save: '', at: null, chosen: 'NEW' } })).text
+    .endsWith(`A new game was started, as the NEW_GAME variable asks. The newest complete save from before is _autosave_0 from ${at}.`));
+  for (const [why, by, word] of [['wait', 'container', 'Stop wait (90 s)'], ['failed', 'restart', 'at the last restart'], ['interrupted', 'update', 'at the last update']]) {
+    b = ban(note({ why, by, wait: 90 }));
+    eq(`not saved (${why}): says so, no advice to change Docker`, [true, false], [b.text.includes(word), JSON.stringify(b.how || '').includes('Docker stop timeout')]);
+  }
+  const hint = (h, x = {}) => V.stopHint(S('server-running', { stop: stop({ hint: h, ...x }) }));
+  eq('hint: measured', 'Saving takes about 12 s. Unraid gives a container 10 s to stop unless you change it: set Settings > Docker > Docker stop timeout to 150, or use Save and stop here first.', hint({ took: 12, size: 2e9 }));
+  eq('hint: by its size', true, hint({ took: null, size: 2.1e9 }).startsWith('This save is 2.1 GB, so saving it may take 10 s or more.'));
+  eq('hint: none', ['', '', ''], [hint(null), V.stopHint(S('server-running')), V.stopHint(null)]);
+  const during = (detail) => V.stopView(S('stopping', { status: { state: 'stopping', detail } }), now).steps.map((x) => x.mark[0]).join('');
+  eq('stopping: its steps', ['cww', 'dcw', 'ddc'], ['Saving before the stop', 'Closing the game', 'Closing Steam'].map(during));
+  const ended = (e, x = {}) => V.serverView(S('stopped', { stop: stop({ ended: e }), ...x }), now, null).stop;
+  let v = ended({ ok: true, save: '_lastexit_', at: now - 60, size: 8.6e8 });
+  eq('stopped: saved, as what and when, with Start server', ['Saved and stopped', 'ok', true, `main was saved at ${V.fmtWhen(now - 60).slice(11)} as _lastexit_ (860 MB).`], [v.title, v.tone, v.start, v.lines[0]]);
+  eq('stopped: the container can be stopped or left', true, v.lines[1].startsWith('You can stop the container now, or leave it as it is.'));
+  eq('stopped: not while an action runs', true, ended({ ok: true, save: 'x', at: now }, { job: { running: true, kind: 'backup' } }).lines[1].startsWith('Wait until the action below is done'));
+  for (const [why, word] of [['wait', 'Stop wait (90 s)'], ['failed', 'The game ended before']]) {
+    v = ended({ ok: false, why, wait: 90, next: { save: '_autosave_0', at: now - 820 } });
+    eq(`stopped, not saved (${why}): never "saved"`, ['Stopped, but the game was not saved', 'bad', true, true, false], [v.title, v.tone, v.lines[0].includes(word),
+      v.lines[1].startsWith(`The next start loads _autosave_0 from ${at}`), v.lines.some((x) => /was saved|is saved/.test(x))]);
+  }
+  eq('stopped: how it ended is not known: not called saved', [true, false], ((x) => [x.start, /[Ss]aved/.test(x.title)])(ended(null)));
+  const why = (s, x) => V.can(S(s, x), 'save-stop');
+  eq('save and stop: offered while it runs', { ok: true, why: '' }, why('server-running'));
+  eq('save and stop: not otherwise, with the reason', ['No save is loaded, so there is nothing to save.', 'No save is loaded, so there is nothing to save.', 'No save is loaded, so there is nothing to save.',
+    'A switch is under way; wait until the save has loaded.', 'The server is stopping already.', 'The server is stopped.'],
+  ['game-download', 'waiting-for-sign-in', 'server-loading', 'switching', 'stopping', 'stopped'].map((s) => why(s).why));
+  eq('save and stop: a restart that is saving right now says so', ['The server is restarting; try again once it runs.', 'The server is restarting; try again once it runs.', 'No save is loaded, so there is nothing to save.'],
+    ['Saving before the update', 'Closing Steam', 'Starting Steam'].map((detail) => why('server-starting', { status: { state: 'server-starting', detail } }).why));
+  eq('save and stop: not twice, not during a switch or an import', [false, false, false, true], [why('server-running', { stop: stop({ asked: true }) }).ok,
+    why('server-running', { world: { active: 'a', request: { to: 'b', when: 'now' } } }).ok, why('server-running', { job: { running: true, kind: 'import' } }).ok,
+    why('server-running', { job: { running: true, kind: 'backup' }, world: { active: 'a', request: { to: 'b', when: 'idle' } } }).ok]);
+  eq('save and stop: names who is connected', [1, '2 players are connected and will be disconnected.'], [V.stopDialog(S('server-running')).text.length, V.stopDialog(S('server-running', { players: 2 })).text[1]]);
+  const wait = S('stopped', { world: { active: 'main', request: { action: 'switch', to: 'two', when: 'idle' } } });
+  eq('stopped: a pending switch waits for the start, and can be cancelled', ['Switch to two: when the server starts.', true], [V.serverView(wait, now, null).pending.text, V.can(wait, 'cancel').ok]);
+  eq('stopped: loading another save starts the server or waits', ['now', 'idle'], V.loadDialog({ id: 'two' }, S('stopped')).options.map((o) => o.when));
+  eq('stopping: no load, no roll back', [false, false], [V.can(S('stopping'), 'load', { id: 'two' }).ok, V.can(S('stopping'), 'restore').ok]);
+  eq('stopped: no restart is promised', 'The changes apply when the server starts.', V.restartBits(true, { when: 'idle' }, S('stopped'), true).restart.text);
+  eq('stop: polls fast while it stops, slowly once stopped', [2000, 10000, 2000], [V.pollDelay(S('stopping'), false), V.pollDelay(S('stopped'), false), V.pollDelay(S('server-running', { stop: stop({ asked: true }) }), false)]);
+  eq('stop: the badge', ['Stopping', 'Stopped'], ['stopping', 'stopped'].map((s) => V.headerView(S(s), now, 'h', false).badge.label));
+  eq('stop: the live line', { text: 'Saved and stopped', time: '', still: true }, V.liveLine(S('stopped', { status: { state: 'stopped', detail: 'Saved and stopped', since: now } }), now));
+}
 
 // --- the Server tab
 const list = { active: 'main', worlds: [
@@ -210,14 +302,41 @@ eq('backups: from 1.0', true, g.rows[1].legacy);
 eq('backups: options', ['main', 'two', 'gone', 'all'], g.options.map((o) => o.id));
 eq('backups: option label with name', 'Main world (main)', g.options[0].label);
 // Where the backups are, and when they take too much of the saves' storage.
-const BP = (used, place, total = 1e12) => { const x = V.backupsPlace({ backups: { used, total, place } }); return [x.big, x.line, x.advice.includes('On Unraid'), x.advice.includes('at /backups')]; };
+const BP = (used, place, total = 1e12) => { const x = V.backupsPlace({ backups: { used, total, place } }); return [x.big, x.line, x.steps.join().includes('On Unraid'), x.steps.join().includes('at /backups')]; };
 const inShare = { folder: '/appdata/dsp-nebula/backups', share: 'appdata', shared: true };
 eq('backups place: the saves\' share, small', [false, `All backups: ${V.fmtBytes(4e9)}, in the Unraid share appdata (/mnt/user/appdata/dsp-nebula/backups), on the same storage as your saves.`, false, false], BP(4e9, inShare));
 eq('backups place: big there', [true, true, false], ((x) => [x[0], x[2], x[3]])(BP(50e9, inShare)));
 eq('backups place: a fifth of a small disk', [true, false, false], [BP(12e9, inShare, 60e9)[0], BP(12e9, inShare, 100e9)[0], BP(9e9, inShare, 20e9)[0]]);
 eq('backups place: another share or disk is never warned about', [false, false], [BP(900e9, { folder: '/backups/x', share: 'backups', shared: null })[0], BP(900e9, { folder: '/srv/b', share: null, shared: false })[0]]);
 eq('backups place: plain Docker gets both ways', [true, true, true], ((x) => [x[0], x[2], x[3]])(BP(60e9, { folder: '/srv/dsp/backups', share: null, shared: true })));
-eq('backups place: not known', { line: '', big: false, advice: '' }, V.backupsPlace({ backups: { used: 9e12, total: 1, place: null } }));
+eq('backups place: not known', { line: '', big: false, advice: '', steps: [] }, V.backupsPlace({ backups: { used: 9e12, total: 1, place: null } }));
+eq('backups place: the last step fits where they are', [true, false], [true, false].map((movable) => V.backupsPlace({ backups: { used: 60e9, total: 1e12, place: inShare, movable } }).steps[2].includes('Move them here')));
+// Old backups that can be moved to the folder in use.
+const OLD = (old, more = {}) => S('server-running', { disk: { backups: { free: 1e12, total: 2e12, place: { folder: '/backups/dsp', share: 'backups', shared: null }, old } }, ...more });
+const old6 = { count: 6, size: 29e9, over: 0, over_later: 0, place: inShare };
+eq('old backups: none', [null, null, null], [V.oldBackups(null), V.oldBackups(OLD(null)), V.oldBackups(OLD({ count: 0, size: 0 }))]);
+eq('old backups: the offer', '6 older backups (29.0 GB) are still in Appdata.', V.oldBackups(OLD(old6), 12).text);
+eq('old backups: one', '1 older backup (5.0 GB) is still in Appdata.', V.oldBackups(OLD({ ...old6, count: 1, size: 5e9 }), 12).text);
+eq('old backups: from and to', '6 older backups (29.0 GB) move from the Unraid share appdata (/mnt/user/appdata/dsp-nebula/backups) to the Unraid share backups (/mnt/user/backups/dsp).', V.oldBackups(OLD(old6), 12).lines[0]);
+eq('old backups: nothing over the limit, nothing said', 3, V.oldBackups(OLD(old6), 12).lines.length);
+eq('old backups: over the limit', ['4 of them are over Backups to keep (12): the next backup deletes them. To keep them, raise Backups to keep first.', '1 of other saves is over it too, and goes once those saves run.'],
+  V.oldBackups(OLD({ ...old6, over: 4, over_later: 1 }), 12).lines.slice(1, 3));
+eq('old backups: some cannot be moved', ['6 older backups (29.0 GB) are still in Appdata.', '1 more backup in Appdata cannot be moved: main/x (it is odd).'],
+  ((o) => [o.text, o.stay])(V.oldBackups(OLD({ ...old6, stay: [{ name: 'main/x', why: 'it is odd' }] }), 12)));
+eq('old backups: only such ones: no offer', ['', '2 backups in Appdata cannot be moved: a (w), b (w).'],
+  ((o) => [o.text, o.stay])(V.oldBackups(OLD({ ...old6, count: 0, size: 0, stay: [{ name: 'a', why: 'w' }, { name: 'b', why: 'w' }] }), 12)));
+eq('old backups: all can be moved', '', V.oldBackups(OLD({ ...old6, stay: [] }), 12).stay);
+eq('old backups: all over', true, V.oldBackups(OLD({ ...old6, over: 6 }), 12).lines[1].startsWith('All of them are over'));
+eq('old backups: no offer while they are moved', [null, false], [V.oldBackups(OLD(old6, { job: { id: 1, kind: 'move', running: true } })), V.oldBackups(OLD(old6, { job: { id: 1, kind: 'verify', running: true } })) === null]);
+const MV = (r, more = {}) => V.jobView({ id: 1, kind: 'move', label: '', running: false, exit: 0, result: { ok: true, moved: 6, bytes: 29e9, left: [], stopped: '', cancelled: false, over: 0, over_later: 0, ...r }, ...more }, 'server');
+eq('move: progress', 'Move old backups | 2 of 6 moved, 9.1 GB of 29.0 GB. Running. You can leave this page. | true', ((j) => [j.title, j.text, j.canCancel].join(' | '))(MV({}, { running: true, cancellable: true, progress: { done: 2, count: 6, bytes: 9.1e9, size: 29e9 } })));
+eq('move: waits', true, MV({}, { running: true, progress: { done: 0, count: 6, bytes: 0, size: 29e9, waiting: true } }).text.includes('Waiting for a backup to finish.'));
+eq('move: went well: on the Backups tab only', [null, 'Moved 6 backups (29.0 GB).', 'ok'], [MV({}), ...((j) => [j.text, j.tone])(V.jobView({ id: 1, kind: 'move', running: false, exit: 0, result: { ok: true, moved: 6, bytes: 29e9, left: [], over: 0 } }, 'backups'))]);
+eq('move: some left: amber, everywhere', ['warn', 'Moved 5 backups (29.0 GB). 1 backup stayed in the old folder: main/x (it is a link).'], ((j) => [j.tone, j.text])(MV({ moved: 5, left: [{ name: 'main/x', why: 'it is a link' }] })));
+eq('move: many left', true, MV({ left: [1, 2, 3, 4, 5].map((x) => ({ name: `b${x}`, why: 'w' })) }).text.includes('b3 (w), and 2 more (see the log).'));
+eq('move: stopped', ['warn', 'No backups were moved. Stopped: no room.'], ((j) => [j.tone, j.text])(MV({ moved: 0, bytes: 0, stopped: 'no room' })));
+eq('move: cancelled', 'Moved 1 backup (1.0 GB). Stopped. Press "Move them here" to go on. 1 of the moved ones is over Backups to keep: the next backup deletes it. To keep it, raise Backups to keep first.', MV({ moved: 1, bytes: 1e9, cancelled: true, over: 1 }).text);
+eq('can: move, as restore', [true, false, false], [V.can(S('server-running'), 'move').ok, V.can(S('server-running', { job: { running: true } }), 'move').ok, V.can({ ...S('server-running'), auth: { writable: false } }, 'move').ok]);
 eq('server: the disk line turns amber', [['Backups', true]], V.serverView(S('server-running', { disk: { backups: { free: 1e12, total: 2e12, same_disk: true, used: 60e9, place: inShare } } }), now, list).disk.map((x) => [x.label, x.low]));
 // Times: this browser's clock, 12 or 24 hours, and how long ago.
 const at0 = new Date(2026, 11, 21, 17, 30).getTime() / 1000, at1 = at0 + 240;
@@ -416,7 +535,7 @@ eq('speed: an old measurement has its date', true, V.speedText({ ups: 59.8, paus
 eq('speed: players connected', true, V.speedText({ ups: 59.8, paused: false, at: now }, 2, now).startsWith('about 60 ticks'));
 const idle = V.serverView(S('server-running', { players: 0, speed: { ups: 57, paused: false, at: now - 3600, running_since: now - 7200 } }), now, list);
 eq('server: speed with nobody connected', true, idle.speed.startsWith('paused while nobody is connected (last measured: about 57'));
-// --- the players and game speed contract (docs/how-it-works.md): 1.1 sends the count, the 1.2 stats plugin adds rows.
+// --- the players and game speed contract (docs/how-it-works.md): 1.1 sends the count, a later stats plugin adds rows.
 eq('players: an object counts', 3, V.playerCount({ players: { count: 3, source: 'connections' } }));
 eq('players: a bare number counts', 2, V.playerCount({ players: 2 }));
 eq('players: none while not running', null, V.playerCount({ players: null }));
@@ -493,6 +612,12 @@ const hv = V.headerView(S('server-running', { versions: { image: '1.1.0', game: 
   speed: { running_since: now - 3 * 3600 - 12 * 60 }, backup: { every: 60, due: now + 22 * 60 } }), now, 'tower');
 eq('header: facts, versions, badge', { facts: 'tower · port 8469 · up 3h 12m · next backup in 22 min', image: 'dsp-nebula 1.1.0', nebula: 'Nebula 0.9.27 · for DSP 0.10.35.29659', badge: { label: 'Running', tone: 'ok' } }, hv);
 // The game port: the setting (state.join_port) wins over the game's own port; the header and the Server tab use it.
+eq('brand: only dev-... is a dev build', [true, false, false, false, false, false],
+  ['dev-cc0893c', '1.2.0', '', 'my-dev-build', null, 7].map((image) => V.brandView({ versions: { image } }).dev));
+eq('brand: before the first answer', false, V.brandView(null).dev);
+eq('brand: the tab says it too', ['DEV · DSP Nebula server', 'DSP Nebula server'], ['dev-1', '1.2.0'].map((image) => V.brandView({ versions: { image } }).title));
+eq('brand: gold and blue marks', [true, true], [['dev-1', 'ffd75e'], ['1.2.0', '38c8ff']].map(([image, c]) => {
+  const i = V.brandView({ versions: { image } }).icon; return i.startsWith('data:image/svg+xml,') && i.includes(`%23${c}`) && !/[#"\n]/.test(i); }));
 eq('header: the game port', 'tower · port 8460', V.headerView(S('server-starting', { port: 8469, join_port: 8460 }), now, 'tower').facts);
 eq('game port: setting, game port, default', [8460, 8470, 8469, 8469],
   [V.joinPort({ port: 8469, join_port: 8460 }), V.joinPort({ port: 8470 }), V.joinPort(null), V.joinPort({ port: 0, join_port: 'x' })]);
@@ -637,6 +762,14 @@ eq('error: csrf has its own text', 'Refused: reload the page and try again.', V.
 eq('error: known code', 'Not enough free disk space.', V.errorText('no-room', ''));
 eq('error: unknown', 'Something went wrong; the container log says what.', V.errorText('zzz', ''));
 eq('validId', [true, true, false, false, false, false], ['main', 'a-b_1', '-a', 'A', 'x'.repeat(41), 'a.b'].map(V.validId));
+{
+  const at = (h, m) => new Date(2026, 11, 23, h, m).getTime() / 1000;
+  const all = () => [at(0, 7), at(9, 5), at(12, 0), at(23, 59)].map(V.fmtWhen);
+  eq('fmtWhen: 24 hours', ['2026-12-23 00:07', '2026-12-23 09:05', '2026-12-23 12:00', '2026-12-23 23:59'], all());
+  V.setClock(true);
+  eq('fmtWhen: 12 hours', ['2026-12-23 12:07 AM', '2026-12-23 9:05 AM', '2026-12-23 12:00 PM', '2026-12-23 11:59 PM'], all());
+  V.setClock(false);
+}
 eq('fmtBytes', ['12 kB', '860 MB', '1.2 GB', '12.5 TB', ''], [12345, 860e6, 1.2e9, 12.5e12, -1].map(V.fmtBytes));
 eq('fmtAgo', ['just now', '5 min ago', '3 h ago', '2 days ago', ''], [now - 10, now - 300, now - 3 * 3600, now - 2 * 86400, 0].map((t) => V.fmtAgo(t, now)));
 eq('fmtPlayTime', ['30 min', '1.5 h', '120 h', ''], [0.5, 1.5, 120, null].map(V.fmtPlayTime));
@@ -682,7 +815,7 @@ eq('mp: fixed ones are never sent', { set: { invincible: true } },
 // --- Settings > Game, Updates, Advanced (the settings that moved from the template)
 const SRV_DEFAULTS = { auto_update: true, update_check_hours: 6, nebula_version: '', workers: 'auto',
   steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, extra_args: '',
-  join_port: 8469 };
+  update_notices: true, join_port: 8469 };
 const SRV = (x = {}) => {
   const values = { ...SRV_DEFAULTS, ...(x.values || {}) };
   const origin = Object.fromEntries(Object.keys(SRV_DEFAULTS).map((k) => [k, { from: 'default', stored: false }]));
@@ -719,7 +852,7 @@ eq('server settings: no ticks per second field', [false, false, 'ups'],
     V.settingLabel('ups')]);
 eq('server settings: an old ups in the values shows nothing', ['workers', 'steam_offline', 'join_port'],
   V.serverSettingsView(SRV({ values: { ups: 90 } }), S('server-running'))[0].rows.map((r) => r.key));
-eq('server settings: updates rows', ['auto_update', 'update_check_hours', 'nebula_version'], scards[1].rows.map((r) => r.key));
+eq('server settings: updates rows', ['auto_update', 'update_check_hours', 'nebula_version', 'update_notices'], scards[1].rows.map((r) => r.key));
 eq('server settings: advanced rows', ['stop_wait', 'world_load_timeout_min', 'trash_days', 'steam_wait', 'extra_args'], scards[2].rows.map((r) => r.key));
 eq('server settings: every row has a one-line help', true, scards.every((c) => c.rows.every((r) => r.help && !r.help.includes('\n'))));
 eq('server settings: restart rows say so', ['workers', 'steam_offline', 'nebula_version', 'extra_args'],

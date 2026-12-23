@@ -40,6 +40,7 @@ services:
       # the value an earlier start stored (the log says so).
       # MODS: "Author-Name"        # more Thunderstore mods, separated by spaces
       # WORKERS: "auto"            # simulation worker threads: auto, game or a number
+      # UPDATE_NOTICES: "on"       # the log says when an important release of this image is out; off = never asks
       # INVINCIBLE: "off"          # on = players can't be hurt
       # PLAYER_COMMANDS: "off"     # on = /server commands in the chat; needs COMMANDS_PASSWORD or its _FILE
     secrets:

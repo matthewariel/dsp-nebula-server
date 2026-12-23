@@ -195,7 +195,7 @@ status_step() {
     update-check|backup|waiting-for-nebula) echo update ;;
     game-download|game-move|game-update) echo game ;;
     mods) echo mods ;;
-    server-starting|server-loading|rolled-back|switching|needs-attention) echo server-start ;;
+    server-starting|server-loading|rolled-back|switching|needs-attention|stopping|stopped) echo server-start ;;
     server-running) echo server-running ;;
     *) return 1 ;;
   esac
@@ -373,13 +373,46 @@ content_log_app() {
 # ("update started : download 0/D, ..., stage 0/S") and the space the download folder uses so far.
 # Empty until Steam has logged the totals.
 game_progress() {
-  local used_kb="${1:-0}" totals dl stage pct
-  totals="$(content_log_app | sed -n 's|.* update started : download [0-9]*/\([0-9]*\),.* stage [0-9]*/\([0-9]*\).*|\1 \2|p' | tail -n 1)"
-  [[ -n "$totals" ]] || return 0
-  read -r dl stage <<<"$totals"
-  ((stage > 0)) || return 0
+  local used_kb="${1:-0}" dl stage pct
+  read -r dl stage <<<"$(game_totals)"
+  ((${stage:-0} > 0)) || return 0
   pct=$((used_kb * 1024 * 100 / stage)); ((pct <= 99)) || pct=99
   echo "$pct% of $(bytes_gb "$dl") GB"
+}
+# game_totals: "D S" from that line: what Steam downloads (packed) and what it becomes on disk, in bytes.
+game_totals() {
+  content_log_app | sed -n 's|.* update started : download [0-9]*/\([0-9]*\),.* stage [0-9]*/\([0-9]*\).*|\1 \2|p' | tail -n 1
+}
+# game_speed USED_KB NOW_MS: how fast the game downloads. Steam logs no speed, so it is worked out from how the
+# download folder grew over the last 15 seconds, as the packed bytes that came over the line (D/S of what was
+# written). Sets SPEED_TEXT (" · 240 Mbps · about 40 s left"; empty until there are two readings). Keeps its readings
+# in SPEED_KB and SPEED_MS, so it is called without a subshell. game_speed with no argument forgets them.
+SPEED_KB=(); SPEED_MS=(); SPEED_TEXT=""
+game_speed() {
+  local used="${1:-}" now="${2:-0}" dl stage ms bps left n
+  SPEED_TEXT=""
+  n=${#SPEED_KB[@]}
+  if [[ -z "$used" ]] || ((n > 0 && used < SPEED_KB[n - 1])); then SPEED_KB=(); SPEED_MS=(); fi
+  [[ -n "$used" ]] || return 0
+  SPEED_KB+=("$used"); SPEED_MS+=("$now")
+  while ((${#SPEED_MS[@]} > 2 && now - SPEED_MS[1] >= 15000)); do SPEED_KB=("${SPEED_KB[@]:1}"); SPEED_MS=("${SPEED_MS[@]:1}"); done
+  ms=$((now - SPEED_MS[0]))
+  read -r dl stage <<<"$(game_totals)"
+  ((${stage:-0} > 0 && ms >= 1000)) || return 0
+  bps=$(((used - SPEED_KB[0]) * 1024 * 8 * 1000 / ms * (dl / 1000) / (stage / 1000 + 1)))
+  SPEED_TEXT=" · $(speed_text "$bps")"
+  ((bps > 0)) || return 0
+  left=$(((stage - used * 1024) * (dl / 1000) / (stage / 1000 + 1) * 8 / bps))
+  if ((left >= 5)); then SPEED_TEXT+=" · about $(left_text "$left") left"; fi
+}
+# speed_text BITS_PER_SECOND: "2.4 Gbps", "240 Mbps", "7.5 Mbps".
+speed_text() { awk -v b="$1" 'BEGIN { m = b / 1e6; if (m >= 999.5) printf "%.1f Gbps", m / 1000; else if (m >= 9.95 || m == 0) printf "%.0f Mbps", m; else printf "%.1f Mbps", m }'; }
+# left_text SECONDS: a rough time: "40 s" (in tens), "12 min", "1 h 20 min".
+left_text() {
+  local s="$1" m
+  if ((s < 95)); then s=$(((s + 5) / 10 * 10)); echo "$((s < 10 ? 10 : s)) s"; return; fi
+  m=$(((s + 30) / 60))
+  if ((m < 60)); then echo "$m min"; else echo "$((m / 60)) h $((m % 60)) min"; fi
 }
 # bytes_text BYTES: "1.2 GB", "130 MB" or "40 kB", as dsp-backup writes sizes.
 bytes_text() { awk -v b="$1" 'BEGIN { if (b >= 1e9) printf "%.1f GB", b / 1e9; else if (b >= 1e6) printf "%.0f MB", b / 1e6; else printf "%.0f kB", b / 1e3 }'; }

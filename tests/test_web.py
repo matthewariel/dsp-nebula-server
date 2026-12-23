@@ -3,7 +3,8 @@
 the CSRF rules, the Host rule (DNS rebinding), the PIN (set in the WebUI only, sessions, rate limits, a change
 ending old sessions), the server log, the support bundle (logs download) and the game speed, uploads of saves (auth, names, limits, cut short), every action's exact dsp-backup command line and the mapping of its answer, input checks,
 long jobs, the real dsp-backup end to end (a switch request and SIGHUP to a stand-in server.sh, players connected,
-cancel, rename, delete, settings), the relay to the Steam window, --setup-only, and what it costs at rest (cpu,
+cancel, rename, delete, settings), stops: the whole server.sh with a stand-in game (cut off at different moments, Save and
+stop), what dsp-stop makes of it, the relay to the Steam window, --setup-only, and what it costs at rest (cpu,
 wake-ups, memory, nice 19, too many connections, a connection that never sends).
 Each test starts dsp-web on a free port with its own folders. A stand-in dsp-backup records what it was asked.
 Usage: python3 tests/test_web.py"""
@@ -15,6 +16,7 @@ import importlib.util
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -98,7 +100,7 @@ class Web(unittest.TestCase):
             "DSP_WEB_JOBS": str(b / "jobs"), "DSP_GAME_LOG": str(self.glog), "DSP_GAME_DIR": str(b / "game"),
             "DSP_MODS_DIR": str(b / "mods"), "DSP_BACKUP_LIB": str(BACKUP), "STUB_DIR": str(self.stub_dir),
             "DSP_BACKUP_CMD": str(stub) if self.stub else str(BACKUP), "DSP_IMAGE_VERSION": "1.1.0",
-            "DSP_VNC_WS": "127.0.0.1:1", "DSP_BACKUP_AS_ROOT": "1",
+            "DSP_VNC_WS": "127.0.0.1:1", "DSP_BACKUP_AS_ROOT": "1", "DSP_OLD_BACKUPS": str(b / "old"),
         })
         self.env.update(self.env_extra)
         self.proc = None
@@ -249,7 +251,7 @@ class State(Web):
         st, h, s = self.req("GET", "/api/state")
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
         self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "join_port", "disk",
-                                  "versions", "job", "auth", "vnc", "rev", "speed", "backup"})
+                                  "versions", "job", "auth", "vnc", "rev", "speed", "backup", "notice", "stop"})
         self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["join_port"], s["job"]),
                          ("on", None, False, None, 8469, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
@@ -507,6 +509,7 @@ class Actions(Web):
              ["world", "restore", "two/2026-12-20_10-00-00_start_two", "--over", "--by", "web", "--now", "--force", "--json"]),
             ("/api/backups/verify", {"backup": "two/2026-12-20_10-00-00_start_two"},
              ["world", "verify", "two/2026-12-20_10-00-00_start_two", "--json"]),
+            ("/api/backups/move", {}, ["world", "move-backups", "--json"]),
         ]
         for path, body, argv in jobs:
             st, _, out = self.post(path, body)
@@ -653,6 +656,8 @@ class RealBackend(Web):
         super().setUp()
         full_dsv(self.saves / "_lastexit_.dsv")
         (self.saves / "_lastexit_.server").write_bytes(b"server")
+        # As the game leaves them: a .server that is much newer than its .dsv is a save halfway, and a backup waits.
+        shutil.copystat(self.saves / "_lastexit_.dsv", self.saves / "_lastexit_.server")
         env = dict(self.env)
         subprocess.run([sys.executable, "-I", str(BACKUP), "world", "init"], env=env, check=True,
                        stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
@@ -955,6 +960,65 @@ class Relay(Web):
         c.close()
 
 
+class UpdateNotice(Web):
+    """notice in /api/state: what bin/dsp-notice stored, for this release and while the setting is on."""
+    stub = False
+    NOTICE = {"id": "n1", "level": "critical", "below": "1.1.1", "title": "Bad\u202e <b>bug</b>", "text": "Update\x1b[31m now."}
+    WANT = {"critical": [{"id": "n1", "title": "Bad <b>bug</b>", "text": "Update [31m now."}], "info": [], "latest": "1.1.1"}
+
+    def put(self, **kw):
+        (self.data / ".notice.json").write_text(json.dumps({"v": 1, "latest": "1.1.1", "notices": [self.NOTICE], **kw}))
+
+    def notice(self):
+        return self.req("GET", "/api/state")[2]["notice"]
+
+    def test_shown_changed_and_off(self):
+        self.start()
+        self.assertIsNone(self.notice())
+        self.put()  # checked again on reading, whatever is in the file
+        self.assertEqual(self.notice(), self.WANT)
+        self.post("/api/settings", {"set": {"update_notices": False}})
+        self.assertIsNone(self.notice())
+        self.post("/api/settings", {"set": {"update_notices": True}})
+        self.assertEqual(self.notice(), self.WANT)
+        (self.data / "settings.json").write_text("{")  # it may say off
+        self.assertIsNone(self.notice())
+        (self.data / "settings.json").unlink()
+        self.put(latest="1.1.0", notices=[])
+        self.assertIsNone(self.notice())
+        (self.data / ".notice.json").write_text("[" * 100000)
+        self.assertIsNone(self.notice())
+
+    def test_env_wins(self):
+        self.put()
+        (self.data / "settings.json").write_text(json.dumps({"version": 1, "values": {"update_notices": True}}))
+        self.start(ENV_WINS="on", UPDATE_NOTICES="off")
+        self.assertIsNone(self.notice())
+        self.assertEqual(self.req("GET", "/api/settings")[2]["fixed"], {"update_notices": "UPDATE_NOTICES"})
+        st, _, r = self.post("/api/settings", {"set": {"update_notices": True}})
+        self.assertEqual((st, r["error"]), (409, "fixed"))
+        self.stop()
+        (self.data / "settings.json").write_text(json.dumps({"version": 1, "values": {"update_notices": False}}))
+        self.start(ENV_WINS="on", UPDATE_NOTICES="on")
+        self.assertEqual(self.notice(), self.WANT)
+
+    def test_dev_build_variable_off_and_missing_program(self):
+        self.put()
+        for env in ({"DSP_IMAGE_VERSION": "dev-abc1234"}, {"DSP_IMAGE_VERSION": "1.1.1"},
+                    {"DSP_IMAGE_VERSION": "1.1.0", "UPDATE_NOTICES": "off"},
+                    {"UPDATE_NOTICES": "", "DSP_NOTICE_LIB": "/nonexistent"}):
+            with self.subTest(env=env):
+                self.start(**env)
+                self.assertIsNone(self.notice())
+                self.stop()
+
+    def test_setup_only_page(self):
+        self.put()
+        self.set_status("waiting-for-sign-in")
+        self.start("--setup-only")
+        self.assertEqual(self.notice(), self.WANT)
+
+
 class SetupOnly(Web):
     args = ("--setup-only",)
 
@@ -967,7 +1031,8 @@ class SetupOnly(Web):
         self.assertEqual(self.req("GET", "/status.json")[2]["state"], "waiting-for-sign-in")
         st, _, s = self.req("GET", "/api/state")
         self.assertEqual((st, s["webui"], s["vnc"], set(s)), (200, "setup-only", True,
-                                                              {"v", "now", "webui", "status", "auth", "vnc", "rev"}))
+                                                              {"v", "now", "webui", "status", "auth", "vnc", "rev", "notice", "versions"}))
+        self.assertEqual(set(s["versions"]), {"image"})
         for p in ("/api/worlds", "/api/backups", "/api/import", "/api/settings"):
             self.assertEqual(self.req("GET", p)[0], 404, p)
         for p in ("/api/worlds/new", "/api/worlds/load", "/api/backups/now", "/api/settings", "/api/pin"):
@@ -978,6 +1043,87 @@ class SetupOnly(Web):
         c.close()
         self.assertEqual(self.calls(), [])
         self.assertFalse((self.b / "web.pid").exists())
+
+
+class MoveBackups(RealBackend):
+    """"Move them here": the offer, the job with its progress, Stop, and that it needs what every change needs."""
+    test_switch_request_players_cancel_rename_delete_settings = None  # RealBackend's own
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.b / "old"
+        (self.old / "main").mkdir(parents=True)
+
+    def old_backup(self, hour, size=3000):
+        p = self.old / "main" / f"2026-12-20_{hour:02}-00-00_hourly__autosave_0.tar.zst"
+        with open(p, "wb") as f:
+            f.write(b"backup %d" % hour)
+            f.truncate(size)
+        return p
+
+    def init(self):  # as at every start of the server
+        subprocess.run([sys.executable, "-I", str(BACKUP), "world", "init"], env=self.env, check=True,
+                       stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+    def disk(self):
+        return self.req("GET", "/api/state")[2]["disk"]["backups"]
+
+    def test_offer_move_and_result(self):
+        for h in range(3):
+            self.old_backup(h)
+        self.start(BACKUP_KEEP=3)
+        self.assertIsNone(self.disk()["old"])  # before the server has looked at the folders
+        self.assertFalse(self.disk()["movable"])  # the backups in use are not the old folder
+        self.init()
+        before = sorted(p.name for p in self.b.rglob("*"))
+        d = self.disk()["old"]
+        self.assertEqual((d["count"], d["size"], d["over"], d["over_later"]), (3, 9000, 1, 0))
+        self.assertIn("place", d)
+        self.assertEqual(sorted(p.name for p in self.b.rglob("*")), before)  # asking writes nothing
+        st, _, out = self.post("/api/backups/move", {"x": 1})
+        self.assertEqual((st, out["error"]), (400, "bad-request"))
+        self.assertEqual(self.post("/api/backups/move", headers={"X-DSP-Request": None})[2]["error"], "csrf")
+        st, _, out = self.post("/api/backups/move")
+        self.assertEqual((st, out["job"]["kind"], out["job"]["cancellable"]), (202, "move", True))
+        job = Actions.wait_job(self, out["job"]["id"])
+        self.assertEqual((job["exit"], job["result"]["moved"], job["result"]["left"], job["result"]["over"]), (0, 3, [], 1))
+        self.assertIsNone(self.disk()["old"])
+        self.assertEqual(len(self.req("GET", "/api/backups")[2]["backups"]), 3)
+        self.assertEqual((list(self.old.iterdir()), list((self.b / "jobs").iterdir())), ([], []))
+        self.stop()
+        self.start(DSP_OLD_BACKUPS=self.backups)  # the default: the backups in use are in the old folder
+        self.assertEqual((self.disk()["movable"], self.disk()["old"]), (True, None))
+
+    def test_progress_stop_and_the_end_of_dsp_web(self):
+        for h in range(3):
+            self.old_backup(h, 80 << 20)
+        self.init()
+        self.start()
+        jid = self.post("/api/backups/move")[2]["job"]["id"]
+        self.assertEqual(self.post("/api/backups/now")[2]["error"], "job-running")
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            p = self.req("GET", "/api/state")[2]["job"].get("progress")
+            if p and p["bytes"]:
+                break
+            time.sleep(0.05)
+        self.assertEqual((p["count"], p["size"], p["waiting"]), (3, 240 << 20, False))
+        self.assertEqual(self.post("/api/job/cancel", {"id": jid})[0], 200)
+        job = Actions.wait_job(self, jid)
+        self.assertTrue(job["result"]["cancelled"])
+        self.assertNotIn("progress", job)
+        d = self.disk()["old"]
+        self.assertEqual(d["count"] + job["result"]["moved"], 3)
+        # dsp-web ends during a move: the move stops as well, with nothing half done.
+        self.post("/api/backups/move")
+        deadline = time.time() + 60
+        while time.time() < deadline and not list(self.backups.glob("main/.*.moving")):
+            time.sleep(0.02)
+        self.stop()
+        while time.time() < deadline and list(self.backups.glob("main/.*.moving")):
+            time.sleep(0.05)
+        have = [p.name for d in (self.old, self.backups) for p in (d / "main").iterdir()]
+        self.assertEqual(sorted(have), sorted(f"2026-12-20_{h:02}-00-00_hourly__autosave_0.tar.zst" for h in range(3)))
 
 
 class BackupsPlace(unittest.TestCase):
@@ -2081,6 +2227,752 @@ class PlayerLogUnits(unittest.TestCase):
                                                 "\ufffd\ufffdBad\ufffd", "Ok"])
         self.assertTrue(all(s == "playing" for _, s in rows))
         self.assertTrue(all(len(n) <= 32 for n, _ in rows))
+
+
+STOP = ROOT / "bin" / "dsp-stop"
+
+# The stand-ins of a whole server without the game: Steam, and a game that takes its time to save.
+FAKE_WINE = r'''#!/bin/bash
+case "$1" in
+  DSPGAME.exe) shift; exec "$PYTHON" "$FAKE/game.py" "$@" ;;
+  [Ss]team.exe)
+    if [[ "${2:-}" == -shutdown ]]; then sleep "$(cat "$FAKE/steam-close" 2>/dev/null || echo 0)"; kill "$(cat "$FAKE/steam.pid")"; rm -f "$FAKE/steam.pid"; exit 0; fi
+    echo $$ >"$FAKE/steam.pid"; echo "SetLoginState: Success" >>"$STEAM_LOG"; exec sleep 600 ;;
+esac
+'''
+FAKE_GAME = r'''import json, os, signal, struct, sys, time
+from pathlib import Path
+saves, log = Path(os.environ["DSP_SAVES"]), Path(os.environ["DSP_GAME_LOG"])
+conf = json.loads(Path(os.environ["FAKE"], "game.json").read_text())   # seconds: load, before, save; die
+asked = []
+signal.signal(signal.SIGINT, lambda *_: asked.append(1))
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+with open(os.environ["FAKE"] + "/loads", "a") as f:
+    f.write(sys.argv[sys.argv.index("-load") + 1] + "\n" if "-load" in sys.argv else "(new)\n")
+def until(end):
+    while time.time() < end and not asked:
+        time.sleep(0.02)
+until(time.time() + conf["load"])
+if asked:
+    sys.exit(0)
+with open(log, "a") as f:
+    f.write("[Info] Listening server on port %d\n==== Game load completed ====\n" % conf["port"])
+until(time.time() + 600)
+time.sleep(conf["before"])
+(saves / "_lastexit_.server").write_bytes(b"players")
+size, steps = 60000, 40
+with open(saves / "_lastexit_.dsv", "wb", buffering=0) as f:      # as the game: the length in the header comes last
+    f.write(b"VFSAVE" + struct.pack("<qi", 0, 7) + b"\0\0" + struct.pack("<4i", 0, 10, 35, 29659) + struct.pack("<qq", 9000, 638700000000000000))
+    for i in range(steps):
+        time.sleep(conf["save"] / steps)
+        if conf["die"] and i == steps // 2:
+            os._exit(1)
+        f.write(b"x" * ((size - f.tell()) // (steps - i)))
+    f.truncate(size)
+    f.seek(6)
+    f.write(struct.pack("<q", size))
+'''
+
+
+class WholeServer(Web):
+    """The real server.sh, dsp-backup and dsp-stop with every path in a folder of the test, next to dsp-web: Steam and
+    the game are stand-ins (FAKE_WINE, FAKE_GAME). The server is a process group of its own: SIGTERM to server.sh is
+    docker stop, SIGKILL to the group is what Docker does when the stop timeout runs out."""
+    stub = False
+
+    def setUp(self):
+        super().setUp()
+        b, fake = self.b, self.b / "fake"
+        bin_ = b / "bin"
+        self.saves = self.data / "docs" / "Dyson Sphere Program" / "Save"
+        steam = b / "steam" / "prefix" / "drive_c" / "Program Files (x86)" / "Steam"
+        for d in (fake, bin_, self.saves, steam / "config", steam / "logs", b / "game", b / "mods" / "BepInEx" / "core", b / "run"):
+            d.mkdir(parents=True, exist_ok=True)
+        self.fake = fake
+        self.status = b / "run" / "dsp-login" / "status.json"
+        (steam / "Steam.exe").write_text("")
+        (steam / "config" / "loginusers.vdf").write_text('"users"\n{\n\t"1"\n\t{\n\t}\n}\n')
+        (b / "steam" / "prefix" / ".dsp-prefix-ready").write_text("")
+        (b / "game" / "DSPGAME.exe").write_text("")
+        for name in ("server.sh", "lib.sh", "firstrun.sh", "update.sh"):
+            s = (ROOT / "bin" / name).read_text().replace("/usr/local/", f"{b}/").replace("/tmp/dsp-", f"{b}/run/dsp-")
+            s = re.sub(r"(?<![\w}).])/(data|game|mods|seed)\b", lambda m: f"{b}/{m.group(1)}", s)
+            s = re.sub(r"^(\s*)sleep [25]\b", r"\1sleep 0.2", s, flags=re.M)
+            s = s.replace("|| return 0; sleep 2; done", "|| return 0; sleep 0.2; done")
+            (bin_ / name).write_text(s)
+        (bin_ / "dsp-backup").write_text(BACKUP.read_text().replace("\nLOAD_POLL_S = 3\n", "\nLOAD_POLL_S = 0.3\n")
+                                         .replace("\nPOLL_S = 15\n", "\nPOLL_S = 1\n"))
+        shutil.copy(STOP, bin_ / "dsp-stop")
+        (bin_ / "wine").write_text(FAKE_WINE)
+        (bin_ / "pgrep").write_text('#!/bin/bash\n[[ -f "$FAKE/steam.pid" ]] && kill -0 "$(cat "$FAKE/steam.pid")" 2>/dev/null\n')
+        for name in ("wineserver", "xdpyinfo", "dsp-notice"):
+            (bin_ / name).write_text("#!/bin/bash\n")
+        for p in bin_.iterdir():
+            p.chmod(0o755)
+        (bin_ / "python").symlink_to(sys.executable)
+        (fake / "game.py").write_text(FAKE_GAME)
+        self.glog = self.data / "game" / "BepInEx" / "LogOutput.log"
+        self.env.update({
+            "PATH": f"{bin_}:{self.env['PATH']}", "FAKE": str(fake), "PYTHON": sys.executable, "DSP_MODE": "server",
+            "STEAM_LOG": str(steam / "logs" / "steamui_login.txt"), "WINEPREFIX": str(b / "steam" / "prefix"), "DISPLAY": ":99",
+            "SETUP": "off", "BACKUP_KEEP": "0", "STOP_WAIT": "20", "UPDATE_IDLE_SECONDS": "1", "DSP_SAVES": str(self.saves),
+            "DSP_GAME_LOG": str(self.glog), "DSP_STATUS_FILE": str(self.status), "DSP_LOG_FILE": str(b / "server.log"),
+            "DSP_SERVER_PIDFILE": str(b / "run" / "dsp-server.pid"), "DSP_STOP_REQUEST": str(b / "run" / "dsp-save-stop"),
+            "DSP_START_REQUEST": str(b / "run" / "dsp-start"), "DSP_BACKUP_LIB": str(BACKUP), "HOST_OS": "Unraid",
+            "DSP_STOP_CMD": str(bin_ / "dsp-stop"), "DSP_BACKUP_CMD": str(bin_ / "dsp-backup")})
+        for k in ("RESTORE", "NEW_GAME", "ENV_WINS"):
+            self.env.pop(k, None)
+        self.server, self.groups, self.game_port = None, [], free_port()
+        self.game()
+        # An autosave from 10 minutes ago, and the last exit save from an hour ago.
+        full_dsv(self.saves / "_autosave_0.dsv", age=600)
+        full_dsv(self.saves / "_lastexit_.dsv", age=3600)
+        (self.saves / "_lastexit_.server").write_bytes(b"old")
+        (self.worlds / "worlds" / "two").mkdir(parents=True)
+        full_dsv(self.worlds / "worlds" / "two" / "two.dsv")
+
+    def tearDown(self):
+        for g in self.groups:
+            try:
+                os.killpg(g, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if self.server:
+            self.server.wait(5)
+        super().tearDown()
+
+    def game(self, load=0.2, before=0.0, save=0.4, die=False, steam=0):
+        (self.fake / "game.json").write_text(json.dumps({"load": load, "before": before, "save": save, "die": die,
+                                                         "port": self.game_port}))
+        (self.fake / "steam-close").write_text(str(steam))
+
+    def boot(self, wait="server-running", **env):
+        """A start of the container: /tmp is kept, the status of the last start is not (entrypoint.sh)."""
+        for name in ("dsp-login/status.json", "dsp-save-stop", "dsp-start"):
+            (self.b / "run" / name).unlink(missing_ok=True)
+        self.out = open(self.b / "out.log", "a")
+        self.server = subprocess.Popen(["bash", str(self.b / "bin" / "server.sh")], env={**self.env, **env}, cwd=self.b,
+                                       stdin=subprocess.DEVNULL, stdout=self.out, stderr=self.out, start_new_session=True)
+        self.out.close()
+        self.groups.append(self.server.pid)
+        if wait:
+            self.until(wait)
+
+    def state_now(self):
+        try:
+            return json.loads(self.status.read_text())["state"]
+        except (OSError, ValueError):
+            return ""
+
+    def until(self, want, seconds=30):
+        fn = want if callable(want) else lambda: self.state_now() == want
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if fn():
+                return
+            if self.server.poll() is not None and not callable(want):
+                break
+            time.sleep(0.05)
+        self.fail(f"waited for {want}; state {self.state_now()!r}, exit {self.server.poll()}\n{self.output()[-3000:]}")
+
+    def output(self):
+        return (self.b / "out.log").read_text()
+
+    def term(self):
+        os.kill(self.server.pid, signal.SIGTERM)
+
+    def kill(self):
+        os.killpg(self.server.pid, signal.SIGKILL)
+        self.server.wait(5)
+        time.sleep(0.1)
+
+    def ends(self, seconds=20):
+        t0 = time.monotonic()
+        rc = self.server.wait(seconds)
+        return rc, time.monotonic() - t0
+
+    def last(self):
+        p = self.data / ".last-stop.json"
+        return json.loads(p.read_text()) if p.exists() else None
+
+    def loads(self):
+        return (self.fake / "loads").read_text().split()
+
+    def info(self):
+        return self.req("GET", "/api/state")[2]["stop"]
+
+    def write_begun(self):
+        p = self.saves / "_lastexit_.dsv"
+        return p.exists() and 10000 < p.stat().st_size < 50000
+
+
+class StopCutOff(WholeServer):
+    """A stop with too little time, for real: SIGTERM, then SIGKILL to everything at different moments."""
+
+    def test_good_stop_is_measured_and_says_nothing(self):
+        self.start()
+        self.game(save=1.5)
+        self.boot()
+        self.term()
+        self.assertEqual(self.ends()[0], 0)
+        last = self.last()
+        self.assertEqual((last["by"], last["docker"], last["stage"], last["size"]), ("container", True, "saved", 60000))
+        self.boot()
+        self.assertIsNone(self.last())
+        self.assertIsNone(self.info()["note"])
+        took = json.loads((self.data / ".stop-state.json").read_text())["last_save"]["took"]
+        self.assertTrue(1.4 < took < 4, took)
+        self.assertEqual(self.loads(), ["_autosave_0", "_lastexit_"])
+        self.assertNotIn("WARNING: Stop", self.output())
+
+    def test_killed_while_writing(self):
+        self.start()
+        self.game(save=6)
+        self.boot()
+        self.term()
+        self.until(self.write_begun)
+        self.kill()
+        self.assertEqual(self.last()["stage"], "saving")
+        self.game()
+        self.boot(wait=None)
+        self.until("server-running")
+        note = self.info()["note"]
+        self.assertEqual((note["why"], note["by"], note["save"], note["loaded"]["save"], note["loaded"]["chosen"]),
+                         ("docker", "container", "_autosave_0", "_autosave_0", ""))
+        # Lost: from this run's start, which is later than the autosave: seconds here, never the autosave's 10 minutes.
+        self.assertTrue(0 <= note["lost"] < 60, note)
+        self.assertEqual((self.info()["timeout"], self.info()["unraid"]), (150, True))
+        lines = [x for x in self.output().splitlines() if "WARNING: Stop" in x]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("the last stop was cut off before the game had finished saving; loading _autosave_0 from ", lines[0])
+        self.assertIn("Set Settings > Docker > Docker stop timeout to 150.", lines[0])
+        self.assertEqual((self.b / "server.log").read_text().count("WARNING: Stop"), 1)
+        # A crash (no stop request) keeps the banner; Dismiss closes it, and it stays away.
+        self.kill()
+        self.boot()
+        self.assertEqual(self.info()["note"]["why"], "docker")
+        self.assertEqual(self.output().count("WARNING: Stop"), 1)
+        self.assertEqual(self.post("/api/stop/dismiss")[0], 200)
+        self.assertIsNone(self.info()["note"])
+        self.kill()
+        self.boot()
+        self.assertIsNone(self.info()["note"])
+
+    def test_killed_before_the_game_began_to_write(self):
+        self.start()
+        (self.saves / "_autosave_0.dsv").unlink()
+        self.game(before=8)
+        self.boot()
+        self.term()
+        self.until(lambda: (self.saves / "_lastexit_prev.dsv").exists())
+        time.sleep(0.3)
+        self.kill()
+        self.assertFalse((self.saves / "_lastexit_.dsv").exists())
+        self.game()
+        self.boot()
+        note = self.info()["note"]
+        self.assertEqual((note["why"], note["loaded"]["save"]), ("docker", "_lastexit_prev"))
+        # A good stop of the container takes the banner away.
+        self.term()
+        self.assertEqual(self.ends()[0], 0)
+        self.boot()
+        self.assertIsNone(self.info()["note"])
+
+    def test_killed_after_the_save_while_steam_closes(self):
+        self.start()
+        self.game(steam=8)
+        self.boot()
+        self.term()
+        self.until(lambda: "Closing Steam" in self.output())
+        self.kill()
+        self.assertEqual(self.last()["stage"], "saved")
+        self.game()
+        self.boot()
+        self.assertIsNone(self.info()["note"])
+        self.assertEqual(self.loads()[-1], "_lastexit_")
+
+    def test_stop_wait_ran_out(self):
+        self.start()
+        self.game(save=60)
+        self.boot(STOP_WAIT="5")
+        self.term()
+        self.assertEqual(self.ends()[0], 0)
+        self.assertEqual((self.last()["stage"], self.last()["wait"]), ("wait-over", 5))
+        self.game()
+        self.boot()
+        note = self.info()["note"]
+        self.assertEqual((note["why"], note["wait"], note["loaded"]["save"]), ("wait", 5, "_autosave_0"))
+        line = next(x for x in self.output().splitlines() if "WARNING: Stop" in x)
+        self.assertIn("Raise Stop wait", line)
+        self.assertNotIn("Docker stop timeout", line)
+
+    def test_crash_and_stop_before_the_load(self):
+        self.start()
+        self.boot()
+        self.kill()  # no stop request: a power cut, or out of memory
+        self.assertIsNone(self.last())
+        self.game(load=60)
+        self.boot("server-loading")
+        time.sleep(0.5)
+        self.assertIsNone(self.info()["note"])
+        self.term()  # nothing is loaded, so there is nothing to save
+        self.assertEqual(self.ends()[0], 0)
+        self.assertIsNone(self.last())
+        self.game()
+        self.boot()
+        self.assertIsNone(self.info()["note"])
+
+    def test_next_start_loads_a_named_save(self):
+        self.start()
+        full_dsv(self.saves / "mine.dsv", age=9000)
+        self.game(save=6)
+        self.boot()
+        self.term()
+        self.until(self.write_begun)
+        self.kill()
+        self.game()
+        self.boot(SAVE="mine")
+        note = self.info()["note"]
+        self.assertEqual((note["loaded"]["save"], note["loaded"]["chosen"], note["save"]), ("mine", "SAVE", "_autosave_0"))
+        line = next(x for x in self.output().splitlines() if "WARNING: Stop" in x)
+        self.assertIn("loading mine, as SAVE asks", line)
+        self.assertNotIn("is lost", line)
+
+    def test_own_restart_that_fails_to_save_gives_no_docker_advice(self):
+        self.start()
+        self.game(die=True)
+        self.boot()
+        self.game()  # read by the game at its start: the next one saves well
+        self.assertEqual(self.post("/api/restart", {"when": "now"})[0], 200)
+        self.until(lambda: len(self.loads()) == 2)
+        self.until("server-running")
+        note = self.info()["note"]
+        self.assertEqual((note["why"], note["by"], note["loaded"]["save"]), ("failed", "restart", "_autosave_0"))
+        line = next(x for x in self.output().splitlines() if "WARNING: Stop" in x)
+        self.assertNotIn("Docker", line)
+
+    def test_docker_stop_during_an_own_restart(self):
+        self.start()
+        self.game(save=2)
+        self.boot()
+        self.assertEqual(self.post("/api/restart", {"when": "now"})[0], 200)
+        self.until(self.write_begun)
+        self.term()
+        self.assertEqual(self.ends()[0], 0)
+        self.assertEqual((self.last()["by"], self.last()["docker"], self.last()["stage"]), ("restart", True, "saved"))
+        self.assertEqual(len(self.loads()), 1)  # not started again
+
+    def test_docker_stop_at_the_last_moment_of_an_own_restart(self):
+        """The save is done and the server is about to start itself again: a stop that comes then still ends it."""
+        # restart_self removes the pid file last: this rm sends the stop at that moment, once.
+        (self.b / "bin" / "rm").write_text(f'''#!/bin/bash
+if [[ "$*" == *dsp-server.pid && -f "$FAKE/term" ]]; then {shutil.which("rm")} "$FAKE/term"; kill -TERM "$PPID"; fi
+exec {shutil.which("rm")} "$@"
+''')
+        (self.b / "bin" / "rm").chmod(0o755)
+        self.start()
+        for n, (what, ask) in enumerate((
+                ("new settings", lambda: self.post("/api/restart", {"when": "now"})),
+                ("apply the update", lambda: os.kill(self.server.pid, signal.SIGUSR1)),
+                ("switch saves", lambda: self.post("/api/worlds/load", {"id": "two", "when": "now"}))), 1):
+            self.boot()
+            (self.fake / "term").write_text("")
+            ask()
+            self.assertEqual(self.ends()[0], 0, what)
+            self.assertFalse((self.fake / "term").exists())
+            self.assertIn(what, self.output())
+            self.assertEqual(len(self.loads()), n, what)  # not started again
+        self.boot()
+        self.assertEqual((self.loads()[-1], self.info()["note"]), ("two", None))  # the switch was not lost
+
+    def test_new_game_on_purpose_after_a_cut_off_stop(self):
+        self.start()
+        self.game(save=6)
+        self.boot()
+        self.term()
+        self.until(self.write_begun)
+        self.kill()
+        self.game()
+        self.boot(NEW_GAME="1", NEW_GAME_FORCE="1")
+        self.assertEqual(self.loads()[-1], "(new)")
+        note = self.info()["note"]
+        self.assertEqual((note["save"], note["loaded"]["save"], note["loaded"]["chosen"]), ("_autosave_0", "", "NEW"))
+        line = next(x for x in self.output().splitlines() if "WARNING: Stop" in x)
+        self.assertIn("starting a new game, as NEW_GAME asks", line)
+        self.assertNotIn("no whole save", line)
+
+
+class SaveAndStop(WholeServer):
+    wait_job = Actions.wait_job
+
+    def test_stop_start_and_a_container_stop(self):
+        self.start()
+        self.game(save=2)
+        self.boot()
+        self.assertEqual(self.post("/api/stop")[2], {"ok": True, "already": False})
+        self.assertEqual(self.post("/api/stop")[2], {"ok": True, "already": True})  # a second click, another page
+        self.until("stopping")
+        self.assertEqual(json.loads(self.status.read_text())["detail"], "Saving before the stop")
+        self.assertEqual(self.post("/api/start")[2]["error"], "busy")
+        self.assertEqual(self.post("/api/worlds/load", {"id": "two", "when": "now"})[2]["error"], "busy")
+        self.until("stopped")
+        end = self.info()["ended"]
+        self.assertEqual((end["ok"], end["save"], end["size"]), (True, "_lastexit_", 60000))
+        self.assertLess(abs(end["at"] - time.time()), 30)
+        self.assertFalse((self.fake / "steam.pid").exists())
+        self.assertIn("Stop requested: asking the game to save\n", self.output())  # the container does not exit
+        self.assertNotIn("save and exit", self.output())
+        # Nothing starts it by surprise: the signals of the keeper and of a restart, and what is refused with a reason.
+        for sig in (signal.SIGHUP, signal.SIGUSR1, signal.SIGUSR2):
+            os.kill(self.server.pid, sig)
+        self.assertEqual(self.post("/api/restart", {"when": "now"})[2]["error"], "refused")
+        self.assertEqual(self.post("/api/stop")[2], {"ok": True, "already": True})
+        self.assertEqual(self.post("/api/settings", {"set": {"stop_wait": 30}})[0], 200)
+        time.sleep(1)
+        self.assertEqual((self.state_now(), self.server.poll(), len(self.loads())), ("stopped", None, 1))
+        # Start server, pressed twice.
+        self.assertEqual([self.post("/api/start")[0] for _ in range(2)], [200, 200])
+        self.until(lambda: len(self.loads()) == 2)
+        self.until("server-running")
+        self.assertEqual(self.loads(), ["_autosave_0", "_lastexit_"])
+        self.assertIsNone(self.info()["note"])
+        self.assertIsNone(self.info()["ended"])
+        # The keeper's signals still work in the run after Start server (an ignored one would stay ignored for good).
+        os.kill(self.server.pid, signal.SIGUSR1)
+        self.until(lambda: len(self.loads()) == 3)
+        self.until("server-running")
+        # Stopped again, then the container's stop: at once, exit code 0. The next start of the container starts it.
+        self.post("/api/stop")
+        self.until("stopped")
+        self.term()
+        rc, took = self.ends()
+        self.assertEqual(rc, 0)
+        self.assertLess(took, 2)
+        self.boot()
+        self.assertEqual(self.loads()[-1], "_lastexit_")
+        self.assertEqual(len(self.loads()), 4)
+
+    def test_signals_close_together_do_not_end_it(self):
+        self.start()
+        self.boot()
+        self.post("/api/stop")
+        self.until("stopped")
+        time.sleep(0.3)
+        for gap in (0.0005, 0.0005, 0.0005, 0.001, 0, 0.0003, 0.0007, 0.002):
+            for sig in (signal.SIGHUP, signal.SIGHUP, signal.SIGUSR1):
+                os.kill(self.server.pid, sig)
+                time.sleep(gap)
+            time.sleep(0.15)
+            self.assertIsNone(self.server.poll(), (gap, self.server.returncode))
+        self.assertEqual(self.state_now(), "stopped")
+        # The container's stop together with Start server: both are there when it goes on.
+        (self.b / "run" / "dsp-start").write_text("{}")
+        for sig in (signal.SIGSTOP, signal.SIGHUP, signal.SIGTERM, signal.SIGCONT):
+            os.kill(self.server.pid, sig)
+        self.assertEqual(self.ends()[0], 0)
+        self.assertEqual(len(self.loads()), 1)
+
+    def test_nothing_turns_it_into_a_restart(self):
+        """A restart or a switch signalled at the moment Save and stop begins, and a Start server left from before."""
+        p = self.b / "bin" / "server.sh"
+        s, at = p.read_text(), '\ncase "$next_step" in\n'
+        self.assertEqual(s.count(at), 1)
+        p.write_text(s.replace(at, "\nkill -HUP $$" + at))
+        self.start()
+        self.boot()
+        (self.b / "run" / "dsp-start").write_text("{}")
+        self.assertEqual(self.post("/api/stop")[0], 200)
+        self.until(lambda: "Saved and stopped" in self.output() or len(self.loads()) > 1)
+        time.sleep(1)
+        self.assertEqual((self.state_now(), len(self.loads())), ("stopped", 1))
+        self.assertEqual(self.post("/api/start")[2], {"ok": True, "already": False})
+        self.until(lambda: len(self.loads()) == 2)
+        self.until("server-running")
+
+    def test_no_record_of_the_stop(self):
+        """The note about the stop cannot be written (a full disk), but the save was: neither "saved" nor "not saved"."""
+        self.start()
+        tmp = self.data / ".last-stop.json.tmp"
+        for when in ("from the start", "after its first stage"):
+            self.game(save=4)
+            self.boot()
+            if when == "from the start":
+                tmp.mkdir()
+            self.post("/api/stop")
+            if when != "from the start":
+                self.until(self.write_begun)
+                tmp.mkdir()
+            self.until("stopped")
+            self.assertEqual(json.loads(self.status.read_text())["detail"], "Saved and stopped")
+            self.assertEqual((self.last() or {}).get("stage"), None if when == "from the start" else "saving", when)
+            self.assertIsNone(self.info()["ended"], when)
+            self.term()
+            self.assertEqual(self.ends()[0], 0)
+            tmp.rmdir()
+
+    def test_pending_requests_wait_for_the_start(self):
+        self.env["UPDATE_IDLE_SECONDS"] = "600"
+        self.start()
+        self.boot()
+        self.assertEqual(self.post("/api/worlds/load", {"id": "two"})[0], 200)
+        self.assertEqual(self.post("/api/restart", {"when": "idle"})[0], 200)
+        self.post("/api/stop")
+        self.until("stopped")
+        time.sleep(1)
+        self.assertEqual((self.state_now(), self.req("GET", "/api/state")[2]["world"]["request"]["to"]), ("stopped", "two"))
+        self.post("/api/start")
+        self.until(lambda: len(self.loads()) == 2)
+        self.until("server-running")
+        time.sleep(1.5)  # neither of them again
+        st = self.req("GET", "/api/state")[2]
+        self.assertEqual((self.loads(), st["world"]["active"], st["world"]["request"]), (["_autosave_0", "two"], "two", None))
+        self.assertFalse((self.data / ".restart-request.json").exists())
+
+    def test_load_another_save_from_the_stopped_state(self):
+        self.start()
+        self.boot()
+        self.post("/api/stop")
+        self.until("stopped")
+        self.assertEqual(self.post("/api/worlds/load", {"id": "two", "when": "now"})[0], 200)
+        self.until(lambda: len(self.loads()) == 2)
+        self.until("server-running")
+        self.assertEqual(self.loads()[-1], "two")
+
+    def test_back_up_and_roll_back_from_the_stopped_state(self):
+        self.start(BACKUP_KEEP="3", BACKUP_COMPRESSION="0")
+        self.boot()
+        self.post("/api/stop")
+        self.until("stopped")
+        job = self.wait_job(self.post("/api/backups/now")[2]["job"]["id"])
+        ref = f"main/{job['result']['backup']}"
+        out = self.post("/api/backups/restore", {"backup": ref, "mode": "over", "when": "now"})[2]
+        self.assertTrue(self.wait_job(out["job"]["id"])["result"]["ok"])
+        self.until(lambda: len(self.loads()) == 2)
+        self.until("server-running")
+        self.assertTrue(self.loads()[-1].startswith("restored-"), self.loads())
+
+    def test_a_save_that_fails_is_never_called_saved(self):
+        self.start()
+        self.game(die=True)
+        self.boot()
+        self.post("/api/stop")
+        self.until("stopped")
+        self.assertEqual(json.loads(self.status.read_text())["detail"], "Stopped, but the game was not saved")
+        end = self.info()["ended"]
+        self.assertEqual((end["ok"], end["why"], end["next"]["save"]), (False, "failed", "_autosave_0"))
+        self.assertNotIn("Saved and stopped", self.output())
+        self.game()
+        self.post("/api/start")
+        self.until("server-running")
+        self.assertEqual((self.info()["note"]["why"], self.info()["note"]["by"]), ("failed", "webui"))
+
+    def test_container_stop_in_the_middle(self):
+        self.start()
+        self.game(save=2.5)
+        self.boot()
+        self.post("/api/stop")
+        self.until(self.write_begun)
+        self.term()
+        self.term()
+        self.assertEqual(self.ends()[0], 0)
+        last = self.last()
+        self.assertEqual((last["by"], last["docker"], last["stage"]), ("webui", True, "saved"))
+        # It ends, so nothing says that it stays up.
+        self.assertIn("Stop requested: not starting again", self.output())
+        self.assertNotIn("stay up", self.output())
+        self.assertEqual(self.state_now(), "stopping")
+        self.assertFalse((self.fake / "steam.pid").exists())
+        self.boot()
+        self.assertEqual((self.loads(), self.info()["note"]), (["_autosave_0", "_lastexit_"], None))
+        # The same with a Docker that does not wait: the advice is Docker's then.
+        self.game(save=8)
+        self.kill()
+        self.boot()
+        self.post("/api/stop")
+        self.until(self.write_begun)
+        self.term()
+        time.sleep(1.5)
+        self.kill()
+        self.game()
+        self.boot()
+        self.assertEqual((self.info()["note"]["why"], self.info()["note"]["by"]), ("docker", "webui"))
+
+    def test_refused_while_there_is_nothing_to_save(self):
+        self.start()
+        self.game(load=60)
+        self.boot("server-loading")
+        st, _, out = self.post("/api/stop")
+        self.assertEqual((st, out["error"]), (409, "refused"))
+        self.assertIn("nothing to save", out["message"])
+        self.assertFalse((self.b / "run" / "dsp-save-stop").exists())
+
+
+class StopRequests(Web):
+    """The buttons' requests: which program and arguments, the page's rules, and an import that could start the server."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["DSP_STOP_CMD"] = self.env["DSP_BACKUP_CMD"]
+        self.env["DSP_STOP_REQUEST"] = str(self.b / "save-stop")
+
+    def test_argv_rules_and_a_running_import(self):
+        self.start()
+        for path, argv in (("/api/stop", ["save", "--by", "web", "--json"]), ("/api/start", ["start", "--by", "web", "--json"]),
+                           ("/api/stop/dismiss", ["dismiss", "--json"]), ("/api/stop/time-set", ["time-set", "--json"])):
+            self.assertEqual(self.post(path)[0], 200, path)
+            self.assertEqual(self.calls()[-1]["argv"], argv)
+            self.assertEqual(self.post(path, headers={"X-DSP-Request": None})[2]["error"], "csrf")
+            self.assertEqual(self.post(path, {"now": True})[0], 400)
+            self.assertEqual(self.req("GET", path)[0], 404)
+        full_dsv(self.worlds / "import" / "x.dsv")
+        self.replies({"match": "world import", "sleep": 1.0, "out": {"ok": True, "id": "x"}})
+        self.assertEqual(self.post("/api/import", {"name": "x", "load": "now"})[0], 202)
+        self.assertEqual(self.post("/api/stop")[2]["error"], "job-running")
+
+    def test_needs_the_pin(self):
+        self.set_pin("4321")
+        self.start()
+        for path in ("/api/stop", "/api/start", "/api/stop/dismiss", "/api/stop/time-set"):
+            self.assertEqual(self.post(path)[0], 401, path)
+        self.assertEqual(self.calls(), [])
+
+
+class StopFacts(Web):
+    """bin/dsp-stop on its own: what it makes of what a stop left behind, and the hint."""
+    stub = False
+
+    def setUp(self):
+        super().setUp()
+        self.env.update(HOST_OS="Unraid", DSP_STOP_REQUEST=str(self.b / "save-stop"), DSP_START_REQUEST=str(self.b / "start"))
+        self.t = time.time()
+
+    def run_stop(self, *args, **env):
+        p = subprocess.run([sys.executable, "-I", str(STOP), *args], env={**self.env, **env}, capture_output=True, text=True)
+        return p
+
+    def left(self, stage, by="container", docker=True, ago=100, **more):
+        (self.data / ".last-stop.json").write_text(json.dumps({"v": 1, "by": by, "docker": docker, "requested": self.t - ago,
+                                                               "started": self.t - 9000, "wait": None, "stage": stage, **more}))
+
+    def judged(self, **env):
+        p = self.run_stop("judge", **env)
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertFalse((self.data / ".last-stop.json").exists())
+        p = self.data / ".stop-state.json"
+        return json.loads(p.read_text()) if p.exists() else {}
+
+    def test_judge(self):
+        full_dsv(self.saves / "_autosave_0.dsv", age=700)
+        # Cut off while the exit save was written.
+        full_dsv(self.saves / "_lastexit_.dsv", age=95, complete=False)
+        self.left("saving")
+        note = self.judged()["note"]
+        self.assertEqual((note["why"], note["save"]), ("docker", "_autosave_0"))
+        self.assertAlmostEqual(note["lost"], 600, delta=3)
+        # Killed between the save's last byte and server.sh's next look at it: nothing is lost, and it is measured.
+        full_dsv(self.saves / "_lastexit_.dsv", age=90, size=7000)
+        self.left("saving")
+        st = self.judged()
+        self.assertEqual((st["note"], round(st["last_save"]["took"]), st["last_save"]["size"]), (None, 10, 7000))
+        # A restart of the server's own that saved well says nothing about Docker's time: the banner stays.
+        self.left("saving", ago=50)
+        self.assertEqual(self.judged()["note"]["why"], "docker")
+        self.left("saved", by="update", docker=False, ago=40, saved=self.t - 35, size=5)
+        st = self.judged()
+        self.assertEqual((st["note"]["why"], st["last_save"]["took"]), ("docker", 5))
+        # Killed during a restart of its own with no stop request: no claim about Docker.
+        self.left("saving", by="restart", docker=False, ago=30)
+        self.assertEqual(self.judged()["note"]["why"], "interrupted")
+        self.left("saved", by="webui", docker=False, ago=20, saved=self.t - 15, size=5)
+        self.assertIsNone(self.judged()["note"])
+
+    def test_files_that_say_nothing(self):
+        full_dsv(self.saves / "_autosave_0.dsv", age=700)
+        for text in ("", "{", "[]", '{"v": 1}', '{"by": "container", "stage": "saving", "requested": "x"}',
+                     '{"by": "container", "stage": "saving", "requested": true}'):
+            (self.data / ".last-stop.json").write_text(text)
+            self.assertFalse(self.judged().get("note"), text)
+        (self.data / ".stop-state.json").write_text('{"note": 5, "last_save": [], "time_set": "yes"}')
+        self.start()
+        self.set_status("server-running")
+        got = self.req("GET", "/api/state")[2]["stop"]
+        self.assertEqual((got["note"], got["hint"]), (None, None))
+
+    def hint(self, size, took=None, of=None, **env):
+        full_dsv(self.saves / "_autosave_0.dsv", age=5)
+        with open(self.saves / "_autosave_0.dsv", "r+b") as f:  # sparse: a big save that takes no room
+            f.truncate(int(size))
+            f.seek(6)
+            f.write(int(size).to_bytes(8, "little"))
+        last = {"took": took, "size": of or size, "at": 1} if took is not None else None
+        (self.data / ".stop-state.json").write_text(json.dumps({"v": 1, "note": None, "last_save": last, **env.pop("state", {})}))
+        self.start(**env)
+        self.set_status("server-running")
+        out = self.req("GET", "/api/state")[2]["stop"]["hint"]
+        self.stop()
+        return out
+
+    def test_hint(self):
+        self.assertEqual(self.hint(2e9, took=12.2), {"took": 12, "size": 2000000000})
+        self.assertEqual(self.hint(1.0e9, took=8), {"took": 8, "size": 1000000000})
+        self.assertIsNone(self.hint(1.3e9, took=7.9))      # measured, and it fits
+        self.assertEqual(self.hint(1.3e9), {"took": None, "size": 1300000000})
+        self.assertIsNone(self.hint(1.1e9))
+        self.assertEqual(self.hint(3e9, took=5, of=8e8), {"took": None, "size": 3000000000})  # another size: not measured
+        self.assertIsNone(self.hint(1e8, took=52, of=12.5e9))
+        self.assertIsNone(self.hint(2e9, took=12, state={"time_set": True}))
+        self.assertIsNone(self.hint(2e9, took=12, HOST_OS=""))
+        self.assertIsNone(self.hint(2e9, took=12, HOST_OS="Debian"))
+
+    def test_i_have_set_it_until_a_stop_is_cut_off(self):
+        self.assertEqual(json.loads(self.run_stop("time-set", "--json").stdout), {"ok": True})
+        full_dsv(self.saves / "_autosave_0.dsv", age=700)
+        self.left("saved", saved=self.t - 80, size=5)
+        self.assertTrue(self.judged()["time_set"])
+        self.left("wait-over", ago=60, wait=90)
+        self.assertTrue(self.judged()["time_set"])
+        self.left("saving", ago=50)
+        self.assertFalse(self.judged()["time_set"])
+
+    def test_log_lines(self):
+        full_dsv(self.saves / "_autosave_0.dsv", age=700)
+        for host, stop_wait, want in (("Unraid", "", "Set Settings > Docker > Docker stop timeout to 150."),
+                                      ("", "", "docker stop -t 150, or stop_grace_period: 150s in the compose file"),
+                                      ("Unraid", "200", "Docker stop timeout to 260.")):
+            (self.data / ".stop-state.json").unlink(missing_ok=True)
+            self.left("saving")
+            self.judged()
+            p = self.run_stop("loaded", "_autosave_0", "", HOST_OS=host, STOP_WAIT=stop_wait)
+            self.assertIn(want, p.stderr)
+            self.assertIn("up to 10 min of play is lost", p.stderr)
+            self.assertEqual(self.run_stop("loaded", "_autosave_0", "").stderr, "")  # said once
+
+    def test_save_says_why_not(self):
+        full_dsv(self.saves / "_autosave_0.dsv")
+        for state, code in (("server-loading", "refused"), ("needs-attention", "refused"), ("game-download", "refused"),
+                            ("switching", "busy"), ("server-running", "busy")):  # running, but no server.sh here
+            self.set_status(state)
+            out = json.loads(self.run_stop("save", "--json", DSP_STATUS_FILE=str(self.status)).stdout)
+            self.assertEqual((out["ok"], out["error"]), (False, code), state)
+        # A restart of its own is saving right now: "nothing to save" would be wrong.
+        for detail, code, word in (("Saving before the update", "busy", "is restarting"), ("Closing Steam", "busy", "is restarting"),
+                                   ("Starting Steam", "refused", "nothing to save"), ("Stopping the load", "refused", "nothing to save")):
+            self.set_status("server-starting", detail=detail)
+            out = json.loads(self.run_stop("save", "--json", DSP_STATUS_FILE=str(self.status)).stdout)
+            self.assertEqual(out["error"], code, detail)
+            self.assertIn(word, out["message"])
+        self.assertFalse((self.b / "save-stop").exists())
+        self.assertEqual(self.run_stop("nonsense").returncode, 2)
+
+
+class StopHealth(unittest.TestCase):
+    def test_health(self):
+        """The health check's answer while Save and stop saves, and after it."""
+        text = (ROOT / "bin" / "entrypoint.sh").read_text()
+        case = text[text.index('  case "$state" in'):text.index("  esac\n") + 7]
+        for state, ago, rc in (("stopped", 90000, 0), ("stopping", 30, 0), ("stopping", 90000, 1)):
+            p = subprocess.run(["bash", "-c", f'state={state}; since=$(($(date +%s) - {ago}))\n{case}\nexit 1'], capture_output=True)
+            self.assertEqual(p.returncode, rc, (state, ago))
 
 
 if __name__ == "__main__":

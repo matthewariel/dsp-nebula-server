@@ -278,7 +278,8 @@ field() { python -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.ar
 for pair in wine-prefix:wine steam-install:steam-install starting:steam-start waiting-for-sign-in:sign-in \
   saving:save-sign-in signed-in:save-sign-in update-check:update backup:update waiting-for-nebula:update \
   game-download:game game-move:game game-update:game mods:mods \
-  server-starting:server-start server-loading:server-start rolled-back:server-start server-running:server-running; do
+  server-starting:server-start server-loading:server-start rolled-back:server-start stopping:server-start stopped:server-start \
+  server-running:server-running; do
   eq "step of ${pair%%:*}" "${pair#*:}" "$(status_step "${pair%%:*}")"
 done
 for s in failed steam-stopped lost ""; do
@@ -286,7 +287,7 @@ for s in failed steam-stopped lost ""; do
 done
 # The page's own table (web/tracker.js, STEP_OF) says the same.
 page_map="$(sed -n "/^export const STEP_OF = {/,/^};/s/^ *'\([a-z-]*\)': '\([a-z-]*\)',\$/\1 \2/p" "$here/../web/tracker.js")"
-eq "page table: every state" 19 "$(wc -l <<<"$page_map")"
+eq "page table: every state" 21 "$(wc -l <<<"$page_map")"
 while read -r s step; do eq "page table: $s" "$(status_step "$s")" "$step"; done <<<"$page_map"
 rm -f "$LOGIN_STATUS_FILE"
 login_status wine-prefix
@@ -429,6 +430,17 @@ eq "progress: start" "0% of 1.9 GB" "$(game_progress 0)"
 eq "progress: part" "32% of 1.9 GB" "$(game_progress 1540000)"
 eq "progress: never 100" "99% of 1.9 GB" "$(game_progress 9000000)"
 eq "phase: downloading" Downloading "$(game_phase)"
+game_speed 0 1000; eq "speed: one reading is not enough" "" "$SPEED_TEXT"
+game_speed 231000 4000; eq "speed: a line of 240 Mbps" " · 246 Mbps · about 60 s left" "$SPEED_TEXT"
+game_speed 2310000 7000; eq "speed: a fast line" " · 1.2 Gbps · about 10 s left" "$SPEED_TEXT"
+game_speed 2310000 30000; game_speed 2310000 33000; eq "speed: nothing comes in" " · 0 Mbps" "$SPEED_TEXT"
+game_speed 2310500 36000; game_speed 2312000 48000; eq "speed: only the last 15 seconds count" " · 0.4 Mbps" "${SPEED_TEXT% · about*}"
+game_speed 5 50000; eq "speed: started over" "" "$SPEED_TEXT"
+game_speed; eq "speed: forgotten" "0" "${#SPEED_KB[@]}"
+eq "speed: words" "0 Mbps|0.5 Mbps|9.9 Mbps|10 Mbps|999 Mbps|1.0 Gbps|2.4 Gbps" \
+  "$(for b in 0 500000 9900000 9960000 999000000 999600000 2400000000; do speed_text $b; echo; done | paste -sd'|')"
+eq "time left: words" "10 s|40 s|90 s|2 min|12 min|1 h 0 min|1 h 20 min" \
+  "$(for t in 5 42 94 95 720 3580 4800; do left_text $t; done | paste -sd'|')"
 printf '%s\r\n' '[2026-01-02 10:01:00] AppID 1366540 App update changed : Running Update,' \
   '[2026-01-02 10:01:00] AppID 1366540 App update changed : Running Update,Verifying Staged,' >>"$clog"
 eq "phase: verifying" "Verifying Staged" "$(game_phase)"
@@ -640,7 +652,7 @@ stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the lo
   printf '%s\n' "${3-==== Game load completed ====}" >"$d/BepInEx/LogOutput.log"
   if [[ -n "${2:-}" ]]; then printf '%s\n' "$2" >"$d/.world-request.json"; fi
   ( set -euo pipefail
-    LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" game="$d" worlds=on UPDATE_PENDING="$d/none" tail_pid=""
+    LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" game="$d" worlds=on UPDATE_PENDING="$d/none" tail_pid="" save_stop_request="$d/none"
     page_was_open=""; follow_pid=""; script_args=()
     sleep 60 & game_pid=$!
     if [[ "$1" == ended ]]; then kill "$game_pid"; wait "$game_pid" 2>/dev/null || true; rc=3; fi
@@ -650,19 +662,20 @@ stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the lo
     keeper_end() { :; }; follow_end() { :; }; dsp-backup() { :; }; wineserver() { :; }
     steam_up=1; steam_running() { ((steam_up)); }; steam_shutdown() { steam_up=0; }
     restart_self() { exit 0; }; rollback_restart() { exit 0; }
-    eval "$({ sed -n '/^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
+    eval "$({ sed -n '/^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
              if [[ "$1" == ended ]]; then sed -n '/^log "Game process ended/,$p' "$srv"; else
-               printf 'restart_for=%s\n' "$1"; sed -n '/^case "\$restart_for" in$/,/^esac$/p' "$srv"; fi; } | sed "s#/data/#$d/#g")" ) 2>&1
+               printf 'restart_for=%s\n' "$1"; sed -n '/^next_step="$restart_for"$/,/^esac$/p' "$srv"; fi; } | sed "s#/data/#$d/#g")" ) 2>&1
 }
 closing="Closing the game...|STATUS %s|Closing the game|Closing Steam...|STATUS %s|Closing Steam|"
 asking="Stop requested: asking the server to save and exit|"
-eq "stop: a switch says every step" "STATUS switching|Saving before the switch|Saves: saving golden-lantern before the switch to personal-game-test1...|${asking}${closing//%s/switching}Saves: the save before the switch did not complete; the newest complete save goes along|Restarting the server to switch saves" \
+slow="${asking}Stop: Stop wait (5 s) ran out before the save was finished|"
+eq "stop: a switch says every step" "STATUS switching|Saving before the switch|Saves: saving golden-lantern before the switch to personal-game-test1...|${slow}${closing//%s/switching}Saves: the save before the switch did not complete; the newest complete save goes along|Restarting the server to switch saves" \
   "$(stop_run switch '{"action": "switch", "to": "personal-game-test1"}' | paste -sd'|')"
 eq "stop: a restore" "STATUS switching|Saving before the restore|Saves: saving golden-lantern before the restore..." \
   "$(stop_run switch '{"action": "restore", "backup": "x"}' | head -n 2 | paste -sd'|')"
-eq "stop: a restart" "STATUS server-starting|Saving before the restart|Saves: saving golden-lantern before the restart...|${asking}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server for the new settings" \
+eq "stop: a restart" "STATUS server-starting|Saving before the restart|Saves: saving golden-lantern before the restart...|${slow}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server for the new settings" \
   "$(stop_run switch | paste -sd'|')"
-eq "stop: an update" "STATUS server-starting|Saving before the update|Saves: saving golden-lantern before the update...|${asking}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server to apply the update" \
+eq "stop: an update" "STATUS server-starting|Saving before the update|Saves: saving golden-lantern before the update...|${slow}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server to apply the update" \
   "$(stop_run update | paste -sd'|')"
 eq "stop: a rollback" "Nebula did not load with this game; ending the game|${closing//%s/server-starting}" "$(stop_run rollback | paste -sd'|')|"
 eq "stop: status.json has state, detail and since" "server-starting|Closing Steam|True" \
@@ -712,10 +725,31 @@ eq "needs attention: HUP starts again" "again attention=[] restart=switch" "$(ta
 eq "needs attention: on the page" "needs-attention|world x did not load|world x did not load" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"] + "|" + d["needs_attention"])' "$tmp/na/status.json")"
 rc=0; ( LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=(); eval "$na"; me=$BASHPID; ( sleep 0.5; kill -TERM "$me" ) & needs_attention "x" ) >/dev/null 2>&1 || rc=$?
 eq "needs attention: a stop ends it" 0 "$rc"
+# Two signals close together: the sleep is gone when the second one ends it (this kill says so every time), and that
+# must not end the script (set -e).
+na_twice() {
+  ( set -euo pipefail
+    LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=(); eval "$na"; restart_self() { echo again; exit 0; }
+    me=$BASHPID; ( sleep 0.5; command kill "-$1" "$me" ) &
+    kill() { command kill "$@"; return 1; }
+    needs_attention "x" ) 2>/dev/null
+}
+rc=0; out="$(na_twice HUP)" || rc=$?
+eq "needs attention: a second HUP does not end it" "0 again" "$rc $(tail -n 1 <<<"$out")"
+rc=0; na_twice TERM >/dev/null || rc=$?
+eq "needs attention: a stop right after a HUP ends it with 0" 0 "$rc"
+# A save picked while it was still getting there (here: as the page is told) is not lost. (The TERM is for when it is.)
+rc=0; out="$( ( set -euo pipefail
+  script_args=(); restart_for=""; trap 'restart_for=switch' HUP
+  eval "$na"; me=$BASHPID
+  login_status() { kill -HUP "$me"; }; ( trap - HUP; sleep 20; kill -TERM "$me" ) >/dev/null 2>&1 & late=$!
+  restart_self() { kill "$late"; echo again; exit 0; }
+  needs_attention "x" ) 2>/dev/null)" || rc=$?
+eq "needs attention: a HUP before it waits is not lost" "0 again" "$rc $(tail -n 1 <<<"$out")"
 # status.json carries the world fields, as valid JSON whatever the text
 ( DSP_WORLD=main DSP_SWITCHING=two DSP_SWITCH_FAILED=$'b did not load: "x"\\y\nz' DSP_NEEDS_ATTENTION="" login_status switching "Saving" )
 eq "status: world fields" 'switching|server-start|main|two|b did not load: xy z|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print("|".join(str(d[k]) for k in ("state", "step", "world", "switching", "switch_failed", "needs_attention")))' "$LOGIN_STATUS_FILE")"
-for s in switching needs-attention; do
+for s in switching needs-attention stopping stopped; do
   eq "health check: $s" 1 "$(grep -cE "^ *[a-z|-]*\b$s\b[a-z|-]*\)" "$here/../bin/entrypoint.sh")"
 done
 
@@ -744,6 +778,16 @@ eq "webui: on" "started DSP_WEBUI=on args=" "$(webui_case server on)"
 eq "webui: off" none "$(webui_case server off)"
 eq "webui: OFF" none "$(webui_case server OFF)"
 eq "webui: not in other modes" none "$(webui_case steam-login on)"
+# --- update notices (bin/dsp-notice): one loop per container in mode server, whatever WEBUI says, started like the
+# WebUI (after the drop to PUID, before server.sh takes over the process, so its restarts keep it)
+nblk="$(sed -n "/^  ( trap '' HUP; unset .*; exec nice .*dsp-notice/p" "$ep")"
+eq "notices: one loop, in mode server only" 1 "$(grep -c "^  ( trap '' HUP; unset JOIN_PASSWORD COMMANDS_PASSWORD; exec nice -n 19 .*dsp-notice}\" loop ) &\$" "$ep")"
+eq "notices: behind the mode check alone" 'if [[ "$mode" == server ]]; then' "$(grep -B1 "exec nice .*dsp-notice" "$ep" | head -n 1)"
+eq "notices: started after setpriv and before the modes" yes "$(awk '/exec setpriv/ { s = NR } /exec nice .*dsp-notice/ { l = NR } /^case "\$mode" in$/ { c = NR } END { print (s && l && c && s < l && l < c) ? "yes" : "no" }' "$ep")"
+eq "notices: server.sh never starts a loop, it only logs" "dsp-notice log" "$(grep -v '^#' "$here/../bin/server.sh" | grep -o 'dsp-notice [a-z]*')"
+printf '#!/bin/bash\necho "$* ${JOIN_PASSWORD-none} ${COMMANDS_PASSWORD-none}" >"%s"\n' "$tmp/notice-out" >"$tmp/noticestub"; chmod +x "$tmp/noticestub"
+( export JOIN_PASSWORD=x COMMANDS_PASSWORD=y; DSP_NOTICE_CMD="$tmp/noticestub"; eval "$nblk"; wait "$!" )
+eq "notices: runs dsp-notice loop, without the multiplayer passwords" "loop none none" "$(cat "$tmp/notice-out")"
 # setup_page_start/stop: websockify on 127.0.0.1:6081 always; dsp-web --setup-only only when the WebUI is not running.
 sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone after setup_page_stop
   ( mkdir -p "$tmp/sp-bin"; : >"$tmp/sp-calls"
@@ -764,7 +808,7 @@ sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone a
 eq "setup page: WebUI on" "websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case on | paste -sd'|')"
 eq "setup page: WebUI off" "dsp-web --setup-only|websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case "" | paste -sd'|')"
 rs_calls="$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$here/../bin/server.sh" | grep -E '\brestart_self "' )"
-eq "setup page: every restart passes both pids on" "8 8" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
+eq "setup page: every restart passes both pids on" "9 9" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
 # The WebUI's loop is a child of server.sh (the same process as entrypoint.sh): a bare wait would wait for it forever.
 bare="$(python3 - "$here/../bin/server.sh" "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" <<'PY'
 import re, sys
@@ -792,7 +836,7 @@ eq "ups: a set UPS is named as ignored in the log" "Settings: UPS=90 is ignored:
   "$(UPS=90 bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
 eq "ups: no line when UPS is not set" "" "$(UPS='' bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
 eq "ups: the line comes in mode server too, before the setup" yes "$(before 'if [[ -n "${UPS:-}" ]]; then' '  first_run')"
-eq "settings: the stop wait is read at the stop" 1 "$(grep -cF 'for _ in $(seq "$(stop_wait_now)"); do' "$srv")"
+eq "settings: the stop wait is read at the stop" 1 "$(grep -A1 -F 'stop_wait="$(stop_wait_now)"' "$srv" | grep -cF 'for _ in $(seq "$stop_wait"); do')"
 # settings_load against the real dsp-backup, in a data folder of its own: the variable seeds the first value, a
 # change in the WebUI wins, "Use template value" takes the variable again; the environment is never written.
 sl="$tmp/sl"; mkdir -p "$sl/bin" "$sl/data"

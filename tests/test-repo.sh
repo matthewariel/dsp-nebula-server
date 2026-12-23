@@ -153,7 +153,64 @@ game_pin="$(sed -n "s/^ARG DSP_GAME_VERSION=//p" Dockerfile)"; nebula_pin="$(sed
 check "release notes: first line names the pinned game and Nebula" '[[ "$(head -n 1 <<<"$notes")" == "**For Dyson Sphere Program $game_pin and Nebula $nebula_pin** (tested together; the container keeps both up to date by itself)" ]]'
 check "release notes: then the Wine version" '[[ "$(sed -n 3p <<<"$notes")" == "Wine 9.99" ]]'
 check "workflow runs the backup scenarios, with new numbers every time" 'grep -qE "run: python3 tests/torture_backup.py --seconds 60$" .github/workflows/build.yml'
+# An action is left out when dsp-backup lacks its command, so a changed help text must not switch actions off unseen.
+check "the backup scenarios leave no action out for a command that is there" '! python3 tests/torture_backup.py --list | sed -n "s/.*has no .world \([a-z-]*\).*/\1/p" | grep -qFf - bin/dsp-backup'
 check "workflow runs the backup tests in the image" 'grep -qF "dsp-nebula-server:ci tests/test_backup.py" .github/workflows/build.yml'
+
+# --- notices.json: what running servers read from main (CONTRIBUTING, Update notices). Every entry must be one that
+# bin/dsp-notice shows as it is, no notice may ask for a release that is not out, and latest must be a published one
+# (a tag; not checked in a checkout without tags).
+notices_ok() {  # notices_ok FILE [TAG ...]: prints what is wrong
+  python3 - "$@" <<'PY'
+import importlib.machinery, importlib.util, json, re, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("dsp_notice", "bin/dsp-notice")
+nt = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_notice", loader))
+loader.exec_module(nt)
+problems = []
+try:
+    raw = json.load(open(sys.argv[1]))
+    data = nt.clean(raw)
+except ValueError as err:
+    raw, data = None, None
+    problems.append(f"not JSON: {err}")
+if raw is not None and data is None:
+    problems.append('needs "v": 1 and a list of notices')
+if data:
+    latest = nt.version(data["latest"])
+    if not latest:
+        problems.append("latest is not x.y.z")
+    if data["notices"] != [{k: n.get(k) for k in ("id", "level", "below", "title", "text")} if isinstance(n, dict) else n
+                           for n in raw["notices"]]:
+        problems.append("a notice would be left out or changed (id, level, below, title up to 80, text up to 400, "
+                        "at most 5, no id twice, plain characters)")
+    for n in data["notices"]:
+        if latest and nt.version(n["below"]) > latest:
+            problems.append(f"{n['id']}: below {n['below']} is newer than latest")
+        if re.search(r"https?://|www\.", n["title"] + n["text"]):
+            problems.append(f"{n['id']}: no links")
+    tags = [t[1:] for t in sys.argv[2:] if nt.version(t[1:])]
+    if tags and data["latest"] not in tags:
+        problems.append(f"latest {data['latest']} is not a published release")
+print("; ".join(problems))
+PY
+}
+mapfile -t release_tags < <(git tag -l 'v*' 2>/dev/null)
+wrong="$(notices_ok notices.json "${release_tags[@]}")"
+check "notices.json is right (${wrong})" '[[ -z "$wrong" ]]'
+note='{"id": "a", "level": "critical", "below": "1.1.1", "title": "t", "text": "x"}'
+notices_case() { printf '%s' "$1" >"$tmp/notices.json"; notices_ok "$tmp/notices.json" v1.1.0 v1.1.1; }
+check "notices check: a good one" '[[ -z "$(notices_case "{\"v\": 1, \"latest\": \"1.1.1\", \"notices\": [$note]}")" ]]'
+check "notices check: latest that is not published" '[[ "$(notices_case "{\"v\": 1, \"latest\": \"1.1.2\", \"notices\": []}")" == *"not a published release"* ]]'
+check "notices check: below newer than latest" '[[ "$(notices_case "{\"v\": 1, \"latest\": \"1.1.0\", \"notices\": [$note]}")" == *"newer than latest"* ]]'
+check "notices check: a level it does not know" '[[ "$(notices_case "{\"v\": 1, \"latest\": \"1.1.1\", \"notices\": [${note/critical/urgent}]}")" == *"left out"* ]]'
+check "notices check: a link" '[[ "$(notices_case "{\"v\": 1, \"latest\": \"1.1.1\", \"notices\": [${note/\"x\"/\"see https://x\"}]}")" == *"no links"* ]]'
+check "notices check: not JSON" '[[ "$(notices_case "{")" == *"not JSON"* ]]'
+check "dsp-notice reads notices.json of this repository's main" 'grep -qF "\"$raw/notices.json\"" bin/dsp-notice'
+check "the page and the log link to the releases page, fixed in the code" 'grep -qF "RELEASES = '"'"'$repo_url/releases'"'"'" web/views.js && grep -qF "RELEASES = \"$repo_url/releases\"" bin/dsp-notice'
+check "workflow and CONTRIBUTING run the update notice tests" 'grep -qF "python3 tests/test_notice.py" .github/workflows/build.yml && grep -qF "python3 tests/test_notice.py" CONTRIBUTING.md'
+check "README: what the update notices send and how to turn them off" 'grep -qF "### Important updates" README.md && grep -qF "What GitHub sees" README.md && grep -qF "UPDATE_NOTICES=off" README.md'
+check "image: dsp-notice is copied, executable and looked for" 'grep -qE "^COPY .*bin/dsp-notice " Dockerfile && grep -qE "^ +/usr/local/bin/dsp-notice " Dockerfile && grep -qF "usr/local/bin/dsp-notice" scripts/inspect-image.sh'
 
 # --- the update and backup settings: one default, the same in the code, the template, the compose file and the README
 tpl=templates/dyson-sphere-program-nebula.xml
@@ -166,13 +223,13 @@ print(c[0].get(sys.argv[3]) if c else "MISSING")' "$tpl" "$1" "$2"
 # in the compose file with the code's default, a row in the README's variables table, and not in the template.
 for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 NEBULA_VERSION: MODS: WORKERS:auto STEAM_OFFLINE:1 \
             BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 BACKUP_THREADS:auto BACKUP_ACTIVITY:on STOP_WAIT:90 STEAM_WAIT:180 WORLD_LOAD_TIMEOUT_MIN:30 \
-            TRASH_DAYS:14 EXTRA_ARGS: SAVE: RESTORE:; do
+            TRASH_DAYS:14 EXTRA_ARGS: UPDATE_NOTICES:on SAVE: RESTORE:; do
   var="${pair%%:*}"; def="${pair#*:}"
   check "template has no $var (set in the WebUI)" '[[ "$(tpl_attr "$var" Default)" == MISSING ]] && ! grep -q "\b$var\b" "$tpl"'
   check "compose has $var: \"$def\" as a commented example" 'grep -qE "^      # $var: \"$def\" " docker-compose.yml && ! grep -qE "^      $var:" docker-compose.yml'
   check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'
 done
-for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION BACKUP_THREADS BACKUP_ACTIVITY STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS; do
+for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION BACKUP_THREADS BACKUP_ACTIVITY STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS UPDATE_NOTICES; do
   check "README: $var sets the first value only" 'grep -qE "^\| \`$var\` \| First value only" README.md'
 done
 # ENV_WINS=on: the variables overrule the WebUI; the headless example uses it.
@@ -190,6 +247,7 @@ check "headless: ports, stop time and init as in docker-compose.yml" '[[ "$(grep
 check "headless: the join password is a secret, never in the file" 'grep -qF "JOIN_PASSWORD_FILE: /run/secrets/join_password" $hl && ! grep -qE "^ *(JOIN|COMMANDS)_PASSWORD:" $hl'
 check "headless and README: how to change the password in the file" 'grep -qF "up -d --force-recreate" $hl && grep -qF "docker-compose.headless.yml up -d --force-recreate" README.md'
 check "headless and README: a \$ in a password, and BACKUP_KEEP with an existing server" 'grep -qF "write \$ as \$\$" $hl && grep -qF "write each \`\$\` as \`\$\$\`" README.md && grep -qF "Check BACKUP_KEEP below first" $hl && grep -qF "**Already have a server?**" README.md'
+check "headless: UPDATE_NOTICES as an example, and README says where the log tells it" 'grep -qE "^      # UPDATE_NOTICES: \"on\" " $hl && grep -qF "With \`WEBUI=off\` only the log says so" README.md'
 check "headless: every variable is one the README lists" '[[ -z "$(sed -n "/^    environment:/,/^    secrets:/p" $hl | grep -oE "^      (# )?[A-Z_]+:" | tr -d " #:" | sed "s/_FILE$//" | while read -r v; do grep -qE "^\| .*\`$v\`" README.md || echo "$v"; done)" ]]'
 
 # UPS is gone (Nebula's -ups never holds on a dedicated server): nowhere offered as settable, only named as ignored.
@@ -198,7 +256,7 @@ check "compose has no UPS, not even as an example" '! grep -q "\bUPS\b" docker-c
 check "README: UPS is not used and is ignored" 'grep -qE "^\| \`UPS\` \| Not used any more\..*is ignored, with one line in the log" README.md'
 check "README: no setting for ticks per second" '! grep -qiE "ticks per second, worker|\"ups\"|settings reset ups|Settings > Game\*\)\. Simulation speed" README.md'
 check "the template names no game speed setting" '! grep -qi "the game.s speed" "$tpl"'
-check "how-it-works: says why there is no ticks per second setting" 'grep -qF "Ticks per second: not a setting" docs/how-it-works.md && grep -qF "1.2 stats plugin" docs/how-it-works.md && ! grep -qF "| \`ups\` | \`UPS\` |" docs/how-it-works.md'
+check "how-it-works: says why there is no ticks per second setting" 'grep -qF "Ticks per second: not a setting" docs/how-it-works.md && grep -qF "a later stats plugin" docs/how-it-works.md && ! grep -qF "| \`ups\` | \`UPS\` |" docs/how-it-works.md'
 check "code: no ups setting" '! grep -qE "\"ups\": (\"UPS\"|\()|\"nebula_version\": \"\", \"ups\"|key == \"ups\"" bin/dsp-backup && grep -qF "SETTINGS_RETIRED = (\"ups\",)" bin/dsp-backup'
 for var in SAVE RESTORE; do check "README: $var is a one-shot action, not a setting" 'grep -qE "^\| \`$var\` \| Not a setting: a one-shot action" README.md'; done
 check "README: SAVE and RESTORE are covered by the WebUI's buttons" 'grep -qF "\`SAVE\` and \`RESTORE\` are for Compose and \`docker run\`" README.md && grep -qF "buttons do the same without a restart" README.md'
@@ -207,7 +265,7 @@ check "README: Settings are set in the WebUI" 'grep -qF "Every setting is set in
 check "compose: points to the README's variables table" 'grep -qF "README, \"Environment variables" docker-compose.yml'
 check "compose: only PUID, PGID, LOGIN_URL and WEBUI are set" '[[ "$(sed -n "/^    environment:/,/^    volumes:/p" docker-compose.yml | grep -cE "^      [A-Z_]+:")" == 4 ]]'
 # The code's defaults, the same as the compose examples and the README.
-for pair in auto_update:True update_check_hours:6 nebula_version:'""' workers:'"auto"' steam_offline:True stop_wait:90 world_load_timeout_min:30 trash_days:14 steam_wait:180 extra_args:'""'; do
+for pair in auto_update:True update_check_hours:6 nebula_version:'""' workers:'"auto"' steam_offline:True stop_wait:90 world_load_timeout_min:30 trash_days:14 steam_wait:180 extra_args:'""' update_notices:True; do
   key="${pair%%:*}"; def="${pair#*:}"
   check "code default $key $def" 'grep -qF "\"$key\": $def" bin/dsp-backup'
 done
@@ -228,7 +286,7 @@ done
 for what in "## Updates" "## Backups" "swap-1" "update=off" "SCHED_IDLE"; do
   check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
 done
-check "Dockerfile copies the new scripts" 'grep -qE "^COPY .*bin/update\.sh.*bin/dsp-backup bin/dsp-web /usr/local/bin/$" Dockerfile'
+check "Dockerfile copies the new scripts" 'grep -qE "^COPY .*bin/update\.sh.*bin/dsp-backup bin/dsp-stop bin/dsp-web /usr/local/bin/$" Dockerfile'
 check "Dockerfile makes dsp-web executable" 'grep -qE "^ *(RUN chmod 755 .*)?/usr/local/bin/dsp-web( |$|\\\\)" Dockerfile'
 check "inspect-image knows the new scripts" 'grep -qF "update\.sh" scripts/inspect-image.sh && grep -qF "dsp-backup" scripts/inspect-image.sh && grep -qF "dsp-web" scripts/inspect-image.sh'
 check "workflow runs the WebUI tests" 'grep -qF "python3 tests/test_web.py" .github/workflows/build.yml && grep -qF "node tests/test-views.mjs" .github/workflows/build.yml'
@@ -404,7 +462,7 @@ check "page: the save finder chooses a folder, without the HTTPS-only picker" 'g
 check "README: the save folder paths are the page's" 'grep -qF "%USERPROFILE%\Documents\Dyson Sphere Program\Save" README.md && grep -qF "steamapps/compatdata/1366540/pfx/drive_c/users/steamuser/Documents/Dyson Sphere Program/Save" README.md'
 check "page: the file picker hides no file of a save (no accept filter)" '! grep -qE "type: .file.*accept:|accept: .\.dsv" web/app.js'
 check "page: the Server log sits outside the redrawn tab" 'grep -qF "<div id=\"server-log\" hidden></div>" web/index.html && ! sed -n "/^function drawServer/,/^}/p" web/app.js | grep -q "logCard"'
-check "page: Download logs in the Server log panel" 'grep -qF "dlBtn, backupBtn)" web/app.js && grep -qF "fetch('"'"'/api/logs.tar.gz'"'"'" web/app.js && grep -qF "\"/api/logs.tar.gz\"" bin/dsp-web'
+check "page: Download logs in the Server log panel" 'grep -qF "dlBtn, backupBtn, stopBtn)" web/app.js && grep -qF "fetch('"'"'/api/logs.tar.gz'"'"'" web/app.js && grep -qF "\"/api/logs.tar.gz\"" bin/dsp-web'
 check "README: support asks for the logs download" 'grep -qF "WebUI > Server > *Download logs*, and attach the file" README.md'
 check "page: the redraw key leaves out the clock" 'grep -qF "const key = tabKey(tab, state" web/app.js'
 check "page: Other port? scrolls to and focuses the Game port row" 'grep -qF "jumpTo = '"'"'join_port'"'"'; showTab" web/app.js && grep -qF "getElementById(\`setting-\${jumpTo}\`)" web/app.js'
@@ -431,12 +489,13 @@ check "entrypoint: the server log for the WebUI" 'grep -qF "export DSP_LOG_FILE=
 for what in "**Server log**" "**Game speed**" "**Uploads**" "Users call a world a **save**"; do
   check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'
 done
+check "image: dsp-stop is copied, executable and looked for" 'grep -qE "^COPY .*bin/dsp-stop " Dockerfile && grep -qE "^ +/usr/local/bin/dsp-stop " Dockerfile && grep -qF "usr/local/bin/dsp-stop" scripts/inspect-image.sh'
 
 # --- every script parses
 for f in bin/entrypoint.sh bin/lib.sh bin/firstrun.sh bin/update.sh bin/server.sh bin/steam-login.sh scripts/*.sh tests/*.sh; do
   check "bash -n $f" 'bash -n "$f"'
 done
-for f in bin/dsp-mods bin/dsp-backup bin/dsp-web scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/torture_backup.py tests/torture_prove.py; do
+for f in bin/dsp-mods bin/dsp-backup bin/dsp-web bin/dsp-notice bin/dsp-stop scripts/check-icon.py tests/test_mods.py tests/test_backup.py tests/test_web.py tests/test_notice.py tests/torture_backup.py tests/torture_prove.py; do
   check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'
 done
 # The WebUI: no inline script (the Content-Security-Policy forbids it); app.js, views.js and the list of steps parse

@@ -3,11 +3,11 @@
 // noVNC (./core/rfb.js) is loaded only while a Steam sign-in needs its window.
 import { view, STEP_OF, STICKY } from './tracker.js';
 import {
-  backupsPlace, fixedNote, fmtAgo, mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
+  backupsPlace, oldBackups, fixedNote, fmtAgo, mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
-  headerView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
+  headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
-  liveLine, importStarted, importNow, keepEstimate,
+  liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, setClock, stopDialog,
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -101,6 +101,7 @@ function render() {
   $('setup-view').hidden = !setup;
   $('tabs-view').hidden = setup;
   document.body.className = setup ? 'is-setup' : 'is-tabs';
+  drawBrand();
   if (setup) renderSetup(m);
   else { stopVnc(); renderTabs(m); }
   if (!setup) drawHeader(m === 'lost');
@@ -110,6 +111,7 @@ function render() {
 
 let spoken = '', drawn = '';
 function renderSetup(m) {
+  drawBanners('setup-banners', noticeBanners(state, noticesHidden, Date.now()));
   let status = state && state.status ? state.status : { state: 'checking' };
   if (m === 'lost') {
     const last = state && state.status;
@@ -271,6 +273,15 @@ async function refreshLists() {
   if (names.includes('import')) settle();
 }
 
+// The name, the mark and the browser tab: gold with a DEV BUILD tag on a dev build.
+function drawBrand() {
+  const v = brandView(state);
+  document.body.classList.toggle('dev', v.dev);
+  for (const el of document.querySelectorAll('.dev-tag')) el.hidden = !v.dev;
+  if (document.title !== v.title) document.title = v.title;
+  if ($('tab-icon').getAttribute('href') !== v.icon) $('tab-icon').setAttribute('href', v.icon);
+}
+
 // The header: hostname · port · up · next backup on the left; the versions and the status badge on the right.
 function drawHeader(lost) {
   const v = headerView(state, now(), location.hostname, lost);
@@ -291,7 +302,7 @@ function renderTabs() {
   const a = (state && state.auth) || {};
   $('login-btn').hidden = !(a.pin_set && !a.authed);
   $('logout-btn').hidden = !(a.pin_set && a.authed);
-  $('banners').replaceChildren(...banners(state).map(drawBanner));
+  drawBanners('banners', banners(state, noticesHidden, Date.now()));
   // The Server log sits under the Server tab, outside it: the tab is redrawn, the log keeps its place.
   const sl = $('server-log');
   if (!sl.firstChild) sl.append(logCard());
@@ -301,16 +312,40 @@ function renderTabs() {
   refreshLists();
 }
 
+// Critical update notices hidden in this browser, by id, until when (views.hideNotice). Without storage: until a reload.
+let noticesHidden = {};
+try { noticesHidden = Object(JSON.parse(localStorage.getItem('dsp-notice-hidden'))); } catch (err) { /* none */ }
+function hideUpdate(id) {
+  noticesHidden = hideNotice(noticesHidden, id, Date.now());
+  try { localStorage.setItem('dsp-notice-hidden', JSON.stringify(noticesHidden)); } catch (err) { /* no storage */ }
+  lastTabsKey = '';
+  render();
+}
+const releasesLink = () => h('a', { class: 'touch', href: RELEASES, target: '_blank', rel: 'noopener noreferrer' }, 'Release notes');
+
+// Drawn again only when they changed: a poll keeps the focus and the selected text, and an alert is read out once.
+const bannersDrawn = {};
+function drawBanners(id, list) {
+  const key = JSON.stringify(list);
+  if (bannersDrawn[id] === key) return;
+  bannersDrawn[id] = key;
+  $(id).replaceChildren(...list.map(drawBanner));
+}
+
 function drawBanner(b) {
   const act = {
     retry: () => run(() => post('/api/worlds/retry', {})),
     dismiss: () => run(() => post('/api/worlds/dismiss', {})),
     worlds: () => showTab('saves'),
     login: askPin,
+    'hide-notice': (x) => hideUpdate(x.notice),
+    'dismiss-stop': () => run(() => post('/api/stop/dismiss', {})),
   };
   return h('div', { class: `banner ${b.tone}`, role: b.tone === 'bad' ? 'alert' : null },
     h('b', {}, b.title), h('span', {}, b.text),
-    b.actions.length ? h('span', { class: 'actions' }, b.actions.map((x) => h('button', { type: 'button', onclick: act[x.id] }, x.label))) : null);
+    b.how ? h('ul', { class: 'how' }, b.how.map((x) => h('li', {}, x.where ? h('b', {}, `${x.where} `) : null, x.text, x.code ? h('code', {}, x.code) : null))) : null,
+    b.link ? releasesLink() : null,
+    b.actions.length ? h('span', { class: 'actions' }, b.actions.map((x) => h('button', { type: 'button', onclick: () => act[x.id](x) }, x.label))) : null);
 }
 
 // Redraws the open tab when what it shows changed, unless an input in it has the focus (the next poll does it then).
@@ -420,7 +455,8 @@ function drawServer() {
   const time = (liveLine(state, now()) || {}).time;     // the same clock as the live line under the log (drawLive)
   const out = [];
   // Not running yet (or stopped): what the server does, with its steps, above the cards.
-  if (!v.running) {
+  if (v.stop) out.push(stopCard(v.stop, time));
+  else if (!v.running) {
     out.push(h('div', { class: `card state ${v.tone}` },
       h('h2', {}, v.title), h('p', {}, v.text), time ? h('p', { class: 'muted live-clock' }, time) : null,
       v.rows.length ? h('ol', { id: 'track-tabs', class: 'track' }, trackRows(t, time)) : null));
@@ -430,10 +466,33 @@ function drawServer() {
       disabledBtn('Cancel', can(state, 'cancel'), () => run(() => post('/api/worlds/cancel', {}), 'Cancelled.'))));
   }
   out.push(jobCard());
+  if (v.stopHint) {
+    out.push(h('div', { class: 'banner warn', id: 'stop-hint' }, h('span', {}, v.stopHint),
+      disabledBtn('I have set it', can(state, 'stop-time-set'), () => run(() => post('/api/stop/time-set', {}), 'Noted.'))));
+  }
   out.push(joinCard());
   out.push(h('div', { class: 'cards3' }, speedCardEl(v.speedCard), saveCardEl(v), playersCardEl(v.playersCard)));
+  out.push(...noticeEls());
   return out.filter(Boolean);
 }
+
+// Save and stop: its steps while it goes on, then how it ended, with Start server (views.stopView).
+function stopCard(v, time) {
+  return h('div', { class: `card state ${v.tone}`, id: 'stop-card' },
+    h('h2', {}, v.title), v.lines.map((x) => h('p', {}, x)),
+    v.steps.length ? h('ol', { class: 'track' }, v.steps.map((x) => h('li', { class: `t-step ${x.mark}`, 'aria-current': x.mark === 'current' ? 'step' : null },
+      h('span', { class: 'mark', 'aria-hidden': 'true' }), h('span', { class: 't-label' }, x.label),
+      x.mark === 'current' ? h('div', { class: 't-more t-time live-clock' }, time) : null))) : null,
+    v.start ? h('div', { class: 'actions' }, disabledBtn('Start server', can(state, 'start-server'),
+      () => run(() => post('/api/start', {}), 'Starting the server.'), { class: 'primary' })) : null);
+}
+async function saveAndStop() {
+  if (await dialog(stopDialog(state))) run(() => post('/api/stop', {}), 'Saving and stopping.');
+}
+
+// The quiet lines about newer releases (views.noticeLines).
+const noticeEls = (all) => noticeLines(state, noticesHidden, Date.now(), all).map((text) =>
+  h('p', { class: 'muted small notice-line' }, text, ' ', releasesLink()));
 
 // JOIN: the address players type, big, with Copy (views.joinView). The port is Settings > Game, Game port.
 function joinCard() {
@@ -510,7 +569,7 @@ function playersCardEl(c) {
 // scroll place and focus), filled by logPoll every 5 s while the Server tab is open and the page visible. Read-only.
 // It opens at the newest lines, and follows them while it is scrolled to the end.
 let logWhich = 'server', logData = null, logTimer = null, logEl = null, logPre = null, logEmpty = null, logJump = true;
-let logPaused = false, pauseBtn = null, backupBtn = null, logTag = null, dlBtn = null, dlBusy = false;
+let logPaused = false, pauseBtn = null, backupBtn = null, stopBtn = null, logTag = null, dlBtn = null, dlBusy = false;
 let logLive = null;
 const DL_TITLE = 'One file with the logs, versions and settings (passwords and the PIN removed), '
   + 'to attach when you ask for help. '
@@ -533,6 +592,7 @@ function logCard() {
     } }, 'Pause');
     backupBtn = h('button', { type: 'button', class: 'primary',
       onclick: backUpNow }, 'Back up save now');
+    stopBtn = h('button', { type: 'button', id: 'save-stop', onclick: saveAndStop }, 'Save and stop');
     dlBtn = h('button', { type: 'button', onclick: downloadLogs }, 'Download logs');
     logPre = h('pre', { class: 'log', tabindex: '0', 'aria-label': 'Server log', 'aria-live': 'off' });
     logEmpty = h('p', { class: 'muted' }, 'Loading…');
@@ -540,7 +600,7 @@ function logCard() {
     logLive = h('p', { class: 'log-live', hidden: true }, h('span', { class: 'dot', 'aria-hidden': 'true' }),
       h('span', { role: 'status' }), h('span', { class: 'live-time' }));
     logEl = h('section', { class: 'log-panel' },
-      h('div', { class: 'log-head' }, h('h2', {}, 'Server log'), h('div', { class: 'actions' }, sel, pauseBtn, dlBtn, backupBtn)),
+      h('div', { class: 'log-head' }, h('h2', {}, 'Server log'), h('div', { class: 'actions' }, sel, pauseBtn, dlBtn, backupBtn, stopBtn)),
       h('div', { class: 'log-body' }, logEmpty, logPre, logLive,
         h('p', { class: 'muted small' }, 'The newest lines, read-only. The full log: the container log (Unraid: the '
           + 'container\'s Logs), and data/logs/ in the Appdata folder.')));
@@ -548,6 +608,9 @@ function logCard() {
   const c = can(state, 'backup');
   backupBtn.disabled = !c.ok;
   backupBtn.title = c.ok ? '' : c.why;
+  const e = can(state, 'save-stop');
+  stopBtn.disabled = !e.ok;
+  stopBtn.title = e.ok ? '' : e.why;
   const d = can(state, 'logs');
   dlBtn.disabled = dlBusy || !d.ok;
   dlBtn.title = d.ok ? DL_TITLE : d.why;
@@ -691,7 +754,8 @@ async function loadWorld(c, imported) {
     if (!(await dialog({ title: 'Players are connected', text: d.confirmNow(r.players || 0), ok: 'Load now' }))) return;
     r = await send(true);
   }
-  run(async () => r, v.when === 'now' ? `Loading ${c.id} now.` : `${c.id} loads once nobody has been connected for 5 minutes.`);
+  const later = state && state.status && state.status.state === 'stopped' ? 'when the server starts' : 'once nobody has been connected for 5 minutes';
+  run(async () => r, v.when === 'now' ? `Loading ${c.id} now.` : `${c.id} loads ${later}.`);
 }
 
 async function renameWorld(c) {
@@ -1210,10 +1274,11 @@ function importRow(r) {
 // -- Backups
 
 let backupFilter = '';
-// 12- or 24-hour clock for the backup times: this browser's own way, until the user picks one (kept in this browser).
+// 12- or 24-hour clock for every time on the page: this browser's own way, until the user picks one (kept in this browser).
 let h12 = false;
 try { h12 = !!new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions().hour12; } catch (err) { /* 24 h */ }
 try { const v = localStorage.getItem('dsp-clock'); if (v) h12 = v === '12'; } catch (err) { /* no storage */ }
+setClock(h12);
 function drawBackups() {
   const g = backupGroups(lists.backups, lists.worlds, backupFilter, now(), h12);
   // Without the focus the tab is redrawn at once (drawTab waits for a field that has it); the new list then gets it.
@@ -1228,6 +1293,7 @@ function drawBackups() {
   const clock = h('span', { class: 'seg', role: 'group', 'aria-label': 'Clock' }, [[true, '12 h'], [false, '24 h']].map(([v, text]) =>
     h('button', { type: 'button', 'aria-pressed': String(v === h12), onclick: () => {
       h12 = v;
+      setClock(v);
       try { localStorage.setItem('dsp-clock', v ? '12' : '24'); } catch (err) { /* no storage */ }
       lastTabsKey = '';
       drawTab();
@@ -1295,13 +1361,19 @@ function backupSettings(g) {
     const r = await run(() => post('/api/settings', { set: ch.set }), 'Saved. Backup settings apply within 15 seconds.');
     if (r && r.ok) for (const k of Object.keys(gets)) delete drafts[k];
   };
-  const place = backupsPlace(state && state.disk);
+  const place = backupsPlace(state && state.disk), old = oldBackups(state, lists.backups && lists.backups.keep);
   return h('section', { class: 'card', oninput: estimate }, h('h2', {}, 'Backup settings'),
-    place.advice ? h('div', { class: 'banner warn' }, h('b', {}, `Backups take ${fmtBytes(disk.used)}`), h('span', {}, place.advice)) : null,
+    place.advice ? h('div', { class: 'banner warn' }, h('b', {}, `Backups take ${fmtBytes(disk.used)}`), h('span', {}, place.advice), h('ol', { class: 'steps' }, place.steps.map((x) => h('li', {}, x)))) : null,
     place.line ? h('p', { class: 'muted small', id: 'backups-place' }, place.line) : null,
+    old && old.text ? h('div', { class: 'banner', id: 'backups-old' }, h('span', {}, old.text), disabledBtn('Move them here', can(state, 'move'), () => moveBackups(old))) : null,
+    old && old.stay ? h('p', { class: 'muted small', id: 'backups-stay' }, old.stay) : null,
     fixedLine(v.backups),
     h('div', { class: 'pair' }, rows.backups_on, rows.backup_activity, rows.backup_every, rows.backup_keep, rows.backup_compression, rows.backup_threads),
     h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok || v.backups.every((r) => r.fixed), onclick: save }, 'Save backup settings')));
+}
+
+async function moveBackups(old) {
+  if (await dialog({ title: old.title, text: old.lines, ok: 'Move them here' })) run(() => post('/api/backups/move', {}), 'Move started.');
 }
 
 async function restoreNew(b) {
@@ -1318,8 +1390,8 @@ async function rollBack(b) {
   const running = b.running;
   const name = b.worldName || b.world;
   const text = `This puts ${name} back to ${b.when}. What came after is replaced; a copy of it is kept in the save's `
-    + 'previous/ folder' + (running ? ', and the newest save is backed up first. This save is running: the server '
-    + 'restarts for it.' : '.') + ' To keep playing the newer save, use Restore as a copy instead.';
+    + 'previous/ folder' + (running ? ', and the newest save is backed up first.' + (state && state.status
+      && state.status.state === 'stopped' ? '' : ' This save is running: the server restarts for it.') : '.') + ' To keep playing the newer save, use Restore as a copy instead.';
   const v = await dialog({ title: `Roll back ${name}`, text,
     choice: running ? { name: 'when', options: loadDialog({ id: b.world }, state).options } : null,
     ok: 'Roll back', danger: true });
@@ -1373,6 +1445,7 @@ function drawSettings() {
         + 'after that this page wins, unless ENV_WINS is on (README, Without the WebUI). "Use template value" goes back to what the variable says. The backup settings '
         + 'are on the Backups tab.'),
       h('p', { class: 'muted' }, serverView(state, now(), null).versions || ''),
+      noticeEls(true),
       h('p', {}, h('a', { class: 'touch', href: 'https://github.com/matthewariel/dsp-nebula-server#readme', target: '_blank', rel: 'noopener noreferrer' }, 'README and help'))),
   ];
 }
@@ -1556,7 +1629,7 @@ function multiplayerCard(c) {
     restartPart(v, c));
 }
 
-// ---- dialogs: { title, text, fields: [{ name, label, ... }], choice: { name, options }, ok, danger }
+// ---- dialogs: { title, text (one paragraph, or a list of them), fields: [{ name, label, ... }], choice: { name, options }, ok, danger }
 // Resolves to the values, or null when cancelled.
 function dialog(spec) {
   return new Promise((resolve) => {
@@ -1571,7 +1644,7 @@ function dialog(spec) {
       return { o, input, el: h('label', { class: 'radio' }, input, ' ', o.label) };
     }) : [];
     const form = h('form', { method: 'dialog' },
-      h('h2', {}, spec.title), spec.text ? h('p', {}, spec.text) : null,
+      h('h2', {}, spec.title), [].concat(spec.text || []).map((x) => h('p', {}, x)),
       fields.map((x) => x.el), radios.map((x) => x.el),
       h('div', { class: 'actions' },
         h('button', { type: 'button', onclick: () => { dlg.close(); resolve(null); } }, 'Cancel'),
@@ -1586,7 +1659,9 @@ function dialog(spec) {
       dlg.close();
       resolve(out);
     });
-    dlg.onclose = () => resolve(null);
+    // The event comes a moment after close(): by then a second question (Now, with players on) may be open, and the
+    // first one's event must not cancel it.
+    dlg.onclose = () => { if (!dlg.open) resolve(null); };
     dlg.replaceChildren(form);
     dlg.showModal();
     const first = form.querySelector('input');

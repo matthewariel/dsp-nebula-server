@@ -49,7 +49,7 @@ Nebula team.**
    kept. The first start prepares Wine and installs Steam before the window appears. The page lists
    every step and marks the one under way.
 
-3. **Wait.** Steam downloads the game (about 2 GB) and the mods are fetched. The page and the
+3. **Wait.** Steam downloads the game (about 2 GB, with its speed and the time left on the page) and the mods are fetched. The page and the
    container log show the progress. Then the server starts, and the page turns into the WebUI's tabs once it
    has loaded.
 
@@ -133,9 +133,10 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
 
 - **Server:** the join address (the address and port players type, big, with *Copy*), then three cards: *Game speed* (with a small trend line of this run), *Save* (the running save, its seed,
   stars, size and last autosave, free disk space) and *Players* (how many are connected). Under them the server
-  log (the newest lines, read-only, with *Pause*, *Download logs* and *Back up save now*; while the server starts, stops or switches, a live line at its end says what it does and
+  log (the newest lines, read-only, with *Pause*, *Download logs*, *Back up save now* and *Save and stop*; while the server starts, stops or switches, a live line at its end says what it does and
   for how long). A pending switch or restore shows above the
-  cards, with *Cancel*.
+  cards, with *Cancel*. *Save and stop* saves the game and stops the server, but not the container: see
+  [Save and stop](#save-and-stop).
 - **Saves:** one card per save (in-game name, seed, stars, Dark Fog, play time, size, mods with data in the save)
   with *Load*, *Rename* and *Delete*, *New save*, and the import panel for saves from your PC (drop the save on the
   page, or copy its files into the import folder).
@@ -147,7 +148,7 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
 
 The header shows the address, the game port (*Settings > Game > Game port*), how long the game has run and when the next backup is due on the
 left; on the right the image version (*dsp-nebula 1.1.0*), the Nebula and game versions, and the status:
-*Running*, *Starting*, *Switching*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
+*Running*, *Starting*, *Switching*, *Stopping*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
 nothing from the internet.
 
 **Players** shows the number of connected players, and their names with *since* (when each joined), read from
@@ -169,7 +170,8 @@ token removed. It still holds player names and IP addresses: share it only with 
 During the first start, a Steam sign-in or a game download, the setup view takes the whole page as before: the
 list of steps and the Steam window.
 
-Banners above the tabs say when something needs you: a save that could not be loaded (*Try again*), a switch
+Banners above the tabs say when something needs you: a save that could not be loaded (*Try again*), a stop that was
+cut off before the game was saved (which save was loaded instead, how much play is lost, and what to set), a switch
 that did not work (the server went back to the save before; *Dismiss*), a switch under way, and the notes from
 the log (backups that would not fit, slow storage, a Steam sign-in needed for an update).
 
@@ -277,7 +279,8 @@ The user in `PUID` must be able to read `join_password.txt`. If you made it as r
   `echo '{"set":{"join_password":""}}' | dsp-backup multiplayer set` (or `commands_password`), and restart.
 - **Updates:** with `AUTO_UPDATE=on` the game, Nebula and the mods update by themselves (see [Updating](#updating)). The
   image itself updates with `docker compose -f docker-compose.headless.yml pull`, then `up -d`. A tool that does this
-  for you must give the container its 150 seconds to stop.
+  for you must give the container its 150 seconds to stop. The log says when an
+  [important release](#important-updates) is out.
 
 ## Folders
 
@@ -329,7 +332,8 @@ Every setting is set in the WebUI:
   that one here: the container cannot see it. It changes only the address the page shows; it is a WebUI setting with no variable.
 - *Settings > Multiplayer*: join password, player commands, pause, invincibility (see
   [Player commands and passwords](#player-commands-and-passwords)).
-- *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned).
+- *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned),
+  and whether to tell you about [important updates](#important-updates) of the image.
 - *Settings > Advanced*: stop wait, save load time-out, how long deleted saves are kept, Steam wait, extra game
   arguments.
 - *Settings > Access*: the PIN (see [PIN](#pin)).
@@ -355,7 +359,7 @@ start, or the first start after an update to 1.1), which is stored and shown as 
 is then ignored, and the log says so at the next start. To take the variable's value again, press *Use template
 value* next to the setting (the WebUI shows *Template says ... (ignored)* there). A number out of range is moved
 into it (a value above 0 never becomes 0) and a fraction is rounded, with a line in the log. Any other value that
-is not valid is ignored with a line in the log, and the default applies.
+is not valid is ignored with a line in the log, and the default applies (for `UPDATE_NOTICES`: `off`).
 
 *First value only* below: with `ENV_WINS=on` it is the value at every start instead.
 
@@ -395,6 +399,7 @@ is not valid is ignored with a line in the log, and the default applies.
 | `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`. |
 | `STEAM_WAIT` | First value only. Seconds a start waits for Steam before giving up, default `180`. |
 | `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
+| `UPDATE_NOTICES` | First value only (*Settings > Updates*). `on` (default): the WebUI and the log say when an important release of this image is out. `off`, or a word it does not know: never asks. See [Important updates](#important-updates). |
 | `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
 
 `SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Restore*
@@ -444,11 +449,11 @@ plain text in `data/game/BepInEx/config/nebula.cfg` (readable only by the server
 next to it keeps the ones from before the last change. Before the first start the card keeps your values and
 they apply at that start. Per-player admins are planned with a later plugin.
 
-**Game speed buttons (BulletTime).** BulletTime, a mod Nebula needs, adds speed buttons to the game. From its code
-(not tested live yet): any connected player can use them to change the server's speed (with Nebula's SyncUps option, on by default), in steps of 60 ticks per
-second up to 600 (10x), and there is no password or permission check. The speed goes back to normal (60) when a
-save is loaded. On a public server this may matter, and the game speed on the Server tab can change during a
-session because of it.
+**Game speed buttons (BulletTime).** BulletTime, a mod Nebula needs, adds speed buttons to the game. Any connected
+player can use them to speed up the server (in steps of 60 ticks per second, up to 600) or pause it for everyone.
+There is no password or permission check, and turning off Nebula's SyncUps option on the server does not stop it
+(tested with a real client). The speed goes back to normal (60) when a save is loaded. So only let in people you
+trust, with a join password. The game speed on the Server tab can change during a session because of this.
 
 ## Mods
 
@@ -569,11 +574,34 @@ command line:
 - *Settings > Disk Settings > Shutdown time-out*: longer than the Docker stop timeout, plus the VM shutdown
   time-out (*Settings > VM Manager*) if you run VMs. With VMs, `240` is a good value.
 
+The WebUI helps with this on Unraid: once saving takes about 8 s or more (or the save is over 1.2 GB and was not timed
+yet), the Server tab says so. The container cannot see Unraid's setting, so press *I have set it* when it is set, and
+the note stays away.
+
+### Save and stop
+
+*Save and stop* on the WebUI's Server tab saves the game, closes it and Steam, and leaves the container running with the
+WebUI up. It always gets the full *Stop wait*, whatever Docker's stop timeout is. The page shows each step, then
+*Saved and stopped* with the save's name and time. From there:
+
+- Stop the container, shut the server down, or leave it as it is. Stopping the container takes a second then.
+- *Start server* starts the server again. Restarting the container does too.
+- Loading another save (*Saves*) or rolling back to a backup works as well: it starts the server with that save, or
+  waits until you start it. Settings can be changed. A switch or an update that was waiting happens at the next start.
+
+If the save did not work, the page says so, and which save the next start loads.
+
+### When a stop is cut off
+
 **When a time-out is too short,** the game is ended before its exit save is done, and the play since its last
 autosave is lost. While the server runs, the game autosaves every 8 minutes (its default); an idle server does
 not autosave, so it has nothing newer to lose. The autosaves (`_autosave_0` to `_autosave_3`, or
 `_autosave_errored` after the game has shown an error) and the backups are separate files that the exit save does
 not touch.
+
+The next start tells you: a banner in the WebUI (and one line in the log) names the save that was loaded instead, says
+from when it is and how much play is lost at most, and what to set. It goes away with *Dismiss*, or after a stop that
+saved the game.
 
 The exit save itself cannot take your game with it:
 
@@ -605,10 +633,25 @@ the newest one made before an update. *Backup settings* on the WebUI's *Backups*
   extra) can take 60-80 GB. Set *Backups* to a share on the array, such as `/mnt/user/backups/dsp-nebula`. A share
   that writes to the pool first and lets the mover take the files to the array (*Primary storage*: your pool,
   *Secondary storage*: Array) also keeps the array disks from spinning up for every backup. Backups made before the
-  change stay in the old folder: stop the container and move that folder's contents to the new one to see them in the
-  WebUI again. The *Backups* tab shows where they are and how
+  change stay in the old folder: see *Moving old backups* below. The *Backups* tab shows where they are and how
   much space they take, and warns when they take a lot (50 GB, or a fifth of the disk) of the storage your saves are on. It
   cannot see whether another Unraid share is on the array or on a pool.
+- **Moving old backups.** When *Backups* was at its default (the `backups` folder in *Appdata*): set the new path, press
+  *Apply*, then open the *Backups* tab and press *Move them here*. Each backup is copied, read back and compared before
+  the old one is deleted, at the lowest priority and at most 100 MB/s, and your saves are not touched. The server can keep
+  running; a backup that is due waits for the one being moved. Restores, checks and *Back up save now* wait until the
+  move ends. You can stop it (*Stop*, or a restart of the container) and go on later; no backup is lost. It
+  leaves room for all the backups the running save still makes (as many as *Backups to keep* says, and the extra ones)
+  and stops when there is no more, with the rest still in the old folder. New backups never delete those of other saves,
+  so without that room they would stop once the disk is full. To move more, lower *Backups to keep* or free some space.
+  *Backups to keep* counts the moved ones too, so the next backup deletes those over the limit; the page says how many
+  before you start. A backup that cannot be moved, such as one whose name is taken by another backup in the new folder,
+  stays, and the page says why. In the console: `dsp-backup world move-backups`.
+
+  When the old *Backups* path was another folder, the container cannot see it any more. Then stop the container and move
+  what is in the old folder (the folders named after your saves, and any backup files next to them) into the new one
+  yourself, whole folders and with their times (`cp -a`), as the server keeps the newest. Copy first, and delete the old
+  folder once the WebUI shows the backups.
 - **What:** one file per backup, such as `2026-12-19_05-30-12_hourly__autosave_0.tar.zst`: the time, why it was
   made (`start`, `hourly`, `activity`, `update`, `restore`, `manual`) and the save's name. It holds the save, Nebula's `.server` file
   for the players, and any file a mod keeps next to the save.
@@ -703,7 +746,7 @@ the clock):
   `previous/` folder). For the running save the newest progress is backed up first, and the server restarts for it, when nobody
   is connected or now, as you choose (*Now* asks again when players would be disconnected). The backup you go back to is
   not deleted for the new one, so there can be one more than *Backups to keep* until the next backup.
-- *Check file* reads a backup through to see that it is whole. A backup or a check that runs can be stopped (*Stop*).
+- *Check file* reads a backup through to see that it is whole. A backup, a check or a move of old backups that runs can be stopped (*Stop*).
 - Restores and imports run at the lowest priority while the game runs, at most 100 MB/s, and pause while the game
   saves.
 
@@ -815,13 +858,34 @@ game or Nebula is updated.
   the version that Nebula is made for. *Automatic updates* off turns all of this off (the server then never looks,
   as in older releases).
 - **The image itself** (the server's own scripts): on Unraid use the Docker tab and *apply update*. With Compose:
-  `docker compose pull && docker compose up -d`.
+  `docker compose pull && docker compose up -d` (with `docker-compose.headless.yml`: see
+  [Without the WebUI](#without-the-webui)).
 
 The log says at every start which versions run:
 
 ```
 Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matching pair; this image was tested with the same pair)
 ```
+
+### Important updates
+
+The container never updates itself, so from release 1.2.0 on it tells you when it should be updated. Twice a day
+it reads one small file, [notices.json](notices.json), from this project's page on GitHub.
+
+- **An update you need** (a critical fix): a banner on every tab and on the setup page says what it fixes and how to
+  update, and the log has a `WARNING: Update needed` line at every start. *Hide for 7 days* hides the banner in that
+  browser; the next notice shows again.
+- **Any other newer release:** one quiet line on the *Server* tab and in *Settings > About*, and one in the log.
+- With `WEBUI=off` only the log says so (and the setup page, while a sign-in needs it).
+- **What GitHub sees:** a request for that file, with your server's IP address, as with any download. Nothing about
+  you, your server or its version is sent.
+- **What it can do:** show words, nothing else. It never updates, restarts or changes anything.
+- **Turn it off:** *Settings > Updates > Tell me about important updates*, or start with `UPDATE_NOTICES=off` (a
+  first value, as with the other settings; with `ENV_WINS=on` it counts at every start). Then
+  nothing is asked and nothing is shown. It is separate from *Automatic updates*, which is about the game, Nebula
+  and the mods.
+
+Test images (`dev`) and images you build yourself never ask.
 
 ## Troubleshooting
 
@@ -847,7 +911,8 @@ Versions: game 0.10.35.29659, Nebula 0.9.27 (made for game 0.10.35.29659: a matc
 | The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory-ram). |
 | The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory-ram). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |
 | Players cannot connect | Check that TCP port 8469 is forwarded, and that Nebula and game versions match. |
-| Progress is missing after a restart | The stop was cut short: the log then has a line `Saves: skipped _lastexit_.dsv ...`; see [Stopping](#stopping-and-unraids-time-outs). |
+| Progress is missing after a restart, or the WebUI says *The last stop was cut off* | The container was ended before the game had finished saving. On Unraid set *Settings > Docker > Docker stop timeout* to `150`, elsewhere use `docker stop -t 150` or `stop_grace_period: 150s`, or press *Save and stop* in the WebUI first; see [Stopping](#stopping-and-unraids-time-outs). |
+| The container runs, but the WebUI says *Stopped* | Somebody pressed *Save and stop*. Press *Start server*, or restart the container. |
 | The log says `Saves: ERROR: SAVE names ...` or `no save in the Save folder is complete` and the server does not start | That save was cut short by a stop. Set `SAVE` to the newest complete save the line names, clear `SAVE`, or restore a backup: see [Restore](#restore). |
 
 When a setup step fails, the message is in the log and on the setup page. The container waits 5 minutes

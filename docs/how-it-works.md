@@ -59,7 +59,7 @@ failed start. With the WebUI on, "closes" means the Steam window's relay ends an
 | Field | Meaning |
 |---|---|
 | `state` | What happens now, see below. |
-| `detail` | An optional short text, such as `40% of 1.9 GB`. Never an account name. |
+| `detail` | An optional short text, such as `40% of 1.9 GB · 240 Mbps · about 40 s left` (the speed is worked out from how the download folder grew in the last 15 seconds; Steam logs none). Never an account name. |
 | `since` | When the line was written (seconds since 1970). |
 | `step` | The step of the page's list the state belongs to. For `failed` and `steam-stopped`: the step that was under way. |
 | `step_since` | When that step began. The page shows the time spent in it; the health check reads it. |
@@ -199,6 +199,63 @@ does not touch them. Two guards keep a cut-short exit save from costing more tha
   from complete saves.
 - `dsp-backup now` / `restore` / `status` use the same rule (`newest_save` passes over incomplete files).
 
+### What a stop leaves behind (`data/.last-stop.json`, `bin/dsp-stop`)
+
+`server.sh` notes how far each stop came (`stop_begin`, `stop_record`): one small JSON file, written beside and renamed,
+never synced (a kill does not lose what was written, and the stop's time is the game's). The first write is the first
+thing a stop does, before the keeper is ended and before `keep-exit`.
+
+| `stage` | When |
+|---|---|
+| `saving` | the stop was asked for; the save had loaded and the game was alive |
+| `saved` | both files of the exit save are newer than the request and the `.dsv` is whole (`exit_save_whole`: the length in its header is its size), seen by the loop that looks every second |
+| `wait-over` | `STOP_WAIT` ran out first (`saved` when the game still finished while it was being closed) |
+| `failed` | the game ended before its save was whole |
+
+`by` is who asked (`container`, `webui`, `switch`, `restore`, `restart`, `update`), `docker` whether a stop of the container
+came (also during one of the others), `requested` and `started` (the game's start) are times, `wait` is `STOP_WAIT`, `saved` the
+exit save's own time and `size` the `.dsv`'s. Nothing is written when there is nothing to save (still loading, or the
+game had crashed).
+
+The next start runs `dsp-stop judge` before any save moves (before `world init`). It takes the file away and keeps the
+outcome in `data/.stop-state.json` (under `data/.stop.lock`):
+
+- `last_save` {`took`, `size`, `at`}: from the request to the last write of the exit save.
+- `note`: play was lost, or null. Nothing was lost when the stage is `saved`, or when a whole save is newer than the
+  request (killed between the save's last byte and the next look). `why`: `docker` (`saving` with a stop of the container),
+  `wait`, `failed`, or `interrupted` (killed during a restart of its own, without a stop request: no advice about Docker).
+  `lost`: at most so many seconds of play, from the newest whole save, or this run's start when that is later, to the request.
+  Then `dsp-stop loaded STEM [SAVE|RESTORE|NEW]`, once the save is chosen, adds `loaded` {`save`, `at`, `chosen`} and logs
+  one line (`NEW`: a new game although there are saves, `NEW_GAME_FORCE=1`). A `note` goes with *Dismiss*, or with the next stop of the container or *Save and stop* that saved; a restart of the
+  server's own that saved leaves it, since it says nothing about Docker's time.
+- `time_set`: *I have set it*. A `docker` note clears it.
+
+No file (a power cut, out of memory, a kill without a stop) changes nothing.
+
+**The hint** (`hint` in `/api/state`'s `stop`, `Stops.hint`): only with `HOST_OS=Unraid`, which Unraid passes to its containers, and
+without `time_set`: `last_save.took` is 8 s or more for a save of about this size (within 1.5 times), or no such
+measurement and the newest save is over 1.2 GB. Unraid's own setting cannot be read from inside, so the page never says it is wrong.
+The stop timeout named everywhere is 150, or *Stop wait* plus 60 when that is more.
+
+### Save and stop
+
+`POST /api/stop` runs `dsp-stop save`: it checks that the state is `server-running` and no switch or restart is due now, writes
+`/tmp/dsp-save-stop` and sends SIGHUP. `server.sh` then does the usual `save_and_stop` (state `stopping`), and waits in
+`stopped()` as `needs_attention` does: a `sleep` that every signal ends, no cpu. It goes on when `/tmp/dsp-start` is there
+(*Start server*, `dsp-stop start`) or a world request with `when: now` (a load or roll back from the page); any other
+signal changes nothing. It then starts the script again as a start of the container does (a Steam sign-in may ask,
+updates are looked for). A stop of the container ends it with exit code 0.
+
+- An `idle` switch, restore or restart stays in its file and is carried out at that start, once. Save and stop wins over an
+  update or switch signalled at the same moment.
+- The two files in `/tmp` are removed at every start, so a restarted container starts the server. A `/tmp/dsp-start` left
+  from an earlier start is removed when Save and stop begins, so it cannot start the server again.
+- A stop of the container that comes while any save is under way (Save and stop, a restart, a switch) lets that one
+  finish, Steam closed properly too, and then ends (`stop`, `stop_end`) instead of asking the game a second time. One
+  that comes after the save, just before the script starts again, ends it too (`stop_end` sets that trap first).
+- Refused: while an import or a restore job runs (it may load a save when it is done), and a load or roll back while the
+  state is `stopping`.
+
 ## Versions
 
 Each Nebula release is made for one game build. Three sources say which: Thunderstore's changelog endpoint for that
@@ -271,6 +328,40 @@ which cannot happen next to the running game's offline Steam, so it is downloade
 |---|---|
 | `auto_update` (`AUTO_UPDATE`) | `on` (default) or `off`. The keeper re-reads it with the other settings: turned off, it stops checking (and forgets an update it had found); turned on, it checks again without a restart. A mode without updates (or `SETUP=off`) passes `DSP_UPDATES_OFF=1`, which wins. |
 | `update_check_hours` (`UPDATE_CHECK_HOURS`) | While running, default 6 (fractions allowed); `0` = only at a start. A shorter interval takes effect at once. |
+
+### Update notices (`bin/dsp-notice`)
+
+The image cannot update itself, so it tells its owner when an important release is out. `notices.json` in the root of
+the main branch is the source (how to write one: [CONTRIBUTING.md](../CONTRIBUTING.md#update-notices)):
+
+```
+{"v": 1, "latest": "1.2.1", "notices": [{"id": "2027-01-critical", "level": "critical", "below": "1.2.1",
+  "title": "...", "text": "..."}]}
+```
+
+`level` is `critical` or `info`; `below`: shown to releases older than that. Unknown fields and entries that are not
+right are left out, so an old image can read a later file; `v` stays 1 as long as that holds (any other `v` is refused).
+
+- `dsp-notice loop`: started once per container by `entrypoint.sh` in mode server (also with `WEBUI=off`), like the
+  WebUI's subshell: it stays through every `exec server.sh` and ends with the container. It checks 60 s after the start, then every
+  12 hours, give or take 10%, each time in a process of its own. With the setting off it only looks at `settings.json`
+  every 10 minutes, so turning it on works without a restart.
+- `dsp-notice check`: one request with a fixed `User-Agent` (no version, id or name), https only, no redirect,
+  10 s in all (only a name lookup that hangs can take longer; the loop ends the check after 120 s), at most 64 KB. The checked answer goes to `data/.notice.json`, written whole. Any failure is
+  silent and keeps the last good answer.
+- `dsp-notice log`: `server.sh` runs it at each of its starts: one `WARNING: Update needed: ...` line per critical
+  notice, else one plain line when `latest` is newer. The loop logs a notice that is new since then.
+- **Which release this is:** `DSP_IMAGE_VERSION` as `x.y.z`, compared as numbers. Anything else (`dev`,
+  `dev-<commit>`, an own build) makes no request and shows nothing.
+- **Trust:** the file is only words. A title has at most 80 characters, a text 400 (longer ones are cut), at most 5 notices;
+  control and invisible characters go out; the page uses text nodes, and its link is the releases page, fixed in
+  `views.js`. Nothing in the file can start an action.
+- **Setting:** `update_notices`, read through `dsp-backup settings get` (`Settings.notices_on`). A settings file that
+  cannot be read counts as off: it may say so. With `ENV_WINS=on` and a valid `UPDATE_NOTICES` the file does not matter.
+  An `UPDATE_NOTICES` that is not valid (`disabled`) is not stored, but counts as off as long as no stored value applies.
+- **On the page:** `notice` in `/api/state` (also with `--setup-only`): `{critical: [{id, title, text}], info: [...],
+  latest}` for this release, or null. `noticeBanners` and `noticeLines` in `views.js` draw it. *Hide for 7 days* is kept in the
+  browser (`localStorage`, by `id`); a hidden critical notice still has its quiet line on the Server tab.
 
 ## Worlds
 
@@ -390,9 +481,10 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world backups` | `folder`, `keep`, `backups` [{`name`, `world`, `legacy`, `reason`, `time`, `size`, `compressed`, `game_version`, `stem`, `play_time_h`}] |
 | `world restore BACKUP --over ... [--by web]` | also `world`: the world it restores over (the backup's own, not always the running one) |
 | `world verify BACKUP` | `backup`, `world`, `legacy`, `files`, `stem`, `game_version`; at the lowest priority and 100 MB/s |
+| `world move-backups` | `moved`, `bytes`, `left` [{`name`, `why`}], `stopped` (why it ended early, or ""), `cancelled`, `over` and `over_later` (moved ones over Backups to keep: of the running save, of the others); `refused` with `same` when both folders are one; `busy` while another move runs. See Backups, Moving old backups |
 | `world dismiss` | `dismissed`: closes the `switch_failed` note |
 | `world retry` | `signalled`: with `needs_attention` or a journal, SIGHUP to `server.sh` (the switch resumes, or the world loads again); otherwise `refused` |
-| `now manual --json` | `backup` (its name as `world backups` lists it, or null) and `skipped` (why not); `busy` (exit 5) while another backup is written: it and the keeper's worker share the non-blocking `flock` `data/.backup.lock` |
+| `now manual --json` | `backup` (its name as `world backups` lists it, or null) and `skipped` (why not); `busy` (exit 5) while another backup is written or moved: it and the keeper's worker share the non-blocking `flock` `data/.backup.lock` |
 | `settings show` | `values`, `origin` {key: {`from`: webui, template or default, `stored`}}, `env` {key: {`var`, `raw`, `valid`, `value`, `differs`}}, `defaults`, `ranges`, `cpus` {`allowed`: the CPU threads this container may use, `host`: the host's, `quota`: a CPU quota and not the cpu set is what limits it, `workers_auto`: the game's worker threads with `workers` on `auto`, `backup_threads_auto`: the compression threads with `backup_threads` on `auto` at the compression set now}, `pin` {`state`, `from`}, `mods_installed`, `restart_needed` (the mods), `restart_keys` (the settings read only at a start), `pending_restart` (those that changed since the server started), `restart` (the restart asked for, `data/.restart-request.json`, or null) |
 | `settings set` | stdin `{"set": {...}, "reset": [...]}`, all or nothing; the answer is `settings show`'s |
 | `settings pin` | stdin `{"new": PIN}` or `{"remove": true}`: `pin` {`state`} |
@@ -426,7 +518,9 @@ restart* or *the update*, without the switch itself (an update adds its own stat
 loading (`game_loaded`: the game's log lacks its line), there is nothing to save: *Stopping the load*, and `Saves: A had
 not finished loading; nothing to save`. A game that ends by itself during the load gives `server-starting` with *Closing
 Steam*, then the switch back. A stop of the container has the
-log lines (`Saves: saving A before the stop...`), but status.json stays at `server-running`.
+log lines (`Saves: saving A before the stop...`), but status.json stays at `server-running`. *Save and stop* has the
+state `stopping` with *Saving before the stop*, *Closing the game* and *Closing Steam*, then `stopped` with *Saved and stopped* or
+*Stopped, but the game was not saved*.
 
 status.json (`login_status`, `bin/lib.sh`) also carries `world`, `switching` (the world a switch goes to while it
 is under way), `switch_failed` and `needs_attention` (texts, empty when none), and the states `switching` and
@@ -456,6 +550,7 @@ at the seed, `setting_from_env` and `setting_env_note`; `EXTRA_ARGS` from a vari
 | `trash_days` | `TRASH_DAYS` | 0-100000 days | `Config` (each `dsp-backup` run, the WebUI) |
 | `steam_wait` | `STEAM_WAIT` | 10-3600 s | `server.sh` at a start |
 | `extra_args` | `EXTRA_ARGS` | up to 1000 characters on one line | `server.sh` at a start |
+| `update_notices` | `UPDATE_NOTICES` | on/off (default on) | `bin/dsp-notice` before each check, `dsp-web` (live) |
 | `join_port` | none (WebUI only) | 1-65535, default 8469 | `dsp-web` (`join_port` in `/api/state`: the port the header and the Server tab's join address show; not set, the game's own port) |
 
 ```
@@ -467,7 +562,7 @@ at the seed, `setting_from_env` and `setting_env_note`; `EXTRA_ARGS` from a vari
 
 One rule, in `Settings.effective` (so the keeper, `server.sh`, the console and the WebUI agree): the stored value
 when the key is there, else a valid environment value (`BACKUP_KEEP=0` means `backups_on` false), else the
-default. `server.sh` runs `dsp-backup settings seed` at every
+default (off for an `UPDATE_NOTICES` that is not valid). `server.sh` runs `dsp-backup settings seed` at every
 start in mode server, before `world init`: each key the file does not have and the environment gives validly is
 stored with origin `template`; a stored key the environment now contradicts stays, with one log line
 (`Settings: BACKUP_KEEP=24 in the template is ignored; the WebUI's value 12 is used ...`). Resetting a key deletes it,
@@ -511,7 +606,7 @@ environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook'
 - Ticks per second: not a setting (1.0 and the first 1.1 builds had `UPS`, passed as Nebula's `-ups`). Nebula sets
   the game's tick target right after the game starts, but the game puts it back to its own 60 while it loads, so on a
   dedicated server it never held (measured: the target was 0, the game's default, in every window). Holding one
-  needs a plugin, which is planned with the 1.2 stats plugin. A stored `ups` is dropped at the next seed
+  needs a plugin, which is planned with a later stats plugin. A stored `ups` is dropped at the next seed
   (`SETTINGS_RETIRED`) and never read; a `UPS` still set gets one line at each start from `server.sh`
   (`Settings: UPS=... is ignored: ...`), and the game gets no `-ups`.
 - `SAVE` and `RESTORE` stay variables only (one-shot actions, applied once per value); they are not settings, not in
@@ -616,9 +711,10 @@ for 5 s (read from `/proc/net/tcp` and `tcp6`, no process); the game's port once
 line's bytes are read again). Reads import `dsp-backup` as a
 module and call the same functions as its JSON commands; every change runs `dsp-backup` as a process (argv a list,
 never a shell). Quick actions (load, cancel, new, rename, delete, dismiss, retry, settings, PIN) run one at a time
-with a 30 s limit; long ones (import, restore, back up save now, verify) run in a single job slot, answer 202 at once,
+with a 30 s limit; long ones (import, restore, back up save now, verify, moving old backups) run in a single job slot, answer 202 at once,
 and a thread that only waits for the process records the result in `/api/state`'s `job` (an import's also has `source`
-and `save`, the id asked for). The page polls
+and `save`, the id asked for; a running move has `progress` {`done`, `count`, `bytes`, `size`, `waiting`}, from the file
+`DSP_JOB_PROGRESS` names). The page polls
 `/api/state` every 2 s while something changes and every 10 s otherwise, not while its tab is hidden, and reads the
 lists again only when `rev` changes. The Server tab also asks for `/api/log` every 5 s while it is open and visible.
 
@@ -677,7 +773,7 @@ the backup at the first finished autosave after it. Null while backups are off o
 
 ### Players and game speed (for the stats plugin)
 
-The Server tab is drawn from two fields of `/api/state` that a stats plugin (planned for 1.2) can fill with more
+The Server tab is drawn from two fields of `/api/state` that a stats plugin (planned for a later release) can fill with more
 detail without any change to the page (the player names already come from the game's log); `web/views.js`
 (`playersCard`, `speedCard`) shows whatever rows and values come, and tests/test-views.mjs checks both shapes,
 with and without the optional parts.
@@ -748,7 +844,10 @@ share, shared}`: `share` the Unraid user share for a path under `/mnt/user` (fil
 the backups are on the saves' storage: the same share, the same device, or the same ZFS pool. It is null for two
 different shares, since nothing in the container tells whether a share is on a pool or on the array. The page warns
 (`backupsPlace` in `views.js`) only when it is true and all backups together take 50 GB, or 10 GB that are a fifth of the
-disk. It works the same on any Docker host.
+disk. It works the same on any Docker host. `disk.backups.old` is `{count, size, over, over_later, stay, place}` while
+the old folder holds backups that can be moved to the one in use, or that a move had to leave (`stay`: [{`name`, `why`}], not
+counted) (else null; a poll only lists that folder, at most once a minute), and
+`movable` is true while the backups in use are in that default folder, so the warning can promise the button.
 
 **The save finder** (Saves tab, in the page only; no API of its own). A page on plain HTTP has no
 `showDirectoryPicker`, and no browser lets a page open a folder by itself. So the page shows the save folder's path
@@ -827,7 +926,7 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 
 | Endpoint | Body | Runs |
 |---|---|---|
-| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed}` |
+| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions {image, game, nebula}, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed, stop}`. `stop`: `{note, hint, ended, asked, timeout, unraid}` (see [Stop time-outs](#stop-time-outs)); `ended` only in the state `stopped`: `{ok, save, at, size, next}` or `{ok: false, why, wait, next}`, `next` being the save a start loads; null when `.last-stop.json` has no final stage (it could not be written), and the page then points to the log. An `image` that starts with `dev-` makes the page gold with a DEV BUILD tag; `--setup-only` sends only that version |
 | `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups` (+ `at`: each backup's time in seconds since 1970), `world scan`, `settings show`, in-process |
 | `GET /api/log` | | the server log and the game's key lines (see Server log) |
 | `GET /api/logs.tar.gz` | | the support bundle, streamed (see Support bundle) |
@@ -840,6 +939,9 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 | `POST /api/backups/now` (job) | `{}` | `now manual --json` (holds the worlds lock while it runs: refused while a switch is under way, and a switch waits for it) |
 | `POST /api/backups/restore` (job) | `{backup, mode: new\|over, id?, name?, when?, force?}` | `world restore` |
 | `POST /api/backups/verify` (job) | `{backup}` | `world verify` |
+| `POST /api/backups/move` (job) | `{}` | `world move-backups` |
+| `POST /api/stop`, `/api/start` | `{}` | `dsp-stop save` / `start`; `already: true` when it was asked for before |
+| `POST /api/stop/dismiss`, `/api/stop/time-set` | `{}` | `dsp-stop dismiss` / `time-set` |
 | `POST /api/settings` | `{set?, reset?}` | `settings set` (stdin) |
 | `POST /api/pin` | `{current?, new}` or `{current, remove: true}` | `settings pin` (stdin); `current` is checked in dsp-web |
 | `POST /api/job/dismiss` | `{id}` | clears a finished job |
@@ -936,21 +1038,54 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   Only names of that form are deleted. The newest is not the one with the latest name: names have the container's local
   time, which goes back with another `TZ`, at the end of summer time and with a clock that was wrong at boot, and the
   new backup would be deleted as the oldest. So each has an `order` in its `backup.json` and its `.<name>.meta.json`: the
-  time in seconds since 1970, and always at least one more than any other backup of the save, and than the last one written (`last_order` in
-  `data/.backup-state.json`, for when the backups folder has changed; `next_backup`). The
-  small record is written before the backup and again after it, so a full disk or a kill leaves none without. Without it (1.1.0 and older)
+  time in seconds since 1970, and always at least one more than any other backup of the save, those still in the old
+  folder included (see *Moving old backups*), and than the last one written (`last_order` in `data/.backup-state.json`;
+  `next_backup`). Everything that picks the newest goes by it: keeping, the lists, the move. The small record is written before the backup and again after it, so a full disk or a kill leaves none without. Without it (1.1.0 and older)
   `created` counts (UTC, in the same records), and for the archives of 1.0, which have no record next to them, the
   file's own time (for a plain backup whose record is damaged, its oldest file's), unless it is more than 27 hours from
-  the name's. A name that is taken gets the next free second.
+  the name's. A name that is taken, here or in the old folder, gets the next free second.
   The backup just written, the one a restore reads next, and the one named in a waiting restore request are never
   deleted, so there can be one more than `BACKUP_KEEP` until the next backup. A plain backup is renamed to
   `.<name>.partial` before its files are deleted; what a kill leaves of it is removed at the keeper's start, in the
-  folders of other saves once it is a day old (another server may use the same Backups folder). At start the log has one line about the folder and, when `BACKUP_KEEP` times
+  folders of other saves and in the old folder once it is a day old (another server may use the same folder). At start the log has one line about the folder and, when `BACKUP_KEEP` times
   the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the
   page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
   disk the game saves to, or less than a tenth of the backups disk's size (at least 1 GB, at most 10 GB) free there:
   on Unraid that disk is often a pool other containers write to as well. A Backups folder that does not exist yet is
   made; one that cannot be written gives one log line, not a traceback.
+- **Moving old backups** (`MoveBackups`, `world move-backups`). From `/appdata/backups` (`DSP_OLD_BACKUPS` in tests) to the
+  folder in use: backups and their `.meta.json`, from the top folder (1.0) and the saves' folders, to the same place,
+  newest first (by their order, not their names). Each keeps its place in that order: its record comes along, and files
+  keep their times, which is all an archive of 1.0 has. Links, unknown files and partial files stay. Whatever happens, each backup is whole in at least one folder:
+  - *Apart.* On Unraid `/mnt/cache/appdata/...` and `/mnt/user/appdata/...` are one folder with different device and inode
+    numbers. So a file with a random name, made in one, must not show in the other: for the top folders and what is next
+    to and above them before anything moves, and for each save's folder before a copy and again before a delete. Any doubt
+    or error refuses. The new folder is never walked: it may be a share with other files.
+  - *Copy.* To `.<name>.<random>.moving`, synced, read back, sha256 compared, renamed (`RENAME_NOREPLACE`). A name that is
+    there already: equal contents count as moved (they get the old one's times), others stay on both sides and are
+    reported; the server itself never makes such a name, as new backups look at the old folder too. The record goes along
+    the same way; when it cannot be written, the old backup stays too. A record without a backup that lies there under that
+    name is of another one and goes first. A save's folder in the new place that is a link is
+    followed, as everywhere else.
+  - *Delete.* The original is renamed to `.<name>.moved`, and the new one is listed and opened again. When it is gone, both
+    were the same file: the original gets its name back and the move stops. Only then is the original deleted (a plain
+    folder as `.<name>.deleting`). This works alone too, without the test files.
+  - *Locks.* `data/.move.lock` for the whole move, the backup lock per backup. The keeper's worker, which skips its backup
+    when that lock is held, waits instead while a move runs (`wait_for_move`): it holds `data/.backup.wait`, the move lets
+    it go first, and it backs up the newest finished autosave there is by then. `now update` and `restore` take no lock.
+  - *Room.* Each copy must leave what `room_for` keeps free plus all that the running save's backups still grow (`to_come`):
+    `BACKUP_KEEP`, the extra ones, one `update` and one more (a backup is written before older ones are pruned), less its own
+    that are there already (not the one a waiting restore was asked of, which is not deleted yet), and the staging copy of `_autosave_errored`. Backups of other saves are never pruned for it, so
+    with less room its backups would end once the disk is full. When both folders are on one block device a move takes
+    nothing, and room for one more backup is enough. A save that itself grows a lot later is not foreseen, and other
+    saves are not counted. The move itself never prunes.
+  - *Stop.* SIGTERM ends it at the next 4 MB piece, never between the rename and the delete. After a kill, `world init` at the
+    next start removes its half copies (named in `data/.move.json` before they are made; other ones may be of another server
+    that uses the same Backups folder) and gives set-aside originals their name back, and the page offers the rest again. There
+    it also tests whether the two folders are one, for the offer (`data/.old-backups.json`).
+  - *What cannot be moved* (another backup with that name, something in it that is not a plain file, one folder in both
+    places) is kept in that file as well (`stay`), with the time of the old backup and whether the name is in the new folder.
+    While neither changes, the page names it with the reason and does not offer it again. Every move tries it again.
 - **Restore.** `RESTORE=<name>`: at the next start `dsp-backup restore` backs up the newest save (`restore`, at the
   lowest priority like every backup), checks the backup (only plain files named `<name>.<ext>`, every sha256), and links the files into the Save folder as
   `restored-<YYYY-MM-DD_HHMM>.<ext>` (never over a file); `server.sh` loads it with `-load` and writes the name to
@@ -977,7 +1112,7 @@ once per start; a second failure ends with exit code 78. With `SETUP=off` it is 
 Every 60 s; failures in the first 30 min do not count. Healthy when the server listens on its port (the one
 it logged, else 8469), while the first-run setup or an update is still busy (Wine, Steam, sign-in, download, mods,
 the update check, the backup before an update), while it waits for a Nebula release (`waiting-for-nebula`: on purpose,
-nothing a restart would fix), or for 30 min after the setup finished while the server starts (counted from
+nothing a restart would fix), after *Save and stop* (`stopped`; `stopping` for 30 min), or for 30 min after the setup finished while the server starts (counted from
 `step_since`). Other modes always report healthy. The check looks the socket up with `ss` and never
 connects: a bare TCP connect makes Nebula log an error with a stack trace.
 
@@ -1004,15 +1139,17 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
 - `python3 tests/test_backup.py`: save headers, settling, the exit-save guard (a truncated `_lastexit_` next to a good autosave, `keep-exit`, `pick`), backups, restore, keeping, disk checks, the worker's stop,
   the keeper's steps; worlds: the full header parser, ids, migration, import checks, `world apply` with a disk error
   injected at every file operation and a stop after every journal step (then resumed), the switch back, SAVE once,
-  per-world prune, trash, the JSON commands and the SIGHUP to a stand-in `server.sh`; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
+  per-world prune, trash, the JSON commands and the SIGHUP to a stand-in `server.sh`; moving old backups, killed before every file
+  operation, with one folder under two paths and each guard alone; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
 - `python3 tests/torture_backup.py`: random scenarios, several at once, that try to make `dsp-backup` lose a backup or
-  a save: the real program in real processes, killed at any of its file operations, asked to stop, on a full disk,
-  or held while the game saves or another backup runs. Checked after every command: each backup is whole and only
-  "Backups to keep" deletes one, each save is whole and the newest one, a restored save equals its backup, and the
-  next backup works. A number replays a scenario; CI runs one minute with new numbers every time (without compression
-  and small disks, which its machine does not have). `python3 tests/torture_prove.py` checks the runner: it takes
-  safety steps out of a copy of `dsp-backup`, and each has to be caught. How to use them:
-  [CONTRIBUTING.md](../CONTRIBUTING.md).
+  a save: the real program in real processes, killed at any change it makes to the files or in the middle of a write,
+  asked to stop, on a full disk, or held while the game saves or another command runs; the start after that may be cut
+  short too. Checked after every command: each backup is whole and only "Backups to keep" deletes one, each save is
+  whole and the newest one, a restored save equals its backup, and the next backup works. A number replays a scenario
+  (only the keeper, and what runs next to a held command, go by the clock). CI runs one minute with new numbers every
+  time, on a machine without compression.
+  `python3 tests/torture_prove.py` checks the runner: it takes safety steps out of a copy of `dsp-backup`, one at a
+  time, and each has to be caught. How to use them: [CONTRIBUTING.md](../CONTRIBUTING.md).
 - `tests/test-repo.sh`: template, profile, names, icon, workflow pins, script syntax.
 - `node tests/test-tracker.mjs`: the setup page's list of steps for every state, offline.
 - `node tests/test-views.mjs`: the WebUI's view module (which view, polling, banners, the tabs' contents, what may be
@@ -1021,12 +1158,15 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
   rule, the PIN (set in the WebUI only, sessions, rate limits), the server log, the game speed, uploads (names,
   limits, room, auth, one at a time, cancel, slow bodies, the idle time-out), each action's exact `dsp-backup`
   command line and answer mapping,
-  input checks, jobs, the real `dsp-backup` end to end (a switch request and SIGHUP to a stand-in `server.sh`),
+  input checks, jobs, stops: the whole `server.sh` with stand-ins for Steam and the game, killed with SIGKILL at
+  different moments of its save, *Save and stop* and what may follow it, the real `dsp-backup` end to end (a switch request and SIGHUP to a stand-in `server.sh`),
   the relay, `--setup-only`, and the cost at rest (cpu ticks, wake-ups, memory, nice 19, overload, a connection
   that never sends).
+- `python3 tests/test_notice.py`: `bin/dsp-notice` against a web server on this machine: good, huge, slow, redirecting,
+  wrong and hostile answers, 404, offline, the setting off (no request), dev builds, the loop and the log lines.
 - `scripts/inspect-image.sh IMAGE`: a built image, without starting it.
 
 Not covered by tests: a real start (it needs a Steam account that owns the game), a real game update through
-Steam, `server.sh`'s restart and rollback paths end to end, whether a backup costs the running game anything
+Steam, `server.sh`'s update and rollback paths end to end, whether a backup costs the running game anything
 (to be measured on a lab server), and the WebUI in a real browser against a real container (the relay to a real
 websockify and noVNC, a switch with a client connected).

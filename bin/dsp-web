@@ -7,14 +7,14 @@
                          setup or sign-in needs the page and nothing else serves it (WEBUI=off, other modes).
 
 Python standard library only. It holds no save logic: reads import bin/dsp-backup as a module (the same functions as
-its JSON commands), and everything that changes something runs a `dsp-backup` command (argv as a list, never a
-shell), so locking, logging and the console commands stay in one place. See docs/how-it-works.md, WebUI.
+its JSON commands), and everything that changes something runs a `dsp-backup` command (Save and stop: `dsp-stop`; argv
+as a list, never a shell), so locking, logging and the console commands stay in one place. See docs/how-it-works.md, WebUI.
 
 Cost: nothing runs while nobody asks. The server blocks in select() until a connection comes (no timers; the one
 watchdog thread blocks with no timeout while no request is being read), runs at nice 19 and the lowest best-effort
 disk priority, answers one request per connection, which must arrive whole within 10 s, at most 16 at once and 8
 from one address (then 503), and reads only small files the server writes anyway, each cached until the file
-changes. Long jobs (import, restore, back up save now, verify) run one at a time as a dsp-backup process that lowers its
+changes. Long jobs (import, restore, back up save now, verify, moving old backups) run one at a time as a dsp-backup process that lowers its
 own priority further. An upload of a save (POST /api/upload) is the one request with a long body: only its headers
 have the 10 s, the body may pause up to 60 s at a time; it is written in 1 MiB pieces at the idle disk priority, one
 upload at a time.
@@ -31,7 +31,7 @@ with the client's address and with control characters escaped (never the PIN).
 
 Environment (tests change all of these): NOVNC_PORT (6080), DSP_WEB_BIND (0.0.0.0), DSP_WEB_ROOT (/opt/dsp-login),
 DSP_NOVNC_ROOT (/opt/novnc), DSP_STATUS_FILE (/tmp/dsp-login/status.json), DSP_VNC_WS (127.0.0.1:6081, websockify),
-DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
+DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_NOTICE_LIB (dsp-notice, too), DSP_STOP_CMD and DSP_STOP_LIB (dsp-stop), HOST_OS, DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
 DSP_WEB_PIDFILE (/tmp/dsp-web.pid), DSP_GAME_LOG, DSP_GAME_DIR, DSP_MODS_DIR, DSP_IMAGE_VERSION, DSP_LOG_FILE (the
 server log: data/logs/server.log), DSP_UPLOAD_MARGIN (free room an upload must leave; dsp-backup's 5 GB),
 DSP_UPLOAD_IDLE_S (60), DSP_UPLOAD_GRACE_S (120) and DSP_UPLOAD_MIN_RATE (64 kB/s), and
@@ -83,6 +83,9 @@ STATUS_FILE = Path(E.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json")
 VNC_WS = E.get("DSP_VNC_WS") or "127.0.0.1:6081"
 BACKUP_CMD = E.get("DSP_BACKUP_CMD") or str(HERE / "dsp-backup")
 BACKUP_LIB = E.get("DSP_BACKUP_LIB") or str(HERE / "dsp-backup")
+NOTICE_LIB = E.get("DSP_NOTICE_LIB") or str(HERE / "dsp-notice")
+STOP_CMD = E.get("DSP_STOP_CMD") or str(HERE / "dsp-stop")
+STOP_LIB = E.get("DSP_STOP_LIB") or str(HERE / "dsp-stop")
 DATA = Path(E.get("DSP_DATA") or "/data")
 JOBS_DIR = Path(E.get("DSP_WEB_JOBS") or "/tmp/dsp-web")
 PIDFILE = Path(E.get("DSP_WEB_PIDFILE") or "/tmp/dsp-web.pid")
@@ -97,7 +100,7 @@ MAX_RELAYS = 4
 MAX_BODY = 4096
 QUICK_TIMEOUT = 30
 REQUEST_S = float(E.get("DSP_WEB_REQUEST_S") or 10)  # the whole request (line, headers, body) within this
-CANCELLABLE = {"backup", "verify"}  # jobs that stop cleanly on SIGTERM (nothing half-moved)
+CANCELLABLE = {"backup", "verify", "move"}  # jobs that stop cleanly on SIGTERM (nothing half-moved)
 SESSION_S = 30 * 86400
 UPLOAD_MAX = 64 << 30   # the largest save upload (a very late game is about 12 GB)
 UPLOAD_SIDE_MAX = 2 << 30  # a .server, .moddsv or .dsv.<mod> (they are small next to the .dsv)
@@ -352,10 +355,15 @@ def stat_key(path):
         return None
 
 
-def load_backup_module():
-    loader = importlib.machinery.SourceFileLoader("dsp_backup", BACKUP_LIB)
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_backup", loader))
+def load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
     loader.exec_module(mod)
+    return mod
+
+
+def load_backup_module():
+    mod = load_module("dsp_backup", BACKUP_LIB)
     seen = set()
 
     def once(msg):  # reads log the same warning at every request otherwise
@@ -835,9 +843,20 @@ class App:
     def __init__(self, setup_only=False):
         self.mode = "setup-only" if setup_only else "on"
         self.bk = load_backup_module()
+        try:
+            self.notices = load_module("dsp_notice", NOTICE_LIB)
+        except Exception as err:  # the page works without the update notices
+            self.notices = None
+            log(f"no update notices: {err!r}")
+        try:
+            self.stops = load_module("dsp_stop", STOP_LIB)
+        except Exception as err:
+            self.stops = None
+            log(f"no Save and stop: {err!r}")
         self.cache, self.cache_lock = {}, threading.Lock()
         self.quick = threading.Lock()
         self.job, self.job_seq, self.job_lock, self.job_proc = None, 0, threading.Lock(), None
+        self.job_progress = None  # the file a job may write how far it is to (dsp-backup's move)
         self.relays = threading.BoundedSemaphore(MAX_RELAYS)
         self.limiter = Limiter()
         self.deadlines = Deadlines()
@@ -1044,9 +1063,27 @@ class App:
                     self.bk.size_of(e[2][1]) for e in self.bk.all_entries(cfg)), max_age=60)
                 out["backups"]["place"] = self.cached("backups-place", str(cfg.backup_root), lambda: backups_place(
                     cfg.worlds, cfg.backup_root), max_age=300)
+                out["backups"]["movable"] = self.cached("backups-movable", str(cfg.backup_root), lambda: self.movable(cfg),
+                                                        max_age=300)
+                out["backups"]["old"] = self.cached("backups-old", (self.counter, stat_key(self.data / ".old-backups.json")),
+                                                    lambda: self.old_backups(cfg), max_age=60)
             except OSError:
                 pass
         return out
+
+    def movable(self, cfg):
+        """The backups in use are the folder a move takes them from (the default one, in Appdata): once Backups points
+        elsewhere, the page can move them. The host's folder is compared: /backups may be another path to it."""
+        old = self.bk.old_root(cfg)
+        a, b = backups_place(cfg.worlds, cfg.backup_root), backups_place(cfg.worlds, old)
+        return old.is_dir() and (os.path.realpath(old) == os.path.realpath(cfg.backup_root)
+                                 or bool(a and b and a["folder"] == b["folder"]))
+
+    def old_backups(self, cfg):
+        """Backups still in the old folder (Appdata) that can be moved: {count, size, over, over_later, stay, place}, or
+        None."""
+        old = self.bk.old_backups(cfg)
+        return old and {**old, "place": backups_place(cfg.worlds, self.bk.old_root(cfg))}
 
     def versions(self):
         vfile = Path(GAME_DIR) / "Updates" / "Versions.txt"
@@ -1062,6 +1099,41 @@ class App:
         return {"image": E.get("DSP_IMAGE_VERSION", ""), "game": game,
                 "nebula": self.cached("nebula-version", stat_key(lock), nebula)}
 
+    def notice(self):
+        """The update notices for this release (bin/dsp-notice: applying), or None: nothing to say, the setting is off,
+        or it cannot be read."""
+        def read():
+            try:
+                if not self.bk.Settings(self.data).notices_on():
+                    return None
+                return self.notices.applying(self.notices.stored(path), E.get("DSP_IMAGE_VERSION"))
+            except Exception:  # noqa: BLE001 - a notice never takes the page down
+                return None
+        path = self.data / ".notice.json"
+        return self.cached("notice", (stat_key(path), stat_key(self.settings_path)), read)
+
+    def stop_info(self, status):
+        """What the page says about stops (bin/dsp-stop): {note (the last stop was cut off, or None), hint (a stop may
+        not get the time it needs, or None), ended (while stopped: how Save and stop ended), asked (it is about to
+        begin), timeout (the stop timeout to set), unraid}. None when it cannot be told."""
+        if not self.stops:
+            return None
+        state = (status or {}).get("state")
+        try:
+            cfg = self.cfg()
+            s = self.stops.Stops(self.bk, cfg)
+            st = self.cached("stop-state", stat_key(s.path), s.state)
+            # The saves' folder changes with every autosave; one written over in place is seen after a while.
+            hint = self.cached("stop-hint", (stat_key(s.path), stat_key(cfg.saves)), lambda: s.hint(st),
+                               max_age=120) if state == "server-running" else None
+            ended = self.cached("stop-ended", (stat_key(s.last), stat_key(cfg.saves)), s.result,
+                                max_age=30) if state == "stopped" else None
+            return {"note": st["note"], "hint": hint, "ended": ended, "asked": self.stops.STOP_REQUEST.exists(),
+                    "timeout": self.cached("stop-timeout", stat_key(self.settings_path), s.timeout), "unraid": s.unraid()}
+        except Exception as err:  # noqa: BLE001 - the page works without it
+            self.refusals.log("stop-info", f"what is known about stops cannot be read: {err!r}")
+            return None
+
     def rev(self):
         cfg = self.cfg()
         keys = [stat_key(self.data / n) for n in (".world-state.json", ".world-request.json", "settings.json",
@@ -1074,15 +1146,16 @@ class App:
     def state(self, auth):
         status = self.status()
         st = {"v": 1, "now": int(time.time()), "webui": self.mode, "status": status, "auth": auth,
-              "vnc": bool(status and status.get("state") in SIGN_IN_STATES)}
+              "vnc": bool(status and status.get("state") in SIGN_IN_STATES), "notice": self.notice()}
         if self.mode == "setup-only":
             st["rev"] = self.counter
+            st["versions"] = {"image": E.get("DSP_IMAGE_VERSION", "")}  # a dev build looks different
             return st
         port = self.port()
         st.update(world=self.world_status(), players=self.players(status), port=port, join_port=self.join_port(port),
                   disk=self.disk(),
-                  versions=self.versions(), job=self.job, rev=self.rev(), speed=self.speed(status),
-                  backup=self.backup_next(status))
+                  versions=self.versions(), job=self.job_now(), rev=self.rev(), speed=self.speed(status),
+                  backup=self.backup_next(status), stop=self.stop_info(status))
         return st
 
     def speed(self, status):
@@ -1477,8 +1550,9 @@ class App:
             JOBS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             out = JOBS_DIR / f"job-{jid}.json"
             with open(out, "w") as f:
+                self.job_progress = JOBS_DIR / f"progress-{jid}.json"
                 proc = subprocess.Popen([BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                                        stdout=f, stderr=None)
+                                        stdout=f, stderr=None, env={**os.environ, "DSP_JOB_PROGRESS": str(self.job_progress)})
             if stdin:
                 try:
                     proc.stdin.write(stdin.encode())
@@ -1502,10 +1576,11 @@ class App:
         except (OSError, ValueError):
             result = {"ok": False, "error": "io", "message": f"dsp-backup gave no answer (exit {rc}); the container "
                                                              "log says why"}
-        try:
-            out.unlink()
-        except OSError:
-            pass
+        for p in (out, *out.parent.glob(f"progress-{job['id']}.json*")):
+            try:
+                p.unlink()
+            except OSError:
+                pass
         self.changed()  # before the end shows: a list read after it never comes from before it
         done = dict(job, running=False, finished=int(time.time()), exit=rc, result=result)
         with self.job_lock:
@@ -1513,6 +1588,22 @@ class App:
                 self.job = done
         log(f"job {job['kind']} {job['label']} -> " + ("ok" if rc == 0 else str(result.get("error") or rc)))
         self.changed()
+
+    def job_now(self):
+        """The job for the page; a running one with how far it is (progress), when it tells."""
+        job = self.job
+        if job and job.get("running") and self.job_progress:
+            try:
+                return {**job, "progress": json.loads(self.job_progress.read_text())}
+            except (OSError, ValueError):
+                pass
+        return job
+
+    def end_move(self):
+        """dsp-web ends: a move of old backups stops too, at its next safe point (nobody could stop it from the page)."""
+        with self.job_lock:
+            if self.job and self.job.get("running") and self.job.get("kind") == "move":
+                self.job_proc.terminate()
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -1914,10 +2005,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         "/api/backups/now": ("backup", set()),
         "/api/backups/restore": ("restore", {"backup", "mode", "id", "name", "when", "force"}),
         "/api/backups/verify": ("verify", {"backup"}),
+        "/api/backups/move": ("move", set()),
         "/api/settings": ("settings", {"set", "reset"}),
         "/api/pin": ("pin", {"current", "new", "remove"}),
         "/api/multiplayer": ("multiplayer", {"set"}),
         "/api/restart": ("restart", {"when"}),
+        "/api/stop": ("stop", set()),
+        "/api/start": ("start", set()),
+        "/api/stop/dismiss": ("stop-dismiss", set()),
+        "/api/stop/time-set": ("stop-time-set", set()),
         "/api/job/dismiss": ("job-dismiss", {"id"}),
         "/api/job/cancel": ("job-cancel", {"id"}),
     }
@@ -2156,17 +2252,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Refuse(400, "bad-request", "Not a backup name.", field="backup")
         return v
 
-    def run_quick(self, action, target, argv, stdin=None):
+    def run_quick(self, action, target, argv, stdin=None, cmd=None):
+        """ARGV with dsp-backup, or with CMD (dsp-stop)."""
+        name = "dsp-stop" if cmd else "dsp-backup"
         if not self.app.quick.acquire(blocking=False):
             raise Refuse(409, "busy", "Another change is under way; try again in a moment.")
         try:
             try:
-                p = run_backup(argv, stdin)
+                p = run_backup(argv, stdin, cmd)
             except subprocess.TimeoutExpired:
                 log(f"{self.ip} {action} {shown(target) or '-'} -> timeout")
                 raise Refuse(504, "timeout", "That took too long; the container log says what happened.")
             except OSError as err:
-                raise Refuse(500, "io", f"could not run dsp-backup: {err.strerror or err}")
+                raise Refuse(500, "io", f"could not run {name}: {err.strerror or err}")
         finally:
             self.app.quick.release()
             self.app.changed()
@@ -2175,11 +2273,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(result, dict):
                 raise ValueError
         except ValueError:
-            result = {"ok": False, "error": "io", "message": f"dsp-backup gave no answer (exit {p.returncode}); the "
+            result = {"ok": False, "error": "io", "message": f"{name} gave no answer (exit {p.returncode}); the "
                                                              "container log says why"}
         ok = p.returncode == 0 and result.get("ok") is True
         if not ok and result.get("ok") is not False:
-            result = {"ok": False, "error": "io", "message": f"dsp-backup failed (exit {p.returncode})"}
+            result = {"ok": False, "error": "io", "message": f"{name} failed (exit {p.returncode})"}
         status = 200 if ok else ERR_STATUS.get(result.get("error"), 500)
         log(f"{self.ip} {action} {shown(target) or '-'} -> " + ("ok" if ok else shown(result.get("error"))))
         self.send_json(status, result)
@@ -2193,7 +2291,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         log(f"{self.ip} {kind} {shown(label)} -> started")
         self.send_json(202, {"ok": True, "job": job})
 
+    def not_while_stopping(self):
+        """A switch asked for while Save and stop still saves would start the server again right after it."""
+        if (self.app.status() or {}).get("state") == "stopping":
+            raise Refuse(409, "busy", "The server is stopping; wait until it has stopped.")
+
     def act_load(self, body):
+        self.not_while_stopping()
         wid = self.want_id(body)
         when = self.want_choice(body, "when", ("idle", "now"), "idle")
         force = self.want_flag(body, "force")
@@ -2243,6 +2347,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         display = self.want_text(body, "display")
         mismatch = self.want_flag(body, "allow_server_mismatch")
         load = self.want_choice(body, "load", ("no", "idle", "now"), "no")
+        if load != "no":
+            self.not_while_stopping()
         force = self.want_flag(body, "force")
         argv = ["world", "import", name, f"--source={source}"]
         argv += [f"--id={wid}"] if wid else []
@@ -2265,6 +2371,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             argv = ["world", "restore", backup, "--new"] + ([f"--id={wid}"] if wid else []) + (
                 [f"--name={name}"] if name else [])
         else:
+            self.not_while_stopping()
             when = self.want_choice(body, "when", ("idle", "now"), "idle")
             force = self.want_flag(body, "force")
             argv = ["world", "restore", backup, "--over", "--by", "web"]
@@ -2275,6 +2382,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def act_verify(self, body):
         backup = self.want_backup(body)
         self.run_job("verify", backup, ["world", "verify", backup, "--json"])
+
+    def act_move(self, body):
+        """The backups left in the old folder go to the one in use. dsp-backup checks everything itself."""
+        self.run_job("move", "now", ["world", "move-backups", "--json"])
 
     def act_settings(self, body):
         payload = {"set": body.get("set", {}), "reset": body.get("reset", [])}
@@ -2297,8 +2408,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def act_restart(self, body):
         when = self.want_choice(body, "when", ("idle", "now", "cancel"), "idle")
+        if when != "cancel" and (self.app.status() or {}).get("state") in ("stopping", "stopped"):
+            raise Refuse(409, "refused", "The server is stopped; the settings apply when it starts.")
         self.run_quick("restart", when, ["restart", "--by", "web"] + ({"now": ["--now"], "cancel": ["--cancel"]}
                                                                       .get(when, [])) + ["--json"])
+
+    def act_stop(self, body):
+        """Save and stop. dsp-stop checks that there is something to save and no other step under way; an import or a
+        restore is known only here: it may load a save when it is done, which would start the server again."""
+        job = self.app.job
+        if job and job.get("running") and job.get("kind") in ("import", "restore"):
+            raise Refuse(409, "job-running", "An import or a restore is running; wait until it is done.")
+        self.run_quick("stop", "", ["save", "--by", "web", "--json"], cmd=STOP_CMD)
+
+    def act_start(self, body):
+        self.run_quick("start", "", ["start", "--by", "web", "--json"], cmd=STOP_CMD)
+
+    def act_stop_dismiss(self, body):
+        self.run_quick("stop-dismiss", "", ["dismiss", "--json"], cmd=STOP_CMD)
+
+    def act_stop_time_set(self, body):
+        self.run_quick("stop-time-set", "", ["time-set", "--json"], cmd=STOP_CMD)
 
     def act_pin(self, body):
         try:
@@ -2338,8 +2468,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_json(200, result, (("Set-Cookie", cookie),))
 
     def act_job_cancel(self, body):
-        """Stops a backup or a verify (SIGTERM: the partial file is removed). Import and restore move files, so
-        they are never stopped halfway from here."""
+        """Stops a backup, a verify or a move of old backups (SIGTERM: the partial file is removed; a move ends with
+        every backup whole). Import and restore move files, so they are never stopped halfway from here."""
         jid = body.get("id")
         app = self.app
         with app.job_lock:
@@ -2347,7 +2477,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not job or job.get("id") != jid or not job.get("running"):
                 raise Refuse(404, "not-found", "No such running job.")
             if job.get("kind") not in CANCELLABLE:
-                raise Refuse(409, "refused", "Only a backup or a verify can be stopped.")
+                raise Refuse(409, "refused", "Only a backup, a check or a move of old backups can be stopped.")
             try:
                 proc.terminate()
             except OSError:
@@ -2414,9 +2544,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
 
-def run_backup(argv, stdin=None):
-    """A quick dsp-backup command. Past QUICK_TIMEOUT: SIGTERM, 5 s to end, then SIGKILL; TimeoutExpired."""
-    p = subprocess.Popen([BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+def run_backup(argv, stdin=None, cmd=None):
+    """A quick dsp-backup command (CMD: another program's). Past QUICK_TIMEOUT: SIGTERM, 5 s to end, then SIGKILL; TimeoutExpired."""
+    p = subprocess.Popen([cmd or BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=None, text=True)
     try:
         out, _ = p.communicate(stdin, timeout=QUICK_TIMEOUT)
@@ -2501,6 +2631,7 @@ def main(argv):
     except KeyboardInterrupt:
         pass
     finally:
+        app.end_move()
         server.server_close()
     return 0
 
