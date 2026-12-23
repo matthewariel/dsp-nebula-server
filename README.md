@@ -958,8 +958,8 @@ How changes become releases: [CONTRIBUTING.md](CONTRIBUTING.md).
 ## Building it yourself
 
 `scripts/build.sh` builds the image (tag `dsp-nebula-server:local`). `tests/test-lib.sh`,
-`python3 tests/test_mods.py`, `python3 tests/test_backup.py`, `tests/test-repo.sh` and `node tests/test-tracker.mjs`
-run offline. `scripts/inspect-image.sh IMAGE` checks
+`python3 tests/test_mods.py`, `python3 tests/test_backup.py`, `python3 tests/torture_backup.py` (one minute of random
+scenarios that try to lose a backup), `tests/test-repo.sh` and `node tests/test-tracker.mjs` run offline. `scripts/inspect-image.sh IMAGE` checks
 a built image without starting it. Releases are built by the workflow in `.github/workflows/` from a version tag
 like `v1.0.0` on main; the Wine version of each release is in its notes, its workflow summary and in
 `/usr/share/doc/dsp-nebula-server/packages.txt` inside the image.
