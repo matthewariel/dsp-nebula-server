@@ -381,6 +381,25 @@ for (const [moment, seconds] of [['first-start', 120], ['empty', 60]]) {
   page.close();
 }
 
+// ---- the page's own script: Import and load, now, with players on: asked once more, then it is loaded
+{
+  const page = await openPage(D, 'evening'), dlg = page.$('dlg');
+  const send = async () => { dlg.querySelector('form').fire('submit'); await page.run(1); };
+  const file = new Blob(D.files.sampleSave({ name: 'Paper Lantern', seed: 7, stars: 32, tick: 2_950_000, version: '0.10.35.29659', savedMs: 1_799_990_000_000, size: 3_000_000 }));
+  await page.demo.handle('POST', '/api/upload?name=Paper%20Lantern.dsv&mtime=1799990000000', SENT.upload, file);
+  page.$('tabbtn-saves').click();
+  await page.run(3);
+  page.$('tab-saves').querySelectorAll('button').find((x) => x.textContent === 'Import and load').click();
+  for (const x of dlg.querySelectorAll('input')) x.checked = x.value === 'now';
+  await send();
+  eq('import and load now: players are on, so it asks', [true, 'Players are connected'], [dlg.open, dlg.querySelector('form').children[0].textContent]);
+  await send();
+  await page.run(10);
+  eq('import and load now: imported, and it loads', ['Imported as save paper-lantern. Loading it was requested.', 'switching'],
+    [page.$('tab-saves').querySelector('.now-text').children[0].textContent, page.demo.status.state]);
+  page.close();
+}
+
 // ---- everything the page can press
 {
   const { demo, ask } = demoAt(D, 'evening');
@@ -427,6 +446,13 @@ for (const [moment, seconds] of [['first-start', 120], ['empty', 60]]) {
   await post(ask, 'import', { name: 'Paper Lantern', id: 'paper-lantern', load: 'no' });
   eq('one long action at a time', 'job-running', (await post(ask, 'backups/now')).json.error);
   eq('import', 'paper-lantern', (await until('import', ask, jobDone)).job.result.id);
+  // The load asked for with an import is refused: players are on. The save is imported all the same.
+  await until('import and load: players are on', ask, (x) => x.players.count > 0, 400);
+  await up('Paper Lantern.dsv', file);
+  await post(ask, 'import', { name: 'Paper Lantern', id: 'lantern-two', load: 'now' });
+  const unloaded = (await until('import, not loaded', ask, jobDone)).job.result;
+  eq('import, not loaded', [true, 'lantern-two', false, 'players-connected', true], [unloaded.ok, unloaded.id, 'load' in unloaded, unloaded.load_error.error,
+    (await read(ask)).worlds.worlds.some((w) => w.id === 'lantern-two')]);
 
   // Backups to keep, and a copy.
   await post(ask, 'settings', { set: { backup_keep: 2, backup_compression: 0 } });

@@ -810,7 +810,7 @@ function importEnded() {
   if (job && job.kind === 'import' && job.running) importing = job.id;
   // An answer asked for before the import started still has an older job, or none.
   if (importing === null || !job || job.id < importing || (job.id === importing && job.running)) return;
-  if (job.id === importing && jobView(job).tone === 'ok') {
+  if (job.id === importing && jobView(job).tone !== 'bad') {
     delete importDrafts[`${job.source}/${job.label}`];
     lists.scan = importStarted([], lists.scan, job.label, job.source).scan;
   }
@@ -1234,15 +1234,21 @@ function importRow(r) {
   if (tick) tick.addEventListener('change', () => keep(''));
   const go = async (load) => {
     if (!validId(idIn.value)) return refuse(ID_RULE);
-    let when = 'no';
+    let when = 'no', force = false;
     if (load) {
       const v = await dialog({ title: `Import and load ${idIn.value}`, choice: { name: 'when',
         options: loadDialog({ id: idIn.value }, state).options }, ok: 'Import and load' });
       if (!v) return;
       when = v.when;
+      // "Now" with players on: asked again, as for Load (the server would import it and then not load it).
+      const n = playerCount(state) || 0;
+      if (when === 'now' && n > 0) {
+        if (!(await dialog({ title: 'Players are connected', text: loadDialog({ id: idIn.value }, state).confirmNow(n), ok: 'Import and load now' }))) return;
+        force = true;
+      }
     }
     const a = await post('/api/import', { name: r.name, source: r.source, id: idIn.value, load: when,
-      ...(tick && tick.checked ? { allow_server_mismatch: true } : {}) });
+      ...(tick && tick.checked ? { allow_server_mismatch: true } : {}), ...(force ? { force: true } : {}) });
     if (!a.ok) return refuse(errorText(a.error, a.message));
     note('');
     // The row makes way for the line that says it is being imported; a redraw of an import that failed says why.

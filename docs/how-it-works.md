@@ -871,7 +871,8 @@ named save in the Save folder is not: it may stay there). A name that is not val
 the name. When `POST /api/import` is accepted, the page takes that save's finished uploads away (`importStarted`), and a
 line stands where the row was (`importNow`, from `job` in `/api/state`): that it is being imported, then the result.
 While it runs, that save has no row although the folder still holds it; when it failed, its row comes back first and says
-why. The tab has no other card for an import.
+why. With `load_error` in the result ({`error`, `message`}, in place of `load`) the save is imported and only its load was
+refused: the line says so, in amber. The tab has no other card for an import.
 
 **Notes and finished actions.** The note under the tabs goes after 8 s or with a change of tab; an error stays until the
 next action. A finished job that went well shows only on its own tab (import: Saves; backup, restore, verify:

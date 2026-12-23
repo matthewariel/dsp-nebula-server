@@ -973,7 +973,7 @@ const notImported = (job) => `Not imported: ${jobView(job).text.replace(/([^.!?]
 export function importNow(job, scan) {
   if (!importOf(job)) return null;
   if (job.running) return { tone: 'busy', text: `Importing ${job.save || job.label}...`, id: null };
-  if (jobOk(job)) return { tone: 'ok', text: jobView(job).text, id: job.id };
+  if (jobOk(job)) return (({ tone, text }) => ({ tone, text, id: job.id }))(jobView(job));
   return importRows(scan, job).some((r) => r.error) ? null : { tone: 'bad', text: notImported(job), id: job.id };
 }
 
@@ -1474,11 +1474,11 @@ const KIND = { import: 'Import', backup: 'Back up save now', restore: 'Restore',
 
 // The long action under way or just finished, or null. TAB: the open tab; one that went well shows only on the tab it
 // belongs to (leave TAB out to always get it). A backup that was skipped did not go well: there is none. Nor did a move
-// that left some, or stopped.
+// that left some, or stopped, or an import whose save could not be loaded then (load_error).
 export function jobView(job, tab) {
   if (!job) return null;
   const res = job.result || {};
-  const skipped = !job.running && jobOk(job) && (job.kind === 'backup' ? !res.backup
+  const skipped = !job.running && jobOk(job) && (job.kind === 'backup' ? !res.backup : job.kind === 'import' ? !!res.load_error
     : job.kind === 'move' && !!((res.left || []).length || res.stopped || res.cancelled));
   if (tab && !job.running && jobOk(job) && !skipped
     && tab !== (job.kind === 'import' ? 'saves' : 'backups')) return null;
@@ -1489,7 +1489,7 @@ export function jobView(job, tab) {
   let text;
   if (jobOk(job)) {
     if (job.kind === 'backup') text = r.backup ? `Made ${r.backup}.` : `No backup made: ${r.skipped || 'see the log'}.`;
-    else if (job.kind === 'import') text = `Imported as save ${r.id}.${r.load ? ' Loading it was requested.' : ''}`;
+    else if (job.kind === 'import') text = `Imported as save ${r.id}.${r.load_error ? notLoaded(r.load_error) : r.load ? ' Loading it was requested.' : ''}`;
     else if (job.kind === 'restore') {
       text = !r.world ? `Restored as a copy: the save ${r.id}. Load it from Saves.` : r.done ? `Rolled back ${r.world}.`
         : `Rolling back ${r.world} is requested; the server restarts for it as chosen.`;
@@ -1502,6 +1502,10 @@ export function jobView(job, tab) {
   return { id: job.id, title: what, text: errorText(r.error, r.message), tone: 'bad', running: false,
     canDismiss: true, error: r.error || '', players: r.players };
 }
+
+// The import went well, the load after it was refused (ERR: { error, message }).
+const notLoaded = (err) => ` It was not loaded: ${err.error === 'players-connected' ? 'players are connected'
+  : errorText(err.error, err.message).replace(/[.!?]$/, '')}. You can load it from the list of saves.`;
 
 const ERRORS = {
   'pin-required': 'Enter the PIN first.',

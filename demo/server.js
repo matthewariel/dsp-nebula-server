@@ -680,7 +680,12 @@ export class Demo {
         resources: s.resource_multiplier, gameName: s.game_name, version: s.saved_with, server: set.files.includes(`${name}.server`), mods: set.mod_files || [] });
       for (const [file] of this.setFiles(name)) this.imports.delete(file);
       this.log(`Saves: imported ${name}.dsv as save ${id} (${human(set.size)}, 4 s)${set.warnings.map((w) => `; note: ${w.text}`).join('')}`);
-      return { id, name: title, warnings: set.warnings, ...(load === 'no' ? {} : { load: this.askLoad(id, load === 'now', force) }) };
+      const answer = { id, name: title, warnings: set.warnings };
+      if (load === 'no') return answer;
+      try { return { ...answer, load: this.askLoad(id, load === 'now', force) }; } catch (err) {
+        if (!(err instanceof Refuse)) throw err;
+        return { ...answer, load_error: { error: err.code, message: err.message } };       // it is imported all the same
+      }
     }, { source, save: wanted });
   }
 

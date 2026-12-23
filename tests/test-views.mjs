@@ -296,6 +296,15 @@ eq('import: nothing', [], V.importRows({ sets: [] }));
   eq('import now: no name typed: the file\'s', 'Importing mm...', V.importNow(J({ running: true, save: '' }), scan).text);
   eq('import now: one of that name in the other folder keeps its row', 5, names({ ...run, source: 'save-folder' }).length);
   eq('import now: done', { tone: 'ok', text: 'Imported as save my-mm.', id: 7 }, V.importNow(J(), scan));
+  // Imported, but the load asked for with it was refused: that is told, never "Not imported".
+  const unloaded = (error, message) => J({ result: { ok: true, id: 'my-mm', load_error: { error, message } } });
+  const players = unloaded('players-connected', '2 player(s) are connected; they are disconnected by a switch now');
+  eq('import now: imported, not loaded', { tone: 'warn', text: 'Imported as save my-mm. It was not loaded: players are connected. You can load it from the list of saves.', id: 7 },
+    V.importNow(players, scan));
+  eq('import now: imported, not loaded: the server\'s reason', 'Imported as save my-mm. It was not loaded: a switch is under way. You can load it from the list of saves.',
+    V.importNow(unloaded('busy', 'a switch is under way'), scan).text);
+  eq('import now: imported, not loaded: on every tab, and no row says it failed', [['warn', 'warn'], ['', '', '', '', '']],
+    [['server', 'saves'].map((t) => V.jobView(players, t).tone), V.importRows(scan, players).map((r) => r.error)]);
   const bad = J({ exit: 2, result: { ok: false, error: 'exists', message: 'there is a save my-mm already' } });
   eq('import now: failed: told on its row, which comes first', [null, ['mm', 'mysave', 'big', 'new', 'old'], 'Not imported: there is a save my-mm already.', ''],
     [V.importNow(bad, scan), names(bad), ...V.importRows(scan, bad).slice(0, 2).map((r) => r.error)]);
