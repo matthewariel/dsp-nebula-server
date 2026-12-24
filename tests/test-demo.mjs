@@ -228,7 +228,7 @@ const isStopped = (s) => s.status.state === 'stopped';
   await stop();
   await post(ask, 'worlds/load', { id: 'quarantine-zone' });
   let s = (await ask({ wait: 120, path: '/api/state' })).json;
-  eq('stopped: a save only chosen waits', [true, 'quarantine-zone is waiting to load'], [isStopped(s), V.goingView(s, s.now).title]);
+  eq('stopped: a save only chosen waits', [true, 'quarantine-zone is waiting to load'], [isStopped(s), V.goingView(s).title]);
   await post(ask, 'start');
   s = await until('stopped: the chosen save', ask, running);
   eq('stopped: the chosen save', ['quarantine-zone', null], [s.world.active, s.world.request]);
@@ -490,6 +490,60 @@ for (const seconds of [1, 12]) {
   eq('import and load now: imported, and it loads', ['Imported as save paper-lantern. Loading it now...', 'switching'],
     [page.$('tab-saves').querySelector('.now-text').children[0].textContent, page.demo.status.state]);
   page.close();
+}
+
+// ---- the page's own script: the line of a save on its way in (drawGoing)
+{
+  const open = async () => {
+    const page = await openPage(D, 'evening'), handle = page.demo.handle.bind(page.demo), o = { page, change: (s) => s };
+    page.demo.handle = async (method, path, ...more) => {
+      const got = await handle(method, path, ...more);
+      if (path === '/api/state') got.json = o.change(structuredClone(got.json));
+      return got;
+    };
+    page.$('tabbtn-saves').click();
+    await page.run(3);
+    return o;
+  };
+  const buttons = (page) => page.$('going').querySelectorAll('button').filter((b) => !b.hidden);
+  const text = (page) => page.$('going').querySelector('.going-text').textContent;
+  { // a player leaves meanwhile, then the PIN is entered: the words and the buttons change, the elements stay (focus, a click under way)
+    const o = await open(), { page } = o;
+    let count = 2, writable = false;
+    o.change = (s) => { s.world.request = { action: 'switch', to: 'lone-wolf', when: 'idle' }; s.players = { count }; s.auth = { ...s.auth, writable, why_readonly: writable ? '' : 'pin' }; return s; };
+    await page.run(12);
+    const before = buttons(page), off = before.map((b) => [b.textContent, b.disabled]), said = text(page);
+    count = 0;
+    writable = true;
+    await page.run(12);
+    const after = buttons(page);
+    eq('going: read-only: greyed out, and not any more after the PIN', [[['Load now', true], ['Cancel', true]], [['Load now', false], ['Cancel', false]]], [off, after.map((b) => [b.textContent, b.disabled])]);
+    eq('going: the words follow the players', [true, true], [said.includes('2 players are connected'), text(page).includes('Nobody is connected')]);
+    yes('going: the buttons stay the same elements', before.length === 2 && before.every((b, i) => b === after[i]));
+    page.close();
+  }
+  { // the time is that of the whole load, also when a step begins a count of its own; the connection goes, then the save runs
+    const o = await open(), { page } = o;
+    let status = null, more = {};
+    o.change = (s) => { if (status) Object.assign(s, { status: { ...s.status, ...status }, world: { ...s.world, ...more } }); return s; };
+    const t0 = Math.floor(page.demo.seconds), time = () => page.$('going').querySelector('.going-time').textContent;
+    status = { state: 'switching', detail: 'Saving before the switch', step_since: t0 };
+    more = { request: { action: 'switch', to: 'lone-wolf', when: 'now' } };
+    await page.run(20);
+    more = { request: null, active: 'lone-wolf', pending_load: { world: 'lone-wolf', since: t0 + 15 } };
+    status = { state: 'server-loading', detail: 'Loading the save lone-wolf (2.3 GB)', step_since: t0 + 19 };
+    await page.run(6);
+    yes(`going: one time for the whole load (${time()})`, /^(2[4-9]|3\d) s$/.test(time()));
+    page.net.down = true;
+    await page.run(25);
+    yes('going: nothing is called loaded while there is no answer', page.$('note').hidden || !page.$('note').textContent.includes('is loaded'));
+    page.net.down = false;
+    status = { state: 'server-running', detail: '' };
+    more = { request: null, active: 'lone-wolf', pending_load: null };
+    await page.run(4);
+    eq('going: it says when players can join, and goes', [true, 'lone-wolf is loaded. Players can join.'], [page.$('going').hidden, page.$('note').textContent]);
+    page.close();
+  }
 }
 
 // ---- everything the page can press

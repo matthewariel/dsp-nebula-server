@@ -1,7 +1,7 @@
 // The WebUI's page code: polls /api/state (bin/dsp-web), draws what web/views.js says, and sends the actions.
 // Text from the container goes in with textContent only (save names come from other people's files).
 // noVNC (./core/rfb.js) is loaded only while a Steam sign-in needs its window.
-import { view, STEP_OF, STICKY } from './tracker.js';
+import { view, duration, STEP_OF, STICKY } from './tracker.js';
 import {
   backupsPlace, oldBackups, fixedNote, fmtAgo, mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
   jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
@@ -786,33 +786,48 @@ async function loadWorld(c) {
   if (r) run(async () => r);             // the line over the tabs says how far it is (drawGoing)
 }
 
-// The save on its way in (views.goingView), over the tabs and in view while the page scrolls. Once it runs, that is said too.
-let goingTo = '', goingDrawn = '';
+// The save on its way in (views.goingView), over the tabs and in view while the page scrolls. Once it runs, that is said too. The
+// elements stay the same while their words change: a button keeps the focus and a click, and the steps are read out.
+let goingEl = null, goingNow = null, goingTo = '', goingBegun = null;
 function drawGoing() {
-  let v = lost ? null : goingView(state, now());
-  const box = $('going');
-  const w = (state && state.world) || {}, s = state && state.status && state.status.state;
-  if (!v && goingTo && s === 'server-running') {
-    if (w.active === goingTo) note(`${goingTo} is loaded. Players can join.`, 'ok');
-    goingTo = '';
+  if (!goingEl) {
+    const say = h('p', { role: 'status' }, h('b', {}), ' ', h('span', {}));
+    goingEl = { dot: h('span', { class: 'dot', 'aria-hidden': 'true' }), say, hint: h('p', { class: 'muted small' }), time: h('span', { class: 'going-time' }),
+      now: h('button', { type: 'button', onclick: async () => {
+        const id = goingNow && goingNow.to;
+        const r = id && await sendLoad(id, 'now', loadDialog({ id }, state).confirmNow);
+        if (r) run(async () => r);
+      } }, 'Load now'),
+      cancel: h('button', { type: 'button', onclick: () => run(() => post('/api/worlds/cancel', {}), 'Cancelled.') }, 'Cancel') };
+    $('going').append(goingEl.dot, h('div', { class: 'going-text' }, say, goingEl.hint), goingEl.time, goingEl.now, goingEl.cancel);
   }
-  if (v && v.phase === 'loads') goingTo = v.to;
-  if (tab === 'server' && v && s !== 'server-running' && v.phase === 'loads') v = null;      // its card shows the steps there
-  box.hidden = !v;
-  const key = JSON.stringify(v && { ...v, time: '' });
-  if (key !== goingDrawn) {
-    goingDrawn = key;
-    const act = {
-      'going-now': () => { const to = v.to; run(async () => (await sendLoad(to, 'now', loadDialog({ id: to }, state).confirmNow)) || { ok: true }); },
-      'going-cancel': () => run(() => post('/api/worlds/cancel', {}), 'Cancelled.'),
-    };
-    box.replaceChildren(...(v ? [h('span', { class: `dot${v.phase === 'loads' ? ' on' : ''}`, 'aria-hidden': 'true' }),
-      h('div', { class: 'going-text' }, h('p', { role: 'status' }, h('b', {}, v.title), ' ', h('span', {}, v.text)), v.hint ? h('p', { class: 'muted small' }, v.hint) : null),
-      h('span', { class: 'going-time' }),
-      ...v.actions.map((a) => disabledBtn(a.label, can(state, a.id === 'going-now' ? 'settings' : 'cancel'), act[a.id]))] : []));
+  const s = state && state.status && state.status.state;
+  let v = lost ? null : goingView(state);
+  if (!lost) {
+    if (!v && goingTo && s === 'server-running' && state.world && state.world.active === goingTo) note(`${goingTo} is loaded. Players can join.`, 'ok');
+    const loads = !!v && v.phase === 'loads';
+    if (!loads || v.to !== goingTo) goingBegun = null;
+    goingTo = loads ? v.to : '';
+    // Some steps begin a count of their own; the time here is that of the whole load.
+    if (loads && v.begun !== null) goingBegun = goingBegun === null ? v.begun : Math.min(goingBegun, v.begun);
   }
-  const time = box.querySelector('.going-time');
-  if (time && time.textContent !== v.time) time.textContent = v.time;
+  if (tab === 'server' && v && v.phase === 'loads' && s !== 'server-running') v = null;      // its card shows the steps there
+  goingNow = v;
+  $('going').hidden = !v;
+  if (!v) return;
+  const put = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  goingEl.dot.className = `dot${v.phase === 'loads' ? ' on' : ''}`;
+  put(goingEl.say.firstChild, v.title);
+  put(goingEl.say.lastChild, v.text);
+  put(goingEl.hint, v.hint);
+  goingEl.hint.hidden = !v.hint;
+  put(goingEl.time, v.phase === 'loads' && goingBegun !== null && now() >= goingBegun ? duration(now() - goingBegun) : '');
+  for (const [name, action] of [['now', 'settings'], ['cancel', 'cancel']]) {
+    const c = can(state, action), b = goingEl[name];
+    b.hidden = !v.actions.includes(name);
+    if (b.disabled !== !c.ok) b.disabled = !c.ok;
+    if (c.ok) b.removeAttribute('title'); else b.title = c.why;
+  }
 }
 
 async function renameWorld(c) {

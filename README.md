@@ -174,8 +174,8 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
   *Multiplayer* (join password, player commands; see [Player commands and passwords](#player-commands-and-passwords)),
   *Updates*, *Advanced*, *Access* (the PIN), and the versions. See [Settings](#settings).
 
-While a save is being loaded, or waits for the players to leave, a line at the top of every tab says so until players can join: what
-happens now and for how long, or what it waits for, with *Load now* and *Cancel*.
+While a save is being loaded, or waits for the players to leave, a line at the top of the page says so until players can join: what
+happens now and for how long, or what it waits for, with *Load now* and *Cancel*. On the *Server* tab the list of steps does that during the load.
 
 The header shows the address, the game port (*Settings > Game > Game port*), how long the game has run and when the next backup is due on the
 left; on the right the image version (*dsp-nebula 1.2.0*), the Nebula and game versions, and the status:
@@ -718,8 +718,8 @@ are kept, plus the newest one made before an update. *Backup settings* on the We
 - **What it costs the game.** Measured with a 760 MB save and one compression thread: with 16 threads the game kept
   its 60 ticks per second while a backup ran, at `2` and at `4` (each tick took about 1 ms longer while compressing).
   With only 4 cores, which the game already kept busy, it ran about 6 % slower while a backup compressed at `2` (34.2
-  to 32.0 ticks per second; 0.7 % over the whole run). At `4` each backup keeps a core busy about 15 times as long as
-  at `2`.
+  to 32.0 ticks per second; 0.7 % over the whole run). At `4` each backup took about 15 times as long as
+  at `2`, where most of the time is the limited reading of the save; the CPU work alone is more than 50 times as much.
   With several threads, measured on a 2 GB save that keeps the server busy all the time (median of 3 runs, nobody connected):
 
   | CPU threads for the container | Compression, threads | Game slower during a backup | For | Game time lost per backup |
@@ -739,8 +739,8 @@ are kept, plus the newest one made before an update. *Backup settings* on the We
   | `0` off | not at all (a plain folder you can copy out) | none | - |
   | `1` fast | 35-75 % | about 2 s | about 30 MB |
   | `2` balanced (default) | 40-80 % | about 5 s | 30-60 MB |
-  | `3` strong | 1-2 % more than `2` | about 15 s | up to 160 MB |
-  | `4` max | 45-82 % | 3-8 minutes | about 250 MB (one thread) |
+  | `3` strong | files 2-4 % smaller than at `2` | about 15 s | up to 160 MB |
+  | `4` max | 45-82 % (files 9-16 % smaller than at `2`) | 3-8 minutes | about 250 MB (one thread) |
 
   Big late-game saves shrink least: an 860 MB save became about 530 MB at `2`, so 12 backups of it take about
   6.5 GB. Next to a running game, a 760 MB save took about 30 s at `2` (434 MB, 51 % smaller) and about 8 minutes
@@ -759,7 +759,7 @@ are kept, plus the newest one made before an update. *Backup settings* on the We
 
   Several threads make a backup about as small as one does (within 1-2 %).
 
-  Keep `2` unless the saves are small or the server has cores to spare. `4` saves another 5-10 % of disk, but
+  Keep `2` unless the saves are small or the server has cores to spare. `4` saves another 9-16 % of disk, but
   on a large save one backup can take longer than the hour between backups. Not measured on a 12.5 GB save; from
   the ratios above, an estimate: about 6-8 GB per backup at `2` (12 backups: about 75-95 GB), and at `4` about
   5 GB but more than 2 hours of CPU time per backup, shared by the compression threads.

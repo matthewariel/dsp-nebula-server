@@ -95,12 +95,13 @@ function hints() {
     sample.disabled = sampleBusy();
     sample.title = sample.disabled ? 'The sample save is in the list already.' : '';
   }
-  const soon = (box) => {
-    if (demo.idleSoon) place(box, () => note(SOON));
+  const soon = (box, is = demo.idleSoon) => {
+    if (is) place(box, () => note(SOON));
     else if (box && box.nextElementSibling && box.nextElementSibling.classList.contains('demo-hint')) box.nextElementSibling.remove();
   };
+  // The line over the tabs is one element that stays: the note goes when the load begins.
   const waiting = find('pending');
-  if (waiting && /nobody has|Nobody is/.test(waiting.textContent)) soon(waiting);
+  if (waiting) soon(waiting, demo.idleSoon && /nobody has|Nobody is/.test(waiting.textContent));
   // Every card with a changed setting tells of the restart: the note once.
   soon(findAll('settings').find((x) => x.textContent.startsWith('Restart requested') && x.textContent.includes('once nobody')));
 }

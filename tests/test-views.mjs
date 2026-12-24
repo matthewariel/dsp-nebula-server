@@ -162,8 +162,8 @@ eq('banners: order', ['needs-attention', 'switch-failed', 'readonly'], ids(V.ban
     why('server-running', { job: { running: true, kind: 'backup' }, world: { active: 'a', request: { to: 'b', when: 'idle' } } }).ok]);
   eq('save and stop: names who is connected', [1, '2 players are connected and will be disconnected.'], [V.stopDialog(S('server-running')).text.length, V.stopDialog(S('server-running', { players: 2 })).text[1]]);
   const wait = S('stopped', { world: { active: 'main', request: { action: 'switch', to: 'two', when: 'idle' } } });
-  eq('stopped: a pending switch waits for the start, and can be cancelled', ['two is waiting to load', 'It waits until the server starts.', ['going-cancel'], true],
-    ((g) => [g.title, g.text, g.actions.map((a) => a.id), V.can(wait, 'cancel').ok])(V.goingView(wait, now)));
+  eq('stopped: a pending switch waits for the start, and can be cancelled', ['two is waiting to load', 'It waits until the server starts.', ['cancel'], true],
+    ((g) => [g.title, g.text, g.actions, V.can(wait, 'cancel').ok])(V.goingView(wait)));
   eq('stopped: loading another save starts the server or waits', ['now', 'idle'], V.loadDialog({ id: 'two' }, S('stopped')).options.map((o) => o.when));
   eq('stopping: no load, no roll back', [false, false], [V.can(S('stopping'), 'load', { id: 'two' }).ok, V.can(S('stopping'), 'restore').ok]);
   eq('stopped: no restart is promised', 'The changes apply when the server starts.', V.restartBits(true, { when: 'idle' }, S('stopped'), true).restart.text);
@@ -192,31 +192,46 @@ const loading = V.serverView(S('server-loading', { players: null }), now, null);
 eq('server: loading shows the steps', [true, 'busy', null], [loading.rows.length > 0, loading.tone, loading.players]);
 eq('server: world from the state alone', { id: 'main', name: 'main', gameName: '' }, loading.world);
 { // the save on its way in: told without a gap from the request until players can join, on every tab (Matthew, 2026-12-24: minutes with no word)
-  const G = (s, world, x = {}, more = {}) => V.goingView({ now, status: { state: s, step_since: now - 65, ...x }, world, ...more }, now);
-  const req = { action: 'switch', to: 'two', when: 'idle' }, free = { players: { count: 0 } };
-  const g = (v) => v && [v.phase, v.to, v.title, v.text, v.time];
+  const at = now - 65;
+  const G = (s, world, x = {}, more = {}) => V.goingView({ now, status: { state: s, step_since: at, ...x }, world, ...more });
+  const req = { action: 'switch', to: 'two', when: 'idle' }, free = { players: { count: 0 } }, wait5 = 'It waits until nobody has been connected for 5 minutes.';
+  const g = (v) => v && [v.phase, v.to, v.title, v.text, v.begun];
   eq('going: nothing while a save just runs', null, G('server-running', { active: 'main' }, {}, free));
-  eq('going: waits, nobody on', ['waits', 'two', 'two is waiting to load', 'Nobody is connected. It starts within about 5 minutes, unless somebody joins.', ''], g(G('server-running', { active: 'main', request: req }, {}, free)));
-  eq('going: waits, players on', 'It waits until nobody has been connected for 5 minutes. 2 players are connected.', G('server-running', { active: 'main', request: req }, {}, { players: { count: 2 } }).text);
-  eq('going: load now or cancel while it waits', ['going-now', 'going-cancel'], G('server-running', { active: 'main', request: req }, {}, free).actions.map((a) => a.id));
-  eq('going: now, before the server has begun', ['loads', 'two', 'Loading two', 'Asking the server to save and restart...', ''], g(G('server-running', { active: 'main', request: { ...req, when: 'now' } })));
-  // The states server.sh goes through: the request goes once the switch is filed, pending_load stays until the game has loaded.
-  const coming = { active: 'two', previous: 'main', request: null, pending_load: { world: 'two', from: 'main' } };
-  eq('going: every step of a switch', [
-    ['loads', 'two', 'Loading two', 'Saving main before the switch to two...', '1 min 05 s'], ['loads', 'two', 'Loading two', 'Switching saves to two...', '1 min 05 s'],
-    ['loads', 'two', 'Loading two', 'Starting Steam...', '1 min 05 s'], ['loads', 'two', 'Loading two', 'Loading the save two (130 MB)...', '1 min 05 s'], null],
-  [G('switching', { active: 'main', request: { ...req, when: 'now' } }, { detail: 'Saving main before the switch to two' }), G('switching', { active: 'main', request: { ...req, journal: {} } }, { detail: 'Switching saves to two', switching: 'two' }),
-    G('server-starting', coming, { detail: 'Starting Steam' }), G('server-loading', coming, { detail: 'Loading the save two (130 MB)' }), G('server-running', { active: 'two' })].map(g));
+  eq('going: waits, nobody on', ['waits', 'two', 'two is waiting to load', 'Nobody is connected. It starts in about 5 minutes, unless somebody joins.', null], g(G('server-running', { active: 'main', request: req }, {}, free)));
+  eq('going: waits, players on, or not known', [`${wait5} 2 players are connected.`, wait5], [{ count: 2 }, null].map((players) => G('server-running', { active: 'main', request: req }, {}, { players }).text));
+  eq('going: load now or cancel while it waits', ['now', 'cancel'], G('server-running', { active: 'main', request: req }, {}, free).actions);
+  eq('going: now, before the server has begun', ['loads', 'two', 'Loading two', 'Asking the server to save and restart...', null], g(G('server-running', { active: 'main', request: { ...req, when: 'now' } })));
+  // The states server.sh goes through, with its own words: the request goes once the switch is filed, pending_load stays until the game has loaded.
+  const coming = { active: 'two', previous: 'main', request: null, pending_load: { world: 'two', from: 'main', since: at + 8 } };
+  const step = (text, begun = at) => ['loads', 'two', 'Loading two', text, begun];
+  eq('going: every step of a switch', [step('Saving before the switch...'), step('Switching saves to two...'), step('Getting ready to start...'), step('Checking for updates...', at + 8), step('Starting Steam...', at + 8), step('Loading the save two (130 MB)...', at + 8), null],
+    [G('switching', { active: 'main', request: { ...req, when: 'now' } }, { detail: 'Saving before the switch', switching: 'two' }), G('switching', { active: 'main', request: { ...req, journal: {} } }, { detail: 'Switching saves to two', switching: 'two' }),
+      G('server-starting', coming, { detail: 'Getting ready to start' }), G('update-check', coming, { step_since: now }), G('server-starting', coming, { detail: 'Starting Steam', step_since: now - 1 }),
+      G('server-loading', coming, { detail: 'Loading the save two (130 MB)', step_since: now - 1 }), G('server-running', { active: 'two' })].map(g));
   eq('going: no buttons once it is under way', [[], []], [G('switching', { active: 'main', request: req }), G('server-loading', coming)].map((v) => v.actions));
-  eq('going: a start without a switch', ['The server is starting', 'Loading main'], ['server-starting', 'server-loading'].map((s) => G(s, { active: 'main' }, { detail: 'x' }).title));
+  // A start or a restart that nobody asked a save for; "Saving" is only said while something is saved.
+  eq('going: a start without a switch', [['The server is starting', 'Checking for updates...'], ['The server is starting', 'Getting ready to start...'], ['Loading main', 'Loading the save...'], ['The server is restarting', 'Saving before the restart...'], ['The server is starting', 'Updating the game...']],
+    [['update-check'], ['server-starting'], ['server-loading'], ['server-starting', 'Saving before the restart'], ['game-update']].map(([s, detail = '']) => ((v) => [v.title, v.text])(G(s, { active: 'main' }, { detail }))));
+  // Asked for while another save loads: that one is loading, this one waits, and can be cancelled.
+  eq('going: asked for while another save loads', ['waits', 'two', 'two is waiting to load', 'main is loading first. After that it waits until nobody has been connected for 5 minutes.', ['cancel']],
+    ((v) => [v.phase, v.to, v.title, v.text, v.actions])(G('server-loading', { active: 'main', request: req }, { detail: 'Loading the save main (2.1 GB)' })));
+  eq('going: a restart that saves right now carries it out', 'Loading two', G('server-starting', { active: 'main', request: req }, { detail: 'Closing the game' }).title);
+  // A switch cut short by a full disk keeps its journal for "Try again": the banner tells that, and nothing says that it loads.
+  const half = { active: 'main', request: { ...req, journal: {} }, needs_attention: { world: 'two', error: 'the switch stopped halfway: No space left on device.' } };
+  eq('going: never beside "No save could be loaded"', [null, null], [half, { active: 'main', needs_attention: { world: 'main', error: 'x' } }].map((w) => G('needs-attention', w)));
+  eq('banners: a switch cut short offers what works', [['retry'], true], ((b) => [b.actions.map((a) => a.id), b.text.endsWith('Put that right, then try again.')])(V.banners(S('needs-attention', { world: half }))[0]));
   const back = { action: 'restore', backup: 'main/2026-12-20_10-00-00_hourly_x', when: 'idle' };
-  eq('going: a roll back', [['waits', 'main', 'The roll back of main is waiting', ['going-cancel']], ['loads', 'main', 'Rolling back main', []]],
-    [G('server-running', { active: 'main', request: back }, {}, free), G('switching', { active: 'main', request: { ...back, journal: {} } })].map((v) => [v.phase, v.to, v.title, v.actions.map((a) => a.id)]));
-  eq('going: no answer yet', null, V.goingView(null, now));
-  const card = (s, world, more = free) => Object.fromEntries(V.worldCards(list, { now, status: { state: s }, world, ...more }).map((c) => [c.id, [c.badges[0], c.going]]));
-  eq('going: the cards say which save is next', [['RUNNING', ''], ['LOADS NEXT', 'waits']], ((c) => [c.main, c.two])(card('server-running', { active: 'main', request: req })));
-  eq('going: and which one closes and loads', [['CLOSING', ''], ['LOADING', 'loads']], ((c) => [c.main, c.two])(card('switching', { active: 'main', request: req })));
-  eq('going: a start loads the running save', ['LOADING', 'loads'], card('server-loading', { active: 'main' }).main);
+  eq('going: a roll back', [['waits', 'main', 'The roll back of main is waiting', ['cancel']], ['loads', 'main', 'Rolling back main', []]],
+    [G('server-running', { active: 'main', request: back }, {}, free), G('switching', { active: 'main', request: { ...back, journal: {} } })].map((v) => [v.phase, v.to, v.title, v.actions]));
+  eq('going: no answer yet', null, V.goingView(null));
+  eq('server: its card names the save that loads', ['Loading two', 'Server is starting'], [coming, { active: 'main' }].map((world) => V.serverView(S('server-starting', { world }), now, null).title));
+  const card = (s, world, x = {}) => Object.fromEntries(V.worldCards(list, { now, status: { state: s, ...x }, world, ...free }).map((c) => [c.id, [c.badges[0], c.going]]));
+  const two = (c) => [c.main, c.two];
+  eq('going: the cards say which save is next', [['RUNNING', ''], ['LOADS NEXT', 'waits']], two(card('server-running', { active: 'main', request: req })));
+  eq('going: and which one closes and loads', [['CLOSING', ''], ['LOADING', 'loads']], two(card('switching', { active: 'main', request: req })));
+  eq('going: asked for while another loads: both cards say what is true', [['LOADING', ''], ['LOADS NEXT', 'waits']], two(card('server-loading', { active: 'main', request: req })));
+  eq('going: a waiting roll back leaves the save running', ['RUNNING', ''], card('server-running', { active: 'main', request: back }).main);
+  eq('going: a start, a restart and a failed start', [['LOADING', 'loads'], ['CLOSING', ''], ['CURRENT', '']], [card('server-loading', { active: 'main' }), card('server-starting', { active: 'main' }, { detail: 'Closing Steam' }), card('failed', { active: 'main' })].map((c) => c.main));
 }
 eq('server: needs attention is red', 'bad', V.serverView(S('needs-attention'), now, list).tone);
 eq('server: nothing reported yet', 'Waiting for the server', V.serverView(S(null), now, null).title);
@@ -279,6 +294,7 @@ for (const [state, text, label] of [
   eq('roll back: the running save', `${all}${backed} The server restarts to load it.`, V.rollBackText(run, ok, 12));
   eq('roll back: the running save, backups off', `${all} Backups are off, so what you have now is NOT backed up first. The server restarts to load it.`, V.rollBackText(run, ok, 0));
   for (const s of ['stopped', 'needs-attention', 'waiting-for-nebula']) eq(`roll back: ${s}, no restart is promised`, all + backed, V.rollBackText(run, S(s), 12));
+  eq('roll back: no promise of a backup when the last one was skipped', true, V.rollBackText(run, S('server-running', { backup_skipped: { since: 1 } }), 12).includes('backed up first if there is room; the last backup was skipped.'));
   eq('backups: the two ways, and a backup first only where there is one', [true, false, false, true], [V.backupWays(true, 12), V.backupWays(true, 0), V.backupWays(false, 12)].map((w) => w[0][1].endsWith('What you have now is backed up first.'))
     .concat(V.backupWays(true, 0)[0][1].endsWith('Backups are off, so what you have now is not backed up first.')));
 }
@@ -328,7 +344,7 @@ eq('import: nothing', [], V.importRows({ sets: [] }));
   const loads = J({ result: { ok: true, id: 'my-mm', load: { signalled: false } } });
   const at = (s, world, x = {}) => V.importNow(loads, scan, { now, status: { state: s, ...x }, world, players: { count: 0 } });
   eq('import now: to be loaded: every step until it runs', [
-    ['busy', 'Imported as save my-mm. Nobody is connected. It starts within about 5 minutes, unless somebody joins.'],
+    ['busy', 'Imported as save my-mm. Nobody is connected. It starts in about 5 minutes, unless somebody joins.'],
     ['busy', 'Imported as save my-mm. Loading it now...'], ['busy', 'Imported as save my-mm. Loading it now...'],
     ['ok', 'Imported as save my-mm. It is loaded: players can join.'], ['ok', 'Imported as save my-mm.']],
   [at('server-running', { active: 'old', request: { to: 'my-mm', when: 'idle' } }), at('switching', { active: 'old', request: { to: 'my-mm', when: 'now' } }),
@@ -462,7 +478,7 @@ eq('job: backup done', 'Made 2026-12-20_10-00-00_manual_x.', V.jobView({ id: 2, 
 eq('job: backup skipped', 'No backup made: backups are off.', V.jobView({ id: 2, kind: 'backup', label: 'now', running: false, exit: 0, result: { ok: true, backup: null, skipped: 'backups are off' } }).text);
 eq('job: restore as new', 'Made the new save x-restored from the backup. Load it from the Saves tab.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'x-restored', from_world: 'x' } }).text);
 eq('job: restore over, done', 'Rolled back two.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'two', world: 'two', done: true } }).text);
-eq('job: restore over, requested', true, V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'main', world: 'main', done: false } }).text.startsWith('The backup is ready; the server restarts to roll back main'));
+eq('job: restore over, requested', true, V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'main', world: 'main', done: false } }).text.startsWith('The roll back of main was requested'));
 const jf = V.jobView({ id: 4, kind: 'import', label: 'x', running: false, exit: 2, result: { ok: false, error: 'no-room', message: 'not enough room for 12 GB' } });
 eq('job: failed', ['bad', 'not enough room for 12 GB', 'no-room', true], [jf.tone, jf.text, jf.error, jf.canDismiss]);
 eq('job: players connected passes the count', 3, V.jobView({ id: 5, kind: 'restore', label: 'b', running: false, exit: 4, result: { ok: false, error: 'players-connected', players: 3 } }).players);
@@ -559,7 +575,7 @@ eq('wording: needs attention', ['No save could be loaded', 'Saves'], (([b]) => [
 eq('wording: id rule', true, V.ID_RULE.startsWith("A save's id"));
 eq('wording: backups filter', 'All saves', g.options[g.options.length - 1].label);
 eq('wording: keep per save', true, sv2.backups[3].help.startsWith('Per save'));
-eq('wording: switching', 'Switching saves', V.goingView({ now, status: { state: 'switching' } }, now).title);
+eq('wording: switching', 'Switching saves', V.goingView({ now, status: { state: 'switching' } }).title);
 {
   // Every string the views give the page, but ids, names from the test data and the API's own keys.
   const texts = [];
