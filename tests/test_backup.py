@@ -2068,7 +2068,13 @@ class KeeperActivity(KeeperSteps):
         self.assertIn("16 min played, the save grew 10%", bk.big_change(base, h(16, 110 * self.MB)))
         self.assertIn("shrank 6%", bk.big_change(base, h(30, 94 * self.MB)))  # a lot torn down counts too
         self.assertEqual(bk.big_change(base, h(14, 150 * self.MB)), "")  # not enough play
-        self.assertEqual(bk.big_change(base, h(60, 104 * self.MB)), "")  # not changed enough
+        self.assertEqual(bk.big_change(base, h(60, 100 * self.MB + 1_040_000)), "")  # not changed enough: under 1 MB
+        # A grown save: 1 % (5 % of 130 MB was 8,000 to 14,000 buildings and belt pieces in an hour, so it never came).
+        grown = [638000000000000000, 1000, 130 * self.MB]
+        self.assertEqual(bk.big_change(grown, h(60, 131 * self.MB)), "")
+        self.assertIn("the save grew 2%", bk.big_change(grown, h(60, 132 * self.MB)))
+        # A large factory where nobody builds: its size moved by 0.13 of 580 MB in two minutes, then stayed.
+        self.assertEqual(bk.big_change([1, 1000, 580 * self.MB], h(60, 581 * self.MB)), "")
         self.assertEqual(bk.big_change([1, 1000, 4 * self.MB], h(60, 4 * self.MB + 900_000)), "")  # under 1 MB
         self.assertEqual(bk.big_change(base, {"tick": 10, "size": 200 * self.MB}), "")  # an older save loaded
         for bad in (None, [], [1, 2], ["a", 1, 2], [1, 1000, 0]):

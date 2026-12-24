@@ -121,10 +121,12 @@ AUTOSAVES = ("_autosave_0", "_autosave_errored")
 IN_PLACE = ("_autosave_errored",)
 # The extra backup after big changes (backup_activity, see big_change): at most one per ACTIVITY_GAP_S after the
 # keeper's last backup, and only when the settled autosave is at least ACTIVITY_TICKS of play (60 ticks a second)
-# past the last backup and its size changed by at least ACTIVITY_CHANGE of it (and ACTIVITY_MIN_BYTES).
+# past the last backup and its size changed by at least ACTIVITY_CHANGE of it (and ACTIVITY_MIN_BYTES). Measured: one more
+# building or belt piece is 450 to 830 bytes in the save, real saves grew 0.2 to 1.1 % an hour on average over their whole
+# play, and saves of 960 MB and 2 GB kept their size to the megabyte from autosave to autosave while nobody built.
 ACTIVITY_GAP_S = 15 * 60
 ACTIVITY_TICKS = 15 * 60 * 60
-ACTIVITY_CHANGE = 0.05
+ACTIVITY_CHANGE = 0.01
 ACTIVITY_MIN_BYTES = 1 << 20
 # Activity backups have their own few slots, on top of BACKUP_KEEP: a long building session never pushes out the
 # timed ones (and the start backup), so the history still reaches BACKUP_KEEP x BACKUP_EVERY back.

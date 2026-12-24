@@ -54,7 +54,7 @@ eq('poll: loading is fast', 2000, V.pollDelay(S('server-loading'), false));
 eq('poll: a job is fast', 2000, V.pollDelay(S('server-running', { job: { id: 1, running: true } }), false));
 eq('poll: a finished job is slow', 10000, V.pollDelay(S('server-running', { job: { id: 1, running: false } }), false));
 eq('poll: a switch now is fast', 2000, V.pollDelay(S('server-running', { world: { active: 'a', request: { to: 'b', when: 'now' } } }), false));
-eq('poll: a switch when idle is slow', 10000, V.pollDelay(S('server-running', { world: { active: 'a', request: { to: 'b', when: 'idle' } } }), false));
+eq('poll: a switch that waits is fast: the page says how far it is', 2000, V.pollDelay(S('server-running', { world: { active: 'a', request: { to: 'b', when: 'idle' } } }), false));
 eq('poll: a switch under way is fast', 2000, V.pollDelay(S('server-running', { world: { active: 'a', request: { to: 'b', journal: { step: 'picked' } } } }), false));
 eq('poll: no answer yet', 3000, V.pollDelay(null, false));
 
@@ -95,8 +95,7 @@ eq('banners: needs attention names the error', true, na[0].text.startsWith('b di
 const sf = V.banners(S('server-running', { world: { active: 'a', switch_failed: { world: 'b', back_to: 'a', error: 'b did not load' } } }));
 eq('banners: switch failed with dismiss', ['switch-failed', 'warn', ['dismiss']], [sf[0].id, sf[0].tone, sf[0].actions.map((a) => a.id)]);
 eq('banners: switch failed says where it went back to', true, sf[0].text.includes('went back to a'));
-eq('banners: switching', ['switching'], ids(V.banners(S('switching', { status: { state: 'switching', switching: 'two', detail: 'Saving' } }))));
-eq('banners: switching names the world', 'Switching to two', V.banners(S('switching', { status: { state: 'switching', switching: 'two' } }))[0].title);
+eq('banners: a switch has a line of its own (goingView)', [], ids(V.banners(S('switching', { status: { state: 'switching', switching: 'two', detail: 'Saving' } }))));
 eq('banners: read-only by host', ['readonly', 'info', []], (([b]) => [b.id, b.tone, b.actions])(V.banners(S('server-running', { auth: auth({ writable: false, why_readonly: 'host' }) }))));
 eq('banners: read-only by PIN offers the PIN', ['login'], V.banners(S('server-running', { auth: auth({ pin_set: true, writable: false, why_readonly: 'pin' }) }))[0].actions.map((a) => a.id));
 const sv = V.banners(S('server-running', { world: { active: 'a', save_override: { value: 'a', applied: true, at: now - 86400 } } }));
@@ -163,7 +162,8 @@ eq('banners: order', ['needs-attention', 'switch-failed', 'readonly'], ids(V.ban
     why('server-running', { job: { running: true, kind: 'backup' }, world: { active: 'a', request: { to: 'b', when: 'idle' } } }).ok]);
   eq('save and stop: names who is connected', [1, '2 players are connected and will be disconnected.'], [V.stopDialog(S('server-running')).text.length, V.stopDialog(S('server-running', { players: 2 })).text[1]]);
   const wait = S('stopped', { world: { active: 'main', request: { action: 'switch', to: 'two', when: 'idle' } } });
-  eq('stopped: a pending switch waits for the start, and can be cancelled', ['Switch to two: when the server starts.', true], [V.serverView(wait, now, null).pending.text, V.can(wait, 'cancel').ok]);
+  eq('stopped: a pending switch waits for the start, and can be cancelled', ['two is waiting to load', 'It waits until the server starts.', ['going-cancel'], true],
+    ((g) => [g.title, g.text, g.actions.map((a) => a.id), V.can(wait, 'cancel').ok])(V.goingView(wait, now)));
   eq('stopped: loading another save starts the server or waits', ['now', 'idle'], V.loadDialog({ id: 'two' }, S('stopped')).options.map((o) => o.when));
   eq('stopping: no load, no roll back', [false, false], [V.can(S('stopping'), 'load', { id: 'two' }).ok, V.can(S('stopping'), 'restore').ok]);
   eq('stopped: no restart is promised', 'The changes apply when the server starts.', V.restartBits(true, { when: 'idle' }, S('stopped'), true).restart.text);
@@ -188,14 +188,36 @@ eq('server: play time and players and port', ['12.3 h', 2, 8470], [srv.playTime,
 eq('server: disk lines', [{ label: 'Saves', text: '50.0 GB free of 100.0 GB', low: false }, { label: 'Backups', text: 'on the same disk as the saves' }], srv.disk);
 eq('server: versions', 'Image 1.1.0 · Game 0.10.35.29659 · Nebula 0.9.27', srv.versions);
 eq('server: no rows while running', 0, srv.rows.length);
-eq('server: no pending', null, srv.pending);
 const loading = V.serverView(S('server-loading', { players: null }), now, null);
 eq('server: loading shows the steps', [true, 'busy', null], [loading.rows.length > 0, loading.tone, loading.players]);
 eq('server: world from the state alone', { id: 'main', name: 'main', gameName: '' }, loading.world);
-eq('server: pending idle switch can be cancelled', { text: 'Switch to two: once nobody has been connected for 5 minutes.', cancel: true },
-  V.serverView(S('server-running', { world: { active: 'main', request: { action: 'switch', to: 'two', when: 'idle' } } }), now, list).pending);
-eq('server: pending restore', true, V.serverView(S('server-running', { world: { active: 'main', request: { action: 'restore', backup: 'main/2026-12-20_10-00-00_hourly_x', when: 'now' } } }), now, list).pending.text.startsWith('Roll back to 2026-12-20_10-00-00_hourly_x: now'));
-eq('server: a switch under way has no cancel', null, V.serverView(S('switching', { world: { active: 'main', request: { to: 'two', journal: {} } } }), now, list).pending);
+{ // the save on its way in: told without a gap from the request until players can join, on every tab (Matthew, 2026-12-24: minutes with no word)
+  const G = (s, world, x = {}, more = {}) => V.goingView({ now, status: { state: s, step_since: now - 65, ...x }, world, ...more }, now);
+  const req = { action: 'switch', to: 'two', when: 'idle' }, free = { players: { count: 0 } };
+  const g = (v) => v && [v.phase, v.to, v.title, v.text, v.time];
+  eq('going: nothing while a save just runs', null, G('server-running', { active: 'main' }, {}, free));
+  eq('going: waits, nobody on', ['waits', 'two', 'two is waiting to load', 'Nobody is connected. It starts within about 5 minutes, unless somebody joins.', ''], g(G('server-running', { active: 'main', request: req }, {}, free)));
+  eq('going: waits, players on', 'It waits until nobody has been connected for 5 minutes. 2 players are connected.', G('server-running', { active: 'main', request: req }, {}, { players: { count: 2 } }).text);
+  eq('going: load now or cancel while it waits', ['going-now', 'going-cancel'], G('server-running', { active: 'main', request: req }, {}, free).actions.map((a) => a.id));
+  eq('going: now, before the server has begun', ['loads', 'two', 'Loading two', 'Asking the server to save and restart...', ''], g(G('server-running', { active: 'main', request: { ...req, when: 'now' } })));
+  // The states server.sh goes through: the request goes once the switch is filed, pending_load stays until the game has loaded.
+  const coming = { active: 'two', previous: 'main', request: null, pending_load: { world: 'two', from: 'main' } };
+  eq('going: every step of a switch', [
+    ['loads', 'two', 'Loading two', 'Saving main before the switch to two...', '1 min 05 s'], ['loads', 'two', 'Loading two', 'Switching saves to two...', '1 min 05 s'],
+    ['loads', 'two', 'Loading two', 'Starting Steam...', '1 min 05 s'], ['loads', 'two', 'Loading two', 'Loading the save two (130 MB)...', '1 min 05 s'], null],
+  [G('switching', { active: 'main', request: { ...req, when: 'now' } }, { detail: 'Saving main before the switch to two' }), G('switching', { active: 'main', request: { ...req, journal: {} } }, { detail: 'Switching saves to two', switching: 'two' }),
+    G('server-starting', coming, { detail: 'Starting Steam' }), G('server-loading', coming, { detail: 'Loading the save two (130 MB)' }), G('server-running', { active: 'two' })].map(g));
+  eq('going: no buttons once it is under way', [[], []], [G('switching', { active: 'main', request: req }), G('server-loading', coming)].map((v) => v.actions));
+  eq('going: a start without a switch', ['The server is starting', 'Loading main'], ['server-starting', 'server-loading'].map((s) => G(s, { active: 'main' }, { detail: 'x' }).title));
+  const back = { action: 'restore', backup: 'main/2026-12-20_10-00-00_hourly_x', when: 'idle' };
+  eq('going: a roll back', [['waits', 'main', 'The roll back of main is waiting', ['going-cancel']], ['loads', 'main', 'Rolling back main', []]],
+    [G('server-running', { active: 'main', request: back }, {}, free), G('switching', { active: 'main', request: { ...back, journal: {} } })].map((v) => [v.phase, v.to, v.title, v.actions.map((a) => a.id)]));
+  eq('going: no answer yet', null, V.goingView(null, now));
+  const card = (s, world, more = free) => Object.fromEntries(V.worldCards(list, { now, status: { state: s }, world, ...more }).map((c) => [c.id, [c.badges[0], c.going]]));
+  eq('going: the cards say which save is next', [['RUNNING', ''], ['LOADS NEXT', 'waits']], ((c) => [c.main, c.two])(card('server-running', { active: 'main', request: req })));
+  eq('going: and which one closes and loads', [['CLOSING', ''], ['LOADING', 'loads']], ((c) => [c.main, c.two])(card('switching', { active: 'main', request: req })));
+  eq('going: a start loads the running save', ['LOADING', 'loads'], card('server-loading', { active: 'main' }).main);
+}
 eq('server: needs attention is red', 'bad', V.serverView(S('needs-attention'), now, list).tone);
 eq('server: nothing reported yet', 'Waiting for the server', V.serverView(S(null), now, null).title);
 
@@ -241,7 +263,9 @@ eq('load: idle first and checked', ['idle', true], [ld.options[0].when, ld.optio
 eq('load: now names the players', 'Now (3 players will be disconnected)', ld.options[1].label);
 eq('load: large save note', true, ld.text.includes('large save'));
 eq('load: confirm text', '1 player is connected and will be disconnected. Load now anyway?', ld.confirmNow(1));
-eq('load: nobody on', 'Now', V.loadDialog(list.worlds[2], ok).options[1].label);
+eq('load: nobody on: now comes first and is chosen', [['now', 'Now (nobody is connected)', true], ['idle', 'Once nobody has been connected for 5 minutes', false]],
+  V.loadDialog(list.worlds[2], S('server-running', { players: { count: 0 } })).options.map((o) => [o.when, o.label, o.checked]));
+eq('load: not known who is on: not at once', ['idle', true], ((o) => [o.when, o.checked])(V.loadDialog(list.worlds[2], S('server-loading', { players: null })).options[0]));
 // No game runs while the server waits: nothing to wait for or to save first, so there is one choice.
 for (const [state, text, label] of [
   ['needs-attention', 'No save is running. The server starts with two now.', 'Start the server with it now'],
@@ -249,15 +273,14 @@ for (const [state, text, label] of [
   eq(`load: ${state}: one choice`, [text, [{ when: 'now', label, checked: true }]], ((d) => [d.text, d.options])(V.loadDialog({ id: 'two' }, S(state))));
 }
 { // what the Roll back dialog promises is what dsp-backup does: previous/ only for a save that is not running, a backup only with backups on
-  const b = { world: 'two', worldName: 'Two', when: 'yesterday 10:00' }, end = ' To keep playing the newer save, use Restore as a copy instead.';
-  eq('roll back: a save that is not running', "This puts Two back to yesterday 10:00. What came after is replaced; a copy of it is kept in the save's previous/ folder." + end, V.rollBackText(b, ok, 12));
-  eq('roll back: the same with backups off', V.rollBackText(b, ok, 12), V.rollBackText(b, ok, 0));
-  const run = { ...b, running: true };
-  eq('roll back: the running save', 'This puts Two back to yesterday 10:00. What came after is replaced; the newest save is backed up first. This save is running: the server restarts for it.' + end, V.rollBackText(run, ok, 12));
-  eq('roll back: the running save, backups off', 'This puts Two back to yesterday 10:00. What came after is replaced. Backups are off, so the newest save is not backed up first. This save is running: the server restarts for it.' + end, V.rollBackText(run, ok, 0));
-  for (const s of ['stopped', 'needs-attention', 'waiting-for-nebula']) {
-    eq(`roll back: ${s}, no restart is promised`, 'This puts Two back to yesterday 10:00. What came after is replaced; the newest save is backed up first.' + end, V.rollBackText(run, S(s), 12));
-  }
+  const b = { world: 'two', worldName: 'Two', when: 'yesterday 10:00' }, run = { ...b, running: true };
+  const all = 'Two goes back to this backup: yesterday 10:00. Everything built after that is undone.', backed = ' What you have now is backed up first, so you can come back to it from this list.';
+  eq('roll back: a save that is not running, backups on or off', [0, 12].map(() => `${all} What the save has now is kept in its previous/ folder.`), [0, 12].map((keep) => V.rollBackText(b, ok, keep)));
+  eq('roll back: the running save', `${all}${backed} The server restarts to load it.`, V.rollBackText(run, ok, 12));
+  eq('roll back: the running save, backups off', `${all} Backups are off, so what you have now is NOT backed up first. The server restarts to load it.`, V.rollBackText(run, ok, 0));
+  for (const s of ['stopped', 'needs-attention', 'waiting-for-nebula']) eq(`roll back: ${s}, no restart is promised`, all + backed, V.rollBackText(run, S(s), 12));
+  eq('backups: the two ways, and a backup first only where there is one', [true, false, false, true], [V.backupWays(true, 12), V.backupWays(true, 0), V.backupWays(false, 12)].map((w) => w[0][1].endsWith('What you have now is backed up first.'))
+    .concat(V.backupWays(true, 0)[0][1].endsWith('Backups are off, so what you have now is not backed up first.')));
 }
 
 eq('delete: how long the trash keeps it', ['after 14 days', 'after 14 days', 'after 1 day', 'at the next start'].map((x) =>
@@ -301,6 +324,15 @@ eq('import: nothing', [], V.importRows({ sets: [] }));
   eq('import now: no name typed: the file\'s', 'Importing mm...', V.importNow(J({ running: true, save: '' }), scan).text);
   eq('import now: one of that name in the other folder keeps its row', 5, names({ ...run, source: 'save-folder' }).length);
   eq('import now: done', { tone: 'ok', text: 'Imported as save my-mm.', id: 7 }, V.importNow(J(), scan));
+  // Imported to be loaded: the line goes on with it until players can join (it said "Loading it was requested." and no more).
+  const loads = J({ result: { ok: true, id: 'my-mm', load: { signalled: false } } });
+  const at = (s, world, x = {}) => V.importNow(loads, scan, { now, status: { state: s, ...x }, world, players: { count: 0 } });
+  eq('import now: to be loaded: every step until it runs', [
+    ['busy', 'Imported as save my-mm. Nobody is connected. It starts within about 5 minutes, unless somebody joins.'],
+    ['busy', 'Imported as save my-mm. Loading it now...'], ['busy', 'Imported as save my-mm. Loading it now...'],
+    ['ok', 'Imported as save my-mm. It is loaded: players can join.'], ['ok', 'Imported as save my-mm.']],
+  [at('server-running', { active: 'old', request: { to: 'my-mm', when: 'idle' } }), at('switching', { active: 'old', request: { to: 'my-mm', when: 'now' } }),
+    at('server-loading', { active: 'my-mm', pending_load: { world: 'my-mm', from: 'old' } }), at('server-running', { active: 'my-mm' }), at('server-running', { active: 'old' })].map((x) => [x.tone, x.text]));
   // Imported, but the load asked for with it was refused: that is told, never "Not imported".
   const unloaded = (error, message) => J({ result: { ok: true, id: 'my-mm', load_error: { error, message } } });
   const players = unloaded('players-connected', '2 player(s) are connected; they are disconnected by a switch now');
@@ -428,9 +460,9 @@ eq('job: running', ['Import: mysave', true, false, 'busy'], ((j) => [j.title, j.
 eq('job: import done', 'Imported as save iron-belt.', V.jobView({ id: 1, kind: 'import', label: 'x', running: false, exit: 0, result: { ok: true, id: 'iron-belt' } }).text);
 eq('job: backup done', 'Made 2026-12-20_10-00-00_manual_x.', V.jobView({ id: 2, kind: 'backup', label: 'now', running: false, exit: 0, result: { ok: true, backup: '2026-12-20_10-00-00_manual_x', skipped: '' } }).text);
 eq('job: backup skipped', 'No backup made: backups are off.', V.jobView({ id: 2, kind: 'backup', label: 'now', running: false, exit: 0, result: { ok: true, backup: null, skipped: 'backups are off' } }).text);
-eq('job: restore as new', 'Restored as a copy: the save x-restored. Load it from Saves.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'x-restored', from_world: 'x' } }).text);
+eq('job: restore as new', 'Made the new save x-restored from the backup. Load it from the Saves tab.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'x-restored', from_world: 'x' } }).text);
 eq('job: restore over, done', 'Rolled back two.', V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'two', world: 'two', done: true } }).text);
-eq('job: restore over, requested', true, V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'main', world: 'main', done: false } }).text.startsWith('Rolling back main is requested'));
+eq('job: restore over, requested', true, V.jobView({ id: 3, kind: 'restore', label: 'b', running: false, exit: 0, result: { ok: true, id: 'main', world: 'main', done: false } }).text.startsWith('The backup is ready; the server restarts to roll back main'));
 const jf = V.jobView({ id: 4, kind: 'import', label: 'x', running: false, exit: 2, result: { ok: false, error: 'no-room', message: 'not enough room for 12 GB' } });
 eq('job: failed', ['bad', 'not enough room for 12 GB', 'no-room', true], [jf.tone, jf.text, jf.error, jf.canDismiss]);
 eq('job: players connected passes the count', 3, V.jobView({ id: 5, kind: 'restore', label: 'b', running: false, exit: 4, result: { ok: false, error: 'players-connected', players: 3 } }).players);
@@ -527,7 +559,7 @@ eq('wording: needs attention', ['No save could be loaded', 'Saves'], (([b]) => [
 eq('wording: id rule', true, V.ID_RULE.startsWith("A save's id"));
 eq('wording: backups filter', 'All saves', g.options[g.options.length - 1].label);
 eq('wording: keep per save', true, sv2.backups[3].help.startsWith('Per save'));
-eq('wording: switching', 'Switching saves', V.banners(S('switching', { status: { state: 'switching' } }))[0].title);
+eq('wording: switching', 'Switching saves', V.goingView({ now, status: { state: 'switching' } }, now).title);
 {
   // Every string the views give the page, but ids, names from the test data and the API's own keys.
   const texts = [];

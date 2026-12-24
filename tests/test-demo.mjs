@@ -228,7 +228,7 @@ const isStopped = (s) => s.status.state === 'stopped';
   await stop();
   await post(ask, 'worlds/load', { id: 'quarantine-zone' });
   let s = (await ask({ wait: 120, path: '/api/state' })).json;
-  eq('stopped: a save only chosen waits', [true, 'Switch to quarantine-zone: when the server starts.'], [isStopped(s), V.serverView(s, s.now, null).pending.text]);
+  eq('stopped: a save only chosen waits', [true, 'quarantine-zone is waiting to load'], [isStopped(s), V.goingView(s, s.now).title]);
   await post(ask, 'start');
   s = await until('stopped: the chosen save', ask, running);
   eq('stopped: the chosen save', ['quarantine-zone', null], [s.world.active, s.world.request]);
@@ -487,7 +487,7 @@ for (const seconds of [1, 12]) {
   eq('import and load now: players are on, so it asks', [true, 'Players are connected'], [dlg.open, dlg.querySelector('form').children[0].textContent]);
   await send();
   await page.run(10);
-  eq('import and load now: imported, and it loads', ['Imported as save paper-lantern. Loading it was requested.', 'switching'],
+  eq('import and load now: imported, and it loads', ['Imported as save paper-lantern. Loading it now...', 'switching'],
     [page.$('tab-saves').querySelector('.now-text').children[0].textContent, page.demo.status.state]);
   page.close();
 }

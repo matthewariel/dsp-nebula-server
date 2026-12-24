@@ -108,7 +108,7 @@ export function pollDelay(state, hidden) {
   const calm = ['server-running', 'needs-attention', 'waiting-for-nebula', 'stopped'];
   const job = state.job && state.job.running;
   const req = state.world && state.world.request;
-  if (job || busySwitch(state) || (state.stop && state.stop.asked) || (req && req.when === 'now') || !calm.includes(st(state))) return 2000;
+  if (job || busySwitch(state) || (state.stop && state.stop.asked) || (req && (req.when === 'now' || st(state) === 'server-running')) || !calm.includes(st(state))) return 2000;
   return 10000;
 }
 
@@ -283,11 +283,6 @@ export function banners(state, hidden, nowMs) {
       text: `${f.error || ''}${f.back_to ? ` The server went back to ${f.back_to}.` : ''}`.trim(),
       actions: [{ id: 'dismiss', label: 'Dismiss' }] });
   }
-  if (busySwitch(state)) {
-    const to = (state.status && state.status.switching) || (w.request && w.request.to) || '';
-    out.push({ id: 'switching', tone: 'busy', title: to ? `Switching to ${to}` : 'Switching saves',
-      text: (state.status && state.status.detail) || 'Saving the game, then loading the next save.', actions: [] });
-  }
   const a = state.auth || {};
   if (a.why_readonly) {
     out.push({ id: 'readonly', tone: 'info', title: 'Read-only', text: READONLY[a.why_readonly] || '',
@@ -310,6 +305,40 @@ export function banners(state, hidden, nowMs) {
   return out;
 }
 
+// The save that is on its way in, from the request until the game has loaded it, or null. The page shows it on every tab and
+// keeps it in view: a load takes a minute or more, and the button for it may be far down the page.
+//   phase  'waits' (for the players to leave, or for a start of the server) or 'loads'
+//   to     the save's id, '' when it is not known
+//   text   what happens now, or what it waits for; time: how long it has taken so far
+// status.switching is only set while the switch itself is carried out; world.pending_load from there until the game has loaded.
+const LOADS = ['switching', 'server-starting', 'server-loading', 'update-check', 'backup'];
+const LOAD_HINT = 'Usually about a minute; a large save takes a few.';
+export function goingView(state, now) {
+  const s = st(state), w = (state && state.world) || {}, status = (state && state.status) || {};
+  const req = w.request || null, coming = (w.pending_load && w.pending_load.world) || '';
+  const back = !!req && req.action === 'restore';
+  const from = back ? String(req.backup || '').split('/') : [];
+  const asked = status.switching || (req && req.to) || (from.length > 1 ? from[0] : '');
+  if (LOADS.includes(s) || (req && req.journal)) {
+    const to = asked || coming || w.active || '', begun = status.step_since;
+    return { phase: 'loads', to, tone: 'busy',
+      title: back ? `Rolling back${to ? ` ${to}` : ''}` : to && (asked || coming || s === 'server-loading') ? `Loading ${to}` : s === 'switching' ? 'Switching saves' : 'The server is starting',
+      text: `${(status.detail || 'Saving the game, then loading the next save').replace(/[\s.…]+$/, '')}...`,
+      time: finite(begun) && begun > 0 && now >= begun - 5 ? duration(now - begun) : '', hint: LOAD_HINT, actions: [] };
+  }
+  if (!req) return null;
+  if (req.when === 'now' && s === 'server-running') {
+    return { phase: 'loads', to: asked, tone: 'busy', title: back ? `Rolling back${asked ? ` ${asked}` : ''}` : `Loading ${asked}`,
+      text: 'Asking the server to save and restart...', time: '', hint: LOAD_HINT, actions: [] };
+  }
+  const n = playerCount(state);
+  const text = s !== 'server-running' ? 'It waits until the server starts.'
+    : n ? `It waits until nobody has been connected for 5 minutes. ${n} player${n === 1 ? ' is' : 's are'} connected.`
+      : 'Nobody is connected. It starts within about 5 minutes, unless somebody joins.';
+  return { phase: 'waits', to: asked, tone: 'busy', title: back ? `The roll back${asked ? ` of ${asked}` : ''} is waiting` : `${asked} is waiting to load`,
+    text, time: '', hint: '', actions: [...(!back && asked && s === 'server-running' ? [{ id: 'going-now', label: 'Load now' }] : []), { id: 'going-cancel', label: 'Cancel' }] };
+}
+
 // The note over the tabs while the container gives no answer: what they show is from its last one.
 export function lostBanner(state, now) {
   return { id: 'lost', tone: 'warn', title: 'No answer from the container',
@@ -330,14 +359,6 @@ export function serverView(state, now, list) {
   const run = worlds.find((x) => x.running) || null;
   const id = w.active || (status && status.world) || '';
   const save = run && run.save;
-  const req = w.request;
-  let pending = null;
-  if (req && !req.journal) {
-    const what = req.action === 'restore' ? `Roll back to ${String(req.backup || '').split('/').pop()}`
-      : `Switch to ${req.to}`;
-    pending = { text: `${what}: ${s === 'stopped' ? 'when the server starts' : req.when === 'now' ? 'now' : 'once nobody has been connected for 5 minutes'}.`,
-      cancel: true };
-  }
   const disk = [];
   const d = (state && state.disk) || {};
   for (const [k, label] of [['saves', 'Saves'], ['backups', 'Backups']]) {
@@ -368,7 +389,6 @@ export function serverView(state, now, list) {
     lastSave: save && save.save_time_utc ? save.save_time_utc : '',
     players: playerCount(state),
     port: joinPort(state),
-    pending,
     disk,
     versions: [['Image', v.image], ['Game', v.game], ['Nebula', v.nebula]].filter((x) => x[1])
       .map(([k, x]) => `${k} ${x}`).join(' · '),
@@ -873,9 +893,13 @@ export function worldCards(list, state) {
   const worlds = ((list && list.worlds) || []).slice();
   worlds.sort((a, b) => (b.running - a.running) || String(a.name).localeCompare(String(b.name)));
   const now = (state && state.now) || Date.now() / 1000;
+  const going = goingView(state, now), s = st(state);
   return worlds.map((x) => {
     const badges = [];
-    if (x.running) badges.push(st(state) === 'stopped' || waits(state) ? 'CURRENT' : 'RUNNING');
+    const next = !!going && going.to === x.id && going.phase;
+    if (next) badges.push(next === 'loads' ? 'LOADING' : 'LOADS NEXT');
+    // The save the game had until now closes during a switch; at a start of the server its own save loads.
+    else if (x.running) badges.push(s === 'stopped' || waits(state) ? 'CURRENT' : s === 'switching' || s === 'stopping' ? 'CLOSING' : s === 'server-running' || !s ? 'RUNNING' : 'LOADING');
     if (x.large) badges.push('large save');
     if (!x.has_save) badges.push('new game');
     const lines = facts(x.save);
@@ -889,6 +913,7 @@ export function worldCards(list, state) {
       name: x.name || x.id,
       gameName: x.save && x.save.game_name && x.save.game_name !== x.name ? x.save.game_name : '',
       running: !!x.running,
+      going: next || '',
       badges,
       lines,
       load: can(state, 'load', x),
@@ -916,14 +941,14 @@ export function loadDialog(world, state) {
     options: [{ when: 'now', label: nebula ? 'Once the server starts (it still waits for Nebula)' : 'Start the server with it now', checked: true }],
     confirmNow: () => '' };
   }
+  // With nobody on there is nobody to wait for: now comes first.
+  const free = playerCount(state) === 0;
+  const idle = { when: 'idle', label: 'Once nobody has been connected for 5 minutes', checked: !free };
+  const at = { when: 'now', label: free ? 'Now (nobody is connected)' : n ? `Now (${n} player${n === 1 ? '' : 's'} will be disconnected)` : 'Now', checked: free };
   return {
     title: `Load ${world.name || world.id}`,
-    text: `The server saves the game it runs now and restarts with ${world.id}.`
-      + (world.large ? ' It is a large save: loading takes a few minutes.' : ''),
-    options: [
-      { when: 'idle', label: 'When nobody is connected (5 minutes without players)', checked: true },
-      { when: 'now', label: n ? `Now (${n} player${n === 1 ? '' : 's'} will be disconnected)` : 'Now', checked: false },
-    ],
+    text: `The server saves the game it runs now and restarts with ${world.id}. ${world.large ? 'It is a large save: loading takes a few minutes.' : 'That takes about a minute.'}`,
+    options: free ? [at, idle] : [idle, at],
     // Asked again when the server answers players-connected.
     confirmNow: (players) => `${players} player${players === 1 ? ' is' : 's are'} connected and will be disconnected. `
       + 'Load now anyway?',
@@ -933,12 +958,22 @@ export function loadDialog(world, state) {
 // What rolling a save back to backup B does, for its dialog. KEEP: Backups to keep (0: backups are off). Only a save that
 // is not running gets a copy in previous/ (dsp-backup, restore_over); for the running one its newest save is backed up.
 export function rollBackText(b, state, keep) {
-  const before = b.running
-    ? (keep === 0 ? 'What came after is replaced. Backups are off, so the newest save is not backed up first.'
-      : 'What came after is replaced; the newest save is backed up first.')
-      + (st(state) === 'stopped' || waits(state) ? '' : ' This save is running: the server restarts for it.')
-    : "What came after is replaced; a copy of it is kept in the save's previous/ folder.";
-  return `This puts ${b.worldName || b.world} back to ${b.when}. ${before} To keep playing the newer save, use Restore as a copy instead.`;
+  const kept = !b.running ? "What the save has now is kept in its previous/ folder."
+    : keep === 0 ? 'Backups are off, so what you have now is NOT backed up first.'
+      : 'What you have now is backed up first, so you can come back to it from this list.';
+  const restart = !b.running || st(state) === 'stopped' || waits(state) ? '' : ' The server restarts to load it.';
+  return `${b.worldName || b.world} goes back to this backup: ${b.when}. Everything built after that is undone. ${kept}${restart}`;
+}
+
+// What the two buttons of a backup do, above the list. RUNNING: the list is the running save's; KEEP: Backups to keep.
+export const ROLL_BACK = 'Roll back to this backup';
+export const NEW_FROM = 'Make a new save from it';
+export function backupWays(running, keep) {
+  return [
+    [ROLL_BACK, 'Your save goes back to how it was then, and everything built after that is undone.'
+      + (running ? keep === 0 ? ' Backups are off, so what you have now is not backed up first.' : ' What you have now is backed up first.' : '')],
+    [NEW_FROM, 'The backup is added to the Saves tab as a save of its own. The save you play now stays as it is.'],
+  ];
 }
 
 // What the Delete dialog says. DAYS: Deleted saves kept (0: the next start empties the trash).
@@ -993,10 +1028,19 @@ const notImported = (job) => `Not imported: ${jobView(job).text.replace(/([^.!?]
 
 // The line above those rows, where the row of the save was: the import that runs, or how it ended. { tone, text, id }
 // (id: the job, once it can be dismissed), or null. A failed one whose row is back is told there.
-export function importNow(job, scan) {
+// STATE: an import that was to be loaded says how far that is.
+export function importNow(job, scan, state) {
   if (!importOf(job)) return null;
   if (job.running) return { tone: 'busy', text: `Importing ${job.save || job.label}...`, id: null };
-  if (jobOk(job)) return (({ tone, text }) => ({ tone, text, id: job.id }))(jobView(job));
+  if (jobOk(job)) {
+    const { tone, text } = jobView(job), r = job.result || {}, w = (state && state.world) || {};
+    if (!r.load || r.load_error) return { tone, text, id: job.id };
+    const going = goingView(state, state && state.now);
+    if (going && going.to === r.id) {
+      return { tone: 'busy', id: job.id, text: `${text} ${going.phase === 'loads' ? 'Loading it now...' : going.text}` };
+    }
+    return { tone, id: job.id, text: w.active === r.id && st(state) === 'server-running' ? `${text} It is loaded: players can join.` : text };
+  }
   return importRows(scan, job).some((r) => r.error) ? null : { tone: 'bad', text: notImported(job), id: job.id };
 }
 
@@ -1171,16 +1215,18 @@ export function keepEstimate({ list, world, active, name, keep, extras, compress
 }
 
 const COMPRESSION = ['0: off, full-size copies', '1: fast, 35-75% smaller',
-  '2: balanced (default), 40-80% smaller', '3: strong, 1-2% smaller, slows the game more',
-  '4: smallest, minutes per GB'];
+  '2: balanced (default), 40-80% smaller', '3: barely smaller than 2, 3-4 times the CPU work',
+  '4: 10-15% smaller than 2, over 50 times the CPU work'];
 const SETTING_ROWS = [
   ['backups_on', 'Backups', 'bool', 'While the server runs, at every start and before updates.'],
   ['backup_activity', 'Extra backup after big changes', 'bool', 'One more between the timed ones, after a lot of '
-    + 'building: the save changed by 5% or more. At most one every 15 minutes; the newest 3 are kept as extras.'],
+    + 'building or tearing down: the save changed by 1%, and at least 1 MB (roughly 2,000 buildings and belt pieces, more on a large save). '
+    + 'At most one every 15 minutes; the newest 3 are kept as extras.'],
   ['backup_every', 'Back up every (minutes)', 'number', 'Taken right after the game\'s own autosave. 0: only at start '
     + 'and before updates.'],
   ['backup_keep', 'Backups to keep', 'number', 'Per save; the newest one before an update is kept as well.'],
-  ['backup_compression', 'Compression', 'choice', '2 is best for almost everyone. 3 and 4 slow a busy game more and save little space. '
+  ['backup_compression', 'Compression', 'choice', '2 is best for almost everyone. 3 and 4 use far more CPU for little gain, and that can slow the game: '
+    + '3 needs 3-4 times the work for files 2-4% smaller, 4 over 50 times for 10-15%. '
     + 'Applies from the next backup.'],
   ['backup_threads', 'Compression threads', 'threads', 'More threads finish big saves sooner, at the lowest priority. '
     + 'Auto: a quarter of the container\'s CPU threads, 1 to 8 (1 with a CPU limit). Compression 3 uses at most 16, 4 at most 4.'],
@@ -1337,8 +1383,9 @@ const SERVER_CARDS = [
       + 'update once nobody has been connected for 5 minutes. 0: only at a start.'],
     ['nebula_version', 'Nebula version', 'version', 'Newest: kept up to date. A pinned version stays; the game then '
       + 'stays on the version that Nebula is made for.'],
-    ['update_notices', 'Tell me about important updates', 'bool', 'Looks at this project\'s page on GitHub twice a day. '
-      + 'Nothing about you or your server is sent. The container is never updated by itself.'],
+    ['update_notices', 'Show important notices here', 'bool', 'If your version has a serious bug or is far out of date, a message about it '
+      + 'shows up on this page. For that the server reads a small public file on this project\'s GitHub page twice a day. There is nothing to '
+      + 'sign up for, nothing about your server is sent, and nothing gets updated by itself.'],
   ]],
   ['advanced', 'Advanced', [
     ['stop_wait', 'Stop wait (seconds)', 'number', 'How long a stop waits for the exit save. 90 fits a stop timeout '
@@ -1514,10 +1561,10 @@ export function jobView(job, tab) {
   let text;
   if (jobOk(job)) {
     if (job.kind === 'backup') text = r.backup ? `Made ${r.backup}.` : `No backup made: ${r.skipped || 'see the log'}.`;
-    else if (job.kind === 'import') text = `Imported as save ${r.id}.${r.load_error ? notLoaded(r.load_error) : r.load ? ' Loading it was requested.' : ''}`;
+    else if (job.kind === 'import') text = `Imported as save ${r.id}.${r.load_error ? notLoaded(r.load_error) : ''}`;
     else if (job.kind === 'restore') {
-      text = !r.world ? `Restored as a copy: the save ${r.id}. Load it from Saves.` : r.done ? `Rolled back ${r.world}.`
-        : `Rolling back ${r.world} is requested; the server restarts for it as chosen.`;
+      text = !r.world ? `Made the new save ${r.id} from the backup. Load it from the Saves tab.` : r.done ? `Rolled back ${r.world}.`
+        : `The backup is ready; the server restarts to roll back ${r.world}.`;
     }
     else if (job.kind === 'verify') text = `OK: ${r.files} files checked.`;
     else if (job.kind === 'move') text = movedText(r);

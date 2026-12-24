@@ -10,6 +10,6 @@ export const PLACES = {
   picker: '#upload-input',
   drop: '.drop',
   sending: '.upload button',               // Cancel: next to a file that waits or is sent
-  pending: '.card.pending > p',
+  pending: '#going .going-text p',
   settings: '#tab-settings .card > p',
 };

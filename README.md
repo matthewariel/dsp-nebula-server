@@ -162,17 +162,20 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
 - **Server:** the join address (the address and port players type, big, with *Copy*), then three cards: *Game speed* (with a small trend line of this run), *Save* (the running save, its seed,
   stars, size and last autosave, free disk space) and *Players* (how many are connected). Under them the server
   log (the newest lines, read-only, with *Pause*, *Download logs*, *Back up save now* and *Save and stop*; while the server starts, stops or switches, a live line at its end says what it does and
-  for how long). A pending switch or restore shows above the
-  cards, with *Cancel*. *Save and stop* saves the game and stops the server, but not the container: see
+  for how long). *Save and stop* saves the game and stops the server, but not the container: see
   [Save and stop](#save-and-stop).
 - **Saves:** one card per save (in-game name, seed, stars, Dark Fog, play time, size, mods with data in the save)
   with *Load*, *Rename* and *Delete*, *New save*, and the import panel for saves from your PC (drop the save on the
   page, or copy its files into the import folder).
 - **Backups:** the backup settings (on or off, how often, how many, compression) with a live estimate of the disk space, and
-  the backups of each save, newest first, with *Restore as a copy*, *Roll back* and *Check file*.
+  the backups of each save, newest first, with *Roll back to this backup*,
+  *Make a new save from it* and *Check file*.
 - **Settings:** every other setting, in cards: *Game* (worker threads, game port, Steam offline mode, extra mods),
   *Multiplayer* (join password, player commands; see [Player commands and passwords](#player-commands-and-passwords)),
   *Updates*, *Advanced*, *Access* (the PIN), and the versions. See [Settings](#settings).
+
+While a save is being loaded, or waits for the players to leave, a line at the top of every tab says so until players can join: what
+happens now and for how long, or what it waits for, with *Load now* and *Cancel*.
 
 The header shows the address, the game port (*Settings > Game > Game port*), how long the game has run and when the next backup is due on the
 left; on the right the image version (*dsp-nebula 1.2.0*), the Nebula and game versions, and the status:
@@ -557,9 +560,10 @@ saves/
 - **The same by hand (no WebUI):** copy the files into `saves/import/` and restart the container: each good save
   becomes a save of its own and the log names it. If there was none yet, the new one runs. Refused files go to
   `import/rejected/` with a `.why.txt`.
-- **Switch saves, with the WebUI:** *Saves* > *Load* on a save's card > *When nobody is connected* (the default:
-  after 5 minutes without players) or *Now* (it asks again when players would be disconnected). A pending switch
-  can be cancelled on the *Server* tab.
+- **Switch saves, with the WebUI:** *Saves* > *Load* on a save's card > *Now* or *Once nobody has been
+  connected for 5 minutes*. With nobody on, *Now* is chosen already; with players on, the other one is, and *Now* asks again
+  before it disconnects them. A line at the top of the page shows each step until the save is loaded. While it still waits,
+  *Load now* and *Cancel* are there too.
 - **The same by hand:** with Compose or `docker run`, set `SAVE` to a save's id and start: it is applied once, so
   you do not have to clear it again (the WebUI shows a note while it is set). Or in the container's console: `dsp-backup world load <id>` (add
   `--now` to switch at once). If the new save does not load, the server switches back by itself and shows why on
@@ -695,7 +699,9 @@ are kept, plus the newest one made before an update. *Backup settings* on the We
   names its autosaves `_autosave_errored`; those are backed up too.
 - **Extra backup after big changes.** On by default (*Backups > Backup settings*). Between the timed backups,
   the server takes one more right after an autosave when, since the last backup, the game has run for 15 minutes
-  or more and the save grew or shrank by 5 % or more (at least 1 MB): a lot of building, or tearing down. It is
+  or more and the save grew or shrank by 1 % or more (at least 1 MB): a lot of building, or tearing down. One more
+  building or belt piece is about 0.45-0.85 KB in the save, so 1 MB is roughly 1,200 to 2,300 of them, and 1 % of a 500 MB
+  save 6,000 to 11,000. While nobody builds, even the size of a large save hardly moves. The backup is
   named `activity` and shown as *after big changes*. The newest 3 of these are kept on top of *Backups to keep*, so
   a long building session never pushes out the timed backups or the one from the start, and it never delays the
   next timed backup. If a backup was skipped because the disk is full, no extra ones are tried until a backup works
@@ -773,10 +779,10 @@ are kept, plus the newest one made before an update. *Backup settings* on the We
 With the WebUI: *Backups*, pick the save, then on a backup (newest first, in your PC's own time; *12 h* / *24 h* picks
 the clock):
 
-- *Restore as a copy* (safe): the backup becomes a separate save next to the current one, under the name you type or
+- *Make a new save from it*: the backup becomes a separate save next to the current one, under the name you type or
   `<id>-restored-<time>`; nothing running changes. Good for looking at an old state, or for taking back one mistake
   without losing newer play. Load it from *Saves* when you like.
-- *Roll back*: puts that save back to that moment. What came after is replaced. For the running save the newest
+- *Roll back to this backup*: puts that save back to that moment. What came after is replaced. For the running save the newest
   progress is backed up first (unless backups are off), and the server restarts for it, when nobody is connected or now,
   as you choose (*Now* asks again when players would be disconnected). For another save a copy of what it had goes to its
   `previous/` folder. The backup you go back to is not deleted for the new one, so there can be one more than *Backups to keep* until the next backup.
@@ -915,7 +921,7 @@ it reads one small file, [notices.json](notices.json), from this project's page 
 - **What GitHub sees:** a request for that file, with your server's IP address, as with any download. Nothing about
   you, your server or its version is sent.
 - **What it can do:** show words, nothing else. It never updates, restarts or changes anything.
-- **Turn it off:** *Settings > Updates > Tell me about important updates*, or start with `UPDATE_NOTICES=off` (a
+- **Turn it off:** *Settings > Updates > Show important notices here*, or start with `UPDATE_NOTICES=off` (a
   first value, as with the other settings; with `ENV_WINS=on` it counts at every start). Then
   nothing is asked and nothing is shown. It is separate from *Automatic updates*, which is about the game, Nebula
   and the mods.

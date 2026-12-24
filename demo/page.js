@@ -100,7 +100,7 @@ function hints() {
     else if (box && box.nextElementSibling && box.nextElementSibling.classList.contains('demo-hint')) box.nextElementSibling.remove();
   };
   const waiting = find('pending');
-  if (waiting && waiting.textContent.includes('once nobody')) soon(waiting);
+  if (waiting && /nobody has|Nobody is/.test(waiting.textContent)) soon(waiting);
   // Every card with a changed setting tells of the restart: the note once.
   soon(findAll('settings').find((x) => x.textContent.startsWith('Restart requested') && x.textContent.includes('once nobody')));
 }

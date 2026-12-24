@@ -8,7 +8,7 @@ import {
   headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
   liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, setClock, stopDialog,
-  rollBackText, lostBanner, deleteText,
+  rollBackText, lostBanner, deleteText, goingView, backupWays, ROLL_BACK, NEW_FROM
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -330,6 +330,7 @@ function renderTabs() {
   $('login-btn').hidden = !(a.pin_set && !a.authed);
   $('logout-btn').hidden = !(a.pin_set && a.authed);
   drawBanners('banners', [...(lost ? [lostBanner(state, now())] : []), ...banners(state, noticesHidden, Date.now())]);
+  drawGoing();
   // The Server log sits under the Server tab, outside it: the tab is redrawn, the log keeps its place.
   const sl = $('server-log');
   if (!sl.firstChild) sl.append(logCard());
@@ -488,10 +489,6 @@ function drawServer() {
     out.push(h('div', { class: `card state ${v.tone}` },
       h('h2', {}, v.title), h('p', {}, v.text), time ? h('p', { class: 'muted live-clock' }, time) : null,
       v.rows.length ? h('ol', { id: 'track-tabs', class: 'track' }, trackRows(t, time)) : null));
-  }
-  if (v.pending) {
-    out.push(h('div', { class: 'card pending' }, h('p', {}, v.pending.text),
-      disabledBtn('Cancel', can(state, 'cancel'), () => run(() => post('/api/worlds/cancel', {}), 'Cancelled.'))));
   }
   out.push(jobCard());
   if (v.stopHint) {
@@ -747,9 +744,9 @@ function drawWorlds() {
   if (!lists.worlds) out.push(h('p', { class: 'muted' }, 'Loading…'));
   else if (!cards.length) out.push(h('p', { class: 'muted' }, 'No saves yet. The server makes one at its first start.'));
   for (const c of cards) {
-    out.push(h('div', { class: `card world${c.running ? ' running' : ''}` },
+    out.push(h('div', { class: `card world${c.going ? ' going' : c.running ? ' running' : ''}` },
       h('div', { class: 'world-head' }, h('b', {}, c.name), c.name !== c.id ? h('code', {}, c.id) : null,
-        c.badges.map((b) => h('span', { class: `badge ${b === 'RUNNING' ? 'ok' : ''}` }, b))),
+        c.badges.map((b) => h('span', { class: `badge ${b === 'RUNNING' ? 'ok' : ['LOADING', 'LOADS NEXT', 'CLOSING'].includes(b) ? 'warn' : ''}` }, b))),
       c.gameName ? h('p', { class: 'muted' }, `In-game name: ${c.gameName}`) : null,
       h('ul', { class: 'lines' }, c.lines.map((l) => h('li', {}, l))),
       h('div', { class: 'actions' },
@@ -771,20 +768,51 @@ async function newWorld() {
   if (r && r.ok) note(`Made ${r.id || v.id}.`, 'ok');
 }
 
-async function loadWorld(c, imported) {
+// Asks for the load of save ID; with players on, "now" is asked again. Null when that was a no.
+async function sendLoad(id, when, confirmNow) {
+  const send = (force) => post('/api/worlds/load', { id, when, ...(force ? { force: true } : {}) });
+  const r = await send(false);
+  if (r.ok || r.error !== 'players-connected') return r;
+  if (!(await dialog({ title: 'Players are connected', text: confirmNow(r.players || 0), ok: 'Load now' }))) return null;
+  return send(true);
+}
+
+async function loadWorld(c) {
   const world = (lists.worlds && lists.worlds.worlds.find((x) => x.id === c.id)) || c;
   const d = loadDialog(world, state);
   const v = await dialog({ title: d.title, text: d.text, choice: { name: 'when', options: d.options }, ok: 'Load' });
   if (!v) return;
-  const send = (force) => post('/api/worlds/load', { id: c.id, when: v.when, ...(force ? { force: true } : {}) });
-  let r = await send(false);
-  if (!r.ok && r.error === 'players-connected') {
-    if (!(await dialog({ title: 'Players are connected', text: d.confirmNow(r.players || 0), ok: 'Load now' }))) return;
-    r = await send(true);
+  const r = await sendLoad(c.id, v.when, d.confirmNow);
+  if (r) run(async () => r);             // the line over the tabs says how far it is (drawGoing)
+}
+
+// The save on its way in (views.goingView), over the tabs and in view while the page scrolls. Once it runs, that is said too.
+let goingTo = '', goingDrawn = '';
+function drawGoing() {
+  let v = lost ? null : goingView(state, now());
+  const box = $('going');
+  const w = (state && state.world) || {}, s = state && state.status && state.status.state;
+  if (!v && goingTo && s === 'server-running') {
+    if (w.active === goingTo) note(`${goingTo} is loaded. Players can join.`, 'ok');
+    goingTo = '';
   }
-  const s = state && state.status && state.status.state;
-  const later = ['stopped', 'waiting-for-nebula'].includes(s) ? 'when the server starts' : 'once nobody has been connected for 5 minutes';
-  run(async () => r, v.when === 'now' && s !== 'waiting-for-nebula' ? `Loading ${c.id} now.` : `${c.id} loads ${later}.`);
+  if (v && v.phase === 'loads') goingTo = v.to;
+  if (tab === 'server' && v && s !== 'server-running' && v.phase === 'loads') v = null;      // its card shows the steps there
+  box.hidden = !v;
+  const key = JSON.stringify(v && { ...v, time: '' });
+  if (key !== goingDrawn) {
+    goingDrawn = key;
+    const act = {
+      'going-now': () => { const to = v.to; run(async () => (await sendLoad(to, 'now', loadDialog({ id: to }, state).confirmNow)) || { ok: true }); },
+      'going-cancel': () => run(() => post('/api/worlds/cancel', {}), 'Cancelled.'),
+    };
+    box.replaceChildren(...(v ? [h('span', { class: `dot${v.phase === 'loads' ? ' on' : ''}`, 'aria-hidden': 'true' }),
+      h('div', { class: 'going-text' }, h('p', { role: 'status' }, h('b', {}, v.title), ' ', h('span', {}, v.text)), v.hint ? h('p', { class: 'muted small' }, v.hint) : null),
+      h('span', { class: 'going-time' }),
+      ...v.actions.map((a) => disabledBtn(a.label, can(state, a.id === 'going-now' ? 'settings' : 'cancel'), act[a.id]))] : []));
+  }
+  const time = box.querySelector('.going-time');
+  if (time && time.textContent !== v.time) time.textContent = v.time;
 }
 
 async function renameWorld(c) {
@@ -848,7 +876,7 @@ function importNowEl() {
       h('div', { class: 'now-text' }, h('p', { role: 'status' }), h('p', { class: 'muted small' }, 'A large save takes a few minutes. You can leave this page.')),
       h('button', { type: 'button', onclick: () => run(() => post('/api/job/dismiss', { id: state.job && state.job.id })) }, 'Dismiss'));
   }
-  const n = importNow(state && state.job, lists.scan);
+  const n = importNow(state && state.job, lists.scan, state);
   const [, words, btn] = nowEl.children;
   nowEl.hidden = !n;
   nowEl.className = `import-now ${n ? n.tone : ''}`;
@@ -1337,9 +1365,8 @@ function drawBackups() {
   if (!lists.backups) out.push(h('p', { class: 'muted' }, 'Loading…'));
   else if (!g.rows.length) out.push(h('p', { class: 'muted' }, 'No backups of this save yet.'));
   if (g.rows.length) {
-    out.push(h('div', { class: 'ways' },
-      h('p', {}, h('b', {}, 'Restore as a copy'), ' makes a separate save next to the current one; nothing running changes.'),
-      h('p', {}, h('b', {}, 'Roll back'), ' puts the save back to that moment. What came after is replaced, and a copy of it is kept.')));
+    const mine = lists.worlds && lists.worlds.active === g.filter;
+    out.push(h('dl', { class: 'ways' }, backupWays(mine, lists.backups && lists.backups.keep).map(([name, what]) => h('div', {}, h('dt', {}, name), h('dd', {}, what)))));
   }
   // Newest first, one low row each: when and how long ago, what is in it, and the buttons at the side.
   const table = h('ul', { class: 'backups' });
@@ -1352,8 +1379,8 @@ function drawBackups() {
         h('span', {}, b.reason.charAt(0).toUpperCase() + b.reason.slice(1), g.filter === 'all' && name ? ` · ${name}` : '', b.legacy ? h('span', { class: 'badge' }, 'from 1.0') : null),
         h('span', { class: 'muted' }, b.details)),
       h('div', { class: 'b-do' },
-        disabledBtn('Restore as a copy', can(state, 'restore'), () => restoreNew(b), { 'aria-label': `Restore as a copy: ${which}` }),
-        b.world && !b.gone ? disabledBtn('Roll back', can(state, 'restore'), () => rollBack(b), { class: 'danger', 'aria-label': `Roll back: ${which}` }) : null,
+        b.world && !b.gone ? disabledBtn(ROLL_BACK, can(state, 'restore'), () => rollBack(b), { 'aria-label': `${ROLL_BACK}: ${which}` }) : null,
+        disabledBtn(NEW_FROM, can(state, 'restore'), () => restoreNew(b), { 'aria-label': `${NEW_FROM}: ${which}` }),
         disabledBtn('Check file', can(state, 'verify'), () => run(() => post('/api/backups/verify', { backup: b.ref }), 'Check started.'),
           { title: 'Reads the backup to see that it is whole.', 'aria-label': `Check file: ${which}` }))));
   }
@@ -1410,19 +1437,18 @@ async function moveBackups(old) {
 }
 
 async function restoreNew(b) {
-  const v = await dialog({ title: 'Restore as a copy', text: `The backup from ${b.when} becomes a separate save next to the `
-    + 'current one; nothing running changes. Good for looking at an old state, or for taking back one mistake without '
-    + 'losing newer play. Load it afterwards from Saves. Leave the name empty and the server picks one.', fields: [
+  const v = await dialog({ title: 'Make a new save from this backup', text: `The backup from ${b.when} is added to the Saves tab as a save of its own. `
+    + 'The save you play now stays as it is, and you can switch between the two there. Leave the name empty and the server picks one.', fields: [
     { name: 'id', label: 'Save name (lowercase letters, digits, - and _)', placeholder: b.world ? `${b.world.slice(0, 18)}-restored-...` : '',
-      pattern: '[a-z0-9][a-z0-9_\\-]{0,39}', maxlength: 40 }], ok: 'Restore as a copy' });
+      pattern: '[a-z0-9][a-z0-9_\\-]{0,39}', maxlength: 40 }], ok: 'Make the save' });
   if (!v) return;
-  run(() => post('/api/backups/restore', { backup: b.ref, mode: 'new', ...(v.id ? { id: v.id } : {}) }), 'Restore started.');
+  run(() => post('/api/backups/restore', { backup: b.ref, mode: 'new', ...(v.id ? { id: v.id } : {}) }), 'Making the save...');
 }
 
 async function rollBack(b) {
   const running = b.running;
   const name = b.worldName || b.world;
-  const v = await dialog({ title: `Roll back ${name}`, text: rollBackText(b, state, lists.backups && lists.backups.keep),
+  const v = await dialog({ title: `Roll back ${name}?`, text: rollBackText(b, state, lists.backups && lists.backups.keep),
     choice: running ? { name: 'when', options: loadDialog({ id: b.world }, state).options } : null,
     ok: 'Roll back', danger: true });
   if (!v) return;
@@ -1735,7 +1761,11 @@ $('logout-btn').addEventListener('click', () => run(() => post('/api/logout', {}
 
 // Keep the step's clock ticking between two replies, without asking the container.
 setInterval(() => { if (state && !lost && !document.hidden && !$('setup-view').hidden) drawSteps(state.status || { state: 'checking' }); }, 1000);
-setInterval(() => { if (tab === 'server' && !document.hidden) drawLive(); }, 1000);
+setInterval(() => {
+  if (document.hidden) return;
+  if (tab === 'server') drawLive();
+  if (!$('tabs-view').hidden) drawGoing();
+}, 1000);
 setInterval(() => {      // "4 min ago" moves on by itself
   if (tab === 'backups' && !document.hidden) for (const el of document.querySelectorAll('.b-ago')) el.textContent = fmtAgo(Number(el.dataset.at), now());
 }, 15000);

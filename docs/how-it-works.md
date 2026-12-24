@@ -1028,7 +1028,7 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   Between timed backups (`backup_activity` on, `BACKUP_EVERY` not 0, 15 minutes or more since the keeper's last
   backup of any kind) each new settled autosave is weighed once against `last_identity` in the backup state, the [save time,
   tick, size] of the last backup (`big_change`): at least 54000 ticks (15 minutes at 60 per second) played and the
-  size changed by at least 5 % (and 1 MiB) gives a backup with reason `activity`. Inputs are only what the settle
+  size changed by at least 1 % (and 1 MiB) gives a backup with reason `activity`. Inputs are only what the settle
   check already has: the 64-byte header and `stat`; nothing polls the game. Measured in the tests: three rounds
   with a 2 GB autosave read 294 bytes and took under 1 ms. The tick only moves while the game runs, so a paused
   server never triggers it; an older save loaded (a smaller tick) never does either. The timed backups count from
