@@ -523,6 +523,26 @@ for (const seconds of [1, 12]) {
     yes('going: the buttons stay the same elements', before.length === 2 && before.every((b, i) => b === after[i]));
     page.close();
   }
+  { // a roll back keeps its name until the save runs: the server drops the request once it is carried out, and then only starts
+    const o = await open(), { page } = o, main = page.demo.active, title = () => page.$('going').querySelector('b').textContent;
+    let status = null, more = {};
+    o.change = (s) => { if (status) Object.assign(s, { status: { ...s.status, switching: '', ...status }, world: { ...s.world, pending_load: null, ...more } }); return s; };
+    const told = [];
+    for (const [state, detail, request] of [['switching', 'Saving before the restore', { action: 'restore', backup: `${main}/x`, when: 'now' }],
+      ['server-starting', 'Getting ready to start', null], ['server-loading', 'Loading the save', null]]) {
+      status = { state, detail };
+      more = { request };
+      await page.run(12);          // a server that just runs is asked every ten seconds
+      told.push(title());
+    }
+    eq('going: a roll back is called that until it has loaded', Array(3).fill(`Rolling back ${main}`), told);
+    status = { state: 'server-running', detail: '' };
+    await page.run(4);
+    status = { state: 'server-starting', detail: 'Getting ready to start' };
+    await page.run(12);
+    eq('going: a later start is not', 'The server is starting', title());
+    page.close();
+  }
   { // the time is that of the whole load, also when a step begins a count of its own; the connection goes, then the save runs
     const o = await open(), { page } = o;
     let status = null, more = {};

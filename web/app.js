@@ -788,7 +788,7 @@ async function loadWorld(c) {
 
 // The save on its way in (views.goingView), over the tabs and in view while the page scrolls. Once it runs, that is said too. The
 // elements stay the same while their words change: a button keeps the focus and a click, and the steps are read out.
-let goingEl = null, goingNow = null, goingTo = '', goingBegun = null;
+let goingEl = null, goingNow = null, goingTo = '', goingBegun = null, goingTitle = '';
 function drawGoing() {
   if (!goingEl) {
     const say = h('p', { role: 'status' }, h('b', {}), ' ', h('span', {}));
@@ -806,7 +806,10 @@ function drawGoing() {
   if (!lost) {
     if (!v && goingTo && s === 'server-running' && state.world && state.world.active === goingTo) note(`${goingTo} is loaded. Players can join.`, 'ok');
     const loads = !!v && v.phase === 'loads';
-    if (!loads || v.to !== goingTo) goingBegun = null;
+    if (!loads || v.to !== goingTo) { goingBegun = null; goingTitle = ''; }
+    // After a roll back has been carried out the server only tells of a start: it is still the same roll back.
+    if (loads && v.named) goingTitle = v.title;
+    else if (loads && goingTitle) v = { ...v, title: goingTitle };
     goingTo = loads ? v.to : '';
     // Some steps begin a count of their own; the time here is that of the whole load.
     if (loads && v.begun !== null) goingBegun = goingBegun === null ? v.begun : Math.min(goingBegun, v.begun);
