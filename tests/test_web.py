@@ -2317,8 +2317,13 @@ def autosave():                      # in the background, as BulletTime does it
     if name == "_autosave_tmp":
         os.replace(saves / "_autosave_tmp.dsv", saves / "_autosave_0.dsv")
     writing.clear()
+def later():                         # once the server was asked to stop, which this game cannot see: by server.sh's log
+    while "Saves: saving" not in Path(os.environ["DSP_LOG_FILE"]).read_text():
+        time.sleep(0.02)
+    time.sleep(conf["late"])
+    autosave()
 if auto:
-    threading.Thread(target=autosave, daemon=True).start()
+    threading.Thread(target=later if conf["late"] else autosave, daemon=True).start()
 until(time.time() + 600)
 if writing and auto != "stuck":
     Path(os.environ["FAKE"], "overlap").write_text("the exit save began beside an autosave")
@@ -2405,9 +2410,9 @@ class WholeServer(Web):
             self.server.wait(5)
         super().tearDown()
 
-    def game(self, load=0.2, before=0.0, save=0.4, die=False, steam=0, autosave=None):
+    def game(self, load=0.2, before=0.0, save=0.4, die=False, steam=0, autosave=None, late=None):
         (self.fake / "game.json").write_text(json.dumps({"load": load, "before": before, "save": save, "die": die,
-                                                         "port": self.game_port, "autosave": autosave}))
+                                                         "port": self.game_port, "autosave": autosave, "late": late}))
         (self.fake / "steam-close").write_text(str(steam))
 
     def boot(self, wait="server-running", **env):
@@ -2770,13 +2775,45 @@ class SaveAndStop(WholeServer):
         self.boot(STOP_WAIT="21")
         self.begun()
         self.term()
-        self.ends()
+        self.ends(45)
         self.assertFalse((self.fake / "overlap").exists())
         self.assertIn("closes without an exit save", self.output())
-        self.assertEqual((self.saves / "_lastexit_.dsv").read_bytes(), before)
+        self.assertFalse((self.saves / "_lastexit_.dsv").exists())       # set aside, as before every exit save
+        self.assertEqual((self.saves / "_lastexit_prev.dsv").read_bytes(), before)
         self.game()
         self.boot()
         self.assertEqual(self.loads()[-1], "_autosave_0")
+
+    def test_an_autosave_that_ends_too_late_for_an_exit_save(self):
+        """It is let finish and is as good as an exit save: nothing is lost."""
+        self.start()
+        self.game(autosave=9)
+        self.boot(STOP_WAIT="20")        # an exit save needs its time: given up after 5 s, waited for up to 20 s
+        self.begun()
+        self.term()
+        self.ends(40)
+        self.assertFalse((self.fake / "overlap").exists())
+        self.assertIn("closes without an exit save", self.output())
+        self.assertFalse((self.saves / "_autosave_tmp.dsv").exists())
+        self.assertLess(time.time() - (self.saves / "_autosave_0.dsv").stat().st_mtime, 60)
+        self.game()
+        self.boot()
+        self.assertEqual(self.loads()[-1], "_autosave_0")
+
+    def test_nothing_slow_between_the_last_look_and_the_save(self):
+        """keep-exit (a Python start) comes before the wait: an autosave that begins meanwhile is seen."""
+        keep = self.b / "bin" / "dsp-backup"
+        real = keep.with_name("dsp-backup.real")
+        keep.rename(real)
+        keep.write_text(f'#!/bin/bash\nif [[ "$1" == keep-exit ]]; then sleep 1.5; fi\nexec "{sys.executable}" "{real}" "$@"\n')
+        keep.chmod(0o755)
+        self.start()
+        self.game(autosave=2, late=1)    # it begins 1 s after the stop request
+        self.boot()
+        self.term()
+        self.assertEqual(self.ends()[0], 0)
+        self.assertFalse((self.fake / "overlap").exists())
+        self.assertIn("the exit save waits until it is done", self.output())
 
     def test_an_autosave_that_is_stuck(self):
         """It writes nothing any more, so the exit save is safe, and the stop goes on after a while."""

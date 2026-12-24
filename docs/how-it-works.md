@@ -179,9 +179,12 @@ buildings and belts through one shared buffer (`UnsafeIO.buf`). An exit save tha
 the right size and no error, and wrong buildings in them (shown with the real code outside the game: 80 of 80 overlaps).
 `autosave_now` looks at the files, as BulletTime's log lines come up to 2 s late: `_autosave_tmp.*` changed in the last 20 s, or an
 unfinished `_autosave_errored.dsv`. One that has not changed for 20 s is stuck or left over and is not waited for. A
-container stop has Docker's time-out over it: the wait counts against *Stop wait* and ends 15 s before it, and then there is no exit
-save at all (stage `wait-over`), as the autosave before is whole and a broken one would be loaded without a word. Other stops
-wait up to 5 minutes.
+container stop has Docker's time-out over it: the wait counts against *Stop wait*, and from 15 s before its end on there is no exit
+save any more (stage `wait-over`): a broken one would be loaded without a word, and the autosave, which gets the rest of the time to
+finish, is as good. Only when that is not enough either does the next start load the autosave before, with the players' file
+of the newer one: Nebula moves the `.server` files one place on when an autosave begins, the game the `.dsv` files when it
+ends. Any kill during an autosave leaves that. Other stops wait up to 5 minutes. `keep-exit` runs before the wait, so nothing slow comes
+between the last look and the exit save; an autosave that begins in that very moment is only noted in the log afterwards.
 
 What a cut-short stop costs: `GameSave.SaveCurrentGame` opens `_lastexit_.dsv` with `FileMode.Create` (truncated,
 rewritten in place, the header's length 0 until the end), so a kill leaves an incomplete `_lastexit_`. Nebula writes

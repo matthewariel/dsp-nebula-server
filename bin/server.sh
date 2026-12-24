@@ -524,7 +524,7 @@ autosave_wait() {
     sleep 1
   done
   autosave_waited=$((SECONDS - begun))
-  if [[ -n "$said" ]]; then log "Saves: the autosave is done after $autosave_waited s"; fi
+  if [[ -n "$said" ]] && kill -0 "$game_pid" 2>/dev/null; then log "Saves: the autosave is done after $autosave_waited s"; fi
 }
 # Stop: Nebula saves to _lastexit_ on Ctrl+C, which Wine delivers for SIGINT. Wine can then hang in its
 # console handler, so wait until both save files are newer than the stop request, whole, and no longer changing.
@@ -546,19 +546,21 @@ save_and_stop() {
     log "Stop requested: asking the server to exit"
   fi
   stop_wait="$(stop_wait_now)"; stop_wait=$((10#$stop_wait)); left=$stop_wait
+  # The game writes _lastexit_ over in place: a complete one is renamed to _lastexit_prev first (no copy, no time),
+  # so a save cut short here cannot take the last good exit save with it. The next start skips an incomplete one.
+  # Before the wait for an autosave: nothing slow may come between its last look and the exit save.
+  dsp-backup keep-exit || true
   if [[ -n "$loaded" ]]; then
     if ! autosave_wait; then
-      # No save rather than a broken one: the autosave before this one is whole, and the next start loads it.
-      log "WARNING: Stop: the autosave was not done after $autosave_waited s, and a save beside it would come out broken. The server closes without an exit save; the newest complete save loads next time."
+      # No exit save rather than a broken one. The autosave itself, when it still ends in time, is as good as one.
+      while ((autosave_waited < stop_wait)) && kill -0 "$game_pid" 2>/dev/null && autosave_now; do sleep 1; autosave_waited=$((autosave_waited + 1)); done
+      log "WARNING: Stop: an autosave took too long ($autosave_waited s) for an exit save after it, and one beside it would come out broken. The server closes without an exit save; the newest complete save loads next time."
       if [[ "$stop_stage" == saving ]]; then stop_record wait-over; fi
       end_game
       return 1
     fi
     if [[ -n "$stop_docker" ]]; then left=$((stop_wait - autosave_waited)); ((left >= 15)) || left=$((stop_wait < 15 ? stop_wait : 15)); fi
   fi
-  # The game writes _lastexit_ over in place: a complete one is renamed to _lastexit_prev first (no copy, no time),
-  # so a save cut short here cannot take the last good exit save with it. The next start skips an incomplete one.
-  dsp-backup keep-exit || true
   : >"$marker"
   kill -INT "$game_pid" 2>/dev/null || true
   for _ in $(seq "$left"); do
@@ -580,6 +582,10 @@ save_and_stop() {
   end_game
   # The game may still have finished it while it was asked to close.
   if [[ "$stop_stage" == wait-over ]] && exit_save_whole "$marker"; then stop_record saved; fi
+  # An autosave that began in the very moment of the request cannot be held back; then at least it is said.
+  if [[ "$saves/_autosave_tmp.dsv" -nt "$marker" || "$saves/_autosave_0.dsv" -nt "$marker" ]]; then
+    log "WARNING: Stop: an autosave began at the same moment as the exit save, so both may have wrong buildings. If something looks wrong after the next start, roll back to the last backup (WebUI, Backups)."
+  fi
   [[ -z "$loaded" ]] || exit_save_whole "$marker"
 }
 # game_loaded: the game of this start has loaded its save (its log is emptied before it starts).
