@@ -173,6 +173,16 @@ own. A shutdown is also capped by *Settings > Disk Settings > Shutdown time-out*
 everything is force-stopped. The README recommends 150 (60 for saves up to about 1 GB) and a shutdown time-out
 above it; neither is required.
 
+**Never two saves at once** (`autosave_wait`, at the start of `save_and_stop`, so for every stop, restart, update and switch).
+BulletTime, which Nebula needs, writes autosaves on a second thread and does not hold back another save, and the game copies
+buildings and belts through one shared buffer (`UnsafeIO.buf`). An exit save that begins meanwhile mixes with the autosave: both have
+the right size and no error, and wrong buildings in them (shown with the real code outside the game: 80 of 80 overlaps).
+`autosave_now` looks at the files, as BulletTime's log lines come up to 2 s late: `_autosave_tmp.*` changed in the last 20 s, or an
+unfinished `_autosave_errored.dsv`. One that has not changed for 20 s is stuck or left over and is not waited for. A
+container stop has Docker's time-out over it: the wait counts against *Stop wait* and ends 15 s before it, and then there is no exit
+save at all (stage `wait-over`), as the autosave before is whole and a broken one would be loaded without a word. Other stops
+wait up to 5 minutes.
+
 What a cut-short stop costs: `GameSave.SaveCurrentGame` opens `_lastexit_.dsv` with `FileMode.Create` (truncated,
 rewritten in place, the header's length 0 until the end), so a kill leaves an incomplete `_lastexit_`. Nebula writes
 `_lastexit_.server` (`SaveManager.SaveServerData`, `File.WriteAllBytes`) in its prefix to `SaveCurrentGame`, before

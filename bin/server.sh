@@ -474,15 +474,57 @@ stop_record() {
       "$([[ -n "$stop_docker" ]] && echo true || echo false)" "$stop_requested" "${load_started:-0}" "${stop_wait:-null}" \
       "$1" "$saved" >"$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null || true
 }
-# exit_save_whole MARKER: both files of the exit save are newer than MARKER, and the .dsv is whole: the length the game
-# writes into its header last (offset 6) is the file's size (read_header in dsp-backup).
+# exit_save_whole MARKER: both files of the exit save are newer than MARKER, and the .dsv is whole.
 # shellcheck disable=SC2329  # called from save_and_stop
 exit_save_whole() {
-  local dsv="$saves/_lastexit_.dsv" size length
-  [[ "$dsv" -nt "$1" && "$saves/_lastexit_.server" -nt "$1" ]] || return 1
-  size="$(stat -c %s "$dsv" 2>/dev/null)" || return 1
-  length="$(od -An -t u8 -j 6 -N 8 --endian=little "$dsv" 2>/dev/null)" || return 1
+  local dsv="$saves/_lastexit_.dsv"
+  [[ "$dsv" -nt "$1" && "$saves/_lastexit_.server" -nt "$1" ]] && dsv_whole "$dsv"
+}
+# dsv_whole FILE: the length the game writes into the header last (offset 6) is the file's size (read_header in dsp-backup).
+# shellcheck disable=SC2329  # called from exit_save_whole and autosave_now
+dsv_whole() {
+  local size length
+  size="$(stat -c %s "$1" 2>/dev/null)" || return 1
+  length="$(od -An -t u8 -j 6 -N 8 --endian=little "$1" 2>/dev/null)" || return 1
   [[ "$size" -gt 0 && "${length//[[:space:]]/}" == "$size" ]]
+}
+# An exit save must never run beside an autosave: BulletTime (a mod Nebula needs) writes autosaves in the background and does not
+# hold back another save, and the game copies its buildings through one buffer (UnsafeIO.buf). Both files then come out
+# with wrong buildings, whole by their size and without any error. So every stop waits for the autosave first.
+# autosave_now: one is being written: its temporary files were changed in the last 20 s (older ones are left from a kill, or it is
+# stuck and writes no more), or, after an error in the game, _autosave_errored.dsv is written over in place. From the files,
+# not from the log: "Background Autosave start" and "end" get there up to 2 s late.
+AUTOSAVE_QUIET_S=20
+# shellcheck disable=SC2329  # called from autosave_wait
+autosave_now() {
+  local f now changed
+  now="$(date +%s)"
+  for f in "$saves"/_autosave_tmp.* "$saves/_autosave_errored.dsv"; do
+    changed="$(stat -c %Y "$f" 2>/dev/null)" || continue
+    ((now - changed < AUTOSAVE_QUIET_S && changed - now < AUTOSAVE_QUIET_S)) || continue
+    if [[ "$f" == */_autosave_errored.dsv ]] && dsv_whole "$f"; then continue; fi
+    return 0
+  done
+  return 1
+}
+# autosave_wait: until no autosave is being written; the seconds it took are in autosave_waited. A container stop has Docker's
+# time-out over it, so it gives up 15 s before Stop wait is over; any other stop after 5 minutes. 1: it gave up.
+# shellcheck disable=SC2329  # called from save_and_stop
+autosave_wait() {
+  local begun=$SECONDS limit said=""
+  autosave_waited=0
+  while kill -0 "$game_pid" 2>/dev/null; do
+    # Looked at twice: the game makes the file a moment after an autosave has begun.
+    if ! autosave_now; then sleep 0.5; autosave_now || break; fi
+    limit=300
+    if [[ -n "$stop_docker" ]]; then limit=$((stop_wait > 20 ? stop_wait - 15 : 5)); fi
+    if [[ -z "$said" ]]; then said=1; log "Saves: an autosave is being written; the exit save waits until it is done"; fi
+    autosave_waited=$((SECONDS - begun))
+    ((autosave_waited < limit)) || return 1
+    sleep 1
+  done
+  autosave_waited=$((SECONDS - begun))
+  if [[ -n "$said" ]]; then log "Saves: the autosave is done after $autosave_waited s"; fi
 }
 # Stop: Nebula saves to _lastexit_ on Ctrl+C, which Wine delivers for SIGINT. Wine can then hang in its
 # console handler, so wait until both save files are newer than the stop request, whole, and no longer changing.
@@ -492,7 +534,7 @@ exit_save_whole() {
 # A stop of the container that comes while this runs does not start it again (see stop).
 # shellcheck disable=SC2329  # called from the traps below and from hooks
 save_and_stop() {
-  local marker=/data/.stop-request prev="" stable=0 sig loaded=""
+  local marker=/data/.stop-request prev="" stable=0 sig loaded="" left
   if [[ -z "$stop_by" ]]; then stop_docker=1; stop_begin container; fi
   if game_loaded; then
     loaded=1
@@ -503,13 +545,23 @@ save_and_stop() {
     log "Saves: ${DSP_WORLD:-the save} had not finished loading; nothing to save"
     log "Stop requested: asking the server to exit"
   fi
+  stop_wait="$(stop_wait_now)"; stop_wait=$((10#$stop_wait)); left=$stop_wait
+  if [[ -n "$loaded" ]]; then
+    if ! autosave_wait; then
+      # No save rather than a broken one: the autosave before this one is whole, and the next start loads it.
+      log "WARNING: Stop: the autosave was not done after $autosave_waited s, and a save beside it would come out broken. The server closes without an exit save; the newest complete save loads next time."
+      if [[ "$stop_stage" == saving ]]; then stop_record wait-over; fi
+      end_game
+      return 1
+    fi
+    if [[ -n "$stop_docker" ]]; then left=$((stop_wait - autosave_waited)); ((left >= 15)) || left=$((stop_wait < 15 ? stop_wait : 15)); fi
+  fi
   # The game writes _lastexit_ over in place: a complete one is renamed to _lastexit_prev first (no copy, no time),
   # so a save cut short here cannot take the last good exit save with it. The next start skips an incomplete one.
   dsp-backup keep-exit || true
   : >"$marker"
   kill -INT "$game_pid" 2>/dev/null || true
-  stop_wait="$(stop_wait_now)"; stop_wait=$((10#$stop_wait))
-  for _ in $(seq "$stop_wait"); do
+  for _ in $(seq "$left"); do
     kill -0 "$game_pid" 2>/dev/null || break
     if exit_save_whole "$marker"; then
       # Noted at once: from here on a kill (while the game or Steam closes) loses nothing.

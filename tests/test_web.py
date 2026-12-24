@@ -2282,7 +2282,7 @@ case "$1" in
     echo $$ >"$FAKE/steam.pid"; echo "SetLoginState: Success" >>"$STEAM_LOG"; exec sleep 600 ;;
 esac
 '''
-FAKE_GAME = r'''import json, os, signal, struct, sys, time
+FAKE_GAME = r'''import json, os, signal, struct, sys, threading, time
 from pathlib import Path
 saves, log = Path(os.environ["DSP_SAVES"]), Path(os.environ["DSP_GAME_LOG"])
 conf = json.loads(Path(os.environ["FAKE"], "game.json").read_text())   # seconds: load, before, save; die
@@ -2299,7 +2299,29 @@ if asked:
     sys.exit(0)
 with open(log, "a") as f:
     f.write("[Info] Listening server on port %d\n==== Game load completed ====\n" % conf["port"])
+auto = conf.get("autosave")          # seconds it takes; "stuck": begun, never done; "errored": over in place, in 2 s
+writing = []
+def autosave():                      # in the background, as BulletTime does it
+    name = "_autosave_errored" if auto == "errored" else "_autosave_tmp"
+    writing.append(1)
+    with open(saves / f"{name}.dsv", "wb", buffering=0) as f:
+        f.write(b"VFSAVE" + struct.pack("<qi", 0, 7) + b"\0\0" + struct.pack("<4i", 0, 10, 35, 29659) + struct.pack("<qq", 8000, 638700000000000000))
+        if auto == "stuck":
+            return
+        for i in range(20):
+            time.sleep((2 if auto == "errored" else auto) / 20)
+            f.write(b"y" * 1000)
+        n = f.tell()
+        f.seek(6)
+        f.write(struct.pack("<q", n))
+    if name == "_autosave_tmp":
+        os.replace(saves / "_autosave_tmp.dsv", saves / "_autosave_0.dsv")
+    writing.clear()
+if auto:
+    threading.Thread(target=autosave, daemon=True).start()
 until(time.time() + 600)
+if writing and auto != "stuck":
+    Path(os.environ["FAKE"], "overlap").write_text("the exit save began beside an autosave")
 time.sleep(conf["before"])
 (saves / "_lastexit_.server").write_bytes(b"players")
 size, steps = 60000, 40
@@ -2383,9 +2405,9 @@ class WholeServer(Web):
             self.server.wait(5)
         super().tearDown()
 
-    def game(self, load=0.2, before=0.0, save=0.4, die=False, steam=0):
+    def game(self, load=0.2, before=0.0, save=0.4, die=False, steam=0, autosave=None):
         (self.fake / "game.json").write_text(json.dumps({"load": load, "before": before, "save": save, "die": die,
-                                                         "port": self.game_port}))
+                                                         "port": self.game_port, "autosave": autosave}))
         (self.fake / "steam-close").write_text(str(steam))
 
     def boot(self, wait="server-running", **env):
@@ -2693,6 +2715,80 @@ class SaveAndStop(WholeServer):
         self.boot()
         self.assertEqual(self.loads()[-1], "_lastexit_")
         self.assertEqual(len(self.loads()), 4)
+
+    def begun(self, name="_autosave_tmp"):
+        """The stand-in's autosave is under way."""
+        self.until(lambda: (self.saves / f"{name}.dsv").exists())
+
+    def test_every_stop_waits_for_an_autosave(self):
+        """Two saves at the same time come out broken, without an error (BulletTime's background autosave)."""
+        self.start()
+        for how in ("container", "save-stop", "restart", "switch"):
+            with self.subTest(how=how):
+                self.game(autosave=3)
+                self.boot()
+                self.begun()
+                if how == "container":
+                    self.term()
+                    self.assertEqual(self.ends()[0], 0)
+                elif how == "save-stop":
+                    self.post("/api/stop")
+                    self.until("stopped")
+                    self.term()
+                    self.ends()
+                else:
+                    n = len(self.loads())
+                    self.game()     # the next run has no autosave
+                    if how == "restart":
+                        self.assertEqual(self.post("/api/restart", {"when": "now"})[0], 200)
+                    else:
+                        self.assertEqual(self.post("/api/worlds/load", {"id": "two", "when": "now", "force": True})[0], 200)
+                    self.until(lambda n=n: len(self.loads()) > n)
+                    self.until("server-running")
+                    self.term()
+                    self.ends()
+                self.assertFalse((self.fake / "overlap").exists(), how)
+                self.assertIn("the exit save waits until it is done", self.output())
+                self.assertIn("Saves: the autosave is done after", self.output())
+
+    def test_an_autosave_over_in_place(self):
+        """After an error in the game its autosaves have no temporary file."""
+        self.start()
+        self.game(autosave="errored")
+        self.boot()
+        self.until(lambda: (self.saves / "_autosave_errored.dsv").exists())
+        self.term()
+        self.assertEqual(self.ends()[0], 0)
+        self.assertFalse((self.fake / "overlap").exists())
+        self.assertIn("the exit save waits until it is done", self.output())
+
+    def test_an_autosave_that_takes_too_long(self):
+        """A container stop has little time: no exit save rather than a broken one."""
+        self.start()
+        self.game(autosave=60)
+        before = (self.saves / "_lastexit_.dsv").read_bytes()
+        self.boot(STOP_WAIT="21")
+        self.begun()
+        self.term()
+        self.ends()
+        self.assertFalse((self.fake / "overlap").exists())
+        self.assertIn("closes without an exit save", self.output())
+        self.assertEqual((self.saves / "_lastexit_.dsv").read_bytes(), before)
+        self.game()
+        self.boot()
+        self.assertEqual(self.loads()[-1], "_autosave_0")
+
+    def test_an_autosave_that_is_stuck(self):
+        """It writes nothing any more, so the exit save is safe, and the stop goes on after a while."""
+        s = self.b / "bin" / "server.sh"
+        s.write_text(s.read_text().replace("AUTOSAVE_QUIET_S=20", "AUTOSAVE_QUIET_S=3"))
+        self.start()
+        self.game(autosave="stuck")
+        self.boot()
+        self.begun()
+        self.term()
+        self.assertEqual(self.ends()[0], 0)
+        self.assertEqual((self.last()["stage"], (self.saves / "_lastexit_.dsv").stat().st_size), ("saved", 60000))
 
     def test_signals_close_together_do_not_end_it(self):
         self.start()

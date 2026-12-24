@@ -679,7 +679,7 @@ stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the lo
     keeper_end() { :; }; follow_end() { :; }; dsp-backup() { :; }; wineserver() { :; }
     steam_up=1; steam_running() { ((steam_up)); }; steam_shutdown() { steam_up=0; }
     restart_self() { exit 0; }; rollback_restart() { exit 0; }
-    eval "$({ sed -n '/^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
+    eval "$({ sed -n '/^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^dsv_whole() {$/,/^}$/p; /^AUTOSAVE_QUIET_S=/p; /^autosave_now() {$/,/^}$/p; /^autosave_wait() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
              if [[ "$1" == ended ]]; then sed -n '/^log "Game process ended/,$p' "$srv"; else
                printf 'restart_for=%s\n' "$1"; sed -n '/^next_step="$restart_for"$/,/^esac$/p' "$srv"; fi; } | sed "s#/data/#$d/#g")" ) 2>&1
 }
@@ -867,7 +867,8 @@ eq "ups: a set UPS is named as ignored in the log" "Settings: UPS=90 is ignored:
   "$(UPS=90 bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
 eq "ups: no line when UPS is not set" "" "$(UPS='' bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
 eq "ups: the line comes in mode server too, before the setup" yes "$(before 'if [[ -n "${UPS:-}" ]]; then' '  first_run')"
-eq "settings: the stop wait is read at the stop" 1 "$(grep -A1 -F 'stop_wait="$(stop_wait_now)"' "$srv" | grep -cF 'for _ in $(seq "$stop_wait"); do')"
+eq "settings: the stop wait is read at the stop" 1 "$(grep -cF 'stop_wait="$(stop_wait_now)"; stop_wait=$((10#$stop_wait)); left=$stop_wait' "$srv")"
+eq "settings: and the exit save gets what the wait for an autosave has left of it" yes "$(before 'left=$((stop_wait - autosave_waited))' 'for _ in $(seq "$left"); do')"
 # settings_load against the real dsp-backup, in a data folder of its own: the variable seeds the first value, a
 # change in the WebUI wins, "Use template value" takes the variable again; the environment is never written.
 sl="$tmp/sl"; mkdir -p "$sl/bin" "$sl/data"

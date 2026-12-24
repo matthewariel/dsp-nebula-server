@@ -587,6 +587,8 @@ Give the server time to save when it stops: see [Stopping and Unraid's time-outs
 The server saves the game when it stops, as `_lastexit_`. That exit save took 5-6 s with saves of 660-860 MB, 8-12
 s with a 2 GB save and 52 s with a 12.5 GB save; closing the game and Steam afterwards takes up to 45 s more. The
 server waits for the exit save up to *Stop wait* (WebUI, *Settings > Advanced*, 90 s by default; read at the stop).
+If the game is writing an autosave at that moment, the server lets it finish first (some seconds, about a minute with a very
+big save): two saves at the same time could both come out broken.
 The container asks Docker for 150 s (`--stop-timeout=150` in the template), but on Unraid that only applies to a
 plain `docker stop` on the command line:
 
