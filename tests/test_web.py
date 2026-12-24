@@ -96,7 +96,7 @@ class Web(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("DSP_", "BACKUP_", "WEBUI", "SAVE"))}
         self.env.update({
             "NOVNC_PORT": str(self.port), "DSP_WEB_BIND": "127.0.0.1", "DSP_WEB_ROOT": str(self.web_root),
-            "DSP_NOVNC_ROOT": str(b / "novnc"), "DSP_STATUS_FILE": str(self.status), "DSP_DATA": str(self.data),
+            "DSP_NOVNC_ROOT": str(b / "novnc"), "DSP_LAST_LEFT_FILE": str(b / "last-left"), "DSP_STATUS_FILE": str(self.status), "DSP_DATA": str(self.data),
             "DSP_WORLDS": str(self.worlds), "DSP_BACKUPS": str(self.backups), "DSP_SAVES": str(self.saves),
             "DSP_SERVER_PIDFILE": str(b / "server.pid"), "DSP_WEB_PIDFILE": str(b / "web.pid"),
             "DSP_WEB_JOBS": str(b / "jobs"), "DSP_GAME_LOG": str(self.glog), "DSP_GAME_DIR": str(b / "game"),
@@ -271,6 +271,9 @@ class State(Web):
         self.glog.write_text("[Info] Listening server on port 8471\n")
         s = self.req("GET", "/api/state")[2]
         self.assertEqual((s["vnc"], s["port"], s["players"]), (False, 8471, {"count": 0, "source": "connections"}))
+        (self.b / "last-left").write_text("1766570000\n")  # the keeper's note: when the last player left
+        self.assertEqual(self.req("GET", "/api/state")[2]["players"], {"count": 0, "source": "connections", "left_at": 1766570000})
+        (self.b / "last-left").unlink()
         # Names from the game's log (read again at most every few seconds): the count stays the connections.
         with open(self.glog, "a") as f:
             f.write("[Info   :NebulaMultiplayerMod] Client connected ID: ab12\n"
@@ -2385,7 +2388,7 @@ class WholeServer(Web):
             "PATH": f"{bin_}:{self.env['PATH']}", "FAKE": str(fake), "PYTHON": sys.executable, "DSP_MODE": "server",
             "STEAM_LOG": str(steam / "logs" / "steamui_login.txt"), "WINEPREFIX": str(b / "steam" / "prefix"), "DISPLAY": ":99",
             "SETUP": "off", "BACKUP_KEEP": "0", "STOP_WAIT": "20", "UPDATE_IDLE_SECONDS": "1", "DSP_SAVES": str(self.saves),
-            "DSP_GAME_LOG": str(self.glog), "DSP_STATUS_FILE": str(self.status), "DSP_LOG_FILE": str(b / "server.log"),
+            "DSP_GAME_LOG": str(self.glog), "DSP_STATUS_FILE": str(self.status), "DSP_LAST_LEFT_FILE": str(b / "last-left"), "DSP_LOG_FILE": str(b / "server.log"),
             "DSP_SERVER_PIDFILE": str(b / "run" / "dsp-server.pid"), "DSP_STOP_REQUEST": str(b / "run" / "dsp-save-stop"),
             "DSP_START_REQUEST": str(b / "run" / "dsp-start"), "DSP_BACKUP_LIB": str(BACKUP), "HOST_OS": "Unraid",
             "DSP_STOP_CMD": str(bin_ / "dsp-stop"), "DSP_BACKUP_CMD": str(bin_ / "dsp-backup")})
@@ -2885,10 +2888,49 @@ class SaveAndStop(WholeServer):
             self.assertEqual(self.ends()[0], 0)
             tmp.rmdir()
 
+    def player(self):
+        """Somebody on the server: an open connection on the game's port. Close what it gives to leave."""
+        lsock = socket.socket()
+        self.addCleanup(lsock.close)
+        lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        lsock.bind(("127.0.0.1", self.game_port))
+        lsock.listen(1)
+        here = socket.create_connection(("127.0.0.1", self.game_port))
+        there, _ = lsock.accept()
+        self.addCleanup(here.close)
+        self.addCleanup(there.close)
+        return here, there
+
+    def test_a_load_when_nobody_is_on(self):
+        """The real server.sh and keeper: with nobody on since the start it goes right ahead; with a player on it waits, and from
+        the moment that player leaves."""
+        self.env["UPDATE_IDLE_SECONDS"] = "10"
+        self.start()
+        self.boot()
+        began = time.time()
+        self.assertEqual(self.post("/api/worlds/load", {"id": "two", "when": "idle"})[0], 200)
+        self.until(lambda: len(self.loads()) == 2)
+        self.assertLess(time.time() - began, 9)
+        self.until(lambda: self.req("GET", "/api/state")[2]["world"]["pending_load"] is None and self.state_now() == "server-running")
+        player = self.player()
+        self.assertEqual(self.post("/api/worlds/load", {"id": "main", "when": "idle"})[0], 200)
+        time.sleep(4)
+        st = self.req("GET", "/api/state")[2]
+        self.assertEqual((st["players"]["count"], "left_at" in st["players"], len(self.loads())), (1, False, 2))
+        for end in player:
+            end.shutdown(socket.SHUT_RDWR)
+            end.close()
+        left = time.time()
+        self.until(lambda: "left_at" in (self.req("GET", "/api/state")[2]["players"] or {}))
+        self.assertAlmostEqual(self.req("GET", "/api/state")[2]["players"]["left_at"], left, delta=6)
+        self.until(lambda: len(self.loads()) == 3)
+        self.assertGreater(time.time() - left, 9)
+
     def test_pending_requests_wait_for_the_start(self):
         self.env["UPDATE_IDLE_SECONDS"] = "600"
         self.start()
         self.boot()
+        self.player()
         self.assertEqual(self.post("/api/worlds/load", {"id": "two"})[0], 200)
         self.assertEqual(self.post("/api/restart", {"when": "idle"})[0], 200)
         self.post("/api/stop")

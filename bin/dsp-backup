@@ -2385,12 +2385,12 @@ def log_says_loaded(game_log):
         return False
 
 
-def listen_port(game_log):
+def listen_port(game_log, default=8469):
     try:
         m = re.search(r"Listening server on port (\d+)", Path(game_log).read_text(errors="replace"))
     except OSError:
         m = None
-    return int(m.group(1)) if m else 8469
+    return int(m.group(1)) if m else default
 
 
 def count_players(ss_output):
@@ -2487,12 +2487,17 @@ class Keeper:
         # asks game_loaded(), and runs first.
         self.world_confirmed = False
         self.load_given_up = False
-        self.switch_idle_since = None
         self.switch_logged = None
+        # Who is connected, looked at in every round (see look): so the time before a request counts, too.
+        self.port = None
+        self.was_on = False
+        self.left_at = None  # when the last player left, in this run of the game; None: nobody has been on yet
+        self.left_file = Path(e.get("DSP_LAST_LEFT_FILE") or "/tmp/dsp-last-left")
+        if self.server_pid:
+            self.left_file.unlink(missing_ok=True)
         self.settings_key = self.settings_stat()
         # A restart asked for in the WebUI (Settings > Multiplayer): data/.restart-request.json.
         self.mp = Multiplayer(cfg)
-        self.restart_idle_since = None
         self.restart_logged = None
         self.asked_at = None  # see ask
         # Loads in this run of the game: Nebula's /server load loads another save in the running game, with a new
@@ -2720,10 +2725,40 @@ class Keeper:
     def hup(self, why):
         return self.ask(signal.SIGHUP, why)
 
+    def look(self):
+        """The players connected now (None: cannot be read, which counts as somebody). Notes when the last one left, for nobody()
+        and, in left_file, for the WebUI."""
+        if self.port is None:  # once the log tells it: it stays the same while the game runs
+            self.port = listen_port(self.game_log, None)
+        n = players(self.port or 8469)
+        if n != 0:
+            self.was_on = True
+        elif self.was_on:
+            self.was_on, self.left_at = False, self.clock()
+            try:
+                self.left_file.write_text(f"{int(self.left_at)}\n")
+            except OSError:
+                pass
+        return n
+
+    def nobody(self):
+        """Whether nobody has been connected for 5 minutes, for what somebody asked for (a switch, a roll back, a restart). When
+        nobody has been on since the game loaded there is nobody who could come back in a moment, so nothing to wait for. An
+        automatic update does not use this: it waits 5 minutes in any case (step_update)."""
+        if self.look() != 0:
+            return False
+        now = self.clock()
+        if self.left_at is not None and now < self.left_at:  # the clock was set back
+            self.left_at = now
+        return self.left_at is None or now - self.left_at >= self.idle_s
+
+    def nobody_text(self):
+        return "nobody is connected" if self.left_at is None else "nobody has been connected for 5 minutes"
+
     def step_world(self):
         """The load after a switch: confirmed once the log says loaded, or given up after WORLD_LOAD_TIMEOUT_MIN
         (30) minutes (then back to the world before, through a restart). A switch request: at once for "now", else
-        once the world has loaded and nobody has been connected for 5 minutes. Returns True when server.sh was asked
+        once the world has loaded and nobody has been connected for 5 minutes (nobody). Returns True when server.sh was asked
         to restart (SIGHUP)."""
         w = self.worlds
         if w is None:
@@ -2741,27 +2776,20 @@ class Keeper:
                     return self.hup("Saves: restarting to switch back")
         req = w.request()
         if not req or req.get("journal"):
-            self.switch_idle_since = None
             return False
         what = f"switch to {req.get('to')}" if req.get("action") == "switch" else "restore"
         if req.get("when") == "now":
             return self.hup(f"Saves: saving and restarting for the {what}")
         if not self.load_seen:
             return False
-        count = players(listen_port(self.game_log))
-        if self.switch_logged != req.get("created"):
-            self.switch_logged = req.get("created")
-            log(f"Saves: the {what} happens once nobody has been connected for 5 minutes")
-        if count is None or count > 0:
-            self.switch_idle_since = None
-            return False
-        if self.switch_idle_since is None:
-            self.switch_idle_since = now
-        if now - self.switch_idle_since < self.idle_s:
+        if not self.nobody():
+            if self.switch_logged != req.get("created"):
+                self.switch_logged = req.get("created")
+                log(f"Saves: the {what} happens once nobody has been connected for 5 minutes")
             return False
         if self.busy() and now - self.last_at < 1800:
             return False  # a backup under way finishes first
-        return self.hup(f"Saves: nobody has been connected for 5 minutes: saving and restarting for the {what}")
+        return self.hup(f"Saves: {self.nobody_text()}: saving and restarting for the {what}")
 
     def count_loads(self):
         """How often the game's log says "Game load completed", reading only the bytes added since the last call."""
@@ -2802,27 +2830,19 @@ class Keeper:
         server.sh was asked to restart (SIGHUP; with no switch request it is a plain restart)."""
         req = self.mp.restart_request()
         if not req:
-            self.restart_idle_since = None
             return False
         if req.get("when") == "now":
             return self.hup("Settings: restarting for the new settings")
         if not self.load_seen:
             return False
-        if self.restart_logged != req.get("created"):
-            self.restart_logged = req.get("created")
-            log("Settings: the restart happens once nobody has been connected for 5 minutes")
-        count = players(listen_port(self.game_log))
-        if count is None or count > 0:
-            self.restart_idle_since = None
+        if not self.nobody():
+            if self.restart_logged != req.get("created"):
+                self.restart_logged = req.get("created")
+                log("Settings: the restart happens once nobody has been connected for 5 minutes")
             return False
-        now = self.clock()
-        if self.restart_idle_since is None:
-            self.restart_idle_since = now
-        if now - self.restart_idle_since < self.idle_s:
-            return False
-        if self.busy() and now - self.last_at < 1800:
+        if self.busy() and self.clock() - self.last_at < 1800:
             return False  # a backup under way finishes first
-        return self.hup("Settings: nobody has been connected for 5 minutes: saving and restarting for the new settings")
+        return self.hup(f"Settings: {self.nobody_text()}: saving and restarting for the new settings")
 
     def run(self):
         def end(*_):
@@ -2841,6 +2861,8 @@ class Keeper:
             self.step_loaded()
             self.step_backup()
             self.step_reload()
+            if self.load_seen:
+                self.look()
             if not self.asked():
                 any(step() for step in (self.step_world, self.step_restart, self.step_update))  # until one of them asks
             # While the save loads: a look at the game's log every LOAD_POLL_S, so "is loaded" comes in time.

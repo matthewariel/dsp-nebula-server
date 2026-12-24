@@ -30,6 +30,7 @@ const OPTIONAL = [
   /^state\.players\.list\[\]\./,            // the same: more values of a player; name, status and since are always there
   'state.status.loaded_at', 'state.status.needs_attention',
   'state.players.list',                     // nobody connected
+  'state.players.left_at',                  // only once somebody was on and left
   'state.world.request.journal', 'state.world.request.to', 'state.world.request.backup',   // which one: by the kind of request
   /^state\.job\.(progress|result|exit|source|save|finished)/,                              // by the kind of job, and once it is over
   /^settings\.(fixed|ranges|multiplayer\.fixed)\./,          // only the settings that have one

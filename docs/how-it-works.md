@@ -465,7 +465,10 @@ A restore over the running world has no journal: when it fails (no room, a damag
 found at a start), the request is dropped, the save there is loads, and `switch_failed` says why.
 
 **Signals.** `world load ID --now` writes the request and sends SIGHUP to `server.sh`; `when: idle` leaves it to the
-keeper (world loaded, nobody connected for 5 minutes, a backup under way finishes first). SIGHUP sets
+keeper (world loaded, nobody connected for 5 minutes, a backup under way finishes first). The keeper looks who is connected in
+every round, so the time before the request counts, and when nobody has been on since the game loaded it asks at once
+(`nobody`); it writes when the last player left to `/tmp/dsp-last-left`, which `/api/state` gives as `players.left_at`. An
+automatic update does not go by this: it always waits 5 minutes. SIGHUP sets
 `restart_for=switch` (trapped at the very top of `server.sh`): before Steam starts the script starts again at once;
 once the game runs, the switch branch does `keeper_end`, `save_and_stop`, then `exec server.sh`, whose `world apply`
 carries it out. An update restart pending at the same time is done by the same restart. While `server.sh` only waits
@@ -825,7 +828,8 @@ players: null                                   (the game does not run, or the c
            source: "connections" | "log" | "plugin",  (count: established TCP connections on the game port)
            list?: [ { name: "Matt", status?: "playing" | "joining", since?: 1797830484,
                       ping_ms?: 18, planet?: "Eta Lupi III", ...any } ],
-           log?: { playing: 1, joining: 1 } }
+           log?: { playing: 1, joining: 1 },
+           left_at?: 1797830484 }                  (count 0: when the last player left; missing: nobody was on since the game loaded)
 speed:   null                                   (the game does not run)
        | { ups: 59.9 | null, paused: false, at: 1797830484, from: ["_autosave_0", "_autosave_1"],
            running_since: 1797826584, history: [59.8, 60, 59.9],

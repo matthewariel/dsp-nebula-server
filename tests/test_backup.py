@@ -67,7 +67,7 @@ class Base(unittest.TestCase):
                     "DSP_BACKUP_STATE": str(base / "state.json"), "BACKUP_COMPRESSION": "2", "BACKUP_KEEP": "12",
                     "DSP_DATA": str(base / "data"), "DSP_WORLDS": str(base / "saves"),
                     "DSP_GAME_DIR": str(base / "game"), "DSP_SERVER_PIDFILE": str(base / "server.pid"),
-                    "DSP_OLD_BACKUPS": str(base / "old"),
+                    "DSP_OLD_BACKUPS": str(base / "old"), "DSP_LAST_LEFT_FILE": str(base / "last-left"),
                     # CI also runs these as root in the image: no switch to PUID for the CLI runs (drop_root)
                     "DSP_BACKUP_AS_ROOT": "1"}
         self.old_env = dict(os.environ)
@@ -3155,7 +3155,76 @@ class KeeperWorlds(WBase):
             self.assertTrue(quiet(k.step_world)[0])
         finally:
             bk.players = real
-        self.assertIn("switch to two", self.hups[0])
+        self.assertIn("nobody has been connected for 5 minutes: saving and restarting for the switch to two", self.hups[0])
+
+    def test_the_time_before_the_request_counts(self):
+        """A load "once nobody has been connected for 5 minutes" waited five minutes from the click, also on a server where nobody
+        had ever been on (Matthew, 2026-12-24)."""
+        real, count, left = bk.players, [0], Path(self.tmp.name) / "last-left"
+        ports = []
+        bk.players = lambda port: ports.append(port) or count[0]
+        os.environ["DSP_LAST_LEFT_FILE"] = str(left)
+        def loaded():
+            k = self.keeper()
+            with open(self.glog, "a") as f:
+                f.write("==== Game load completed ====\n")
+            self.assertFalse(quiet(k.step_world)[0])  # nothing asked for: only loaded
+            return k
+        try:
+            left.write_text("5\n")  # from the run before
+            k = loaded()
+            self.assertFalse(left.exists())
+            quiet(self.w().load, "two")
+            ok, err = quiet(k.step_world)
+            self.assertTrue(ok)  # nobody has been on: at once, and no word of 5 minutes
+            self.assertEqual((self.hups, "5 minutes" in err), (["Saves: nobody is connected: saving and restarting for the switch to two"], False))
+            self.assertEqual(set(ports), {8470})
+            for before, wait in ((400, 0), (240, 60)):  # the last one left so long before the request
+                quiet(self.w().cancel)
+                k = loaded()
+                count[0] = 2
+                k.look()
+                self.now[0] += 50
+                count[0] = 0
+                k.look()
+                self.assertEqual(left.read_text(), f"{int(self.now[0])}\n")
+                self.now[0] += before
+                quiet(self.w().load, "two")
+                if wait:
+                    ok, err = quiet(k.step_world)
+                    self.assertEqual((ok, "happens once nobody has been connected for 5 minutes" in err), (False, True))
+                    self.now[0] += wait
+                self.assertTrue(quiet(k.step_world)[0])
+            # Not known who is on: as if somebody were. The clock set back: the wait starts over and does not last for hours.
+            quiet(self.w().cancel)
+            k = loaded()
+            quiet(self.w().load, "two")
+            count[0] = None
+            self.assertFalse(quiet(k.step_world)[0])
+            count[0] = 0
+            self.assertFalse(quiet(k.step_world)[0])
+            self.now[0] -= 7200
+            self.assertFalse(quiet(k.step_world)[0])
+            self.now[0] += 300
+            self.assertTrue(quiet(k.step_world)[0])
+        finally:
+            bk.players = real
+            os.environ["DSP_LAST_LEFT_FILE"] = self.env["DSP_LAST_LEFT_FILE"]
+
+    def test_the_port_is_kept_only_once_the_log_tells_it(self):
+        real, ports = bk.players, []
+        bk.players = lambda port: ports.append(port) or 0
+        try:
+            k = self.keeper()
+            self.glog.write_text("BepInEx\n")
+            k.look()
+            self.glog.write_text("BepInEx\nListening server on port 8470\n")
+            k.look()
+            self.glog.write_text("")  # not read again
+            k.look()
+        finally:
+            bk.players = real
+        self.assertEqual(ports, [8469, 8470, 8470])
 
     def test_now_and_load_confirm(self):
         w = self.w()

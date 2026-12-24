@@ -197,8 +197,10 @@ eq('server: world from the state alone', { id: 'main', name: 'main', gameName: '
   const req = { action: 'switch', to: 'two', when: 'idle' }, free = { players: { count: 0 } }, wait5 = 'It waits until nobody has been connected for 5 minutes.';
   const g = (v) => v && [v.phase, v.to, v.title, v.text, v.begun];
   eq('going: nothing while a save just runs', null, G('server-running', { active: 'main' }, {}, free));
-  eq('going: waits, nobody on', ['waits', 'two', 'two is waiting to load', 'Nobody is connected. It starts in about 5 minutes, unless somebody joins.', null], g(G('server-running', { active: 'main', request: req }, {}, free)));
+  eq('going: waits, nobody on', ['waits', 'two', 'two is waiting to load', 'Nobody is connected. It starts in a moment.', null], g(G('server-running', { active: 'main', request: req }, {}, free)));
   eq('going: waits, players on, or not known', [`${wait5} 2 players are connected.`, wait5], [{ count: 2 }, null].map((players) => G('server-running', { active: 'main', request: req }, {}, { players }).text));
+  eq('going: waits, the last player left a while ago', ['The last player left just now. It starts in about 5 min, unless somebody joins.', 'The last player left 3 min ago. It starts in about 2 min, unless somebody joins.', 'Nobody is connected. It starts in a moment.'],
+    [10, 200, 301].map((ago) => G('server-running', { active: 'main', request: req }, {}, { players: { count: 0, left_at: now - ago } }).text));
   eq('going: load now or cancel while it waits', ['now', 'cancel'], G('server-running', { active: 'main', request: req }, {}, free).actions);
   eq('going: now, before the server has begun', ['loads', 'two', 'Loading two', 'Asking the server to save and restart...', null], g(G('server-running', { active: 'main', request: { ...req, when: 'now' } })));
   // The states server.sh goes through, with its own words: the request goes once the switch is filed, pending_load stays until the game has loaded.
@@ -278,8 +280,13 @@ eq('load: idle first and checked', ['idle', true], [ld.options[0].when, ld.optio
 eq('load: now names the players', 'Now (3 players will be disconnected)', ld.options[1].label);
 eq('load: large save note', true, ld.text.includes('large save'));
 eq('load: confirm text', '1 player is connected and will be disconnected. Load now anyway?', ld.confirmNow(1));
-eq('load: nobody on: now comes first and is chosen', [['now', 'Now (nobody is connected)', true], ['idle', 'Once nobody has been connected for 5 minutes', false]],
-  V.loadDialog(list.worlds[2], S('server-running', { players: { count: 0 } })).options.map((o) => [o.when, o.label, o.checked]));
+{ // nobody on: nothing to choose, it goes right ahead; only when somebody left a moment ago there are two ways
+  const d = (players) => V.loadDialog(list.worlds[2], S('server-running', { players }));
+  eq('load: nobody on: at once, without a question', [['now'], true], [d({ count: 0 }).options.map((o) => o.when), d({ count: 0 }).text.startsWith('Nobody is connected, so it goes right ahead: the server saves')]);
+  eq('load: the last one left over 5 minutes ago: the same', ['now'], d({ count: 0, left_at: now - 300 }).options.map((o) => o.when));
+  eq('load: somebody left a moment ago: now is chosen, or wait for the rest', [['now', 'Now (nobody is connected)', true], ['idle', 'Once nobody has been connected for 5 minutes (in about 3 min)', false]],
+    d({ count: 0, left_at: now - 130 }).options.map((o) => [o.when, o.label, o.checked]));
+}
 eq('load: not known who is on: not at once', ['idle', true], ((o) => [o.when, o.checked])(V.loadDialog(list.worlds[2], S('server-loading', { players: null })).options[0]));
 // No game runs while the server waits: nothing to wait for or to save first, so there is one choice.
 for (const [state, text, label] of [
@@ -344,7 +351,7 @@ eq('import: nothing', [], V.importRows({ sets: [] }));
   const loads = J({ result: { ok: true, id: 'my-mm', load: { signalled: false } } });
   const at = (s, world, x = {}) => V.importNow(loads, scan, { now, status: { state: s, ...x }, world, players: { count: 0 } });
   eq('import now: to be loaded: every step until it runs', [
-    ['busy', 'Imported as save my-mm. Nobody is connected. It starts in about 5 minutes, unless somebody joins.'],
+    ['busy', 'Imported as save my-mm. Nobody is connected. It starts in a moment.'],
     ['busy', 'Imported as save my-mm. Loading it now...'], ['busy', 'Imported as save my-mm. Loading it now...'],
     ['ok', 'Imported as save my-mm. It is loaded: players can join.'], ['ok', 'Imported as save my-mm.']],
   [at('server-running', { active: 'old', request: { to: 'my-mm', when: 'idle' } }), at('switching', { active: 'old', request: { to: 'my-mm', when: 'now' } }),

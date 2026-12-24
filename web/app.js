@@ -802,7 +802,7 @@ function drawGoing() {
     $('going').append(goingEl.dot, h('div', { class: 'going-text' }, say, goingEl.hint), goingEl.time, goingEl.now, goingEl.cancel);
   }
   const s = state && state.status && state.status.state;
-  let v = lost ? null : goingView(state);
+  let v = lost ? null : goingView(state, now());
   if (!lost) {
     if (!v && goingTo && s === 'server-running' && state.world && state.world.active === goingTo) note(`${goingTo} is loaded. Players can join.`, 'ok');
     const loads = !!v && v.phase === 'loads';
@@ -1300,8 +1300,8 @@ function importRow(r) {
     if (!validId(idIn.value)) return refuse(ID_RULE);
     let when = 'no', force = false;
     if (load) {
-      const v = await dialog({ title: `Import and load ${idIn.value}`, choice: { name: 'when',
-        options: loadDialog({ id: idIn.value }, state).options }, ok: 'Import and load' });
+      const d = loadDialog({ id: idIn.value }, state);
+      const v = await dialog({ title: `Import and load ${idIn.value}`, text: d.text, choice: { name: 'when', options: d.options }, ok: 'Import and load' });
       if (!v) return;
       when = v.when;
       // "Now" with players on: asked again, as for Load (the server would import it and then not load it).
@@ -1732,7 +1732,8 @@ function dialog(spec) {
         maxlength: f.maxlength, required: f.required, autocomplete: 'off' });
       return { f, input, el: h('label', {}, h('span', { class: 'label' }, f.label), input) };
     });
-    const radios = spec.choice ? spec.choice.options.map((o) => {
+    // One way only: nothing to choose, and the text says what happens.
+    const radios = spec.choice && spec.choice.options.length > 1 ? spec.choice.options.map((o) => {
       const input = h('input', { type: 'radio', name: spec.choice.name, value: o.when, checked: o.checked });
       return { o, input, el: h('label', { class: 'radio' }, input, ' ', o.label) };
     }) : [];

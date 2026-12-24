@@ -82,6 +82,12 @@ export function playerCount(state) {
   if (typeof p === 'number') return p;
   return p && typeof p.count === 'number' ? p.count : null;
 }
+// The minutes until nobody has been connected for 5 minutes, or 0: that long already, or nobody was on since the game loaded.
+// state.players.left_at: when the last player left (the keeper looks all the time, so the time before a request counts).
+const waitLeft = (state, now) => {
+  const left = state && state.players && state.players.left_at;
+  return playerCount(state) === 0 && typeof left === 'number' && now >= left && now - left < 300 ? Math.ceil((300 - (now - left)) / 60) : 0;
+};
 const busySwitch = (state) => {
   const w = state && state.world;
   return st(state) === 'switching' || !!(w && w.request && w.request.journal);
@@ -317,7 +323,7 @@ const LOADS = { switching: 'Saving the game, then loading the next save', 'serve
   'update-check': 'Checking for updates', backup: 'Backing up the save before the update', 'game-update': 'Updating the game', 'rolled-back': 'Loading the save' };
 const LOAD_HINT = 'Usually about a minute; a large save takes a few.';
 const ENDING = /^(Saving|Closing|Stopping)/;                  // a stop's own steps (server.sh, stop_step)
-export function goingView(state) {
+export function goingView(state, now = state && state.now) {
   const s = st(state), w = (state && state.world) || {}, status = (state && state.status) || {};
   if (s === 'needs-attention') return null;                    // its banner tells what is wrong, also of a switch cut short
   const req = w.request || null, coming = w.pending_load || {}, detail = String(status.detail || '');
@@ -342,7 +348,8 @@ export function goingView(state) {
   const text = s in LOADS ? `${coming.world || w.active || 'The save before it'} is loading first. After that it waits until nobody has been connected for 5 minutes.`
     : s !== 'server-running' ? 'It waits until the server starts.'
       : n ? `It waits until nobody has been connected for 5 minutes. ${n} player${n === 1 ? ' is' : 's are'} connected.`
-        : n === 0 ? 'Nobody is connected. It starts in about 5 minutes, unless somebody joins.' : 'It waits until nobody has been connected for 5 minutes.';
+        : n === 0 ? (waitLeft(state, now) ? `The last player left ${fmtAgo(state.players.left_at, now)}. It starts in about ${waitLeft(state, now)} min, unless somebody joins.`
+          : 'Nobody is connected. It starts in a moment.') : 'It waits until nobody has been connected for 5 minutes.';
   return { phase: 'waits', to: asked, named: true, title: back ? `The roll back${asked ? ` of ${asked}` : ''} is waiting` : `${asked} is waiting to load`,
     text, begun: null, hint: '', actions: [...(!back && asked && s === 'server-running' ? ['now'] : []), 'cancel'] };
 }
@@ -951,14 +958,15 @@ export function loadDialog(world, state) {
     options: [{ when: 'now', label: nebula ? 'Once the server starts (it still waits for Nebula)' : 'Start the server with it now', checked: true }],
     confirmNow: () => '' };
   }
-  // With nobody on there is nobody to wait for: now comes first.
-  const free = playerCount(state) === 0;
-  const idle = { when: 'idle', label: 'Once nobody has been connected for 5 minutes', checked: !free };
+  // With nobody on there is nobody to wait for: now comes first, and alone when the 5 minutes are over anyway.
+  const free = playerCount(state) === 0, left = waitLeft(state, state && state.now);
+  const idle = { when: 'idle', label: `Once nobody has been connected for 5 minutes${left ? ` (in about ${left} min)` : ''}`, checked: !free };
   const at = { when: 'now', label: free ? 'Now (nobody is connected)' : n ? `Now (${n} player${n === 1 ? '' : 's'} will be disconnected)` : 'Now', checked: free };
   return {
     title: `Load ${world.name || world.id}`,
-    text: `The server saves the game it runs now and restarts with ${world.id}. ${world.large ? 'It is a large save: loading takes a few minutes.' : 'That takes about a minute.'}`,
-    options: free ? [at, idle] : [idle, at],
+    text: `${free && !left ? 'Nobody is connected, so it goes right ahead: the' : 'The'} server saves the game it runs now and restarts with ${world.id}. ${world.large ? 'It is a large save: loading takes a few minutes.'
+      : 'That takes about a minute, longer for a large save.'}`,
+    options: free ? (left ? [at, idle] : [at]) : [idle, at],
     // Asked again when the server answers players-connected.
     confirmNow: (players) => `${players} player${players === 1 ? ' is' : 's are'} connected and will be disconnected. `
       + 'Load now anyway?',

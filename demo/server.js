@@ -100,6 +100,7 @@ export class Demo {
     this.job = null;
     this.jobs = 0;
     this.run = null;           // while the game runs: { since, tick, at, speeds, saves }
+    this.leftAt = 0;           // when the last player left, in this run of the game
     this.people = [];          // connections: { name, n, status, since, hash }
     this.social = false;       // players come and go by themselves
     this.met = 1;
@@ -247,7 +248,7 @@ export class Demo {
     const rows = [...this.people].sort((a, b) => (a.status === 'joining') - (b.status === 'joining'));
     const playing = rows.filter((x) => x.status === 'playing').length;
     return { count: rows.length, source: playing ? 'log' : 'connections',
-      ...(rows.length ? { log: { playing, joining: rows.length - playing }, list: rows.map(({ name, status, since }) => ({ name, status, since })) } : {}) };
+      ...(rows.length ? { log: { playing, joining: rows.length - playing }, list: rows.map(({ name, status, since }) => ({ name, status, since })) } : this.leftAt ? { left_at: Math.floor(this.leftAt) } : {}) };
   }
   speed() {
     const { speeds, saves, since } = this.run, last = speeds.at(-1);
@@ -421,7 +422,9 @@ export class Demo {
     this.drop('people', 'idle');
     let wait = 6;
     for (const p of [...this.people]) { this.after(wait, 'idle', () => this.leave(p)); wait += 5; }
-    this.after(wait + IDLE_S, 'idle', () => (this.request ? this.goSwitch() : this.goRestart()));
+    // Nobody on for five minutes, or not at all since the save was loaded: nothing to wait for, as on a real server.
+    const free = !this.people.length && !(this.leftAt && this.seconds - this.leftAt < 300);
+    this.after(free ? 1 : wait + IDLE_S, 'idle', () => (this.request ? this.goSwitch() : this.goRestart()));
     const what = !this.request ? 'Settings: the restart' : this.request.to ? `Saves: the switch to ${this.request.to}` : 'Saves: the restore';
     this.after(2, 'idle', () => this.log(`${what} happens once nobody has been connected for 5 minutes`));
   }
@@ -784,6 +787,7 @@ export class Demo {
     this.people.splice(this.people.indexOf(p), 1);
     this.game(`Client disconnected: ${p.hash}, reason: Player left the game`);
     if (p.name) this.game(`Client${p.n} - ${p.name} left`);
+    if (!this.people.length) this.leftAt = this.seconds;
   }
   // Somebody new comes, or somebody goes, every minute or two; one or more stay.
   comeAndGo() {
@@ -897,6 +901,7 @@ export class Demo {
       }
       this.run = null;
       this.people = [];
+      this.leftAt = 0;
       this.log('Closing the game...');
       this.say(state, 'Closing the game');
     }], [2, () => { this.log('Closing Steam...'); this.say(state, 'Closing Steam'); }]];

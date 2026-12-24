@@ -477,7 +477,7 @@ With `ENV_WINS=on` variables can set all five (`JOIN_PASSWORD`, `PLAYER_COMMANDS
 `INVINCIBLE`): see [Without the WebUI](#without-the-webui).
 
 The game reads these when it starts, so a change applies at the next restart: the card offers *Restart when
-nobody is on* (after 5 minutes with nobody connected) and *Restart now* (only while nobody is connected).
+nobody is on* (once nobody has been connected for 5 minutes; right away when nobody has been on since the start) and *Restart now* (only while nobody is connected).
 Passwords are never shown again or written to the log; the card says *set* or *not set*. They are kept in
 plain text in `data/game/BepInEx/config/nebula.cfg` (readable only by the server's user), and `nebula.cfg.bak`
 next to it keeps the ones from before the last change. Before the first start the card keeps your values and
@@ -561,8 +561,8 @@ saves/
   becomes a save of its own and the log names it. If there was none yet, the new one runs. Refused files go to
   `import/rejected/` with a `.why.txt`.
 - **Switch saves, with the WebUI:** *Saves* > *Load* on a save's card > *Now* or *Once nobody has been
-  connected for 5 minutes*. With nobody on, *Now* is chosen already; with players on, the other one is, and *Now* asks again
-  before it disconnects them. A line at the top of the page shows each step until the save is loaded. While it still waits,
+  connected for 5 minutes*. The time before you ask counts, so with nobody on for that long (or not at all since the save was
+  loaded) there is no choice to make and it goes right ahead. *Now* asks again before it disconnects anybody. A line at the top of the page shows each step until the save is loaded. While it still waits,
   *Load now* and *Cancel* are there too.
 - **The same by hand:** with Compose or `docker run`, set `SAVE` to a save's id and start: it is applied once, so
   you do not have to clear it again (the WebUI shows a note while it is set). Or in the container's console: `dsp-backup world load <id>` (add

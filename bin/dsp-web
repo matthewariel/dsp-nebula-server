@@ -106,6 +106,7 @@ UPLOAD_MAX = 64 << 30   # the largest save upload (a very late game is about 12 
 UPLOAD_SIDE_MAX = 2 << 30  # a .server, .moddsv or .dsv.<mod> (they are small next to the .dsv)
 # Free room that must stay on the saves disk (the running game's autosaves need it): dsp-backup's SAVE_DISK_MIN.
 UPLOAD_KEEP = int(E["DSP_UPLOAD_MARGIN"]) if (E.get("DSP_UPLOAD_MARGIN") or "").isdigit() else None
+LAST_LEFT = Path(E.get("DSP_LAST_LEFT_FILE") or "/tmp/dsp-last-left")
 UPLOAD_IDLE_S = int(E.get("DSP_UPLOAD_IDLE_S") or 60)  # an upload that sends nothing this long is dropped
 # An upload slower than this on average, once past its grace time, is dropped (a sender that drips a byte now and
 # then would hold the one upload slot forever).
@@ -1007,6 +1008,11 @@ class App:
         if n is None:
             return None
         out = {"count": n, "source": "connections"}
+        if n == 0:  # when the last player left, from the keeper (dsp-backup, look): what waits for nobody to be on goes by it
+            try:
+                out["left_at"] = int(LAST_LEFT.read_text())
+            except (OSError, ValueError):
+                pass
         if self.player_log:
             try:
                 self.player_log.poll()
