@@ -325,7 +325,7 @@ fi
 # container may use, which is too many threads for a limited container.
 #   auto  cpus this container may use (smaller of cpu set and cpu quota) minus 1; with 2 cpus: 2; with 1 cpu: none
 #   cpus:LIST  (the WebUI's Manual) only the cpus of LIST: this script moves onto them, so Steam, Wine, the game and the
-#         keeper start there; cpus_hold puts the game's threads back, which ask for all cpus. Workers as for auto, of these cpus.
+#         keeper start there; cpus_hold puts the threads back that ask for all cpus (the game's do). Workers as for auto, of these cpus.
 #         Never onto a cpu the host keeps isolated: everything would stay on that one, in the next run too, whatever it may use then.
 #   game  (1.1) change nothing: options.xml keeps the value it has (0 there = the game's own count)
 #   N     (1.1) 0 = the game's own count, 1 = no worker threads, 2 and up = that many (at most host cpus minus 1)

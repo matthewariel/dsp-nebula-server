@@ -868,8 +868,7 @@ column above. Check again as your factory grows.
   that is now.
 - **Manual** shows a tile for each core, with a box for its CPU thread and one for its hyperthread, as Unraid does for a
   VM. The game, Steam and the regular backups then run on the ticked ones only. Not limited: the web page, what you start
-  from it (such as *Back up save now*), and the first setup and game updates at a start. On a host with more than 64 CPU
-  threads Steam may also leave ticked ones numbered 64 and up; the game stays on them.
+  from it (such as *Back up save now*), and the first setup and game updates at a start.
 
 Too few cores make a big factory slow, so keep at least 4 if you can. In our tests on a 16-core Ryzen 9 5900XT, a very
 large save ran half as fast on 2 cores as on 8, and a fifth slower on 4 than on 8. A medium one lost about 30% on 2 cores

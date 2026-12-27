@@ -556,25 +556,30 @@ cpus_pick() {
   done
   (IFS=,; echo "${out[*]}")
 }
-# cpus_hold CPUS PID (in the background): keeps the game (PID) and the wineserver on CPUS while the game runs. The game asks
-# for all cpus for each of its threads when they start (SetThreadGroupAffinity), and Wine grants it whatever the process was
-# started with. Not `taskset -a`: it stops at the first thread that ends while it goes through them.
+# cpus_hold CPUS PID (in the background): keeps all Windows programs (their command line names an .exe: the game, Steam, Wine's
+# own) and the wineserver on CPUS while the game (PID) runs. The game asks for all cpus for each of its threads when they
+# start (SetThreadGroupAffinity), and Wine grants it whatever the process was started with; so do a few threads of Steam's
+# (Mesa's shader cache). Not `taskset -a`: it stops at the first thread that ends while it goes through them.
 cpus_hold() {
-  # shellcheck disable=SC2046  # one argument for each wineserver
-  exec python -IS -c 'import os, sys, time
+  exec python -IS -c 'import os, re, sys, time
 cpus, every, game = {int(n) for n in sys.argv[1].split(",")}, float(sys.argv[2]), sys.argv[3]
-while os.path.exists(f"/proc/{game}"):
-    for pid in sys.argv[3:]:
+proc = sys.argv[4]
+windows = re.compile(rb"\.exe\b|^([^\0]*/)?wineserver", re.I)
+while os.path.exists(f"{proc}/{game}"):
+    for pid in filter(str.isdigit, os.listdir(proc)):
         try:
-            threads = os.listdir(f"/proc/{pid}/task")
+            with open(f"{proc}/{pid}/cmdline", "rb") as f:
+                if pid != game and not windows.search(f.read()):
+                    continue
+            threads = os.listdir(f"{proc}/{pid}/task")
         except OSError:
-            continue
+            continue  # it has just ended
         for t in threads:
             try:
                 os.sched_setaffinity(int(t), cpus)
             except OSError:
-                pass  # it has just ended
-    time.sleep(every)' "$1" "${DSP_CPUS_HOLD_EVERY:-2}" "$2" $(pgrep -x wineserver)
+                pass  # so has this one
+    time.sleep(every)' "$1" "${DSP_CPUS_HOLD_EVERY:-2}" "$2" "${DSP_PROC:-/proc}"
 }
 # workers_pick WORKERS ALLOWED_CPUS HOST_CPUS: prints the value for the game's "parallel thread count" option
 # (0 = the game's own automatic count, 1 = no worker threads, N >= 2 = N workers), or "game" to change nothing.

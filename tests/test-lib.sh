@@ -219,7 +219,7 @@ REAL
   eq "cores: for real, then all of them after the exec" "$two|$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "/proc/$$/status")" "$(DSP_CGROUP_ROOT="$cores/none" DSP_CFG_WORKERS="cpus:$two" bash "$cores/real.sh" x | paste -sd'|')"
   # cpus_hold with a pretend game whose threads take all CPUs back again and again, with threads that come and go all the time.
   cat >"$cores/hold.py" <<'HOLD'
-import os, signal, subprocess, sys, threading, time
+import os, signal, subprocess, sys, tempfile, threading, time
 lib, one, full = sys.argv[1], int(sys.argv[2]), os.sched_getaffinity(0)
 GAME = '''
 import os, sys, threading, time
@@ -251,11 +251,18 @@ def within(s, what):
         time.sleep(0.02)
     return True
 game = subprocess.Popen([sys.executable, "-c", GAME], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-server = subprocess.Popen(["sleep", "600"])
-HOLD_IT = 'set -euo pipefail; source "$1"; server="$4"; pgrep() { echo "$server"; }; cpus_hold "$2" "$3" & echo $!; wait $!'
+def named(*cmd): return subprocess.Popen([*cmd], executable=sys.executable)
+IDLE = "import time; time.sleep(600)"
+server = named("/usr/bin/wineserver", "-c", IDLE)
+steam = named("wine", "-c", IDLE, "C:\\Steam\\Steam.EXE", "-silent")
+others = [named("python", "-c", IDLE, x) for x in ("dsp-web", "steam.executable", "/usr/bin/wineserver")]
+# Only these: a real Windows program on the computer that runs this test is left alone.
+proc = tempfile.TemporaryDirectory()
+for p in (game, server, steam, *others): os.symlink(f"/proc/{p.pid}", f"{proc.name}/{p.pid}")
+HOLD_IT = 'set -euo pipefail; source "$1"; cpus_hold "$2" "$3" & echo $!; wait $!'
 def hold():
-    return subprocess.Popen(["bash", "-c", HOLD_IT, "_", lib, str(one), str(game.pid), str(server.pid)], stdout=subprocess.PIPE,
-                            text=True, env=dict(os.environ, DSP_CPUS_HOLD_EVERY="0.3"))
+    return subprocess.Popen(["bash", "-c", HOLD_IT, "_", lib, str(one), str(game.pid)], stdout=subprocess.PIPE,
+                            text=True, env=dict(os.environ, DSP_CPUS_HOLD_EVERY="0.3", DSP_PROC=proc.name))
 try:
     said = []
     h = hold()
@@ -265,7 +272,9 @@ try:
         tids = [int(t) for t in game.stdout.readline().split()]
         said.append(len(tids) == 6 + n and within(5, lambda: all(cpus(t) == {one} for t in tids)))
     print("threads back:", *said)
-    print("wineserver:", within(5, lambda: cpus(server.pid) == {one}))
+    print("wineserver, Steam:", within(5, lambda: cpus(server.pid) == cpus(steam.pid) == {one}))
+    time.sleep(0.7)
+    print("others left alone:", all(cpus(p.pid) == full for p in others))
     print("one process, ended at once:", end="")
     os.kill(pid, signal.SIGTERM); t = time.monotonic(); h.wait(10)
     print("", time.monotonic() - t < 1 and not os.path.exists(f"/proc/{pid}"))
@@ -274,10 +283,11 @@ try:
     game.kill(); game.wait()
     print("ends with it:", within(5, lambda: h.poll() is not None), h.returncode)
 finally:
-    for p in (game, server, h):
+    for p in (game, server, steam, *others, h):
         p.kill(); p.wait()
+    proc.cleanup()
 HOLD
-  eq "cores: cpus_hold" "threads back: True True True|wineserver: True|one process, ended at once: True|runs with the game: True|ends with it: True 0" \
+  eq "cores: cpus_hold" "threads back: True True True|wineserver, Steam: True|others left alone: True|one process, ended at once: True|runs with the game: True|ends with it: True 0" \
     "$(python3 "$cores/hold.py" "$here/../bin/lib.sh" "$one" 2>&1 | paste -sd'|')"
 else
   echo "one CPU or no taskset here: the checks with real processes are left out"

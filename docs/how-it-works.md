@@ -657,9 +657,8 @@ environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook'
   and the keeper with the regular backups start there. `dsp-web` and the jobs it runs were started by `entrypoint.sh`
   and keep all CPUs; the first setup and an update at a start come before the move, so they have all CPUs too.
   The game asks for all CPUs again for each thread it starts (`SetThreadGroupAffinity`), and Wine
-  grants it. So `cpus_hold` puts all threads of the game and of the wineserver back every 2 s while the game runs. It does not hold Steam:
-  Wine knows 64 CPUs, so Steam started only on CPUs numbered 64 and up may run on the first 64. The
-  affinity survives the script's own restart (`exec`): with `DSP_CPUS_PINNED` set, the next run first takes all CPUs
+  grants it; a few threads of Steam's do the same. So `cpus_hold` puts all threads of every Windows program (an `.exe` in its
+  command line) and of the wineserver back every 2 s while the game runs. The affinity survives the script's own restart (`exec`): with `DSP_CPUS_PINNED` set, the next run first takes all CPUs
   again. `backup_threads` on `auto` counts the container's CPU threads, not the ticked ones.
 - Ticks per second: not a setting (1.0 and the first 1.1 builds had `UPS`, passed as Nebula's `-ups`). Nebula sets
   the game's tick target right after the game starts, but the game puts it back to its own 60 while it loads, so on a
