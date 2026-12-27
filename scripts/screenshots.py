@@ -12,6 +12,7 @@ really changed is different. The names and the size must stay: see SIZE.
 OUT=DIR: another folder than docs/screenshots."""
 import functools
 import http.server
+import math
 import os
 import struct
 import subprocess
@@ -69,20 +70,31 @@ def evening(page):
     play(page, 6)
 
 
-def the_list(page):
+def cores(page):
+    """CPU cores on Manual, with the first two cores left free; nothing is saved. Auto would show no core at all."""
     evening(page)
-    page.evaluate("window.scrollBy(0, document.querySelector('#tab-backups > .row-head').getBoundingClientRect().top - 9)")
+    page.get_by_label("CPU cores", exact=True).select_option("manual")
+    for n in (0, 1):
+        page.get_by_role("button", name=f"Both: CPU {n} ").click()
+    page.evaluate("document.activeElement.blur()")
+    page.mouse.move(0, 0)
+    play(page, 1)
+    if "12 of 16 CPU threads" not in page.inner_text("#tab-settings"):
+        sys.exit("settings: not 12 of 16 CPU threads ticked")
 
 
-# name: (moment of the demo, tab, width of the browser window, what to do before the picture). The window is somewhat
-# bigger than SIZE, and the picture scaled down to it, so that it ends between two parts of the page and not in one.
+# name: (moment of the demo, tab, browser window, what to do before the picture). The window is somewhat bigger than SIZE,
+# and the picture scaled down to it, so that it ends between two parts of the page and not in one. It is a width, or the
+# first and the last part of the page to show ("" = from the top of the page): the width is then measured, see measured().
 PICTURES = {
     "setup": ("first-start", "", 1536, setup),
     "server": ("evening", "server", 1472, evening),
     "saves": ("evening", "saves", 1666, evening),
-    "backups": ("evening", "backups", 1545, the_list),
-    "settings": ("evening", "settings", 1361, evening),
+    "backups": ("evening", "backups", ("#tab-backups > .row-head", "#tab-backups > .backups"), evening),
+    "settings": ("evening", "settings", ("", "#tab-settings .card"), cores),
 }
+GAP = 9                               # space above the first and below the last part
+WIDEST = 1800                         # with a wider window the letters get too small to read
 # Lines of text and fields that the edge of the window, or of a part that scrolls, cuts through.
 CUT = """() => {
   const boxes = (el) => { const out = [{ top: 0, bottom: innerHeight }];
@@ -101,6 +113,16 @@ CUT = """() => {
 }"""
 
 
+def measured(page, name, first, last):
+    """The width of the window that shows the page from FIRST to LAST. From 1280 on the page itself gets no wider, only its margins."""
+    top = page.locator(first).first.bounding_box()["y"] - GAP if first else page.evaluate("-scrollY")
+    box = page.locator(last).first.bounding_box()
+    width = math.ceil((box["y"] + box["height"] + GAP - top) * SIZE[0] / SIZE[1])
+    if width > WIDEST:
+        sys.exit(f"{name}: needs a window of {width}, more than {WIDEST}; show less of the page, see PICTURES")
+    return max(width, SIZE[0])
+
+
 def main(names):
     if set(names) - set(PICTURES):
         sys.exit(__doc__)
@@ -110,20 +132,33 @@ def main(names):
         base, browser = serve(site), pw.chromium.launch(args=["--font-render-hinting=none"])     # letters evenly spaced at any scale
         for name in names or PICTURES:
             moment, tab, width, before = PICTURES[name]
-            window = {"width": width, "height": round(width * SIZE[1] / SIZE[0])}
-            context = browser.new_context(viewport=window, device_scale_factor=SIZE[0] / width, locale="en-US", timezone_id="UTC", color_scheme="dark")
-            page = context.new_page()
-            page.clock.install(time=EVENING.replace("T20:", "T19:"))    # an hour before: it goes on until it is stopped, on a slow PC for some seconds
-            page.clock.pause_at(EVENING.replace(":00Z", ":01Z"))
-            page.goto(f"{base}?moment={moment}#{tab}")
-            page.add_style_tag(content=CSS)
-            page.evaluate("document.fonts.ready")
-            before(page)
+
+            def ready(width):       # the scale of a window is fixed when it opens
+                context = browser.new_context(viewport={"width": width, "height": round(width * SIZE[1] / SIZE[0])}, device_scale_factor=SIZE[0] / width,
+                                              locale="en-US", timezone_id="UTC", color_scheme="dark")
+                page = context.new_page()
+                page.clock.install(time=EVENING.replace("T20:", "T19:"))    # an hour before: it goes on until it is stopped, on a slow PC for some seconds
+                page.clock.pause_at(EVENING.replace(":00Z", ":01Z"))
+                page.goto(f"{base}?moment={moment}#{tab}")
+                page.add_style_tag(content=CSS)
+                page.evaluate("document.fonts.ready")
+                before(page)
+                return page
+
+            first = ""
+            if not isinstance(width, int):
+                first, last = width
+                page = ready(SIZE[0])
+                width = measured(page, name, first, last)
+                page.context.close()
+            page = ready(width)
+            if first:
+                page.evaluate("([first, gap]) => window.scrollBy(0, document.querySelector(first).getBoundingClientRect().top - gap)", [first, GAP])
             if cut := page.evaluate(CUT):
-                sys.exit(f"{name}: the edge of the picture cuts through {cut}; change its window in PICTURES")
+                sys.exit(f"{name}: the edge of the picture cuts through {cut}; see PICTURES")
             file = OUT / f"{name}.png"
             page.screenshot(path=file, animations="disabled")
-            context.close()
+            page.context.close()
             data = file.read_bytes()
             size, pixels = len(data), struct.unpack(">II", data[16:24])
             print(f"{file}: {size // 1000} kB")

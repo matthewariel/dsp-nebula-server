@@ -45,7 +45,7 @@ WITHOUT = [
      [("        if self.st is not None:\n            now = os.fstat", "        if False:\n            now = os.fstat"),
       ('def unchanged(opened):\n', 'def unchanged(opened):\n    return ""\n')]),
     ("a restore does not back up the running save first", [("    if newest and cfg.on:\n", "    if False:\n")]),
-    ("a damaged backup is restored", [("    if want != seen:\n", "    if False:\n"),
+    ("a damaged backup is restored", [("    if want != {n: v for n, v in seen.items() if n not in extra} or not set(hidden) <= set(extra):\n", "    if False:\n"),
                                       ("P.checksum_flag: 1", "P.checksum_flag: 0")]),
     ("a restore over a save deletes what was there",
      [("os.replace(p, hold / p.name)  # the .dsv first", "p.unlink()  # the .dsv first")]),

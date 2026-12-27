@@ -128,7 +128,9 @@ class Routes(unittest.TestCase):
         cases = [(k, v) for k in [*bk.SETTINGS_DEFAULTS, "ups"] for v in (
             True, False, None, 0, 1, 4, 5, 12, 64, 65, 0.5, 721, 65535, 65536, 100001, -1, "", "auto", "game", " Auto ", "7", "007", "999", "1000",
             "latest", "0.9.27", "0.9", "a b", "a\tb", "x" * 1000, "x" * 1001, " ", "Author-Mod", "Author-Mod-1.2.3, Other-Mod\nAuthor-Mod-1.2.3",
-            "no mod", ["A-B", "C-D"], ["A-B", 5], [], ["A-B"] * 31, {}, "-batchmode  -x")]
+            "no mod", ["A-B", "C-D"], ["A-B", 5], [], ["A-B"] * 31, {}, "-batchmode  -x",
+            "cpus:0-3,16-19", "cpus:19,3,0-2,1", " CPUS: 8 , 1-2 ", "cpus:0", "cpus:0-9999", "cpus:", "cpus:3-1", "cpus:0-3,", "cpus:0,,1", "cpus:-1",
+            "cpus:0 1", "cpus:0 1,5", "cpus:1 000", "cpus:0 - 3", "cpus:3, 1", "cpus:3,\t1", "cpus:x", "cpus:12345", "cpus:0-3;8", "cpu:0", "0-3", ["cpus:0-3"])]
         got = fake(checks=cases)
         table = got["settings"]
         self.assertEqual(table["DEFAULTS"], bk.SETTINGS_DEFAULTS)
@@ -196,6 +198,44 @@ class Words(unittest.TestCase):
             keys = re.search(rf"(?s)const {name} = \{{(.*?)\}};", page).group(1)
             at = "/api/backups.backups[].reason" if name == "REASON" else "/api/import.sets[].status"
             self.assertEqual({w for w in used[at] if not re.search(rf"(?:^|[\s,'\"]){w}['\"]?:", keys)}, set(), f"{name} in web/views.js")
+
+
+class CpuCores(unittest.TestCase):
+    def test_log_lines(self):
+        """What a start says about the CPU cores: the part of bin/server.sh itself, with the demo's CPUs, against the demo's log."""
+        text = (ROOT / "bin" / "server.sh").read_text()
+        part = text[text.index('workers="${DSP_CFG_WORKERS'):text.index("# From here on Steam may run")]
+        post = lambda path, body: {"method": "POST", "path": f"/api/{path}", "body": body}
+        for value in ("auto", "game", "0", "1", "6", "999", "cpus:0-3,12-15", "cpus:0", "cpus:1,13", "cpus:4-9,16", "cpus:8-11,20-23"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as d:
+                got = fake({"moment": "empty", "steps": [post("settings", {"set": {"workers": value}}), post("restart", {"when": "now"}), {"path": "/api/log", "wait": 20}]})["runs"][0]
+                self.assertEqual([a["status"] for a in got], [200, 200, 200], got)
+                lines = [x.split("] ", 1)[-1] for x in got[2]["json"]["server"]]
+                mine = [x for x in lines if re.match(r"(?:WARNING: )?(?:CPU cores|Workers):", x)]
+                cpus = fake({"moment": "empty", "steps": [{"path": "/api/settings"}]})["runs"][0][0]["json"]["cpus"]
+                cg, online = Path(d) / "cg", Path(d) / "online"
+                cg.mkdir()
+                (cg / "cpuset.cpus.effective").write_text(",".join(str(n) for n in sorted(sum(cpus["cores"], []))) + "\n")
+                (cg / "cpu.max").write_text("max 100000\n")
+                online.write_text(f"0-{cpus['host'] - 1}\n")
+                code = (f'source "{ROOT}/bin/lib.sh"; log() {{ echo "$*"; }}; die() {{ echo "DIED $*"; exit 1; }}; options_set_workers() {{ :; }}; '
+                        f'taskset() {{ :; }}; docs=/nowhere; WORKERS_DEFAULT=auto\n{part}')
+                real = subprocess.run(["bash", "-c", code], capture_output=True, text=True,
+                                      env={**os.environ, "DSP_CFG_WORKERS": value, "DSP_CGROUP_ROOT": str(cg), "DSP_CPU_ONLINE": str(online), "DSP_CPU_SYS": d})
+                want = real.stdout.splitlines()
+                self.assertTrue(want and want[-1].startswith("Workers: "), (want, real.stderr))
+                self.assertEqual(mine[-len(want):], want)
+                self.assertEqual([x for x in mine if x.count("Workers:") > 1], [])
+
+    def test_a_stopped_check(self):
+        """Stop while a backup is checked: the demo says what bin/dsp-backup says."""
+        listing = fake({"moment": "evening", "steps": [{"path": "/api/backups"}]})["runs"][0][0]["json"]["backups"][0]
+        post = lambda path, **body: {"method": "POST", "path": f"/api/{path}", "body": body}
+        got = fake({"moment": "evening", "steps": [post("backups/verify", backup=f"{listing['world']}/{listing['name']}"), post("job/cancel", id=1),
+                                                   {"path": "/api/state", "wait": 2}]})["runs"][0]
+        job = got[2]["json"]["job"]
+        self.assertEqual((job["kind"], job["running"], job["result"]["ok"]), ("verify", False, False))
+        self.assertIn(f'Fail("{job["result"]["error"]}", "{job["result"]["message"]}")', T.BACKUP.read_text())
 
 
 class Download(unittest.TestCase):
@@ -349,6 +389,7 @@ class Answers(T.RealBackend):
             ("import", {"name": "Sample", "id": "sampled", "load": "no"}), ("import", {"name": "Other", "load": "idle"}), ("worlds/cancel", {}),
             ("settings", {"set": {"backup_keep": 0}}), ("settings", {"set": {"nope": 1}}), ("settings", {"reset": ["nope"]}), ("settings", {"set": []}),
             ("settings", {"set": {"workers": "8", "backup_keep": 20, "mods": ["Author-Mod"], "stop_wait": 100}}), ("settings", {"reset": ["backup_keep"]}),
+            ("settings", {"set": {"workers": "cpus:3-1"}}), ("settings", {"set": {"workers": "cpus:"}}), ("settings", {"set": {"workers": "cpus:13,0-1,12"}}),
             ("multiplayer", {"set": {}}), ("multiplayer", {"set": {"commands_on": True}}), ("multiplayer", {"set": {"join_password": " x"}}),
             ("multiplayer", {"set": {"invincible": "yes"}}), ("multiplayer", {"set": {"join_password": "example", "invincible": True}}),
             ("restart", {"when": "never"}), ("restart", {"when": "cancel"}), ("restart", {"when": "now"}), ("restart", {"when": "idle"}), ("restart", {"when": "cancel"}),

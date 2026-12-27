@@ -15,7 +15,7 @@
 #   values win and an environment variable only seeds a setting's first value (ENV_WINS=on: the variable wins, at
 #   every start). settings_load (lib.sh) reads them at
 #   each start into DSP_CFG_* shell variables, leaving the environment as it came in (the next seed reads it):
-#   EXTRA_ARGS, WORKERS (simulation worker threads: auto, game or a number; see "Worker threads" below),
+#   EXTRA_ARGS, WORKERS (the CPU cores: auto or cpus:LIST; game or a number from 1.1; see "CPU cores" below),
 #   STEAM_OFFLINE (default 1), STEAM_WAIT (seconds, default 180), STOP_WAIT (default 90; read again at the stop),
 #   AUTO_UPDATE (update.sh), NEBULA_VERSION and MODS (firstrun.sh). The keeper reads AUTO_UPDATE, UPDATE_CHECK_HOURS,
 #   WORLD_LOAD_TIMEOUT_MIN and the backup settings itself; dsp-backup reads TRASH_DAYS. Other modes keep plain
@@ -71,6 +71,14 @@ export -n JOIN_PASSWORD COMMANDS_PASSWORD
 with_passwords() { ( export JOIN_PASSWORD COMMANDS_PASSWORD; exec "$@" ); }
 # shellcheck source=lib.sh
 source /usr/local/bin/lib.sh
+# The last run of this script kept to the CPU threads ticked in the WebUI (see "CPU cores" below): all of them again. The
+# wineserver too: after an expired Steam sign-in it may still be there, and it would go on for this run's Steam and game.
+if [[ -n "${DSP_CPUS_PINNED:-}" ]]; then
+  for pid in $$ $(pgrep -x wineserver); do
+    taskset -acp "$(cat /sys/devices/system/cpu/online 2>/dev/null || echo 0-1023)" "$pid" >/dev/null 2>&1 || true
+  done
+  unset DSP_CPUS_PINNED
+fi
 mode="${DSP_MODE:-server}"
 # Only this script's own restarts (below) hand the open setup page on.
 [[ -n "${DSP_SIGNED_IN_AGAIN:-}${DSP_RESTART:-}" ]] || { SETUP_PAGE_PID=""; SETUP_WEB_PID=""; }
@@ -313,20 +321,41 @@ if [[ ! -e "$docs/options.xml" && "${SEED_OPTIONS:-1}" == 1 ]]; then
   printf '%s\n' '<Options><CurrentVersion><VersionNumber>6</VersionNumber></CurrentVersion><Gameplay><DataUploadToTheMilkyWay>2</DataUploadToTheMilkyWay></Gameplay><Miscellaneous><Language>1033</Language></Miscellaneous></Options>' >"$docs/options.xml"
 fi
 
-# Worker threads. The game sizes its worker pool from the HOST's cpu count (minus 1), not from the cpus this
+# CPU cores and worker threads. The game sizes its worker pool from the HOST's cpu count (minus 1), not from the cpus this
 # container may use, which is too many threads for a limited container.
 #   auto  cpus this container may use (smaller of cpu set and cpu quota) minus 1; with 2 cpus: 2; with 1 cpu: none
-#   game  change nothing: options.xml keeps the value it has (0 there = the game's own count)
-#   N     0 = the game's own count, 1 = no worker threads, 2 and up = that many (at most host cpus minus 1)
+#   cpus:LIST  (the WebUI's Manual) only the cpus of LIST: this script moves onto them, so Steam, Wine, the game and the
+#         keeper start there; cpus_hold puts the game's threads back, which ask for all cpus. Workers as for auto, of these cpus.
+#         Never onto a cpu the host keeps isolated: everything would stay on that one, in the next run too, whatever it may use then.
+#   game  (1.1) change nothing: options.xml keeps the value it has (0 there = the game's own count)
+#   N     (1.1) 0 = the game's own count, 1 = no worker threads, 2 and up = that many (at most host cpus minus 1)
 # The value goes into this instance's options.xml, which the game reads at start.
 # A hook may change WORKERS_DEFAULT (see the top of this file).
 workers="${DSP_CFG_WORKERS-${WORKERS:-}}"; workers="${workers:-$WORKERS_DEFAULT}"
 cpus="$(cpus_allowed)"; host_cpus="$(cpus_host)"
-threads="$(workers_pick "$workers" "$cpus" "$host_cpus")" || die "WORKERS must be auto, game or a number from 0 to 999, not '$workers'"
+allowed_cpus="$cpus"
+pinned=""
+if [[ "${workers,,}" == cpus:* ]]; then
+  pinned="$(cpus_pick "$workers")"; isolated="$(cpus_pick "$workers" isolated)"
+  if [[ -n "$pinned" ]] && taskset -cp "$pinned" $$ >/dev/null 2>&1; then
+    export DSP_CPUS_PINNED=1
+    picked="$(cpu_list_count "$pinned")"
+    log "CPU cores: the game and Steam run on the $picked CPU thread$( ((picked == 1)) || echo s) chosen in the settings ($pinned)"
+    if ((picked + $(cpu_list_count "$isolated") < $(cpu_list_count "${workers#*:}"))); then
+      log "WARNING: CPU cores: this container may not use all of the chosen ones (${workers#*:}): its CPU pinning leaves some out, or this CPU does not have them"
+    fi
+    if ((picked < cpus)); then cpus="$picked"; fi
+  else
+    log "WARNING: CPU cores: this container may use none of the chosen CPU threads (${workers#*:}), so Auto applies. Choose again: Settings > Game > CPU cores (without the WebUI: WORKERS)"
+    pinned=""; workers=auto
+  fi
+  if [[ -n "$isolated" ]]; then log "WARNING: CPU cores: isolated on the host, so left out: $isolated (Unraid: Settings > CPU Pinning > CPU Isolation)"; fi
+fi
+threads="$(workers_pick "$workers" "$cpus" "$host_cpus")" || die "WORKERS must be auto or a list of CPU threads such as cpus:0-3,8-11 (or game, or a number from 0 to 999), not '$workers'"
 if [[ "$threads" == game ]]; then
-  log "Workers: left to the game (worker threads: game; this container may use $cpus of $host_cpus host cpus)"
+  log "Workers: left to the game (worker threads: game; this container may use $allowed_cpus of $host_cpus host cpus)"
 elif options_set_workers "$docs/options.xml" "$threads"; then
-  log "Workers: $(workers_describe "$threads" "$host_cpus") (worker threads: $workers; this container may use $cpus of $host_cpus host cpus)"
+  log "Workers: $(workers_describe "$threads" "$host_cpus") (worker threads: $workers; this container may use $allowed_cpus of $host_cpus host cpus)"
 else
   log "Workers: not set, there is no readable options.xml yet; the game uses its own count"
 fi
@@ -394,6 +423,8 @@ login_status server-loading "$loading"
 log "wine DSPGAME.exe ${args[*]}"
 wine DSPGAME.exe "${args[@]}" >>/data/logs/game-wine.log 2>&1 &
 game_pid=$!
+hold_pid=""
+if [[ -n "$pinned" ]]; then cpus_hold "$pinned" "$game_pid" & hold_pid=$!; fi
 
 # Show the mod loader's log on the container's output.
 tail -n +1 -F "$game/BepInEx/LogOutput.log" 2>/dev/null &
@@ -617,6 +648,7 @@ end_game() {
   steam_shutdown 20 15
   wineserver -k 2>/dev/null || true
   kill "$tail_pid" 2>/dev/null || true
+  if [[ -n "$hold_pid" ]]; then kill "$hold_pid" 2>/dev/null || true; fi
 }
 
 if declare -F hook_run >/dev/null; then hook_run; fi

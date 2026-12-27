@@ -712,7 +712,7 @@ export function guessOs(userAgent) {
 export const SAVE_FOLDERS = {
   windows: { label: 'Windows', path: '%USERPROFILE%\\Documents\\Dyson Sphere Program\\Save',
     hint: 'Not there? If OneDrive keeps your Documents, look in %USERPROFILE%\\OneDrive\\Documents instead.' },
-  linux: { label: 'Linux / Steam Deck', path: '~/.local/share/Steam/steamapps/compatdata/1366540/pfx/drive_c/users/steamuser/'
+  linux: { label: 'Linux', path: '~/.local/share/Steam/steamapps/compatdata/1366540/pfx/drive_c/users/steamuser/'
     + 'Documents/Dyson Sphere Program/Save',
   hint: 'Not there? With the game in another Steam library, compatdata is in that library\'s steamapps folder. '
     + 'Flatpak Steam keeps it under ~/.var/app/com.valvesoftware.Steam/.local/share/Steam.' },
@@ -984,14 +984,19 @@ export function rollBackText(b, state, keep) {
   return `${b.worldName || b.world} goes back to this backup: ${b.when}. Everything built after that is undone. ${kept}${restart}`;
 }
 
-// What the two buttons of a backup do, above the list. RUNNING: the list is the running save's; KEEP: Backups to keep.
+// What the buttons of a backup do, above the list. RUNNING: the list is the running save's; KEEP: Backups to keep; ALL: the
+// list of all saves, with the running one's among them.
 export const ROLL_BACK = 'Roll back to this backup';
 export const NEW_FROM = 'Make a new save from it';
-export function backupWays(running, keep) {
+export const CHECK = 'Check backup';
+export function backupWays(running, keep, all) {
   return [
     [ROLL_BACK, 'Your save goes back to how it was then, and everything built after that is undone.'
       + (running ? keep === 0 ? ' Backups are off, so what you have now is not backed up first.' : ' What you have now is backed up first.' : '')],
     [NEW_FROM, 'The backup is added to the Saves tab as a save of its own. The save you play now stays as it is.'],
+    [CHECK, 'Finds out if the backup is still good. A failing disk can damage a file without anyone noticing, so this reads all of it and '
+      + 'compares it with what was written when it was made. Nothing is changed. The other two check it too'
+      + (running || all ? ', but a roll back of the running save does so only once the server has stopped, so check it here first.' : '.')],
   ];
 }
 
@@ -1072,6 +1077,15 @@ export function importStarted(uploads, scan, name, source) {
   };
 }
 
+// A backup by its place, as the program names it, and by its day and time in this browser's zone (else those in its name).
+const backupRef = (b) => (b.world ? `${b.world}/${b.name}` : b.name);
+const backupWhen = (b, now, h12) => ((t) => (t ? `${t.day}, ${t.time}` : String(b.time || '').replace(/^(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-\d\d$/, '$1 $2:$3')))(fmtClock(b.at, now, h12));
+// The backup that JOB checks or restores, in the words of the list; '' when the list does not have it (any more).
+export function jobBackup(job, backups, now = Date.now() / 1000, h12 = false) {
+  const b = job && ['verify', 'restore'].includes(job.kind) && ((backups && backups.backups) || []).find((x) => backupRef(x) === job.label);
+  return b ? backupWhen(b, now, h12) : '';
+}
+
 // The Backups tab: a save filter (default: the running save) and the rows, newest first.
 export function backupGroups(backups, worlds, filter, now = Date.now() / 1000, h12 = false) {
   const all = (backups && backups.backups) || [];
@@ -1083,11 +1097,11 @@ export function backupGroups(backups, worlds, filter, now = Date.now() / 1000, h
   const pick = filter === 'all' || ids.includes(filter) ? filter : (active || ids[0] || 'all');
   const rows = all.filter((b) => pick === 'all' || (b.world || '') === pick).map((b) => ({
     name: b.name,
-    ref: b.world ? `${b.world}/${b.name}` : b.name,
+    ref: backupRef(b),
     world: b.world || '',
     worldName: names[b.world] || b.world || '',
     at: finite(b.at) ? b.at : null,
-    when: ((t) => (t ? `${t.day}, ${t.time}` : String(b.time || '').replace(/^(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-\d\d$/, '$1 $2:$3')))(fmtClock(b.at, now, h12)),
+    when: backupWhen(b, now, h12),
     reason: REASON[b.reason] || b.reason,
     playTime: fmtPlayTime(b.play_time_h),
     size: fmtBytes(b.size),
@@ -1252,7 +1266,8 @@ const SETTING_ROWS = [
 ];
 const THREADS_MAX = 64;
 const cpuThreads = (n) => `${n} CPU thread${n === 1 ? '' : 's'}`;
-// What Auto gives in this container (GET /api/settings, cpus), under Worker threads and Compression threads; '' when
+const coresCount = (cores, threads) => `${cores} core${cores === 1 ? '' : 's'}${threads === cores ? '' : ` (${cpuThreads(threads)})`}`;
+// What Auto gives in this container (GET /api/settings, cpus), under CPU cores and Compression threads; '' when
 // not known.
 export function autoNow(key, cpus) {
   const c = cpus || {};
@@ -1261,16 +1276,91 @@ export function autoNow(key, cpus) {
     return finite(c.backup_threads_auto) ? `Auto now: ${c.backup_threads_auto} of ${cpuThreads(c.allowed)}`
       + `${c.quota ? ' (this container has a CPU limit)' : ''}.` : '';
   }
-  if (key !== 'workers' || !finite(c.workers_auto)) return '';
-  // 1 is the game's word for no worker threads (workers_pick in bin/lib.sh).
-  return c.workers_auto < 2 ? `Auto now: only the game's main thread, on ${cpuThreads(c.allowed)}.`
-    : `Auto now: ${c.workers_auto} workers and the game's main thread, on ${cpuThreads(c.allowed)}.`;
+  if (key !== 'workers') return '';
+  const cores = c.cores || [], n = cores.length, what = n ? coresCount(n, cores.flat().length) : cpuThreads(c.allowed), apart = (c.isolated || []).length;
+  if (apart && !n) return `Auto now: ${what}, all isolated by the host ${ISOLATION}. A game spread over isolated cores ends up on one of them.`;
+  if (c.quota) return `Auto now: as much as ${cpuThreads(c.allowed)} (this container has a CPU limit).`;
+  if (apart) return `Auto now: the ${what} that the host does not keep isolated.`;
+  return c.host > c.allowed ? `Auto now: the ${what} this container may use.` : `Auto now: ${(n || c.allowed) > 1 ? 'all ' : ''}${what}.`;
 }
-// The value of a field with a mode and a number (Worker threads, Compression threads).
+const ISOLATION = '(Unraid: Settings > CPU Pinning > CPU Isolation)';
+// The value of a field with a mode and a number (Compression threads).
 const modeValue = (value, modes) => {
   const w = String(value == null ? 'auto' : value);
   return modes.includes(w) ? { mode: w, number: '' } : { mode: 'number', number: w };
 };
+
+// Settings > Game > CPU cores (the setting "workers"): auto, or cpus:LIST, the CPU threads ticked under Manual. A number or
+// "game", which 1.1 had here, stays as it is until something else is chosen (mode keep).
+const MAX_CPU = 9999;
+// "0-3,8" as [0, 1, 2, 3, 8] and back, as cpu_list and cpu_list_text in bin/dsp-backup.
+const cpuList = (text) => [...new Set(String(text).split(',').flatMap((part) => {
+  const [a, b = a] = part.split('-').map(Number);
+  return a <= b && b <= MAX_CPU ? Array.from({ length: b - a + 1 }, (_, i) => a + i) : [];
+}))].sort((x, y) => x - y);
+export function cpuText(cpus) {
+  const runs = [];
+  for (const n of [...cpus].sort((x, y) => x - y)) {
+    const last = runs[runs.length - 1];
+    if (last && last[1] === n - 1) last[1] = n; else runs.push([n, n]);
+  }
+  return runs.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(',');
+}
+// { mode, cpus (ticked; under Auto all of them, so Manual starts there), gone (chosen, but not this container's), keep }.
+// A list stays as it is too while the container's cores are not known: there is nothing to tick then.
+function coresValue(value, cores) {
+  const w = String(value == null ? 'auto' : value), mine = cores.flat();
+  if (w.startsWith('cpus:') && mine.length) {
+    const all = cpuList(w.slice(5));
+    return { mode: 'manual', cpus: all.filter((n) => mine.includes(n)), gone: all.filter((n) => !mine.includes(n)), keep: '' };
+  }
+  return { mode: w === 'auto' ? 'auto' : 'keep', cpus: mine.sort((x, y) => x - y), gone: [], keep: w === 'auto' ? '' : w };
+}
+// The choices of the CPU cores row.
+export function coresModes(row) {
+  const out = [['auto', 'Auto: all cores (recommended)']], { keep } = row.value;
+  if (row.cores.length) out.push(['manual', 'Manual: choose the cores']);
+  // 1 is the game's word for no worker threads (workers_describe in bin/lib.sh).
+  if (keep) out.push(['keep', `Set earlier: ${['game', '0'].includes(keep) ? 'game default' : keep.startsWith('cpus:') ? `CPU threads ${keep.slice(5)}`
+    : `${keep === '1' ? 'no' : keep} worker threads`}`]);
+  return out;
+}
+// What stands above the tiles of Manual: { gone (a warning), how (what a tile is and how to use it) }, '' for none. With the
+// setting fixed by a variable there is nothing to choose, so nothing says how.
+export function coresHelp(row) {
+  const { gone, cpus } = row.value, apart = gone.filter((n) => row.isolated.includes(n)), none = gone.filter((n) => !apart.includes(n));
+  const which = (list) => `${list.length > 1 ? 'them' : 'it'}: CPU thread${list.length > 1 ? 's' : ''} ${cpuText(list)}.`;
+  return {
+    gone: [none.length ? `Chosen, but this container does not have ${which(none)}${row.limited ? ' Look at its CPU pinning.' : ''}` : '',
+      apart.length ? `Chosen, but the host isolates ${which(apart)}` : '',
+      !gone.length || cpus.length ? '' : row.fixed ? `The server runs as with Auto until ${row.fixed} is changed.` : 'Until you choose again, the server runs as with Auto.'].filter(Boolean).join(' '),
+    how: [row.cores.some((core) => core.length > 1) ? 'Each tile is one core. One that can do two things at once has two boxes: CPU and HT (its hyperthread).'
+      + (row.fixed ? '' : ' Keep the two together: "Both" ticks or unticks them.') : row.fixed ? '' : 'Tick the cores the server may use.',
+    row.fixed ? '' : `Too few cores make a big factory slow${row.cores.length > 4 ? '; keep at least 4 if you can' : ''}.`].filter(Boolean).join(' '),
+  };
+}
+// The line under them. FIELD: { mode, cpus } as chosen now; ROW: the setting's row.
+export function coresLine(row, field) {
+  if (field.mode === 'auto') return row.auto;
+  if (field.mode === 'keep') {
+    // A list is only shown so when no core can be ticked.
+    if (row.value.keep.startsWith('cpus:')) return row.isolated.length ? `The server runs as with Auto. ${row.auto}` : '';
+    return `An older kind of value: it sets the number of worker threads and limits no cores. It still works.${row.fixed ? '' : ' Choose Auto or Manual to replace it.'}`;
+  }
+  const n = row.cores.filter((core) => core.some((c) => field.cpus.includes(c))).length, all = row.cores.flat().length;
+  if (!n) return row.fixed ? '' : NO_CORE;
+  return `Chosen: ${n} of ${row.cores.length} core${row.cores.length === 1 ? '' : 's'}${all === row.cores.length ? '' : ` (${field.cpus.length} of ${cpuThreads(all)})`}.`
+    + (row.quota && field.cpus.length > row.quota ? ` This container has a CPU limit, so it still gets only as much as ${cpuThreads(row.quota)}.` : '');
+}
+// The small print under that line, for Manual: which cores are not there and why, and what the ticks do not limit.
+export function coresNote(row, field) {
+  if (field.mode !== 'manual') return '';
+  const apart = row.isolated, rest = field.cpus.length && field.cpus.length < row.cores.flat().length;
+  return [row.limited ? 'Only the cores this container may use are shown.' : '',
+    apart.length ? `Not shown: CPU ${cpuText(apart)}. The host keeps ${apart.length > 1 ? 'them' : 'it'} isolated ${ISOLATION}, and a game spread over isolated cores ends up on one of them.` : '',
+    rest ? 'Game updates, and backups you start on this page, may still use the other cores for a while.' : ''].filter(Boolean).join(' ');
+}
+const NO_CORE = 'Tick at least one core, or choose Auto.';
 // A setting its variable fixes (ENV_WINS=on): the page shows it greyed out, with this badge.
 const fixedBadge = (name) => `set by ${name}`;
 const BADGE = { template: 'seeded from template', webui: 'set here', default: 'default' };
@@ -1383,12 +1473,12 @@ export function multiplayerView(settings, state) {
 }
 
 // Settings > Game, Updates and Advanced: the server settings (GET /api/settings). [key, label, type, help].
-// Types: bool, number, workers (auto | game | a number), version (newest | a pinned version), text. dsp-backup
+// Types: bool, number, cores (auto | the CPU threads ticked), version (newest | a pinned version), text. dsp-backup
 // checks every value again (setting_check); the limits here are the same.
 const SERVER_CARDS = [
   ['game', 'Game', [
-    ['workers', 'Worker threads', 'workers', 'Auto uses every CPU thread this container may use and follows CPU '
-      + 'pinning. Game default looks at the whole host and ignores pinning. Fewer workers use less CPU.'],
+    ['workers', 'CPU cores', 'cores', 'Which cores the game runs on. Auto is right for almost everyone: it uses all of them, or those '
+      + 'you gave the container under CPU Pinning in Unraid. Manual keeps some free for other things, such as a VM.'],
     ['steam_offline', 'Steam offline mode', 'bool', 'Meant to leave your Steam account free for your own PC. Turn '
       + 'it off only when the server has a Steam account of its own.'],
     ['join_port', 'Game port', 'number', 'The port players join on, and the one to forward on your router. If your '
@@ -1435,14 +1525,18 @@ function settingRow(settings, [key, label, type, help], restartKeys, state) {
   let value = v[key];
   // Game port not set: the same fallback as the Server tab (joinPort), so a game port other than 8469 shows here too.
   if (key === 'join_port' && from === 'default') value = joinPort(state);
-  if (type === 'workers') {
-    value = modeValue(value, ['auto', 'game']);
+  const cpus = settings.cpus || {}, cores = cpus.cores || [], isolated = cpus.isolated || [];
+  if (type === 'cores') {
+    value = coresValue(value, cores);
   } else if (type === 'version') {
     value = value ? { mode: 'pin', version: String(value) } : { mode: 'newest', version: '' };
   }
   return {
     key, label, type, value, restart,
-    live: autoNow(key, settings.cpus),
+    // isolated: this container's too, but not offered. limited: the host has more than this container may use. quota: the CPU
+    // limit, in CPU threads (0: none). auto: the line under Auto.
+    ...(type === 'cores' ? { cores, isolated, limited: cpus.host > cores.flat().length + isolated.length, quota: cpus.quota ? cpus.allowed : 0, auto: autoNow(key, cpus) } : {}),
+    live: type === 'cores' ? '' : autoNow(key, cpus),
     help: help + (restart ? ' Applies at the next restart.' : ''),
     min: r ? r[0] : undefined,
     max: r ? r[1] : undefined,
@@ -1480,7 +1574,7 @@ export function serverSettingsView(settings, state) {
 }
 
 // A typed value as dsp-backup takes it, or { error }. RAW: what the card's field holds (see serverSettingsView's
-// and settingsView's types; workers and threads { mode, number }, version { mode, version }, numbers and choices as text).
+// and settingsView's types; cores { mode, cpus }, threads { mode, number }, version { mode, version }, numbers and choices as text).
 export function settingValue(row, raw) {
   const bad = (why) => ({ error: `${row.label}: ${why}` });
   const number = (text) => {
@@ -1503,12 +1597,10 @@ export function settingValue(row, raw) {
       if (!/^\d{1,2}$/.test(t) || Number(t) < 1 || Number(t) > THREADS_MAX) return bad(`a whole number from 1 to ${THREADS_MAX}, or Auto`);
       return { value: String(Number(t)) };
     }
-    case 'workers': {
-      const m = raw && raw.mode;
-      if (m === 'auto' || m === 'game') return { value: m };
-      const t = String((raw && raw.number) == null ? '' : raw.number).trim();
-      if (!/^\d{1,3}$/.test(t)) return bad('a whole number from 0 to 999, or Auto or Game default');
-      return { value: String(Number(t)) };
+    case 'cores': {
+      if (!raw || raw.mode === 'auto') return { value: 'auto' };
+      if (raw.mode === 'keep') return { value: row.value.keep };
+      return raw.cpus.length ? { value: `cpus:${cpuText(raw.cpus)}` } : bad(NO_CORE.charAt(0).toLowerCase() + NO_CORE.slice(1, -1));
     }
     case 'version': {
       if (!raw || raw.mode !== 'pin') return { value: '' };
@@ -1532,6 +1624,8 @@ export function serverSettingsChange(card, fields) {
   const set = {};
   for (const row of card.rows) {
     if (!(row.key in fields) || row.fixed) continue;
+    // The same CPU threads as before: no change, also when this container may use none of them now.
+    if (row.type === 'cores' && fields[row.key].mode === row.value.mode && cpuText(fields[row.key].cpus) === cpuText(row.value.cpus)) continue;
     const got = settingValue(row, fields[row.key]);
     if (got.error) return { error: got.error, key: row.key };
     const now = settingValue(row, row.value).value;
@@ -1561,20 +1655,21 @@ export function multiplayerChange(view, fields) {
   return { set };
 }
 
-const KIND = { import: 'Import', backup: 'Back up save now', restore: 'Restore', verify: 'Check file', move: 'Move old backups' };
+const KIND = { import: 'Import', backup: 'Back up save now', restore: 'Restore', verify: CHECK, move: 'Move old backups' };
 
 // The long action under way or just finished, or null. TAB: the open tab; one that went well shows only on the tab it
 // belongs to (leave TAB out to always get it). A backup that was skipped did not go well: there is none. Nor did a move
-// that left some, or stopped, or an import whose save could not be loaded then (load_error).
-export function jobView(job, tab) {
+// that left some, or stopped, or an import whose save could not be loaded then (load_error). WHEN: the backup of a check or a
+// restore as the list names it (jobBackup): then that is in the title, and what the program calls it is FILE.
+export function jobView(job, tab, when) {
   if (!job) return null;
   const res = job.result || {};
   const skipped = !job.running && jobOk(job) && (job.kind === 'backup' ? !res.backup : job.kind === 'import' ? !!res.load_error
     : job.kind === 'move' && !!((res.left || []).length || res.stopped || res.cancelled));
   if (tab && !job.running && jobOk(job) && !skipped
     && tab !== (job.kind === 'import' ? 'saves' : 'backups')) return null;
-  const what = `${KIND[job.kind] || job.kind}${job.label && job.label !== 'now' ? `: ${job.label}` : ''}`;
-  if (job.running) return { id: job.id, title: what, text: `${moveProgress(job.progress)}Running. You can leave this page.`, tone: 'busy',
+  const what = `${KIND[job.kind] || job.kind}${job.label && job.label !== 'now' ? `: ${when || job.label}` : ''}`, file = when ? job.label : '';
+  if (job.running) return { id: job.id, title: what, file, text: `${moveProgress(job.progress)}Running. You can leave this page.`, tone: 'busy',
     running: true, canDismiss: false, canCancel: !!job.cancellable };
   const r = job.result || {};
   let text;
@@ -1585,13 +1680,25 @@ export function jobView(job, tab) {
       text = !r.world ? `Made the new save ${r.id} from the backup. Load it from the Saves tab.` : r.done ? `Rolled back ${r.world}.`
         : `The roll back of ${r.world} was requested.`;
     }
-    else if (job.kind === 'verify') text = `OK: ${r.files} files checked.`;
+    else if (job.kind === 'verify') text = 'This backup is good: everything in it is exactly as it was when the backup was made. You can use it.';
     else if (job.kind === 'move') text = movedText(r);
     else text = 'Done.';
-    return { id: job.id, title: what, text, tone: skipped ? 'warn' : 'ok', running: false, canDismiss: true };
+    return { id: job.id, title: what, file, text, tone: skipped ? 'warn' : 'ok', running: false, canDismiss: true };
   }
-  return { id: job.id, title: what, text: errorText(r.error, r.message), tone: 'bad', running: false,
+  // From a check, and from a restore, which does the same check.
+  if (r.error === 'damaged') text = 'This backup is damaged and cannot be used. Your saves are separate files and are not changed by this. The disk your backups are on '
+    + `may be failing: look at it (Unraid: Main tab, errors and SMART) and check the other backups too. What the check found: ${errorText(r.error, r.message).replace(/^Backups: /, '')}`;
+  return { id: job.id, title: what, file, text: text || errorText(r.error, r.message), tone: 'bad', running: false,
     canDismiss: true, error: r.error || '', players: r.players };
+}
+
+// [text, tone] for the line under the tabs when a backup or a check asked for on this page has ended; no text where the
+// job's card on TAB says it. A check always has one: its button may be far below the card. WHEN: as for jobView.
+export function jobNote(job, tab, when) {
+  const v = jobView(job), it = `The backup ${when ? `from ${when.replace(/^(?:Today|Yesterday),/, (x) => x.toLowerCase())}` : 'you checked'}`;
+  if (job.kind !== 'verify') return [v.tone === 'ok' && tab !== 'backups' ? `Backup made: ${job.result.backup}.` : '', 'ok'];
+  return v.tone === 'ok' ? [`${it} is good.`, 'ok']
+    : v.error === 'damaged' ? [`${it} is damaged. What to do now is at the top of the Backups tab.`, 'bad'] : [v.text, ''];
 }
 
 // The import went well, the load after it was refused (ERR: { error, message }).

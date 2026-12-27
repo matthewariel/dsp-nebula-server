@@ -19,7 +19,7 @@ class Node {
   append(...kids) { for (const k of kids) { const n = k instanceof Node ? k : new Node('#text', String(k)); n.parentElement = this; this.kids.push(n); } }
   prepend(kid) { this.append(kid); this.kids.unshift(this.kids.pop()); }
   appendChild(kid) { this.append(kid); return kid; }
-  replaceChildren(...kids) { this.kids = []; this.own = null; this.append(...kids); }
+  replaceChildren(...kids) { for (const k of this.kids) k.parentElement = null; this.kids = []; this.own = null; this.append(...kids); }
   remove() { if (this.parentElement) this.parentElement.kids = this.parentElement.kids.filter((k) => k !== this); }
   get children() { return this.kids.filter((k) => k.tagName !== '#TEXT'); }
   get firstChild() { return this.kids[0] || null; }
@@ -40,7 +40,9 @@ class Node {
   showModal() { this.open = true; }
   close() { this.open = false; }
   reportValidity() { return true; }
-  focus() {}
+  get disabled() { return 'disabled' in this.attrs; }
+  set disabled(on) { if (on) this.attrs.disabled = ''; else delete this.attrs.disabled; }
+  focus() { if (!this.disabled) globalThis.document.focused = this; }
   scrollIntoView() {}
   getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
   contains(x) { for (let n = x; n; n = n.parentElement) if (n === this) return true; return false; }
@@ -71,7 +73,9 @@ export async function openPage(D, moment) {
   const timer = (every) => (fn, ms = 0) => { timers.push({ id: ids += 1, at: now + ms / 1000, fn, every: every && ms / 1000 }); return ids; };
   const stop = (id) => { timers = timers.filter((t) => t.id !== id); };
   const globals = {
-    document: { body, documentElement: Object.assign(new Node('html'), { dataset: { host: '192.0.2.10' } }), hidden: false, title: '', activeElement: body,
+    document: { body, documentElement: Object.assign(new Node('html'), { dataset: { host: '192.0.2.10' } }), hidden: false, title: '',
+      // As in a browser: what has gone from the page, or is greyed out, has no focus any more.
+      focused: body, get activeElement() { return body.contains(this.focused) && !this.focused.disabled ? this.focused : body; },
       getElementById: $, createElement: (tag) => new Node(tag), createElementNS: (ns, tag) => new Node(tag), createTextNode: (text) => new Node('#text', text),
       addEventListener() {}, querySelector: (s) => body.querySelector(s), querySelectorAll: (s) => body.querySelectorAll(s) },
     window: { addEventListener() {}, getSelection: () => null },

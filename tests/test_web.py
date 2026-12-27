@@ -748,8 +748,13 @@ class RealBackend(Web):
             st, _, out = self.req("GET", "/api/settings")
             self.assertEqual((out["values"]["mods"], out["values"]["backup_every"]), (["A-B", "C-D-1.0.0"], 60))
             # The CPU threads here, and what the two "auto" settings give with them (bin/lib.sh's rules).
-            self.assertEqual(set(out["cpus"]), {"allowed", "host", "quota", "workers_auto", "backup_threads_auto"})
-            self.assertTrue(all(isinstance(n, int) for n in out["cpus"].values()) and out["cpus"]["allowed"] >= 1)
+            cpus = out["cpus"]
+            self.assertEqual(set(cpus), {"allowed", "host", "quota", "workers_auto", "backup_threads_auto", "cores", "isolated"})
+            self.assertTrue(all(isinstance(n, int) for k, n in cpus.items() if k not in ("cores", "isolated")) and cpus["allowed"] >= 1)
+            # The cores to choose from, and those the host keeps isolated: each CPU thread once, at least as many as a CPU quota
+            # lets it use.
+            ticks = [n for core in cpus["cores"] for n in core] + cpus["isolated"]
+            self.assertTrue(all(isinstance(n, int) for n in ticks) and len(ticks) == len(set(ticks)) >= cpus["allowed"], cpus)
             self.assertEqual(out["values"]["backup_threads"], "auto")
             st, _, out = self.post("/api/settings", {"set": {"backup_threads": "65"}})
             self.assertEqual((st, out["error"], out["key"]), (400, "bad-request", "backup_threads"))
@@ -776,6 +781,15 @@ class RealBackend(Web):
             st, _, out = self.post("/api/settings", {"reset": ["workers", "nebula_version"]})
             self.assertEqual((out["values"]["workers"], out["origin"]["workers"]["from"], out["pending_restart"]),
                              ("auto", "default", []))
+            # CPU cores: the chosen ones, kept in one form; none chosen is refused and changes nothing.
+            st, _, out = self.post("/api/settings", {"set": {"workers": "cpus:3,1,0,2,16"}})
+            self.assertEqual((st, out["values"]["workers"], out["pending_restart"]), (200, "cpus:0-3,16", ["workers"]))
+            st, _, out = self.post("/api/settings", {"set": {"workers": "cpus:"}})
+            self.assertEqual((st, out["error"], out["key"]), (400, "bad-request", "workers"))
+            st, _, out = self.req("GET", "/api/settings")
+            self.assertEqual(out["values"]["workers"], "cpus:0-3,16")
+            st, _, out = self.post("/api/settings", {"reset": ["workers"]})
+            self.assertEqual((out["values"]["workers"], out["pending_restart"]), ("auto", []))
             # A backup now, through the job slot.
             st, _, out = self.post("/api/backups/now")
             job = Actions.wait_job(self, out["job"]["id"])
@@ -795,6 +809,16 @@ class RealBackend(Web):
             for path, body in (("verify", {}), ("restore", {"mode": "new", "id": "fourth"})):
                 job = Actions.wait_job(self, self.post(f"/api/backups/{path}", {"backup": name, **body})[2]["job"]["id"])
                 self.assertEqual((path, job["exit"]), (path, 0), job)
+            # Damaged since: the check says so with a code of its own (the page has a text for it), a restore says the same.
+            file = next(p for p in (self.backups / "main").iterdir() if p.name.split(".tar")[0] == name[5:])
+            data = file / "backup.json" if file.is_dir() else file
+            data.write_bytes(data.read_bytes()[:-30])
+            for path, body in (("verify", {}), ("restore", {"mode": "new", "id": "fifth"})):
+                st, _, out = self.post(f"/api/backups/{path}", {"backup": name, **body})
+                job = Actions.wait_job(self, out["job"]["id"])
+                self.assertEqual((path, st, job["exit"], job["result"]["ok"], job["result"]["error"]), (path, 202, 2, False, "damaged"), job)
+                self.assertIn("is damaged", job["result"]["message"])
+            self.assertFalse((self.worlds / "worlds" / "fifth").exists())
         finally:
             player.close()
             conn.close()

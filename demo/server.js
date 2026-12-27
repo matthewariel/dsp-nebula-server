@@ -8,7 +8,7 @@
 // A new route in bin/dsp-web: add it to GETS or POSTS, write its method, and give the new keys of its answer (or of
 // state()) a value. The tests name what is missing. A new way to stop or start: a list for play(), as in goStop().
 import { Refuse } from './refuse.js';
-import { Settings, Multiplayer, MP_KEYS, DEFAULTS, printable } from './settings.js';
+import { Settings, Multiplayer, MP_KEYS, DEFAULTS, printable, cpuList } from './settings.js';
 import { saveDetails, hours, utcText, tarGz } from './files.js';
 import { MOMENTS } from './moments.js';
 
@@ -539,7 +539,7 @@ export class Demo {
     this.after(1, 'job', () => {
       if (job.kind === 'backup') this.endJob({ ok: false, error: 'refused', message: 'the backup stopped: cancelled' }, 1);
       else if (job.kind === 'move') this.endJob({ ok: true, ...this.moveSome(this.jobNow().progress.done), cancelled: true }, 0);
-      else this.endJob({ ok: false, error: 'io', message: 'dsp-backup gave no answer (exit -15); the container log says why' }, -15);
+      else this.endJob({ ok: false, error: 'refused', message: 'The check was stopped.' }, 2);
     });
     return this.done('job-cancel', `${id} (${job.kind})`, {});
   }
@@ -697,7 +697,8 @@ export class Demo {
   cpus() {
     // threads_for in bin/dsp-backup: a quarter of the threads, at most 8; at most 16 at compression 3 and 4 at 4.
     const allowed = 16, step = this.settings.get('backup_compression');
-    return { allowed, host: 24, quota: false, workers_auto: allowed - 1, backup_threads_auto: Math.max(1, Math.min(allowed / 4, 8, { 3: 16, 4: 4 }[step] || 64)) };
+    return { allowed, host: 24, quota: false, workers_auto: allowed - 1, backup_threads_auto: Math.max(1, Math.min(allowed / 4, 8, { 3: 16, 4: 4 }[step] || 64)),
+      cores: Array.from({ length: allowed / 2 }, (_, i) => [i, i + 12]), isolated: [] };       // 8 of the host's 12 cores
   }
   settingsShow() { return { ...this.settings.show(this.cpus()), multiplayer: this.mp.show(this.settings.restart) }; }
   settingsSet({ set = {}, reset = [] }) {
@@ -984,7 +985,7 @@ export class Demo {
         [4, () => { this.settings.installed = [...mods]; this.say('server-starting', 'Getting ready to start'); }]] : []),
       [2, () => {
         this.log(`Versions: game ${game}, Nebula ${nebula} (made for game ${game}: a matching pair; this image was tested with the same pair)`);
-        this.log(`Workers: ${this.workers()}`);
+        for (const line of this.workers()) this.log(line);
         this.log('Starting Steam (-silent)');
         this.log(`Waiting for Steam (${this.settings.get('steam_offline') ? 'offline' : 'online'} mode)`);
         this.say('server-starting', 'Starting Steam');
@@ -1001,9 +1002,25 @@ export class Demo {
       [5 + Math.min(6, s.size / 3e8), () => (s.broken ? this.loadFailed(s) : this.loaded(s, 5 + Math.min(6, s.size / 3e8)))],
     ]);
   }
+  // The log's lines on the CPU cores, in the words of bin/server.sh and workers_pick and workers_describe in bin/lib.sh.
   workers() {
-    const w = this.settings.get('workers'), { allowed, host } = this.cpus(), mine = `worker threads: ${w}; this container may use ${allowed} of ${host} host cpus`;
-    return w === 'game' ? `left to the game (${mine})` : `${w === 'auto' ? allowed - 1 : w} worker threads (${mine})`;
+    const { allowed, host, cores } = this.cpus(), out = [];
+    let w = this.settings.get('workers'), cpus = allowed;
+    if (w.startsWith('cpus:')) {
+      const list = cpuList(w.slice(5)), mine = list.filter((c) => cores.flat().includes(c));
+      if (mine.length) {
+        out.push(`CPU cores: the game and Steam run on the ${mine.length} CPU thread${mine.length === 1 ? '' : 's'} chosen in the settings (${mine})`);
+        if (mine.length < list.length) out.push(`WARNING: CPU cores: this container may not use all of the chosen ones (${w.slice(5)}): its CPU pinning leaves some out, or this CPU does not have them`);
+        cpus = mine.length;
+      } else {
+        out.push(`WARNING: CPU cores: this container may use none of the chosen CPU threads (${w.slice(5)}), so Auto applies. Choose again: Settings > Game > CPU cores (without the WebUI: WORKERS)`);
+        w = 'auto';
+      }
+    }
+    const n = /^\d+$/.test(w) ? Math.min(Number(w), host - 1) : cpus > 2 ? cpus - 1 : cpus;
+    const what = w === 'game' ? 'left to the game' : n === 0 ? `the game's automatic count (host cpus minus 1 = ${host - 1})`
+      : n === 1 ? 'no worker threads (main thread only)' : `${n} worker threads`;
+    return [...out, `Workers: ${what} (worker threads: ${w}; this container may use ${allowed} of ${host} host cpus)`];
   }
   gameStarts(s) {
     this.gameLines = [];

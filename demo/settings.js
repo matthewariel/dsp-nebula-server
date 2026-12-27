@@ -1,6 +1,7 @@
 // The demo's settings: the names, limits, checks and error texts of bin/dsp-backup (SETTINGS_*, setting_check,
 // Multiplayer), so the page refuses the same things for the same reasons. tests/test_demo.py compares both.
 import { Refuse } from './refuse.js';
+import { cpuText } from '../views.js';
 
 export const DEFAULTS = { backups_on: true, backup_keep: 12, backup_every: 60, backup_compression: 2, backup_threads: 'auto',
   backup_activity: true, mods: [], auto_update: true, update_check_hours: 6, nebula_version: '', workers: 'auto',
@@ -26,6 +27,17 @@ export const printable = (s) => !/\p{C}|(?! )\p{Z}/u.test(s);
 export const TEMPLATE = { BACKUP_KEEP: '12', BACKUP_EVERY: '60', AUTO_UPDATE: 'on', WORKERS: 'auto', STEAM_OFFLINE: '1' };
 const TEMPLATE_VALUE = { backups_on: true, backup_keep: 12, backup_every: 60, auto_update: true, workers: 'auto', steam_offline: true };
 
+// cpu_list in bin/dsp-backup: the CPU threads of "0-3,8", or null when it is not such a list.
+export function cpuList(text) {
+  const out = new Set();
+  for (const part of text.split(',')) {
+    const m = /^\s*(\d{1,4})\s*(?:-\s*(\d{1,4})\s*)?$/.exec(part);
+    if (!m || Number(m[2] || m[1]) < Number(m[1])) return null;
+    for (let n = Number(m[1]); n <= Number(m[2] || m[1]); n += 1) out.add(n);
+  }
+  return [...out];
+}
+
 // A value as the page sends it: [true, clean value] or [false, why].
 export function check(key, value) {
   if (BOOL.includes(key)) return typeof value === 'boolean' ? [true, value] : [false, 'on or off'];
@@ -43,7 +55,9 @@ export function check(key, value) {
   }
   if (key === 'workers') {
     if (word === 'auto' || word === 'game') return [true, word];
-    return word !== null && /^\d{1,3}$/.test(word) ? [true, String(Number(word))] : [false, 'auto, game or a whole number from 0 to 999'];
+    if (word !== null && /^\d{1,3}$/.test(word)) return [true, String(Number(word))];
+    const list = word !== null && word.startsWith('cpus:') ? cpuList(word.slice(5)) : null;
+    return list ? [true, `cpus:${cpuText(list)}`] : [false, 'auto, or at least one CPU thread, as cpus:0-3,8-11'];
   }
   if (key === 'backup_threads') {
     if (word === 'auto') return [true, word];

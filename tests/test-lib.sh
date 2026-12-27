@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline checks for bin/lib.sh and firstrun.sh: worker thread choice, cpu counting, options.xml edit, Steam
+# Offline checks for bin/lib.sh and firstrun.sh: the CPU cores and worker threads, options.xml edit, Steam
 # sign-in state (also across a log Steam has moved aside), the offline flags in loginusers.vdf, game version and
 # version pair, Steam's app record, download progress, moving the game, mod list, and the first-run failure paths
 # under set -euo pipefail (a fresh Steam folder, no Steam installer, Steam gone before a sign-in).
@@ -26,6 +26,7 @@ eq "list single" 1 "$(cpu_list_count 5)"
 eq "list newline" 16 "$(cpu_list_count $'8-15,24-31\n')"
 eq "list empty" 0 "$(cpu_list_count '')"
 eq "list junk" 0 "$(cpu_list_count 'abc')"
+eq "list with zeros in front" 3 "$(cpu_list_count '08-09,010')"
 
 # --- cpus the container may use
 cg="$tmp/cg"; mkdir -p "$cg"
@@ -44,8 +45,42 @@ echo 0-5 >"$cg/cpuset/cpuset.effective_cpus"; echo -1 >"$cg/cpu/cpu.cfs_quota_us
 eq "v1 no quota" 6 "$(cpus_allowed)"
 echo 300000 >"$cg/cpu/cpu.cfs_quota_us"
 eq "v1 quota" 3 "$(cpus_allowed)"
+eq "cpu set v1" 0-5 "$(cpus_set)"
+# The setting cpus:LIST: what of LIST the container may use, in order and each once; nothing for what is no list.
+eq "pick v1" 4,5 "$(cpus_pick cpus:4-7)"
 rm -r "$cg/cpuset" "$cg/cpu"
 eq "no cgroup files" "$(nproc)" "$(cpus_allowed)"
+own="$(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0)), sep=",")')"
+eq "cpu set without cgroup files: what this process may use" "$own" "$(cpus_set)"
+: >"$cg/cpuset.cpus.effective"
+eq "cpu set from an empty file: the same" "$own" "$(cpus_set)"
+# Cpus_allowed_list also names cpus that the machine does not have (here 1000 more).
+eq "cpu set without cgroup files: only cpus there are" "$own $(nproc)" "$(sed() { echo 0-1023; }; echo "$(cpus_set) $(cpus_allowed)")"
+echo 0-3,16-19 >"$cg/cpuset.cpus.effective"
+eq "cpu set v2" 0-3,16-19 "$(cpus_set)"
+eq "pick all" 0,1,16,17 "$(cpus_pick cpus:0-1,16-17)"
+eq "pick some" 2,3 "$(cpus_pick cpus:2-15)"
+eq "pick unsorted, twice, capitals, spaces" 0,1,2,17 "$(cpus_pick 'CPUS: 17, 1-2 ,0-2')"
+eq "pick zeros in front" 1,2,3 "$(cpus_pick cpus:01-08)"
+eq "pick a very large range" 0,1,2,3,16,17,18,19 "$(cpus_pick cpus:0-9999)"
+for bad in cpus:4-15 cpus:20 cpus: 'cpus:,' 'cpus:0,' cpus:3-0 cpus:0-3,2-1 cpus:0-10000 cpus:-1 cpus:a cpus:0x1 'cpus:0 1' 'cpus:$(id)' 'cpus:want[0]'; do
+  eq "pick nothing: $bad" "" "$(cpus_pick "$bad")"
+done
+# The cpus the host keeps isolated (Linux spreads no threads over them) are left out, and told apart from those not allowed.
+export DSP_CPU_SYS="$tmp/sys"; mkdir "$DSP_CPU_SYS"
+eq "isolated: no such file" "" "$(cpus_isolated 2>&1)"
+eq "pick with no such file" "2,3|" "$(cpus_pick cpus:2-15)|$(cpus_pick cpus:2-15 isolated)"
+for t in "" "(null)" "1-" "a"; do
+  echo "$t" >"$DSP_CPU_SYS/isolated"
+  eq "isolated: '$t' is none" "|2,3|" "$(cpus_isolated)|$(cpus_pick cpus:2-15)|$(cpus_pick cpus:2-15 isolated)"
+done
+echo 2-9,17 >"$DSP_CPU_SYS/isolated"
+eq "pick without the isolated ones" "0,1,16|2,3,17" "$(cpus_pick cpus:0-7,16-17)|$(cpus_pick cpus:0-7,16-17 isolated)"
+eq "pick: only isolated ones" "|2,3" "$(cpus_pick cpus:2-3)|$(cpus_pick cpus:2-3 isolated)"
+eq "pick: no list, nothing isolated of it" "|" "$(cpus_pick cpus:3-2)|$(cpus_pick cpus:3-2 isolated)"
+eq "isolated cpus count for Auto as before" 8 "$(cpus_allowed)"
+echo >"$DSP_CPU_SYS/isolated"
+rm "$cg/cpuset.cpus.effective"
 echo 0-31 >"$tmp/online"
 eq "host cpus" 32 "$(DSP_CPU_ONLINE="$tmp/online" cpus_host)"
 eq "host cpus fallback" "$(nproc --all)" "$(DSP_CPU_ONLINE="$tmp/none" cpus_host)"
@@ -60,6 +95,7 @@ eq "auto whole host" 31 "$(workers_pick auto 32 32)"
 eq "auto capital" 3 "$(workers_pick AUTO 4 32)"
 eq "auto host 2" 1 "$(workers_pick auto 2 2)"
 eq "auto host 1" 0 "$(workers_pick auto 1 1)"
+eq "chosen cores: as auto, of that many" "7 2 1 3" "$(workers_pick cpus:0-3,16-19 8 32) $(workers_pick cpus:0,16 2 32) $(workers_pick CPUS:5 1 32) $(workers_pick cpus:0-3 4 4)"
 eq "game" game "$(workers_pick game 4 32)"
 eq "number" 5 "$(workers_pick 5 4 32)"
 eq "number 0" 0 "$(workers_pick 0 4 32)"
@@ -108,6 +144,145 @@ echo '<Options><Gameplay>' >"$x"
 if options_set_workers "$x" 3 2>/dev/null; then eq "broken xml" refused accepted; else eq "broken xml" refused refused; fi
 eq "broken xml left alone" '<Options><Gameplay>' "$(<"$x")"
 if options_set_workers "$tmp/missing.xml" 3; then eq "missing file" refused accepted; else eq "missing file" refused refused; fi
+
+# --- CPU cores (Manual): server.sh's part with it, run as it is, with a taskset that only writes down what it is asked
+cores="$tmp/cores"; mkdir -p "$cores/bin" "$cores/cg" "$cores/docs"
+printf '#!/bin/sh\necho "taskset $*" >>"%s/calls"\nexit "${TASKSET_RC:-0}"\n' "$cores" >"$cores/bin/taskset"
+chmod +x "$cores/bin/taskset"
+cores_block="$(sed -n '/^workers="\${DSP_CFG_WORKERS-/,/^# From here on Steam may run/p' "$here/../bin/server.sh")"
+cores_run() {  # cores_run WORKERS [CPU SET] [QUOTA] [ISOLATED]: the log, what taskset was asked, then "PINNED|its mark for the next run|worker threads"
+  rm -f "$cores/calls" "$cores/cg/"*; echo '<Options />' >"$cores/docs/options.xml"; echo "${4:-}" >"$DSP_CPU_SYS/isolated"
+  echo "${2:-0-31}" >"$cores/cg/cpuset.cpus.effective"; echo "${3:-max} 100000" >"$cores/cg/cpu.max"; echo 0-31 >"$cores/online"
+  ( set -euo pipefail
+    export PATH="$cores/bin:$PATH" DSP_CGROUP_ROOT="$cores/cg" DSP_CPU_ONLINE="$cores/online"
+    docs="$cores/docs"; WORKERS_DEFAULT=auto; DSP_CFG_WORKERS="$1"
+    log() { echo "$*"; }; die() { echo "die: $*"; exit 1; }
+    eval "$cores_block"
+    if [[ -f "$cores/calls" ]]; then sed "s/ $$\$/ SELF/" "$cores/calls"; fi
+    echo "$pinned|$(env | sed -n 's/^DSP_CPUS_PINNED=//p')|$(count_in "$docs/options.xml")" ) 2>&1 | paste -sd'~'
+}
+eq "cores: Auto touches nothing" "Workers: 31 worker threads (worker threads: auto; this container may use 32 of 32 host cpus)~||1 31" "$(cores_run "")"
+eq "cores: the chosen ones" "CPU cores: the game and Steam run on the 8 CPU threads chosen in the settings (0,1,2,3,16,17,18,19)~Workers: 7 worker threads (worker threads: cpus:0-3,16-19; this container may use 32 of 32 host cpus)~taskset -cp 0,1,2,3,16,17,18,19 SELF~0,1,2,3,16,17,18,19|1|1 7" \
+  "$(cores_run cpus:0-3,16-19)"
+eq "cores: some of them allowed" "CPU cores: the game and Steam run on the 4 CPU threads chosen in the settings (2,3,18,19)~WARNING: CPU cores: this container may not use all of the chosen ones (0-3,16-19): its CPU pinning leaves some out, or this CPU does not have them~Workers: 3 worker threads (worker threads: cpus:0-3,16-19; this container may use 8 of 32 host cpus)~taskset -cp 2,3,18,19 SELF~2,3,18,19|1|1 3" \
+  "$(cores_run cpus:0-3,16-19 2-5,18-21)"
+none="WARNING: CPU cores: this container may use none of the chosen CPU threads (0-3), so Auto applies. Choose again: Settings > Game > CPU cores (without the WebUI: WORKERS)~Workers: 7 worker threads (worker threads: auto; this container may use 8 of 32 host cpus)~"
+eq "cores: none of them allowed, then Auto" "${none}||1 7" "$(cores_run cpus:0-3 8-15)"
+eq "cores: taskset fails, then Auto" "${none}taskset -cp 0,1,2,3 SELF~||1 7" "$(TASKSET_RC=1 cores_run cpus:0-3 0-7)"
+eq "cores: a cpu quota below them counts for the worker threads" "CPU cores: the game and Steam run on the 8 CPU threads chosen in the settings (0,1,2,3,4,5,6,7)~Workers: 2 worker threads (worker threads: cpus:0-7; this container may use 3 of 32 host cpus)~taskset -cp 0,1,2,3,4,5,6,7 SELF~0,1,2,3,4,5,6,7|1|1 2" \
+  "$(cores_run cpus:0-7 0-15 250000)"
+eq "cores: a quota above them does not" "1 3" "$(cores_run cpus:0-3 0-15 800000 | sed 's/.*|//')"
+eq "cores: one CPU thread, no workers" "CPU cores: the game and Steam run on the 1 CPU thread chosen in the settings (5)~Workers: no worker threads (main thread only) (worker threads: cpus:5; this container may use 32 of 32 host cpus)~taskset -cp 5 SELF~5|1|1 1" \
+  "$(cores_run cpus:5)"
+# Isolated ones: never moved onto one, or all of Steam and the game would stay on it, also in the next run with Auto (the mark).
+iso() { echo "WARNING: CPU cores: isolated on the host, so left out: $1 (Unraid: Settings > CPU Pinning > CPU Isolation)"; }
+eq "cores: half of them isolated" "CPU cores: the game and Steam run on the 2 CPU threads chosen in the settings (2,3)~$(iso 4,5)~Workers: 2 worker threads (worker threads: cpus:2-5; this container may use 8 of 32 host cpus)~taskset -cp 2,3 SELF~2,3|1|1 2" \
+  "$(cores_run cpus:2-5 0-7 "" 4-7)"
+eq "cores: some isolated, some not allowed" "CPU cores: the game and Steam run on the 2 CPU threads chosen in the settings (2,3)~WARNING: CPU cores: this container may not use all of the chosen ones (2-9): its CPU pinning leaves some out, or this CPU does not have them~$(iso 4,5,6,7)~2,3|1|1 2" \
+  "$(cores_run cpus:2-9 0-7 "" 4-31 | sed 's/~Workers:.*SELF~/~/')"
+eq "cores: all of them isolated, then Auto, and nothing was moved" "${none//(0-3)/(4-7)}||1 7" "$(cores_run cpus:4-7 0-7 "" 4-7 | sed "s|~$(iso 4,5,6,7)~|~|")"
+eq "cores: ... and the log says why" 1 "$(cores_run cpus:4-7 0-7 "" 4-7 | grep -cF "~$(iso 4,5,6,7)~Workers: ")"
+eq "cores: isolated ones that were not chosen: no word" "CPU cores: the game and Steam run on the 4 CPU threads chosen in the settings (0,1,2,3)~Workers: 3 worker threads (worker threads: cpus:0-3; this container may use 8 of 32 host cpus)~taskset -cp 0,1,2,3 SELF~0,1,2,3|1|1 3" \
+  "$(cores_run cpus:0-3 0-7 "" 4-7)"
+eq "cores: Auto with isolated ones, as before" "Workers: 7 worker threads (worker threads: auto; this container may use 8 of 32 host cpus)~||1 7" "$(cores_run auto 0-7 "" 4-7)"
+echo >"$DSP_CPU_SYS/isolated"
+eq "cores: junk (a mode without the settings) is Auto too" "||1 31" "$(cores_run cpus:lots 2>&1 | sed 's/.*~//')"
+eq "cores: 1.1's values stay" "Workers: 6 worker threads (worker threads: 6; this container may use 8 of 32 host cpus)~||1 6" "$(cores_run 6 0-7)"
+eq "cores: ... and game" "Workers: left to the game (worker threads: game; this container may use 8 of 32 host cpus)" "$(cores_run game 0-7 | sed 's/~.*//')"
+eq "cores: anything else is refused" "die: WORKERS must be auto or a list of CPU threads such as cpus:0-3,8-11 (or game, or a number from 0 to 999), not 'lots'" "$(cores_run lots)"
+# The next run of the script (exec keeps the cpus) takes all of them back first, for itself and a wineserver that is still there.
+again_block="$(sed -n '/^if \[\[ -n "\${DSP_CPUS_PINNED:-}" \]\]; then$/,/^fi$/p' "$here/../bin/server.sh")"
+again_run() { rm -f "$cores/calls"; (set -euo pipefail; PATH="$cores/bin:$PATH"; pgrep() { [[ "$*" == "-x wineserver" ]] && echo "${server:-}"; }
+  eval "$again_block"; echo "mark: ${DSP_CPUS_PINNED-none}"; sed "s/ $$\$/ SELF/" "$cores/calls" 2>/dev/null || true) 2>&1 | paste -sd'~'; }
+online="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo 0-1023)"
+eq "cores: the next run takes all CPUs" "mark: none~taskset -acp $online SELF" "$(DSP_CPUS_PINNED=1 again_run)"
+eq "cores: ... with a wineserver" "mark: none~taskset -acp $online SELF~taskset -acp $online 4321" "$(DSP_CPUS_PINNED=1 server=4321 again_run)"
+eq "cores: ... and goes on when taskset fails" "mark: none~taskset -acp $online SELF" "$(DSP_CPUS_PINNED=1 TASKSET_RC=1 again_run)"
+eq "cores: a run that was not on chosen ones touches nothing" "mark: none" "$(again_run)"
+eq "cores: before anything is started and any setting is read" yesyes "$(awk '/DSP_CPUS_PINNED:-/ { p = NR } /^mode=/ { m = NR } /source "\$hooks"/ { h = NR } END { print (p && p < m) ? "yes" : "no", (p < h) ? "yes" : "no" }' OFS= "$here/../bin/server.sh")"
+# The same with the real taskset: what is started after it is on the chosen CPU, and a run after an exec is on all again.
+read -r one two _ <<<"$(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0)))')"
+if command -v taskset >/dev/null && [[ -n "$two" ]]; then
+  cat >"$cores/real.sh" <<REAL
+set -euo pipefail
+source "$here/../bin/lib.sh"
+pgrep() { :; }  # never a wineserver of this computer
+log() { :; }; docs="$cores/docs"; WORKERS_DEFAULT=auto
+mine() { sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status; }
+if [[ -z "\${2:-}" ]]; then
+$cores_block
+echo "\$(mine)"; exec bash "\$0" "\$1" again
+fi
+$again_block
+mine
+REAL
+  eq "cores: for real, then all of them after the exec" "$two|$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "/proc/$$/status")" "$(DSP_CGROUP_ROOT="$cores/none" DSP_CFG_WORKERS="cpus:$two" bash "$cores/real.sh" x | paste -sd'|')"
+  # cpus_hold with a pretend game whose threads take all CPUs back again and again, with threads that come and go all the time.
+  cat >"$cores/hold.py" <<'HOLD'
+import os, signal, subprocess, sys, threading, time
+lib, one, full = sys.argv[1], int(sys.argv[2]), os.sched_getaffinity(0)
+GAME = '''
+import os, sys, threading, time
+full = os.sched_getaffinity(0)
+def churn():
+    while True:
+        ts = [threading.Thread(target=time.sleep, args=(0.0005,)) for _ in range(10)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+keep = [threading.get_native_id()]
+def stay():
+    keep.append(threading.get_native_id())
+    time.sleep(600)
+def add(n):
+    for _ in range(n): threading.Thread(target=stay, daemon=True).start()
+add(4)
+threading.Thread(target=churn, daemon=True).start()
+time.sleep(0.3)
+for line in sys.stdin:  # "wide": every thread asks for all CPUs, as the game does when a thread starts; one more starts
+    add(1); time.sleep(0.2)
+    for t in keep: os.sched_setaffinity(t, full)
+    print(*keep, flush=True)
+time.sleep(600)
+'''
+def cpus(tid): return os.sched_getaffinity(tid)
+def within(s, what):
+    end = time.monotonic() + s
+    while not what():
+        if time.monotonic() > end: return False
+        time.sleep(0.02)
+    return True
+game = subprocess.Popen([sys.executable, "-c", GAME], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+server = subprocess.Popen(["sleep", "600"])
+HOLD_IT = 'set -euo pipefail; source "$1"; server="$4"; pgrep() { echo "$server"; }; cpus_hold "$2" "$3" & echo $!; wait $!'
+def hold():
+    return subprocess.Popen(["bash", "-c", HOLD_IT, "_", lib, str(one), str(game.pid), str(server.pid)], stdout=subprocess.PIPE,
+                            text=True, env=dict(os.environ, DSP_CPUS_HOLD_EVERY="0.3"))
+try:
+    said = []
+    h = hold()
+    pid = int(h.stdout.readline())
+    for n in range(3):
+        game.stdin.write("wide\n"); game.stdin.flush()
+        tids = [int(t) for t in game.stdout.readline().split()]
+        said.append(len(tids) == 6 + n and within(5, lambda: all(cpus(t) == {one} for t in tids)))
+    print("threads back:", *said)
+    print("wineserver:", within(5, lambda: cpus(server.pid) == {one}))
+    print("one process, ended at once:", end="")
+    os.kill(pid, signal.SIGTERM); t = time.monotonic(); h.wait(10)
+    print("", time.monotonic() - t < 1 and not os.path.exists(f"/proc/{pid}"))
+    h = hold(); h.stdout.readline(); time.sleep(0.6)
+    print("runs with the game:", h.poll() is None)
+    game.kill(); game.wait()
+    print("ends with it:", within(5, lambda: h.poll() is not None), h.returncode)
+finally:
+    for p in (game, server, h):
+        p.kill(); p.wait()
+HOLD
+  eq "cores: cpus_hold" "threads back: True True True|wineserver: True|one process, ended at once: True|runs with the game: True|ends with it: True 0" \
+    "$(python3 "$cores/hold.py" "$here/../bin/lib.sh" "$one" 2>&1 | paste -sd'|')"
+else
+  echo "one CPU or no taskset here: the checks with real processes are left out"
+fi
+eq "cores: the game's pid is held, in the background" 1 "$(grep -cF 'if [[ -n "$pinned" ]]; then cpus_hold "$pinned" "$game_pid" & hold_pid=$!; fi' "$here/../bin/server.sh")"
 
 # --- Steam sign-in state, from a made-up log in Steam's format
 logdir="$STEAM_DIR/logs"; mkdir -p "$logdir"; slog="$logdir/steamui_login.txt"
@@ -670,7 +845,7 @@ stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the lo
   if [[ -n "${2:-}" ]]; then printf '%s\n' "$2" >"$d/.world-request.json"; fi
   ( set -euo pipefail
     LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" game="$d" worlds=on UPDATE_PENDING="$d/none" tail_pid="" save_stop_request="$d/none"
-    page_was_open=""; follow_pid=""; script_args=()
+    page_was_open=""; follow_pid=""; script_args=(); hold_pid=""
     sleep 60 & game_pid=$!
     if [[ "$1" == ended ]]; then kill "$game_pid"; wait "$game_pid" 2>/dev/null || true; rc=3; fi
     log() { echo "$*"; }
@@ -888,6 +1063,8 @@ eq "settings_load: the WebUI wins over the variables" "game|1||off||nebula-Nebul
   "$(UPS=40 WORKERS=4 STEAM_OFFLINE=0 EXTRA_ARGS=-x NEBULA_VERSION=0.9.20 MODS=A-B sl_run 'dsp-backup settings seed; settings_load; echo "$DSP_CFG_WORKERS|$(steam_offline_want)|$DSP_CFG_EXTRA_ARGS|$DSP_CFG_AUTO_UPDATE|$DSP_CFG_NEBULA_VERSION|$(mods_spec)|$(updates_on && echo 1 || echo 0)|$UPS|$NEBULA_VERSION"')"
 eq "settings_load: not exported (the next start reads the variables as they came in)" "" \
   "$(UPS=40 sl_run 'settings_load; env | grep "^DSP_CFG_" || true')"
+web_set '{"set": {"workers": " CPUS:19,16-18, 0-3,2 "}}'
+eq "settings_load: the chosen CPU cores" "cpus:0-3,16-19" "$(WORKERS=4 sl_run 'dsp-backup settings seed; settings_load; echo "$DSP_CFG_WORKERS"')"
 web_set '{"reset": ["workers"]}'
 eq "settings_load: Use template value takes the variable again" "4" "$(UPS=40 WORKERS=4 sl_run 'settings_load; echo "$DSP_CFG_WORKERS"')"
 # A settings.json from a 1.1 test build with a stored ups: the seed drops it, nothing reads it, nothing fails.

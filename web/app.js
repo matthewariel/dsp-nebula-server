@@ -4,11 +4,11 @@
 import { view, duration, STEP_OF, STICKY } from './tracker.js';
 import {
   backupsPlace, oldBackups, fixedNote, fmtAgo, mode, pollDelay, banners, serverView, worldCards, can, loadDialog, importRows, backupGroups, settingsView,
-  jobView, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
+  jobView, jobNote, errorText, validId, READONLY, ID_RULE, logView, uploadPlan, fmtBytes, tabKey, uploadLeftovers,
   headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
   liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, setClock, stopDialog,
-  rollBackText, lostBanner, deleteText, goingView, backupWays, ROLL_BACK, NEW_FROM
+  rollBackText, lostBanner, deleteText, goingView, backupWays, ROLL_BACK, NEW_FROM, CHECK, coresModes, coresHelp, coresLine, coresNote, jobBackup
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -380,8 +380,10 @@ function drawBanner(b) {
 // Redraws the open tab when what it shows changed, unless an input in it has the focus (the next poll does it then).
 // The save finder's tick boxes do not count: their state is kept in `finder`. Nor do the fields of a save to import
 // (kept in `importDrafts`) when the import list, the saves or the import itself have news.
-// What had the focus gets it back after the redraw, a text field with its cursor.
+// What had the focus gets it back after the redraw, a text field with its cursor. A button that is greyed out for now, as
+// Check backup is while it checks, gets it back later, unless something else has it by then.
 let lastImports = '';
+let greyed = null;
 function drawTab() {
   const box = $(`tab-${tab}`);
   const act = document.activeElement;
@@ -393,10 +395,10 @@ function drawTab() {
   if (key === lastTabsKey) return;
   lastTabsKey = key;
   lastImports = imports;
-  const had = box.contains(act) ? focusSig(box, act) : null;
+  const had = box.contains(act) ? focusSig(box, act) : act === document.body ? greyed : null;
   const atNow = act === nowEl, sawNow = followed && onScreen(importPlace());
   box.replaceChildren(...{ server: drawServer, saves: drawWorlds, backups: drawBackups, settings: drawSettings }[tab]());
-  if (had && !atNow) refocus(box, had);
+  greyed = had && !atNow && refocus(box, had) === null ? had : null;
   // The line of an import started here, or its row when it failed, stays on the screen when the page above it grows
   // (the new save's card), and keeps the focus.
   const place = importPlace();
@@ -410,9 +412,10 @@ function drawTab() {
     if (inp && !inp.disabled) inp.focus({ preventScroll: true });
   }
 }
+// True: it has the focus again. Null: it is there, but greyed out.
 function refocus(box, had) {
   const again = [...box.querySelectorAll(had.tag)].filter((el) => focusSig(box, el).text === had.text)[had.nth];
-  if (!again || again.disabled) return false;
+  if (!again || again.disabled) return again ? null : false;
   again.focus({ preventScroll: true });
   if (had.at) again.setSelectionRange(...had.at);
   return true;
@@ -440,20 +443,22 @@ async function run(fn, okText) {
   await poll();
   return r;
 }
-// Back up save now, on the Server and the Backups tab. What came of it is told where the button was pressed too: the
-// job's card shows one that went well on the Backups tab only.
+// Back up save now, on the Server and the Backups tab, and Check backup. What came of it is told where the button was
+// pressed too: the job's card is at the top of the tab, and shows one that went well on the Backups tab only.
 let backupAsked = null;    // the job's id
-const backUpNow = () => run(async () => {
-  const a = await post('/api/backups/now', {});
+const askBackup = (path, body, started) => run(async () => {
+  const a = await post(path, body);
   if (a.ok && a.job) backupAsked = a.job.id;
   return a;
-}, 'Backup started.');
+}, started);
+const backUpNow = () => askBackup('/api/backups/now', {}, 'Backup started.');
+const checkBackup = (b) => askBackup('/api/backups/verify', { backup: b.ref }, 'Check started. The result shows here and at the top of this tab.');
 function backupEnded() {
   const job = state && state.job;
   if (backupAsked === null || !job || job.id < backupAsked || (job.id === backupAsked && job.running)) return;
   const mine = job.id === backupAsked;
   backupAsked = null;
-  if (mine) note(jobView(job).tone === 'ok' && tab !== 'backups' ? `Backup made: ${job.result.backup}.` : '', 'ok');
+  if (mine) note(...jobNote(job, tab, jobBackup(job, lists.backups, now(), h12)));
 }
 let noteTimer = null;
 function note(text, tone) {
@@ -469,9 +474,9 @@ function disabledBtn(label, c, onclick, extra = {}) {
 }
 
 function jobCard() {
-  const j = jobView(state && state.job, tab);
+  const j = jobView(state && state.job, tab, jobBackup(state && state.job, lists.backups, now(), h12));
   if (!j) return null;
-  return h('div', { class: `card job ${j.tone}` }, h('b', {}, j.title), h('p', {}, j.text),
+  return h('div', { class: `card job ${j.tone}` }, h('b', {}, j.title), j.file ? [' ', h('code', {}, j.file)] : null, h('p', {}, j.text),
     j.canDismiss ? h('button', { type: 'button', onclick: () => run(() => post('/api/job/dismiss', { id: j.id })) }, 'Dismiss') : null,
     j.canCancel ? h('button', { type: 'button', onclick: () => run(() => post('/api/job/cancel', { id: j.id }), 'Stopping.') }, 'Stop') : null);
 }
@@ -1384,7 +1389,7 @@ function drawBackups() {
   else if (!g.rows.length) out.push(h('p', { class: 'muted' }, 'No backups of this save yet.'));
   if (g.rows.length) {
     const mine = lists.worlds && lists.worlds.active === g.filter;
-    out.push(h('dl', { class: 'ways' }, backupWays(mine, lists.backups && lists.backups.keep).map(([name, what]) => h('div', {}, h('dt', {}, name), h('dd', {}, what)))));
+    out.push(h('dl', { class: 'ways' }, backupWays(mine, lists.backups && lists.backups.keep, g.filter === 'all').map(([name, what]) => h('div', {}, h('dt', {}, name), h('dd', {}, what)))));
   }
   // Newest first, one low row each: when and how long ago, what is in it, and the buttons at the side.
   const table = h('ul', { class: 'backups' });
@@ -1399,8 +1404,8 @@ function drawBackups() {
       h('div', { class: 'b-do' },
         b.world && !b.gone ? disabledBtn(ROLL_BACK, can(state, 'restore'), () => rollBack(b), { 'aria-label': `${ROLL_BACK}: ${which}` }) : null,
         disabledBtn(NEW_FROM, can(state, 'restore'), () => restoreNew(b), { 'aria-label': `${NEW_FROM}: ${which}` }),
-        disabledBtn('Check file', can(state, 'verify'), () => run(() => post('/api/backups/verify', { backup: b.ref }), 'Check started.'),
-          { title: 'Reads the backup to see that it is whole.', 'aria-label': `Check file: ${which}` }))));
+        disabledBtn(CHECK, can(state, 'verify'), () => checkBackup(b),
+          { title: 'Finds out if this backup is still good. Nothing is changed.', 'aria-label': `${CHECK}: ${which}` }))));
   }
   if (g.rows.length) out.push(table);
   if (g.keep !== undefined && g.keep !== null) out.push(h('p', { class: 'muted small' }, `The newest ${g.keep} of each save are kept, plus the newest one made before an update.`));
@@ -1595,12 +1600,12 @@ function settingInput(r, c) {
     el.addEventListener('change', remember(get));
     return { els: [el], get };
   }
-  if (['workers', 'threads', 'version'].includes(r.type)) {
+  if (r.type === 'cores') return coresInput(r, off);
+  if (['threads', 'version'].includes(r.type)) {
     const cur = d !== undefined ? d : r.value;
-    const opts = { workers: [['auto', 'Auto: all CPU threads (recommended)'], ['game', 'Game default'], ['number', 'Fixed number']],
-      threads: [['auto', 'Auto'], ['number', 'Fixed number']], version: [['newest', 'Newest'], ['pin', 'Pinned']] }[r.type];
+    const opts = { threads: [['auto', 'Auto'], ['number', 'Fixed number']], version: [['newest', 'Newest'], ['pin', 'Pinned']] }[r.type];
     const field = r.type === 'version' ? 'version' : 'number';
-    const [min, max] = r.type === 'threads' ? [1, 64] : [0, 999];
+    const [min, max] = [1, 64];
     const sel = h('select', { disabled: off, 'aria-label': r.label },
       opts.map(([value, text]) => h('option', { value, selected: value === cur.mode ? true : null }, text)));
     const box = field === 'number'
@@ -1621,6 +1626,54 @@ function settingInput(r, c) {
   const get = () => el.value;
   el.addEventListener('input', remember(get));
   return { els: [el], get };
+}
+
+// CPU cores: Auto or Manual. Under Manual a tile per core, with a box for its CPU thread and one for its hyperthread, as Unraid
+// pairs them; "Both" on top ticks or unticks the two. No tile has a number of its own: the host's core numbers are not known here.
+function coresInput(r, off) {
+  const cur = drafts[r.key] !== undefined ? drafts[r.key] : r.value;
+  const sel = h('select', { disabled: off, 'aria-label': r.label },
+    coresModes(r).map(([value, text]) => h('option', { value, selected: value === cur.mode ? true : null }, text)));
+  const line = h('p', { role: 'status' }), small = h('p', { class: 'muted' });
+  // With performance and efficiency cores, the ones with a single box begin a new row.
+  const one = r.cores.findIndex((core) => core.length === 1), row = one > 0 && r.cores.slice(one).every((core) => core.length === 1) ? one : -1;
+  const tiles = r.cores.map((core, at) => {
+    const boxes = core.map((n, i) => {
+      const el = h('input', { type: 'checkbox', checked: cur.cpus.includes(n), disabled: off, 'aria-label': i ? `HT ${n}, hyperthread of CPU ${core[0]}` : `CPU ${n}` });
+      el.addEventListener('change', () => changed());
+      return [n, el, h('label', {}, el, h('span', {}, i ? 'HT ' : 'CPU ', h('b', {}, String(n))))];
+    });
+    const whole = () => boxes.every(([, el]) => el.checked);
+    const tick = (on) => { for (const [, el] of boxes) el.checked = on; };
+    const both = core.length > 1 && !r.fixed ? h('button', { type: 'button', disabled: off, 'aria-label': `Both: ${core.map((n, i) => `${i ? 'HT' : 'CPU'} ${n}`).join(' and ')}`,
+      onclick: () => { tick(!whole()); changed(); } }, 'Both') : null;
+    return { boxes, whole, tick, both, css: at === row ? 'core row' : 'core', el: h('div', {}, both, boxes.map((x) => x[2])) };
+  });
+  const all = (on) => h('button', { type: 'button', disabled: off, onclick: () => { for (const t of tiles) t.tick(on); changed(); } }, on ? 'Tick all' : 'Untick all');
+  const help = coresHelp(r);
+  const picker = h('div', { class: 'cores-pick' },
+    help.gone ? h('p', { class: 'warn-text' }, help.gone) : null, help.how ? h('p', { class: 'muted' }, help.how) : null,
+    r.fixed ? null : h('div', { class: 'actions' }, all(true), all(false)),
+    h('div', { class: 'cores', role: 'group', 'aria-label': 'Cores the server may use' }, tiles.map((t) => t.el)));
+  const get = () => ({ mode: sel.value, cpus: tiles.flatMap((t) => t.boxes.filter(([, el]) => el.checked).map(([n]) => n)) });
+  const sync = () => {
+    const now = get();
+    picker.hidden = now.mode !== 'manual';
+    line.textContent = coresLine(r, now);
+    line.className = now.mode === 'manual' && !now.cpus.length ? 'warn-text' : 'live-value';
+    line.hidden = !line.textContent;
+    small.textContent = coresNote(r, now);
+    small.hidden = !small.textContent;
+    for (const t of tiles) {
+      const some = t.boxes.some(([, el]) => el.checked);
+      t.el.className = `${t.css}${some ? ' on' : ''}`;
+      if (t.both) t.both.setAttribute('aria-pressed', t.whole() ? 'true' : some ? 'mixed' : 'false');
+    }
+  };
+  const changed = () => { drafts[r.key] = get(); sync(); };
+  sel.addEventListener('change', changed);
+  sync();
+  return { els: [sel], get, below: [picker, line, small] };
 }
 
 // The restart part of a card (VIEW: views.restartBits plus status): the note, then a pending request with Cancel,
@@ -1644,13 +1697,14 @@ function restartPart(v, c) {
   return out;
 }
 
-// One setting: label, input, where the value comes from, the help, the live value (r.live), MORE, and what the
-// template says when that differs.
+// One setting: label, input, where the value comes from, the help, the live value (r.live), what belongs under the input,
+// MORE, and what the template says when that differs.
 function settingEl(r, c, inp, more) {
   return h('div', { class: `setting${r.fixed ? ' fixed' : ''}`, id: `setting-${r.key}` },
     h('label', {}, h('span', { class: 'label' }, r.label), ...inp.els, h('span', { class: 'badge' }, r.badge)),
     h('p', { class: 'muted' }, r.help),
     r.live ? h('p', { class: 'live-value' }, r.live) : null,
+    ...(inp.below || []),
     more,
     r.templateSays ? h('p', { class: 'warn-text' }, r.templateSays, ' ',
       h('button', { type: 'button', disabled: !c.ok, onclick: () => { forget(r.key); run(() => post('/api/settings', { reset: [r.key] }), 'Template value applied.'); } }, 'Use template value')) : null);

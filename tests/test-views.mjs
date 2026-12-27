@@ -304,6 +304,13 @@ for (const [state, text, label] of [
   eq('roll back: no promise of a backup when the last one was skipped', true, V.rollBackText(run, S('server-running', { backup_skipped: { since: 1 } }), 12).includes('backed up first if there is room; the last backup was skipped.'));
   eq('backups: the two ways, and a backup first only where there is one', [true, false, false, true], [V.backupWays(true, 12), V.backupWays(true, 0), V.backupWays(false, 12)].map((w) => w[0][1].endsWith('What you have now is backed up first.'))
     .concat(V.backupWays(true, 0)[0][1].endsWith('Backups are off, so what you have now is not backed up first.')));
+  // The third one, Check backup: what it does, why anybody would need it, and that it changes nothing. The other two check too,
+  // but a roll back of the running save only when the players are off already: said where that save is in the list.
+  for (const [w, late] of [[V.backupWays(true, 12), true], [V.backupWays(false, 0), false], [V.backupWays(false, 12, true), true]]) {
+    eq('backups: a line for each button of a backup', [V.ROLL_BACK, V.NEW_FROM, 'Check backup'], w.map(([name]) => name));
+    eq('backups: what the check is', [true, true, true, true, late], [/^Finds out if the backup is still good\./, /failing disk/, /Nothing is changed\./, /The other two check it too/,
+      /, but a roll back of the running save does so only once the server has stopped, so check it here first\.$/].map((x) => x.test(w[2][1])));
+  }
 }
 
 eq('delete: how long the trash keeps it', ['after 14 days', 'after 14 days', 'after 1 day', 'at the next start'].map((x) =>
@@ -500,7 +507,36 @@ eq('job: players connected passes the count', 3, V.jobView({ id: 5, kind: 'resto
   eq('job: a skipped backup did not go well: on every tab, amber', [4, 'warn'], [on(none).length, V.jobView(none, 'server').tone]);
   eq('job: running and failed ones on every tab', [4, 4, 4], [J('import', { running: true }), J('backup', { exit: 1, result: { ok: false } }),
     J('import', { result: { ok: false } })].map((j) => on(j).length));
-  eq('job: titles', ['Back up save now', 'Check file: x'], [J('backup', { label: 'now' }), J('verify')].map((j) => V.jobView(j).title));
+  eq('job: titles', ['Back up save now', 'Check backup: x'], [J('backup', { label: 'now' }), J('verify')].map((j) => V.jobView(j).title));
+
+  // Check backup: what the result means, in words. Only the program's word "damaged" says that a backup is bad.
+  const C = (error, message, exit = 2) => J('verify', { exit, result: { ok: false, error, ...(message ? { message } : {}) } });
+  const good = J('verify', { result: { ok: true, backup: 'x', files: 3 } });
+  eq('check: good', ['ok', 'This backup is good: everything in it is exactly as it was when the backup was made. You can use it.'], ((v) => [v.tone, v.text])(V.jobView(good)));
+  const bad = C('damaged', 'Backups: x.tar.zst does not match its own list of files (damaged)');
+  const advice = 'This backup is damaged and cannot be used. Your saves are separate files and are not changed by this. The disk your backups are on may be failing: look at it (Unraid: Main tab, '
+    + 'errors and SMART) and check the other backups too. What the check found: ';
+  eq('check: damaged: what now, and what was found', ['bad', `${advice}x.tar.zst does not match its own list of files (damaged)`, 'damaged'], ((v) => [v.tone, v.text, v.error])(V.jobView(bad)));
+  eq('check: damaged, found by a restore: the same advice', ['bad', `${advice}x is damaged`], ((v) => [v.tone, v.text])(V.jobView(J('restore', { exit: 2, result: { ok: false, error: 'damaged', message: 'Backups: x is damaged' } }))));
+  eq('check: a file too many is not a failing disk', 'x holds Thumbs.db', V.jobView(C('refused', 'x holds Thumbs.db')).text);
+  const other = [['refused', 'The check was stopped.'], ['refused', "Backups: no backup named 'x' in /backups."], ['io', 'dsp-backup gave no answer (exit -9); the container log says why'], ['busy', '']].map((x) => C(...x));
+  eq('check: anything else says nothing about the backup', ['The check was stopped.', "Backups: no backup named 'x' in /backups.", 'dsp-backup gave no answer (exit -9); the container log says why',
+    'Another change is under way; try again in a moment.'], other.map((j) => V.jobView(j).text));
+  eq('check: damaged and the others on every tab', [4, 4, 4, 4, 4], [bad, ...other].map((j) => on(j).length));
+  // Which backup it was: the day and time of its row, and what the program calls it.
+  const at = Date.UTC(2026, 11, 20, 12) / 1000, there = { backups: [{ name: 'a', world: 'main', at, reason: 'hourly' }, { name: 'b', world: '', time: '2026-12-19_10-32-55', reason: 'hourly' }] };
+  const named = (label, x = {}) => V.jobBackup({ ...good, label, ...x }, there, at + 60, false), row = V.backupGroups(there, null, 'all', at + 60, false).rows;
+  eq('check: named as its row is', [row[0].when, row[1].when, '2026-12-19 10:32'], [named('main/a'), named('b'), named('b')]);
+  eq('check: not in the list, no list, another long action: no name', ['', '', '', ''], [named('main/x'), V.jobBackup(good, null), V.jobBackup(null, there), named('main/a', { kind: 'import' })]);
+  eq('check: the title, and the file', [['Check backup: Yesterday, 5:12', 'x'], ['Check backup: x', '']], [V.jobView(good, 'backups', 'Yesterday, 5:12'), V.jobView(good, 'backups', '')].map((v) => [v.title, v.file]));
+  // The line under the tabs, when what this page asked for has ended. A check always tells how it went: its button may be far below the card.
+  eq('note: a check', [['The backup you checked is good.', 'ok'], ['The backup you checked is damaged. What to do now is at the top of the Backups tab.', 'bad'], ['The check was stopped.', '']],
+    [good, bad, other[0]].map((j) => V.jobNote(j, 'backups')));
+  eq('note: a check, by the time of its backup', ['The backup from yesterday, 5:01 AM is good.', 'The backup from Dec 20, 17:30 is damaged. What to do now is at the top of the Backups tab.'],
+    [V.jobNote(good, 'backups', 'Yesterday, 5:01 AM')[0], V.jobNote(bad, 'saves', 'Dec 20, 17:30')[0]]);
+  const made = J('backup', { result: { ok: true, backup: 'x' } });
+  eq('note: a backup, where its card does not show', [['', 'ok'], ['Backup made: x.', 'ok'], ['', 'ok'], ['', 'ok']],
+    [V.jobNote(made, 'backups'), V.jobNote(made, 'server'), V.jobNote(none, 'server'), V.jobNote(J('backup', { exit: 1, result: { ok: false } }), 'server')]);
 }
 
 // --- the live line under the Server log
@@ -560,12 +596,20 @@ eq('job: players connected passes the count', 3, V.jobView({ id: 5, kind: 'resto
 // --- what Auto gives (settings.cpus)
 {
   const cpus = { allowed: 32, host: 32, workers_auto: 31, backup_threads_auto: 8 };
-  eq('auto now', ["Auto now: 31 workers and the game's main thread, on 32 CPU threads.", 'Auto now: 8 of 32 CPU threads.', ''],
-    ['workers', 'backup_threads', 'stop_wait'].map((k) => V.autoNow(k, cpus)));
-  eq('auto now: one CPU thread', ["Auto now: only the game's main thread, on 1 CPU thread.", 'Auto now: 1 of 1 CPU thread.'],
+  const pairs = (n, by = n) => Array.from({ length: n }, (_, i) => [i, i + by]), W = (c) => V.autoNow('workers', c);
+  eq('auto now', ['Auto now: all 32 CPU threads.', 'Auto now: 8 of 32 CPU threads.', ''], ['workers', 'backup_threads', 'stop_wait'].map((k) => V.autoNow(k, cpus)));
+  eq('auto now: one CPU thread', ['Auto now: the 1 CPU thread this container may use.', 'Auto now: 1 of 1 CPU thread.'],
     ['workers', 'backup_threads'].map((k) => V.autoNow(k, { allowed: 1, host: 8, workers_auto: 1, backup_threads_auto: 1 })));
+  eq('auto now: in cores', ['Auto now: all 16 cores (32 CPU threads).', 'Auto now: all 12 cores.', 'Auto now: 1 core (2 CPU threads).'], [W({ ...cpus, cores: pairs(16) }),
+    W({ allowed: 12, host: 12, cores: pairs(12).map(([a]) => [a]) }), W({ allowed: 2, host: 2, cores: [[0, 1]] })]);
+  eq('auto now: only a part of the host', ['Auto now: the 4 cores (8 CPU threads) this container may use.', 'Auto now: the 1 core this container may use.'],
+    [W({ allowed: 8, host: 32, cores: pairs(4, 16) }), W({ allowed: 1, host: 32, cores: [[3]] })]);
+  eq('auto now: a CPU limit, whatever the cores are', 'Auto now: as much as 4 CPU threads (this container has a CPU limit).', W({ allowed: 4, host: 32, quota: true, cores: pairs(16) }));
+  eq('auto now: some of them isolated on the host', 'Auto now: the 4 cores (8 CPU threads) that the host does not keep isolated.', W({ allowed: 16, host: 16, cores: pairs(4, 8), isolated: [4, 5, 6, 7, 12, 13, 14, 15] }));
+  eq('auto now: all of them isolated', 'Auto now: 4 CPU threads, all isolated by the host (Unraid: Settings > CPU Pinning > CPU Isolation). A game spread over isolated cores ends up on one of them.',
+    W({ allowed: 4, host: 8, cores: [], isolated: [4, 5, 6, 7] }));
   eq('auto now: a CPU limit is named', 'Auto now: 1 of 8 CPU threads (this container has a CPU limit).', V.autoNow('backup_threads', { allowed: 8, quota: true, backup_threads_auto: 1 }));
-  eq('auto now: not known, no line', ['', '', ''], [undefined, {}, { allowed: 4 }].map((c) => V.autoNow('workers', c)));
+  eq('auto now: not known, no line', ['', ''], [undefined, {}].map(W));
   eq('auto now: on the rows', ['', 'Auto now: 8 of 32 CPU threads.'], [settings, { ...settings, cpus }].map((x) => V.settingsView(x).backups[5].live));
   const T = (backup_threads) => V.settingsView({ ...settings, values: { ...settings.values, backup_threads } }).backups;
   eq('threads: the field', [{ mode: 'auto', number: '' }, { mode: 'auto', number: '' }, { mode: 'number', number: '4' }], [undefined, 'auto', '4'].map((x) => T(x)[5].value));
@@ -798,6 +842,7 @@ eq('upload: nothing', { items: [], send: [], total: 0 }, V.uploadPlan([], [], 1)
 const { SAVE_FOLDERS: SF } = V;
 eq('os guess', ['windows', 'linux', 'phone', 'phone', 'windows', 'windows'], ['Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0)',
   'Mozilla/5.0 (Linux; Android 15; Pixel) Mobile', 'Mozilla/5.0 (iPhone; CPU iPhone OS 18)', 'Mozilla/5.0 (Macintosh)', undefined].map(V.guessOs));
+eq('save folders: the buttons', ['Windows', 'Linux'], [SF.windows.label, SF.linux.label]);
 eq('save folders', ['%USERPROFILE%\\Documents\\Dyson Sphere Program\\Save', true], [SF.windows.path, SF.linux.path.endsWith('/1366540/pfx/drive_c/users/steamuser/Documents/Dyson Sphere Program/Save')]);
 // The same bytes through read_header of bin/dsp-backup and readSaveHeader.
 const mk = (hv, { size = 5000, shot = 100, len = size, tick = 216000n } = {}) => {
@@ -948,7 +993,7 @@ eq('server settings: a stored game port wins over the game port', 8460,
     S('server-running', { port: 8471 }))[0].rows[2].value);
 eq('server settings: game port default unchanged is no change', { error: '' },
   ((c) => V.serverSettingsChange(c, { join_port: '8471' }))(V.serverSettingsView(SRV(), S('server-running', { port: 8471 }))[0]));
-eq('server settings: workers help says what fewer workers do', true, /follows CPU pinning.*Fewer workers use less CPU/.test(scards[0].rows[0].help));
+eq('server settings: CPU cores: what Auto is, and what Manual is for', ['CPU cores', true], ((r) => [r.label, /Auto is right for almost everyone.*CPU Pinning in Unraid.*Manual keeps some free/.test(r.help)])(scards[0].rows[0]));
 // Ticks per second is gone (Nebula's -ups never holds on a dedicated server): no field for it on any card.
 eq('server settings: no ticks per second field', [false, false, 'ups'],
   [scards.some((c) => c.rows.some((r) => r.key === 'ups' || r.type === 'ups')), scards.some((c) => c.rows.some((r) => /tick/i.test(r.label + r.help))),
@@ -961,7 +1006,7 @@ eq('server settings: every row has a one-line help', true, scards.every((c) => c
 eq('server settings: restart rows say so', ['workers', 'steam_offline', 'nebula_version', 'extra_args'],
   scards.flatMap((c) => c.rows.filter((r) => r.help.endsWith('Applies at the next restart.')).map((r) => r.key)));
 eq('server settings: badges default', true, scards.every((c) => c.rows.every((r) => r.badge === 'default')));
-eq('server settings: field values', [{ mode: 'auto', number: '' }, true, { mode: 'newest', version: '' }],
+eq('server settings: field values', [{ mode: 'auto', cpus: [], gone: [], keep: '' }, true, { mode: 'newest', version: '' }],
   [scards[0].rows[0].value, scards[0].rows[1].value, scards[1].rows[2].value]);
 eq('server settings: limits and steps', [5, 3600, 1, 'any', 0, 720], [scards[2].rows[0].min, scards[2].rows[0].max, scards[2].rows[0].step,
   scards[1].rows[1].step, scards[1].rows[1].min, scards[1].rows[1].max]);
@@ -973,11 +1018,11 @@ S('server-running', { players: { count: 0 } }));
 eq('server settings: origin chips', ['set here', 'seeded from template', 'default'], [scards[0].rows[0], scards[0].rows[1], scards[1].rows[0]].map((r) => r.badge));
 eq('server settings: template says, use template value', ['Template says WORKERS=4 (ignored)', true, false],
   [scards[0].rows[0].templateSays, scards[0].rows[0].useTemplate, scards[0].rows[1].useTemplate]);
-eq('server settings: stored values in the fields', [{ mode: 'number', number: '6' }, { mode: 'pin', version: '0.9.27' }, 0.5],
+eq('server settings: stored values in the fields', [{ mode: 'keep', cpus: [], gone: [], keep: '6' }, { mode: 'pin', version: '0.9.27' }, 0.5],
   [scards[0].rows[0].value, scards[1].rows[2].value, scards[1].rows[1].value]);
 eq('server settings: a change waits for the restart (game card only)', [true, true, true, false],
   [scards[0].restartNeeded, scards[0].canRestartIdle, scards[0].canRestartNow, scards[1].restartNeeded]);
-eq('server settings: status names what waits', 'Changed since the server started: Worker threads, Steam offline mode. Applies at the next restart.', scards[0].status);
+eq('server settings: status names what waits', 'Changed since the server started: CPU cores, Steam offline mode. Applies at the next restart.', scards[0].status);
 scards = V.serverSettingsView(SRV({ pending: ['workers'], restart: { when: 'idle' } }), S('server-running', { players: { count: 2 } }));
 eq('server settings: restart requested, players on', [false, false, 'idle', '2 players are connected.'],
   [scards[0].canRestartIdle, scards[0].canRestartNow, scards[0].restart.when, scards[0].nowWhy]);
@@ -1009,15 +1054,108 @@ scards = V.serverSettingsView(SRV({ values: { workers: '8' }, extra: { fixed: { 
 eq('server settings: fixed by a variable', ['set by WORKERS', 'WORKERS', 'default'], [scards[0].rows[0].badge, scards[0].rows[0].fixed, scards[0].rows[1].badge]);
 scards = V.serverSettingsView(SRV(), S('server-running'));
 const [game, upd, adv] = scards;
-const same = { workers: { mode: 'auto', number: '' }, steam_offline: true };
+const same = { workers: { mode: 'auto', cpus: [] }, steam_offline: true };
 eq('change: nothing', { error: '' }, V.serverSettingsChange(game, same));
-eq('change: workers', { set: { workers: '8' } }, V.serverSettingsChange(game, { ...same, workers: { mode: 'number', number: '08' } }));
 eq('change: a stray ups field is not sent', { error: '' }, V.serverSettingsChange(game, { ...same, ups: '90' }));
-eq('change: workers game', { set: { workers: 'game' } }, V.serverSettingsChange(game, { ...same, workers: { mode: 'game', number: '5' } }));
 eq('change: steam online', { set: { steam_offline: false } }, V.serverSettingsChange(game, { ...same, steam_offline: false }));
-for (const [name, f, key] of [['workers 1000', { workers: { mode: 'number', number: '1000' } }, 'workers'],
-  ['workers empty', { workers: { mode: 'number', number: '' } }, 'workers'], ['workers -1', { workers: { mode: 'number', number: '-1' } }, 'workers']]) {
-  eq(`change refused: ${name}`, key, V.serverSettingsChange(game, { ...same, ...f }).key);
+
+// --- CPU cores (the setting workers): Auto, Manual with a box per CPU thread, or what 1.1 had here
+{
+  eq('cpus: as text', ['', '0', '0-1', '0-3,8,10-11', '0-3,16-19', '9-10,100'], [[], [0], [1, 0], [11, 10, 8, 3, 2, 1, 0], [0, 16, 1, 17, 2, 18, 3, 19], [100, 9, 10]].map(V.cpuText));
+  const list = [3, 1, 2];
+  V.cpuText(list);
+  eq('cpus: the list itself stays as it is', [3, 1, 2], list);
+  const HT = Array.from({ length: 8 }, (_, i) => [i, i + 8]), PLAIN = Array.from({ length: 12 }, (_, i) => [i]), all = Array.from({ length: 16 }, (_, i) => i);
+  // The row and its card for a stored VALUE on a host with these CORES. CORES null: an answer without them.
+  const card = (value, cores = HT, x = {}) => V.serverSettingsView(SRV({ values: { workers: value }, extra: { cpus: { allowed: 16, host: 16, quota: false, workers_auto: 15, ...(cores ? { cores } : {}), ...x.cpus }, ...x.extra } }), S('server-running'))[0];
+  const row = (...x) => card(...x).rows[0];
+  const texts = (r) => V.coresModes(r).map(([, text]) => text);
+
+  let r = row('auto');
+  eq('cores: Auto: everything is ticked when Manual is chosen', [{ mode: 'auto', cpus: all, gone: [], keep: '' }, HT, false], [r.value, r.cores, r.limited]);
+  eq('cores: the choices', [['auto', 'Auto: all cores (recommended)'], ['manual', 'Manual: choose the cores']], V.coresModes(r));
+  eq('cores: the line, not twice', ['Auto now: all 8 cores (16 CPU threads).', ''], [V.coresLine(r, { mode: 'auto', cpus: [] }), r.live]);
+  r = row('cpus:0-3,8-11');
+  eq('cores: a list', [{ mode: 'manual', cpus: [0, 1, 2, 3, 8, 9, 10, 11], gone: [], keep: '' }, 2], [r.value, V.coresModes(r).length]);
+  r = row('cpus:2-5,20', HT.slice(0, 4));
+  eq('cores: some are not this container\'s any more', { mode: 'manual', cpus: [2, 3], gone: [4, 5, 20], keep: '' }, r.value);
+  eq('cores: and that is said', 'Chosen, but this container does not have them: CPU threads 4-5,20. Look at its CPU pinning.', V.coresHelp(r).gone);
+  eq('cores: one that this host does not have: nothing about pinning', 'Chosen, but this container does not have it: CPU thread 30.', V.coresHelp(row('cpus:0,30')).gone);
+  r = row('cpus:4-7', HT.slice(0, 4).map(([a]) => [a]));
+  eq('cores: none of them is left: the server runs as with Auto', [[], true], [r.value.cpus, V.coresHelp(r).gone.endsWith('Until you choose again, the server runs as with Auto.')]);
+  eq('cores: nothing gone, nothing said', ['', ''], [row('auto'), row('cpus:0-3')].map((x) => V.coresHelp(x).gone));
+
+  // What 1.1 had here stays until something else is chosen.
+  eq('cores: old values', [['keep', 'game'], ['keep', '6'], ['keep', '0']], ['game', '6', '0'].map((v) => ((x) => [x.mode, x.keep])(row(v).value)));
+  eq('cores: old values, their choice', ['Set earlier: game default', 'Set earlier: game default', 'Set earlier: no worker threads', 'Set earlier: 6 worker threads'], ['game', '0', '1', '6'].map((v) => texts(row(v))[2]));
+  eq('cores: old values, Manual starts with all', all, row('game').value.cpus);
+  eq('cores: old values, the line', 'An older kind of value: it sets the number of worker threads and limits no cores. It still works. Choose Auto or Manual to replace it.', V.coresLine(row('6'), { mode: 'keep', cpus: all }));
+
+  // No cores in the answer: nothing to tick, so no Manual, and a stored list is shown and kept.
+  for (const [value, mode, choices] of [['auto', 'auto', ['Auto: all cores (recommended)']], ['cpus:0-3,8', 'keep', ['Auto: all cores (recommended)', 'Set earlier: CPU threads 0-3,8']]]) {
+    const c = card(value, null), x = c.rows[0];
+    eq(`cores: not known, ${value}`, [mode, [], choices], [x.value.mode, x.cores, texts(x)]);
+    eq(`cores: not known, ${value}: saving something else leaves it alone`, { set: { steam_offline: false } }, V.serverSettingsChange(c, { workers: { mode, cpus: [] }, steam_offline: false }));
+  }
+  eq('cores: no cpus in the answer at all', ['auto', [], ''], ((x) => [x.value.mode, x.cores, V.coresLine(x, x.value)])(V.serverSettingsView(SRV(), S('server-running'))[0].rows[0]));
+
+  // The line under the tiles.
+  const L = (cpus, cores) => V.coresLine(row('auto', cores), { mode: 'manual', cpus });
+  eq('cores: what is chosen', ['Chosen: 8 of 8 cores (16 of 16 CPU threads).', 'Chosen: 1 of 8 cores (2 of 16 CPU threads).', 'Chosen: 2 of 8 cores (3 of 16 CPU threads).', 'Chosen: 1 of 8 cores (1 of 16 CPU threads).'],
+    [L(all), L([0, 8]), L([0, 8, 9]), L([8])]);
+  eq('cores: without hyperthreads', ['Chosen: 5 of 12 cores.', 'Chosen: 1 of 1 core.'], [L([0, 1, 2, 3, 11], PLAIN), L([0], [[0]])]);
+  eq('cores: nothing ticked', 'Tick at least one core, or choose Auto.', L([]));
+  const limit = row('auto', HT, { cpus: { quota: true, allowed: 4 } });
+  eq('cores: a CPU limit, where it is less than what is ticked', [' This container has a CPU limit, so it still gets only as much as 4 CPU threads.', ''],
+    [[0, 8, 1, 9, 2], [0, 8, 1, 9]].map((cpus) => V.coresLine(limit, { mode: 'manual', cpus }).split('CPU threads).')[1]));
+  // What a tile is: only where there are pairs. How many are enough: only where there are more.
+  const how = (...x) => V.coresHelp(row(...x)).how, HINT = 'Too few cores make a big factory slow; keep at least 4 if you can.';
+  eq('cores: how to use the tiles', ['Each tile is one core. One that can do two things at once has two boxes: CPU and HT (its hyperthread). Keep the two together: "Both" ticks or unticks them. ' + HINT,
+    `Tick the cores the server may use. ${HINT}`, true], [how('auto'), how('auto', PLAIN), how('auto', HT.slice(0, 4)).endsWith('Too few cores make a big factory slow.')]);
+
+  // The small print under the line: only what applies.
+  const N = (cpus, x = {}, cores = HT, mode = 'manual') => V.coresNote(row('auto', cores, { cpus: x }), { mode, cpus });
+  const OTHERS = 'Game updates, and backups you start on this page, may still use the other cores for a while.', SHOWN = 'Only the cores this container may use are shown.';
+  eq('cores: what is not limited, once a core is left free', [OTHERS, '', ''], [N([0, 8]), N(all), N([])]);
+  eq('cores: only a part of the host', [`${SHOWN} ${OTHERS}`, SHOWN], [N([0], { host: 32 }), N(all, { host: 32 })]);
+  eq('cores: nothing of that under Auto and an old value', ['', ''], ['auto', 'keep'].map((mode) => N([0], { host: 32, isolated: [4] }, HT, mode)));
+  const APART = { isolated: [4, 5, 6, 7, 12, 13, 14, 15] }, part = [0, 1, 2, 3].map((n) => [n, n + 8]);
+  eq('cores: isolated ones are not shown, and why', 'Not shown: CPU 4-7,12-15. The host keeps them isolated (Unraid: Settings > CPU Pinning > CPU Isolation), and a game spread over isolated cores ends up on one of them.',
+    N(part.flat(), APART, part));
+  eq('cores: a single isolated one', true, N([0], { isolated: [7], host: 9 }, part).startsWith('Not shown: CPU 7. The host keeps it isolated ('));
+  r = row('cpus:0-5,20', part, { cpus: APART });
+  eq('cores: chosen, but isolated', 'Chosen, but this container does not have it: CPU thread 20. Chosen, but the host isolates them: CPU threads 4-5.', V.coresHelp(r).gone);
+  eq('cores: only isolated ones chosen', 'Chosen, but the host isolates them: CPU threads 4-7. Until you choose again, the server runs as with Auto.', V.coresHelp(row('cpus:4-7', part, { cpus: APART })).gone);
+  // All of them isolated: no core to tick, so no Manual; a stored list stays and does nothing.
+  const none = { cpus: { allowed: 4, host: 8, isolated: [4, 5, 6, 7] } };
+  eq('cores: all isolated', [['Auto: all cores (recommended)'], ['Auto: all cores (recommended)', 'Set earlier: CPU threads 4-7'], true],
+    [texts(row('auto', [], none)), texts(row('cpus:4-7', [], none)), V.coresLine(row('cpus:4-7', [], none), { mode: 'keep' }).startsWith('The server runs as with Auto. Auto now: 4 CPU threads, all isolated by the host')]);
+
+  // Fixed by a variable (ENV_WINS=on): nothing tells to choose or to click.
+  const F = (value) => row(value, HT, { extra: { fixed: { workers: 'WORKERS' } } });
+  eq('cores: fixed, an old value', 'An older kind of value: it sets the number of worker threads and limits no cores. It still works.', V.coresLine(F('6'), { mode: 'keep' }));
+  eq('cores: fixed, a list', ['', 'Each tile is one core. One that can do two things at once has two boxes: CPU and HT (its hyperthread).', 'Chosen: 2 of 8 cores (2 of 16 CPU threads).'],
+    ((x) => [V.coresHelp(x).gone, V.coresHelp(x).how, V.coresLine(x, x.value)])(F('cpus:0-1')));
+  eq('cores: fixed, nothing of the list is there', ['Chosen, but this container does not have them: CPU threads 32-35. The server runs as with Auto until WORKERS is changed.', ''],
+    ((x) => [V.coresHelp(x).gone, V.coresLine(x, x.value)])(F('cpus:32-35')));
+  eq('cores: fixed, without hyperthreads: no line at all', '', V.coresHelp(row('cpus:0', PLAIN, { extra: { fixed: { workers: 'WORKERS' } } })).how);
+
+  // What is saved.
+  const save = (value, workers, cores) => V.serverSettingsChange(card(value, cores), { workers, steam_offline: true, join_port: '8469' });
+  const manual = (...cpus) => ({ mode: 'manual', cpus });
+  eq('change: cores: chosen', { set: { workers: 'cpus:0-1,8-9' } }, save('auto', manual(0, 8, 1, 9)));
+  eq('change: cores: all of them is a choice too', { set: { workers: 'cpus:0-15' } }, save('auto', manual(...HT.flat())));
+  eq('change: cores: back to Auto', [{ set: { workers: 'auto' } }, { set: { workers: 'auto' } }], [save('cpus:0-3', { mode: 'auto', cpus: [0, 1, 2, 3] }), save('game', { mode: 'auto', cpus: all })]);
+  eq('change: cores: an old value stays, or is replaced', [{ error: '' }, { error: '' }, { set: { workers: 'cpus:0,8' } }], [save('game', { mode: 'keep', cpus: all }), save('6', { mode: 'keep', cpus: [1] }), save('6', manual(0, 8))]);
+  eq('change: cores: nothing changed, in any order', [{ error: '' }, { error: '' }, { error: '' }], [save('cpus:0-1,8-9', manual(0, 8, 1, 9)), save('cpus:0-1,8-9', manual(9, 8, 1, 0)), save('auto', { mode: 'auto', cpus: [3] })]);
+  eq('change: cores: nothing ticked', { error: 'CPU cores: tick at least one core, or choose Auto', key: 'workers' }, save('auto', manual()));
+  eq('change: cores: nothing ticked any more', 'workers', save('cpus:0-1', manual()).key);
+  // A choice this container can only use a part of, or nothing: another setting can be saved, and the list stays as it was stored.
+  for (const value of ['cpus:2-5', 'cpus:20-23']) {
+    const c = card(value, HT.slice(0, 4).map(([a]) => [a]));
+    eq(`change: cores: ${value} untouched`, { set: { join_port: 8500 } }, V.serverSettingsChange(c, { workers: { mode: 'manual', cpus: c.rows[0].value.cpus }, join_port: '8500' }));
+  }
+  eq('change: cores: fixed by a variable is never sent', { error: '' }, V.serverSettingsChange(card('auto', HT, { extra: { fixed: { workers: 'WORKERS' } } }), { workers: manual(0) }));
 }
 eq('change refused: the message names the setting and the limits', 'Stop wait (seconds): a whole number from 5 to 3600',
   V.serverSettingsChange(adv, { stop_wait: '4' }).error);

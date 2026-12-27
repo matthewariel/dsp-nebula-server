@@ -274,16 +274,67 @@ def read_text(path):
         return None
 
 
-def cpu_limits(env=None):
-    """(the size of the container's cpu set, its cpu quota rounded up or None). Cgroup v2, then v1."""
+def cpu_list(text):
+    """The cpus a list like "0-3,8,10-11" names, sorted, or None when it is not such a list (or names none)."""
+    out = set()
+    for part in text.split(","):
+        m = re.fullmatch(r"\s*([0-9]{1,4})\s*(?:-\s*([0-9]{1,4})\s*)?", part)
+        if not m or int(m[2] or m[1]) < int(m[1]):
+            return None
+        out.update(range(int(m[1]), int(m[2] or m[1]) + 1))
+    return sorted(out)
+
+
+def cpu_list_text(cpus):
+    """The same the other way round, as short as it gets: [0, 1, 2, 8] is "0-2,8"."""
+    runs = []
+    for n in sorted(cpus):
+        if runs and runs[-1][1] == n - 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def cpu_set(env=None):
+    """The cpus of the container's cpu set, sorted. Cgroup v2, then v1."""
     root = Path((os.environ if env is None else env).get("DSP_CGROUP_ROOT") or "/sys/fs/cgroup")
-    cpus = 0
     for f in ("cpuset.cpus.effective", "cpuset/cpuset.effective_cpus"):
         text = read_text(root / f)
         if text is not None:
-            cpus = cpu_list_count(text)
-            break
-    cpus = cpus or len(os.sched_getaffinity(0))
+            return cpu_list(text) or sorted(os.sched_getaffinity(0))
+    return sorted(os.sched_getaffinity(0))
+
+
+def cpu_isolated(env=None):
+    """Those of the container's cpus that the host keeps isolated (isolcpus; Unraid: CPU Isolation), sorted; usually none.
+    Linux spreads no threads over them: a game that is started on one stays there, with all its threads."""
+    env = os.environ if env is None else env
+    text = read_text(Path(env.get("DSP_CPU_SYS") or "/sys/devices/system/cpu") / "isolated")
+    return sorted(set(cpu_list(text or "") or []) & set(cpu_set(env)))
+
+
+def cpu_cores(env=None):
+    """The container's cpus by core, as the WebUI shows them: [[0, 16], [1, 17], ...], each CPU thread with its
+    hyperthread. A core whose other thread this container may not use has one. Without the isolated ones."""
+    env = os.environ if env is None else env
+    isolated = cpu_isolated(env)
+    mine = [n for n in cpu_set(env) if n not in isolated]
+    left, cores = set(mine), []
+    for n in mine:
+        if n in left:
+            text = read_text(Path(env.get("DSP_CPU_SYS") or "/sys/devices/system/cpu") / f"cpu{n}/topology/thread_siblings_list")
+            core = [c for c in cpu_list(text or "") or [] if c in left]
+            core = core if n in core else [n]
+            left.difference_update(core)
+            cores.append(core)
+    return cores
+
+
+def cpu_limits(env=None):
+    """(the size of the container's cpu set, its cpu quota rounded up or None). Cgroup v2, then v1."""
+    root = Path((os.environ if env is None else env).get("DSP_CGROUP_ROOT") or "/sys/fs/cgroup")
+    cpus = len(cpu_set(env))
     text = read_text(root / "cpu.max")
     if text is None:
         text = f"{read_text(root / 'cpu/cpu.cfs_quota_us') or ''} {read_text(root / 'cpu/cpu.cfs_period_us') or ''}"
@@ -403,7 +454,7 @@ def write_json(path, data, sync=True, mode=None):
 SETTINGS_DEFAULTS = {"backups_on": True, "backup_keep": 12, "backup_every": 60, "backup_compression": DEFAULT_STEP,
                      "backup_threads": "auto", "backup_activity": True, "mods": [],
                      # The server settings (Settings tab: Updates, Game, Advanced). nebula_version "": the
-                     # newest; workers "auto", "game" or a number as text.
+                     # newest; workers "auto", "cpus:0-3,8-11" (these CPU threads), or from 1.1 "game" or a number as text.
                      "auto_update": True, "update_check_hours": 6, "nebula_version": "", "workers": "auto",
                      "steam_offline": True, "stop_wait": 90, "world_load_timeout_min": 30, "trash_days": 14,
                      "steam_wait": 180, "extra_args": "",
@@ -480,7 +531,10 @@ def setting_check(key, value):
         v = str(value).strip().lower() if isinstance(value, (str, int)) and not isinstance(value, bool) else None
         if v in ("auto", "game") or (v is not None and WORKERS_RE.fullmatch(v)):
             return True, v if v in ("auto", "game") else str(int(v))
-        return False, "auto, game or a whole number from 0 to 999"
+        cpus = cpu_list(v[5:]) if v is not None and v.startswith("cpus:") else None
+        if cpus:
+            return True, "cpus:" + cpu_list_text(cpus)
+        return False, "auto, or at least one CPU thread, as cpus:0-3,8-11"
     if key == "backup_threads":
         v = str(value).strip().lower() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
         if v == "auto" or (WORKERS_RE.fullmatch(v) and 1 <= int(v) <= THREADS_MAX):
@@ -879,7 +933,8 @@ class Settings:
         # quota: a CPU quota (docker --cpus) is what limits it, not the cpu set.
         allowed, host, quota = cpus_allowed(self.env), cpus_host(self.env), cpu_quota_limits(self.env)
         cpus = {"allowed": allowed, "host": host, "quota": quota, "workers_auto": workers_auto(allowed, host),
-                "backup_threads_auto": threads_for("auto", allowed, values["backup_compression"], quota)}
+                "backup_threads_auto": threads_for("auto", allowed, values["backup_compression"], quota),
+                "cores": cpu_cores(self.env), "isolated": cpu_isolated(self.env)}
         fixed = {k: SETTINGS_ENV[k] for k in SETTINGS_DEFAULTS if origin[k]["from"] == "env"}
         return {"values": values, "origin": origin, "env": env, "fixed": fixed,
                 "defaults": {k: (list(v) if isinstance(v, list) else v) for k, v in SETTINGS_DEFAULTS.items()},
@@ -2163,6 +2218,10 @@ class Throttled:
         self.f.close()
 
 
+class Damaged(SystemExit):
+    """A backup that is not what was written when it was made."""
+
+
 def unpack(cfg, path, dest, rate=0, pause=None):
     """unpack_it, with the backup safe from being deleted meanwhile."""
     with being_read(path):
@@ -2173,19 +2232,23 @@ def unpack_it(cfg, path, dest, rate, pause):
     """Unpacks a backup into DEST (a new, empty folder) and checks it; with DEST None it only checks. Returns its
     backup.json. Refuses anything but plain files with plain names; every file must match its size and sha256.
     RATE: read at most that many bytes/s (verify, and restores while the game runs); PAUSE(): wait while it is true
-    (the game writing a save). What is written is synced and dropped from the page cache every 64 MB."""
+    (the game writing a save). What is written is synced and dropped from the page cache every 64 MB.
+    A folder that is whole but for files that Windows or macOS put into it (Thumbs.db, .DS_Store): refused, not Damaged."""
     target = (lambda n: Paced(open(Path(dest) / n, "xb"))) if dest is not None else (lambda n: Discard())
-    meta = None
+    meta, hidden, folder = None, [], path.is_dir()
     seen = {}
-    if path.is_dir():
+    if folder:
         for p in sorted(path.iterdir()):
-            if not safe_name(p.name) or p.is_symlink() or not p.is_file():
-                raise SystemExit(f"Backups: {path.name} holds something that is not a plain file: {p.name!r}")
+            if not stat.S_ISREG(os.lstat(p).st_mode):  # OSError when it cannot be told (no permission)
+                raise Damaged(f"Backups: {path.name} holds something that is not a plain file: {p.name!r}")
+            if not safe_name(p.name):
+                hidden.append(p.name)  # never read nor unpacked
+                continue
             if p.name == "backup.json":
                 try:
                     meta = json.loads(p.read_text())
                 except ValueError as err:
-                    raise SystemExit(f"Backups: {path.name} is damaged (backup.json: {err})")
+                    raise Damaged(f"Backups: {path.name} is damaged (backup.json: {err})")
                 continue
             h = hashlib.sha256()
             with open(p, "rb") as raw, target(p.name) as out:
@@ -2202,13 +2265,13 @@ def unpack_it(cfg, path, dest, rate, pause):
                     tarfile.open(fileobj=z, mode="r|") as tar:
                 for m in tar:
                     if not m.isreg() or not safe_name(m.name):
-                        raise SystemExit(f"Backups: {path.name} holds something that is not a plain file: {m.name!r}")
+                        raise Damaged(f"Backups: {path.name} holds something that is not a plain file: {m.name!r}")
                     src = tar.extractfile(m)
                     if m.name == "backup.json":
                         meta = json.loads(src.read(1 << 20))
                         continue
                     if m.name in seen:
-                        raise SystemExit(f"Backups: {path.name} holds {m.name} twice")
+                        raise Damaged(f"Backups: {path.name} holds {m.name} twice")
                     h, n = hashlib.sha256(), 0
                     with target(m.name) as out:
                         while chunk := src.read(CHUNK):
@@ -2217,15 +2280,21 @@ def unpack_it(cfg, path, dest, rate, pause):
                             out.write(chunk)
                     seen[m.name] = (n, h.hexdigest())
         except (tarfile.TarError, zstd.ZstdError, EOFError, ValueError) as err:
-            raise SystemExit(f"Backups: {path.name} is damaged ({err})")
+            raise Damaged(f"Backups: {path.name} is damaged ({err})")
     if not isinstance(meta, dict) or not isinstance(meta.get("files"), dict):
-        raise SystemExit(f"Backups: {path.name} has no readable backup.json")
+        raise Damaged(f"Backups: {path.name} has no readable backup.json")
     stem = str(meta.get("stem") or "")
     want = {k: (v.get("size"), v.get("sha256")) for k, v in meta["files"].items() if isinstance(v, dict)}
-    if want != seen:
-        raise SystemExit(f"Backups: {path.name} does not match its own list of files (damaged)")
-    if not stem or f"{stem}.dsv" not in seen or any(not n.startswith(f"{stem}.") for n in seen):
-        raise SystemExit(f"Backups: {path.name} is not one save set")
+    # Not one that is named like the save's own files: it may belong to the save, and the list is what is wrong.
+    extra = [n for n in [*hidden, *seen] if n not in want and stem and not n.startswith(f"{stem}.")] if folder else []
+    if want != {n: v for n, v in seen.items() if n not in extra} or not set(hidden) <= set(extra):
+        raise Damaged(f"Backups: {path.name} does not match its own list of files (damaged)")
+    if not stem or f"{stem}.dsv" not in want or any(not n.startswith(f"{stem}.") for n in want):
+        raise Damaged(f"Backups: {path.name} is not one save set")
+    if extra:
+        names = ", ".join(n if n.isprintable() else repr(n) for n in extra)
+        raise SystemExit(f"Backups: {path.name} holds " + (f"a file that is not part of it: {names}. Delete that file" if len(extra) == 1
+                                                           else f"files that are not part of it: {names}. Delete them") + " and check again")
     return meta
 
 
@@ -4384,7 +4453,14 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         """Reads a backup through and checks every file against its record, at the lowest priority and 100 MB/s."""
         world, legacy, entry = find_entry(self.cfg, backup)
         t0 = time.monotonic()
-        meta = unpack(self.cfg, entry[1], None, rate=READ_MB_S * 1e6)
+        try:
+            meta = unpack(self.cfg, entry[1], None, rate=READ_MB_S * 1e6)
+        except OSError as err:
+            if err.errno not in (errno.EIO, errno.EUCLEAN, errno.EBADMSG):  # what a failing disk or a broken file system says
+                raise
+            raise Fail("damaged", f"{entry[0]} cannot be read from the disk ({err.strerror})")
+        except Damaged as err:
+            raise Fail("damaged", str(err.code).removeprefix("Backups: "))
         log(f"Backups: {entry[0]} is OK ({len(meta['files'])} files, {time.monotonic() - t0:.0f} s)")
         return {"backup": entry[0], "world": world, "legacy": legacy, "files": len(meta["files"]),
                 "stem": meta["stem"], "game_version": meta.get("game_version")}
@@ -5437,8 +5513,11 @@ def world_main(cfg, argv):
         return EXIT.get(f.code, 2)
     except SystemExit as err:
         if isinstance(err.code, str):
+            # A damaged backup: the same answer from a restore as from verify.
+            damaged = isinstance(err, Damaged)
             if as_json:
-                print(json.dumps({"ok": False, "error": "refused", "message": err.code}))
+                print(json.dumps({"ok": False, "error": "damaged" if damaged else "refused",
+                                  "message": err.code.removeprefix("Backups: ") if damaged else err.code}))
             else:
                 log(err.code)
             return 2

@@ -28,7 +28,7 @@ Backups: go back to one, or restore it as a separate copy.
 
 Settings: change them here instead of in the container's template.
 
-![The Settings tab: worker threads, Steam offline mode, the game port and extra mods](docs/screenshots/settings.png)
+![The Settings tab: CPU cores, Steam offline mode, the game port and extra mods](docs/screenshots/settings.png)
 
 </details>
 
@@ -169,8 +169,8 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
   page, or copy its files into the import folder).
 - **Backups:** the backup settings (on or off, how often, how many, compression) with a live estimate of the disk space, and
   the backups of each save, newest first, with *Roll back to this backup*,
-  *Make a new save from it* and *Check file*.
-- **Settings:** every other setting, in cards: *Game* (worker threads, game port, Steam offline mode, extra mods),
+  *Make a new save from it* and *Check backup*.
+- **Settings:** every other setting, in cards: *Game* (CPU cores, game port, Steam offline mode, extra mods),
   *Multiplayer* (join password, player commands; see [Player commands and passwords](#player-commands-and-passwords)),
   *Updates*, *Advanced*, *Access* (the PIN), and the versions. See [Settings](#settings).
 
@@ -260,7 +260,7 @@ console. Without `ENV_WINS=on` a variable only gives a setting its first value, 
 (Unraid: container icon > *Console*), then restart the container:
 
 - `dsp-backup settings show` lists every setting, its value and where it comes from.
-- `echo '{"set":{"workers":"8"}}' | dsp-backup settings set` sets one (the names are the ones `show` lists).
+- `echo '{"set":{"workers":"cpus:0-3,16-19"}}' | dsp-backup settings set` sets one (the names are the ones `show` lists).
 - `dsp-backup settings reset workers` goes back to the variable's value (or the default).
 
 ### Without the WebUI
@@ -358,7 +358,7 @@ When the container finds its folders on the share layer, the log says so in one 
 
 Every setting is set in the WebUI:
 
-- *Settings > Game*: worker threads, game port, Steam offline mode, extra mods. *Game port* is the port players
+- *Settings > Game*: CPU cores, game port, Steam offline mode, extra mods. *Game port* is the port players
   join on, and the one to forward on your router. If your template maps it to another host port (e.g. `8460`), put
   that one here: the container cannot see it. It changes only the address the page shows; it is a WebUI setting with no variable.
 - *Settings > Multiplayer*: join password, player commands, pause, invincibility (see
@@ -422,7 +422,7 @@ with a line in the log, and the default applies: also a number out of range for 
 | `COMMANDS_PASSWORD` | Only with `ENV_WINS=on`. The password for player commands. Or `COMMANDS_PASSWORD_FILE`, as above. |
 | `INVINCIBLE` | Only with `ENV_WINS=on`. `on`: players can't be hurt. Nebula's default is `off`. |
 | `NEBULA_VERSION` | First value only. Empty (default): the newest Nebula, kept up to date. A version number such as `0.9.27` pins it; the game then stays on the version that Nebula is made for. `latest` is the same as empty. |
-| `WORKERS` | First value only. Simulation worker threads: `auto` (default) fits them to the CPUs the container may use, `game` leaves the game's own choice, or a number from 0 to 999. See [CPU](#cpu-worker-threads-and-pinning). |
+| `WORKERS` | First value only. The CPU cores the server runs on: `auto` (default), all the container may use, or a list of CPU threads such as `cpus:0-3,16-19` (your CPU's numbers: `lscpu -e`). The older values still work: `game`, or a number of worker threads from 0 to 999. See [CPU cores](#cpu-cores-and-pinning). |
 | `STEAM_OFFLINE` | First value only. `1` (default) runs Steam offline, which is meant to leave your account free for your own PC. `0`: online, only for a server with its own Steam account. |
 | `BACKUP_COMPRESSION` | First value only. `0` to `4`, default `2`. See [Backups](#backups). |
 | `BACKUP_THREADS` | First value only. CPU threads that compress a backup: `auto` (default), a quarter of those the container may use (1 to 8; 1 with a CPU limit), or a number from 1 to 64. See [Backups](#backups). |
@@ -786,7 +786,11 @@ the clock):
   progress is backed up first (unless backups are off), and the server restarts for it, when nobody is connected or now,
   as you choose (*Now* asks again when players would be disconnected). For another save a copy of what it had goes to its
   `previous/` folder. The backup you go back to is not deleted for the new one, so there can be one more than *Backups to keep* until the next backup.
-- *Check file* reads a backup through to see that it is whole. A backup, a check or a move of old backups that runs can be stopped (*Stop*).
+- *Check backup* finds out if a backup is still good: it reads all of it, compares it with what was written when it was made, and
+  changes nothing. *Good* means everything in it is exactly as it was then; *damaged* means it cannot be used. The disk your
+  backups are on may then be failing: look at it, and check the other backups too. Both restores above do the same check before they
+  change a save. A roll back of the running save does it only once the server has stopped, so press *Check backup* before that one.
+- A backup, a check or a move of old backups that runs can be stopped (*Stop*).
 - Restores and imports run at the lowest priority while the game runs, at most 100 MB/s, and pause while the game
   saves.
 
@@ -856,19 +860,38 @@ process, which may be a VM or another container.
 If you want a limit anyway, take what your server uses after loading and add at least 4 GB: the *Plan for*
 column above. Check again as your factory grows.
 
-## CPU (worker threads and pinning)
+## CPU cores and pinning
 
-*Settings > Game > Worker threads* is *Auto* by default: the game uses every CPU thread the container may use, and
-follows CPU pinning (the page shows how many that is now). *Game default* looks at the whole host and ignores pinning. More workers cost CPU, not speed: on a 16-core Ryzen 9 5900XT, going from 7 to 15 workers
-used 55-90% more CPU without a faster game. With the whole CPU, one save used 8.6 cores' worth of CPU and another
-20.9 (of 32 threads).
+*Settings > Game > CPU cores* sets which cores the server runs on. A change applies at the next restart.
+
+- **Auto** (the default) uses every CPU thread the container may use, and follows CPU pinning. The page shows how many
+  that is now.
+- **Manual** shows a tile for each core, with a box for its CPU thread and one for its hyperthread, as Unraid does for a
+  VM. The game, Steam and the regular backups then run on the ticked ones only. Not limited: the web page, what you start
+  from it (such as *Back up save now*), and the first setup and game updates at a start. On a host with more than 64 CPU
+  threads Steam may also leave ticked ones numbered 64 and up; the game stays on them.
+
+Too few cores make a big factory slow, so keep at least 4 if you can. In our tests on a 16-core Ryzen 9 5900XT, a very
+large save ran half as fast on 2 cores as on 8, and a fifth slower on 4 than on 8. A medium one lost about 30% on 2 cores
+and 8% on 4. More than 6 to 8 cores helped little: all 16 instead of 8 made the very large save 3% faster and the medium
+one 3% slower, for 50-80% more CPU use.
 
 On a server that also runs other things (VMs, other containers), keep the game off their cores:
 
-- **Pin the container** to cores that are free (Unraid: *Edit* the container > *CPU Pinning*, or *Settings > CPU
-  Pinning*; Compose: `cpuset: "8-15"`; `docker run --cpuset-cpus=8-15`). *Auto* then fits the workers to those
-  cores. Cores that are busy with something else cost the game about 6-8% of its speed.
-- **Or set a number** of workers (for example `4`) when you cannot pin: the game then uses fewer cores.
+- **Choose them under *Manual***, or
+- **pin the container** to cores that are free (Unraid: *Edit* the container > *CPU Pinning*, or *Settings > CPU
+  Pinning*; Compose: `cpuset: "8-15"`; `docker run --cpuset-cpus=8-15`). *Auto* then uses those cores, and *Manual*
+  shows only those.
+
+More cores do not help when other things use them: on a second PC, the medium save ran 8% slower on all 16 cores, some of
+them also used by other servers, than on 8 cores of its own.
+
+If you use *CPU Isolation* in Unraid (*Settings > CPU Pinning*): do not pin this container to isolated cores. Linux does not
+spread a program over them, so the whole game would run on one. *Manual* does not offer them.
+
+As a variable it is `WORKERS`, for example `cpus:0-3,16-19`. The numbers differ from CPU to CPU: run `lscpu -e` on the host;
+two CPU numbers with the same number under *CORE* belong together. The older values (`game`, or a number of worker threads)
+still work; they limit no cores.
 
 ## Updating
 

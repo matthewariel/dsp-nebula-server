@@ -280,6 +280,21 @@
   .setting input.short { width: 9em; }
   .setting select { flex: 0 1 auto; min-width: 0; }
   .setting .live-value { color: var(--link); }
+  /* Settings > Game > CPU cores: one tile per core, "Both" on top of the boxes for its CPU thread and its hyperthread. */
+  /* At most 8 in a row, fewer when they get narrow. */
+  .cores { display: grid; grid-template-columns: repeat(auto-fill, minmax(max(96px, (100% - 64px) / 8), 1fr)); gap: 8px; margin: 12px 0 8px; }
+  .core { border: 1px solid var(--line2); border-radius: 8px; background: var(--panel2); }
+  .core.row { grid-column-start: 1; }
+  .core.on { border-color: rgba(56, 200, 255, .38); background: rgba(56, 200, 255, .06); }
+  .core button { display: block; width: 100%; min-height: 34px; padding: 0 12px; text-align: left; font-size: 13px;
+                 border: 0; border-bottom: 1px solid var(--line2); border-radius: 7px 7px 0 0; }
+  .core.on button { border-bottom-color: rgba(56, 200, 255, .22); color: var(--link); }
+  .core button:hover:not([disabled]) { background: rgba(56, 200, 255, .12); }
+  .core button:focus-visible { outline-offset: -2px; }
+  .setting .core label { flex-wrap: nowrap; gap: 8px; min-height: 36px; padding: 0 0 0 12px; color: var(--soft); font-size: 14px; white-space: nowrap; cursor: pointer; }
+  .core input { flex: none; margin: 0; }
+  .core b { color: var(--bright); font-family: var(--mono); font-weight: 500; }
+  .setting.fixed .core label { cursor: not-allowed; }
   .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 28px; }
   .pair .setting .label { min-width: 160px; }
   .pair .setting select { max-width: 100%; }
@@ -293,6 +308,7 @@
   .pin-fields { display: flex; gap: 12px 20px; flex-wrap: wrap; }
   .pin-fields label { display: flex; align-items: center; gap: 10px; }
   .actions + p { margin-top: 12px; }
+  .actions + .setting { margin-top: 18px; }
 
   /* The Server tab: GAME SPEED (widest), SAVE, PLAYERS; the log under them. */
   /* The join address: big and easy to copy, at the top of the Server tab. */
@@ -433,6 +449,7 @@
     .setting .label, dialog .label { min-width: 0; }
     .big { font-size: 34px; }
     .tiles, .pair { grid-template-columns: minmax(0, 1fr); }
+    .core button, .setting .core label { min-height: 40px; padding: 0 0 0 8px; }
     .b-when { flex: 1 1 100%; flex-direction: row; gap: 10px; align-items: baseline; }
     .b-what { flex: 1 1 100%; }
     .b-do button { min-height: 44px; }

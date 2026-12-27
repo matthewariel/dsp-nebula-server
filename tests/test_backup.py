@@ -8,9 +8,11 @@ trash, restore, the JSON commands, and the request plus SIGHUP against a stand-i
 at every file operation, two paths to one folder, no room, and a scheduled backup that waits.
 Compression needs Python 3.14 (compression.zstd, as in the image); with an older Python those checks are skipped.
 Usage: python3 tests/test_backup.py"""
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import itertools
 import json
 import re
 import os
@@ -1506,6 +1508,13 @@ class Damaged(Base):
         link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
         self.refused(self.archive([(link, None)], good), "not a plain file")
         self.refused(self.archive([self.file("x.dsv", b"abd")], good), "does not match")
+        # In it twice, the wrong one first: the last one alone would match the list.
+        path = self.archive([self.file("x.dsv", b"zzz"), self.file("x.dsv")], good)
+        self.refused(path, "holds x.dsv twice")
+        with self.assertRaisesRegex(bk.Damaged, "holds x.dsv twice"):  # a check writes nothing
+            bk.unpack(bk.Config(), path, None)
+        # More in it than its list says: nobody can have put that into a packed one.
+        self.refused(self.archive([self.file("x.dsv"), self.file("Thumbs.db")], good), "does not match")
         self.refused(self.archive([self.file("x.dsv"), self.file("y.server")], dict(good, files=dict(
             good["files"], **{"y.server": {"size": 3, "sha256": good["files"]["x.dsv"]["sha256"]}}))), "not one save set")
         self.refused(self.archive([self.file("x.dsv")]), "no readable backup.json")
@@ -1673,6 +1682,105 @@ class Threads(Base):
                 self.assertEqual([str(a), str(h), str(bk.workers_auto(a, h))], out)
                 # A quota counts as the limit only when it is smaller than the cpu set.
                 self.assertEqual(bk.cpu_quota_limits(env), "250000 100000\n" in files.values() or "300000" in files.values())
+
+    def cpu_files(self, files):
+        """A pretend cgroup folder (DSP_CGROUP_ROOT) with these files, and the environment that names it."""
+        root = Path(self.tmp.name) / "rules"
+        shutil.rmtree(root, ignore_errors=True)
+        root.mkdir()
+        for n, text in files.items():
+            (root / n).parent.mkdir(parents=True, exist_ok=True)
+            (root / n).write_text(text)
+        return dict(os.environ, DSP_CGROUP_ROOT=str(root), WINEPREFIX="/nowhere")
+
+    def test_cpu_lists(self):
+        for text, cpus, short in (("0-3", [0, 1, 2, 3], "0-3"), ("5", [5], "5"), ("8-9,0-1", [0, 1, 8, 9], "0-1,8-9"),
+                                  (" 3 , 1-2\n", [1, 2, 3], "1-3"), ("1,1,0-2,2", [0, 1, 2], "0-2"), ("08,010", [8, 10], "8,10"),
+                                  ("0,2,4", [0, 2, 4], "0,2,4"), ("7-7", [7], "7"), ("0-9999", list(range(10000)), "0-9999")):
+            with self.subTest(text=text):
+                self.assertEqual(bk.cpu_list(text), cpus)
+                self.assertEqual(bk.cpu_list_text(cpus), short)
+                self.assertEqual(bk.cpu_list(short), cpus)
+        self.assertEqual(bk.cpu_list_text([]), "")
+        self.assertEqual(bk.cpu_list_text({17, 16, 0}), "0,16-17")
+        for text in ("", " ", ",", "1,", ",1", "1,,2", "3-1", "0-3,2-1", "-1", "1-", "a", "0x1", "1.5", "1;2", "0-10000", "10000",
+                     "0-99999999999999999999", "\u0661", "1-2-3", "0 1", "1 2-3"):
+            with self.subTest(text=text):
+                self.assertIsNone(bk.cpu_list(text))
+
+    def test_cpu_set(self):
+        own = sorted(os.sched_getaffinity(0))
+        for files, want in (({"cpuset.cpus.effective": "0-3,8\n"}, [0, 1, 2, 3, 8]),
+                            ({"cpuset/cpuset.effective_cpus": "4-5\n"}, [4, 5]),
+                            ({"cpuset.cpus.effective": "1\n", "cpuset/cpuset.effective_cpus": "4-5\n"}, [1]),
+                            ({"cpuset.cpus.effective": "\n"}, own), ({}, own)):
+            with self.subTest(files=files):
+                self.assertEqual(bk.cpu_set(self.cpu_files(files)), want)
+
+    def test_cpu_cores(self):
+        """[[CPU, hyperthread], ...] for the WebUI, of the CPU threads this container may use."""
+        sysfs = Path(self.tmp.name) / "cpu"
+
+        def cores(mine, siblings, v1=False):
+            shutil.rmtree(sysfs, ignore_errors=True)
+            for n in {n for pair in siblings for n in bk.cpu_list(pair)}:
+                (sysfs / f"cpu{n}" / "topology").mkdir(parents=True)
+                (sysfs / f"cpu{n}" / "topology" / "thread_siblings_list").write_text(
+                    next(p for p in siblings if n in bk.cpu_list(p)) + "\n")
+            env = self.cpu_files({"cpuset/cpuset.effective_cpus" if v1 else "cpuset.cpus.effective": mine})
+            return bk.cpu_cores(dict(env, DSP_CPU_SYS=str(sysfs)))
+
+        far = ["0,4", "1,5", "2,6", "3,7"]       # CPU 0 and its hyperthread 4
+        self.assertEqual(cores("0-7", far), [[0, 4], [1, 5], [2, 6], [3, 7]])
+        self.assertEqual(cores("0-7", ["0-1", "2-3", "4-5", "6-7"]), [[0, 1], [2, 3], [4, 5], [6, 7]])
+        self.assertEqual(cores("1-2,5-6", far, v1=True), [[1, 5], [2, 6]])
+        # A core of which the container may use one thread only, whichever.
+        self.assertEqual(cores("0-1,5-6", far), [[0], [1, 5], [6]])
+        # No hyperthreads, only on some cores, or nothing known about them.
+        self.assertEqual(cores("0-3", ["0", "1", "2", "3"]), [[0], [1], [2], [3]])
+        self.assertEqual(cores("0-3", ["0-1", "2", "3"]), [[0, 1], [2], [3]])
+        self.assertEqual(cores("0-2", []), [[0], [1], [2]])
+        self.assertEqual(cores("0-2", ["0,2"]), [[0, 2], [1]])
+        # Files that contradict each other or hold nothing: every CPU thread is there, and once.
+        (sysfs / "cpu1" / "topology").mkdir(parents=True)
+        for text in ("", "junk", "0,2", "5"):
+            (sysfs / "cpu1" / "topology" / "thread_siblings_list").write_text(text)
+            env = dict(self.cpu_files({"cpuset.cpus.effective": "0-2"}), DSP_CPU_SYS=str(sysfs))
+            self.assertEqual(bk.cpu_cores(env), [[0, 2], [1]], text)
+        # An empty cpu set file: this process's own CPUs.
+        env = dict(self.cpu_files({"cpuset.cpus.effective": ""}), DSP_CPU_SYS=str(sysfs / "none"))
+        self.assertEqual(bk.cpu_cores(env), [[n] for n in sorted(os.sched_getaffinity(0))])
+        # CPUs the host keeps isolated are not offered: told apart, and only those of this container.
+        for isolated, want, left_out in (("4-7", [[0], [1], [2], [3]], [4, 5, 6, 7]), ("2-3,6-7,30", [[0, 4], [1, 5]], [2, 3, 6, 7]), ("5", [[0, 4], [1], [2, 6], [3, 7]], [5]),
+                                         ("0-31", [], list(range(8))), ("8-9", [[0, 4], [1, 5], [2, 6], [3, 7]], []), ("", [[0, 4], [1, 5], [2, 6], [3, 7]], []),
+                                         ("(null)", [[0, 4], [1, 5], [2, 6], [3, 7]], [])):
+            with self.subTest(isolated=isolated):
+                cores("0-7", far)
+                (sysfs / "isolated").write_text(isolated + "\n")
+                env = dict(self.cpu_files({"cpuset.cpus.effective": "0-7"}), DSP_CPU_SYS=str(sysfs))
+                self.assertEqual((bk.cpu_cores(env), bk.cpu_isolated(env)), (want, left_out))
+                self.assertEqual(bk.cpus_allowed(env), 8)  # Auto counts them, as it did
+
+    def test_chosen_cores_as_in_lib_sh(self):
+        """cpus_pick in bin/lib.sh takes the lists that setting_check takes, and gives the same CPUs of them."""
+        lib = str(Path(PATH).with_name("lib.sh"))
+        lists = ["0-3", "0-1,16-17", "17,0-1,1", " 2 - 3 , 9", "08-011", "0-9999", "40-50", "", ",", "3-1", "0-2,3-1", "0-10000",
+                 "a", "1,", "-1", "1-2-3", "0", "0 1", "1 2-3"]
+        sets = ({"cpuset.cpus.effective": "0-31\n"}, {"cpuset.cpus.effective": "1-3,17"}, {"cpuset/cpuset.effective_cpus": "2-9\n"},
+                {"cpuset.cpus.effective": ""}, {})
+        sysfs = Path(self.tmp.name) / "cpu"
+        sysfs.mkdir()
+        for files, isolated in itertools.product(sets, ("", "2-3,16", "0-31", "junk")):
+            (sysfs / "isolated").write_text(isolated + "\n")
+            env = dict(self.cpu_files(files), DSP_CPU_SYS=str(sysfs))
+            out = subprocess.run(["bash", "-euc", 'source "$1"; shift; for x; do echo "[$(cpus_pick "cpus:$x")]"; done', "_", lib,
+                                  *lists], env=env, capture_output=True, text=True, check=True).stdout.splitlines()
+            mine = set(bk.cpu_set(env)) - set(bk.cpu_isolated(env))
+            for text, got in zip(lists, out, strict=True):
+                with self.subTest(files=files, isolated=isolated, list=text):
+                    ok, value = bk.setting_check("workers", f"cpus:{text}")
+                    want = [n for n in bk.cpu_list(value[5:]) if n in mine] if ok else []
+                    self.assertEqual(got, "[" + ",".join(map(str, want)) + "]")
 
     def test_how_many(self):
         auto = {1: 1, 2: 1, 4: 1, 7: 1, 8: 2, 12: 3, 16: 4, 24: 6, 32: 8, 128: 8}
@@ -2942,6 +3050,265 @@ class WorldBackups(WBase):
         self.assertEqual(bk.read_header(folder / "previous" / "main2.dsv")["tick"], 7)
 
 
+class CheckBackup(WBase):
+    """Check backup (world verify): a damaged one gives the error code damaged, whatever is wrong with it, and nothing is
+    ever restored from it. The backup itself is only read."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_of(self.saves, "_lastexit_")
+        quiet(self.w().init)
+        self.w().make_world("two", "Two", "t")
+        self.set_of(self.root / "worlds" / "two", "two", tick=7)
+
+    def make(self, step, stem="_lastexit_"):
+        """A good backup of the save that does not run ("two"): its name and path."""
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=step), "manual", stem)
+        path = self.backups / "two" / name
+        path.parent.mkdir(exist_ok=True)
+        os.rename(self.backups / "main" / name, path)
+        return name, path
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-I", PATH, *args], capture_output=True, text=True, env=dict(os.environ), timeout=60)
+
+    def is_damaged(self, name, why):
+        """Checked: damaged, with WHY in the message. Restored in every way there is: refused, and no save changed."""
+        before = self.layout()
+        with self.assertRaises(bk.Fail) as f:
+            quiet(self.w().verify, f"two/{name}")
+        self.assertEqual(f.exception.code, "damaged")
+        self.assertRegex(f.exception.message, f"^{re.escape(name)} .*{why}")
+        for restore in (lambda: self.w().restore_new(f"two/{name}", "copy"), lambda: self.w().restore_over(f"two/{name}"),
+                        lambda: bk.restore(bk.Config({**os.environ, "DSP_WORLD": "two"}), name)):
+            with self.assertRaises(SystemExit) as e:
+                quiet(restore)
+            self.assertRegex(str(e.exception), f"^Backups: {re.escape(name)} .*{why}")
+        self.assertEqual(self.layout(), before)
+        self.assertEqual([p.name for top in (self.saves, self.root / "worlds") for p in top.iterdir() if p.name.startswith(".restore")], [])
+
+    def folder(self):
+        name, path = self.make(0)
+        self.assertEqual(quiet(self.w().verify, f"two/{name}")[0]["files"], 2)
+        return name, path
+
+    def test_folder_backup(self):
+        def meta(path, change):
+            d = json.loads((path / "backup.json").read_text())
+            change(d)
+            (path / "backup.json").write_text(json.dumps(d))
+
+        def one_byte(path):  # the size stays
+            data = bytearray((path / "_lastexit_.dsv").read_bytes())
+            data[len(data) // 2] ^= 1
+            (path / "_lastexit_.dsv").write_bytes(data)
+
+        def link(path):
+            (path / "_lastexit_.server").unlink()
+            (path / "_lastexit_.server").symlink_to("/etc/hostname")
+        for what, harm, why in (
+                ("a changed byte", one_byte, "does not match its own list of files"),
+                ("a file that is cut short", lambda p: os.truncate(p / "_lastexit_.dsv", 100), "does not match"),
+                ("an empty file", lambda p: os.truncate(p / "_lastexit_.server", 0), "does not match"),
+                ("a file is gone", lambda p: (p / "_lastexit_.server").unlink(), "does not match"),
+                ("a file too many", lambda p: (p / "_lastexit_.more").write_bytes(b"x"), "does not match"),
+                ("a file missing from the list", lambda p: meta(p, lambda d: d["files"].pop("_lastexit_.server")), "does not match"),
+                ("no backup.json", lambda p: (p / "backup.json").unlink(), "no readable backup.json"),
+                ("half a backup.json", lambda p: os.truncate(p / "backup.json", 40), "is damaged"),
+                ("an empty backup.json", lambda p: os.truncate(p / "backup.json", 0), "is damaged"),
+                ("a backup.json without a list", lambda p: meta(p, lambda d: d.pop("files")), "no readable backup.json"),
+                ("a link in place of a file", link, "not a plain file"),
+                ("a folder in it", lambda p: (p / "sub").mkdir(), "not a plain file"),
+                ("nothing in it", lambda p: [x.unlink() for x in list(p.iterdir())], "no readable backup.json")):
+            with self.subTest(what):
+                name, path = self.folder()
+                harm(path)
+                self.is_damaged(name, why)
+                shutil.rmtree(path)
+
+    def test_a_folder_with_a_file_that_is_not_part_of_it(self):
+        """Windows and macOS leave such files in a shared folder. Refused, with the file's name; the backup itself is good."""
+        def refuses(words):
+            before = self.layout()
+            with self.assertRaises(SystemExit) as f:  # not bk.Fail
+                quiet(self.w().verify, f"two/{name}")
+            self.assertNotIsInstance(f.exception, bk.Damaged)
+            self.assertEqual(f.exception.code, f"Backups: {name} holds {words} and check again")
+            for restore in (lambda: self.w().restore_new(f"two/{name}", "copy"), lambda: self.w().restore_over(f"two/{name}"),
+                            lambda: bk.restore(bk.Config({**os.environ, "DSP_WORLD": "two"}), name)):
+                with self.assertRaises(SystemExit) as e:
+                    quiet(restore)
+                self.assertEqual((e.exception.code, type(e.exception)), (f.exception.code, SystemExit))
+            self.assertEqual(self.layout(), before)
+        name, path = self.folder()
+        for extra in ("Thumbs.db", ".DS_Store", "desktop.ini", "._x.dsv", "._" + "_lastexit_.dsv", "another.dsv"):
+            with self.subTest(extra=extra):
+                (path / extra).write_bytes(b"not a save")
+                refuses(f"a file that is not part of it: {extra}. Delete that file")
+                out = self.cli("world", "verify", f"two/{name}", "--json")
+                self.assertEqual((out.returncode, json.loads(out.stdout)["error"]), (2, "refused"))
+                (path / extra).unlink()
+                self.assertEqual(quiet(self.w().verify, f"two/{name}")[0]["files"], 2)
+        for extra in (".DS_Store", "Thumbs.db", "a\nb"):
+            (path / extra).write_bytes(b"x")
+        refuses("files that are not part of it: .DS_Store, 'a\\nb', Thumbs.db. Delete them")
+        # With real damage as well, or a file that is named like the save's own: damaged, and no word about deleting anything.
+        good = (path / "_lastexit_.dsv").read_bytes()
+        (path / "_lastexit_.dsv").write_bytes(good[:-1])
+        self.is_damaged(name, "does not match its own list of files")
+        (path / "_lastexit_.dsv").write_bytes(good)
+        for own in ("_lastexit_.more", "_lastexit_.a\nb"):
+            (path / own).write_bytes(b"x")
+            self.is_damaged(name, "does not match its own list of files")
+            (path / own).unlink()
+        (path / "Thumbs.db").unlink()
+        (path / "Thumbs.db").symlink_to("/etc/hostname")
+        self.is_damaged(name, "not a plain file")
+        (path / "Thumbs.db").unlink()
+        # A hidden file is never taken for one of the backup, whatever the list says.
+        meta = json.loads((path / "backup.json").read_text())
+        meta["files"][".DS_Store"] = {"size": 1, "sha256": hashlib.sha256(b"x").hexdigest()}
+        (path / "backup.json").write_text(json.dumps(meta))
+        self.is_damaged(name, "does not match its own list of files")
+
+    def test_deleted_as_the_check_begins(self):
+        """By the clean-up (Backups to keep), between the look for it and its lock: gone, which is not damaged."""
+        name, path = self.folder()
+        real = bk.fcntl.flock
+
+        def flock(fd, how):
+            if how == bk.fcntl.LOCK_SH and path.exists():
+                shutil.rmtree(path)
+            return real(fd, how)
+        with mock.patch.object(bk.fcntl, "flock", flock), self.assertRaises(SystemExit) as f:  # not bk.Fail
+            quiet(self.w().verify, f"two/{name}")
+        self.assertEqual((f.exception.code, type(f.exception)), (f"Backups: {name} was deleted meanwhile (Backups to keep)", SystemExit))
+
+    @unittest.skipIf(os.geteuid() == 0, "root may read everything")
+    def test_no_permission_is_not_damage(self):
+        name, path = self.folder()
+        for what in (path, path / "_lastexit_.dsv"):
+            mode = what.stat().st_mode
+            what.chmod(0o600 if what is path else 0)
+            try:
+                for args in (("verify", f"two/{name}"), ("restore", f"two/{name}", "--new"), ("restore", f"two/{name}", "--over")):
+                    out = self.cli("world", *args, "--json")
+                    r = json.loads(out.stdout)
+                    self.assertEqual((args, out.returncode, r["error"]), (args, 2, "io"))
+                    self.assertRegex(r["message"], "^Permission denied")
+            finally:
+                what.chmod(mode)
+        self.assertEqual(quiet(self.w().verify, f"two/{name}")[0]["files"], 2)
+
+    @needs_zstd
+    def test_packed_backup(self):
+        name, path = self.make(2)
+        good = path.read_bytes()
+        r, err = quiet(self.w().verify, f"two/{name}")
+        self.assertEqual((r["backup"], r["world"], r["files"]), (name.removesuffix(".tar.zst"), "two", 2))
+        self.assertIn(f"Backups: {r['backup']} is OK (2 files, ", err)
+        for data in (b"", good[:100], good[:len(good) // 2], good[:-20], b"x" * 500, good[:-20] + b"\0" * 20):
+            with self.subTest(size=len(data)):
+                path.write_bytes(data)
+                self.is_damaged(name, "is damaged")
+        # Without its backup.json, and with one that leaves a file out.
+        with bk.zstd.ZstdFile(io.BytesIO(good)) as z, tarfile.open(fileobj=z, mode="r|") as tar:
+            files = [(m, tar.extractfile(m).read()) for m in tar]
+        for leave_out, why in (("backup.json", "no readable backup.json"), ("_lastexit_.server", "does not match")):
+            with bk.zstd.ZstdFile(path, "w") as z, tarfile.open(fileobj=z, mode="w|") as tar:
+                for info, data in files:
+                    if info.name != leave_out:
+                        tar.addfile(info, io.BytesIO(data))
+            self.is_damaged(name, why)
+        # The whole one again: nothing was wrong with it.
+        path.write_bytes(good)
+        self.assertEqual(quiet(self.w().verify, f"two/{name}")[0]["files"], 2)
+        self.assertEqual(quiet(self.w().restore_new, f"two/{name}", "copy")[0]["id"], "copy")
+
+    @needs_zstd
+    def test_a_changed_byte_anywhere_in_a_packed_backup(self):
+        """Each is called damaged, but for the few that change nothing of what comes out."""
+        name, path = self.make(2)
+        good, w, missed = path.read_bytes(), self.w(), 0
+        for i in range(0, len(good), max(1, len(good) // 400)):
+            data = bytearray(good)
+            data[i] ^= 1 << i % 8
+            path.write_bytes(data)
+            try:
+                quiet(w.verify, f"two/{name}")
+            except bk.Fail as f:
+                self.assertEqual(f.code, "damaged", i)
+                continue
+            missed += 1
+            out = Path(tempfile.mkdtemp(dir=self.tmp.name))
+            bk.unpack(bk.Config(), path, out)
+            for p in ("_lastexit_.dsv", "_lastexit_.server"):
+                self.assertEqual((out / p).read_bytes(), (self.saves / p).read_bytes(), i)
+        self.assertLess(missed, 25)
+
+    def test_a_disk_that_cannot_read_it(self):
+        """The disk's own words for a part it cannot read are damaged too; anything else (no permission) is not the backup's fault."""
+        for step in (0, 2) if HAVE_ZSTD else (0,):
+            name, path = self.make(step)
+            for number, damaged in ((5, True), (117, True), (74, True), (13, False), (12, False)):
+                with self.subTest(step=step, errno=number), \
+                        mock.patch.object(bk.Throttled, "read", side_effect=OSError(number, os.strerror(number))):
+                    with self.assertRaises(bk.Fail if damaged else OSError) as f:
+                        quiet(self.w().verify, f"two/{name}")
+                    if damaged:
+                        self.assertEqual((f.exception.code, f.exception.message),
+                                         ("damaged", f"{name.removesuffix('.tar.zst')} cannot be read from the disk ({os.strerror(number)})"))
+                    for restore in (lambda: self.w().restore_new(f"two/{name}", "copy"), lambda: self.w().restore_over(f"two/{name}")):
+                        with self.assertRaises(OSError):
+                            quiet(restore)
+            self.assertEqual(quiet(self.w().verify, f"two/{name}")[0]["files"], 2)
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        self.assertEqual(sorted(p.name for p in (self.root / "worlds").iterdir()), ["main", "two"])
+
+    def test_what_the_commands_say(self):
+        name, path = self.folder()
+        out = self.cli("world", "verify", f"two/{name}", "--json")
+        self.assertEqual((out.returncode, json.loads(out.stdout)["ok"]), (0, True))
+        (path / "_lastexit_.server").write_bytes(b"other")
+        why = f"{name} does not match its own list of files (damaged)"
+        out = self.cli("world", "verify", f"two/{name}", "--json")
+        self.assertEqual((out.returncode, json.loads(out.stdout)), (2, {"ok": False, "error": "damaged", "message": why}))
+        out = self.cli("world", "verify", f"two/{name}")
+        self.assertEqual((out.returncode, out.stdout), (2, ""))
+        self.assertRegex(out.stderr, rf"^\[\d\d:\d\d:\d\d\] Saves: {re.escape(why)}\n$")
+        # A name there is no backup of is not a damaged one.
+        out = self.cli("world", "verify", "two/2026-01-01_00-00-00_manual_x", "--json")
+        self.assertEqual((out.returncode, json.loads(out.stdout)["error"]), (2, "refused"))
+        # A restore gives the same answer; in the log it says what it said before.
+        before = self.layout()
+        for how in ("--new", "--over"):
+            out = self.cli("world", "restore", f"two/{name}", how, "--json")
+            self.assertEqual((how, out.returncode, json.loads(out.stdout)), (how, 2, {"ok": False, "error": "damaged", "message": why}))
+            out = self.cli("world", "restore", f"two/{name}", how)
+            self.assertEqual((how, out.returncode, out.stdout), (how, 2, ""))
+            self.assertIn(f"] Backups: {why}\n", out.stderr)
+        out = self.cli("world", "restore", "two/2026-01-01_00-00-00_manual_x", "--new", "--json")
+        self.assertEqual((out.returncode, json.loads(out.stdout)["error"]), (2, "refused"))
+        self.assertEqual(self.layout(), before)
+        # The other commands that read a backup say and end as before.
+        os.environ["DSP_WORLD"] = "two"
+        for args in (("verify", name), ("extract", name, str(Path(self.tmp.name) / "x")), ("restore", name)):
+            out = self.cli(*args)
+            self.assertEqual((args[0], out.returncode, out.stdout, out.stderr.splitlines()[-1]), (args[0], 1, "", f"Backups: {why}"))
+
+    def test_a_roll_back_to_a_damaged_one_does_not_happen(self):
+        """Damaged between the request and the restart: the current save is loaded, and the page says why."""
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")
+        quiet(self.w().restore_over, f"main/{name}", now=True)
+        (self.backups / "main" / name / "backup.json").unlink()
+        was = (self.saves / "_lastexit_.dsv").read_bytes()
+        r, err = quiet(self.w().apply)
+        why = f"Backups: {name} has no readable backup.json"
+        self.assertEqual((r["applied"], r["error"], self.w().state()["switch_failed"]["error"]), (False, why, why))
+        self.assertIn(f"the restore did not happen: {why}", err)
+        self.assertEqual((bk.newest_save(self.saves), (self.saves / "_lastexit_.dsv").read_bytes()), ("_lastexit_", was))
+
+
 class WorldCommands(WBase):
     def setUp(self):
         super().setUp()
@@ -3886,7 +4253,8 @@ class ServerSettings(Base):
                "update_check_hours": [-1, 721, "6", True, float("nan")],
                "stop_wait": [4, 3601, 1.5, None],
                "world_load_timeout_min": [-1, 1441, 0.5], "trash_days": [-1, 100001, "14"],
-               "steam_wait": [9, 3601], "workers": ["1000", "-1", "lots", 2.5, True, None, ""],
+               "steam_wait": [9, 3601], "workers": ["1000", "-1", "lots", 2.5, True, None, "", "cpus:", "cpus:,", "cpus", "cpus:3-0", "cpus:0-3,a",
+                                                   "cpus:0-10000", "cpus:0-99999999999999", "cpus:-1", "cpus 0-3", "cpus:0 1", "0-3", ["cpus:0"]],
                "nebula_version": ["0.9", "v0.9.27", "0.9.27-beta", 927, None],
                "backup_threads": ["0", 65, "-1", "game", 2.5, True, None, ""],
                "extra_args": ["a\nb", "x" * 1001, 5, None]}
@@ -3901,6 +4269,11 @@ class ServerSettings(Base):
         for key, (sent, want) in good.items():
             r, _ = quiet(self.s().change, {"set": {key: sent}})
             self.assertEqual(r["values"][key], want, key)
+        # The chosen CPU cores are kept in one form, whatever way they were written.
+        for sent, want in (("cpus:0-3,16-19", "cpus:0-3,16-19"), (" CPUS: 19,16-18 ,0-3,2 ", "cpus:0-3,16-19"),
+                           ("cpus:0,1,2,3", "cpus:0-3"), ("cpus:7", "cpus:7"), ("cpus:0-9999", "cpus:0-9999")):
+            r, _ = quiet(self.s().change, {"set": {"workers": sent}})
+            self.assertEqual((r["values"]["workers"], self.stored()["values"]["workers"]), (want, want), sent)
         # Ticks per second is gone (Nebula's -ups never holds on a dedicated server): not a setting any more.
         self.assertEqual(bk.setting_check("ups", 90), (False, "not a setting"))
         for payload in ({"set": {"ups": 90}}, {"set": {"ups": None}}, {"reset": ["ups"]}):
@@ -3913,9 +4286,22 @@ class ServerSettings(Base):
         cg.mkdir()
         (cg / "cpuset.cpus.effective").write_text("0-15\n")
         (Path(self.tmp.name) / "online").write_text("0-31\n")
-        os.environ.update(DSP_CGROUP_ROOT=str(cg), DSP_CPU_ONLINE=str(Path(self.tmp.name) / "online"))
-        self.assertEqual(self.s().show()["cpus"], {"allowed": 16, "host": 32, "quota": False, "workers_auto": 15,
-                                                   "backup_threads_auto": 4})
+        sysfs = Path(self.tmp.name) / "cpu"
+        for n in range(8, 16):
+            (sysfs / f"cpu{n}" / "topology").mkdir(parents=True)
+            (sysfs / f"cpu{n}" / "topology" / "thread_siblings_list").write_text(f"{n},{n + 16}\n" if n > 9 else "8-9\n")
+        os.environ.update(DSP_CGROUP_ROOT=str(cg), DSP_CPU_ONLINE=str(Path(self.tmp.name) / "online"), DSP_CPU_SYS=str(sysfs))
+        self.assertEqual(self.s().show()["cpus"], {"allowed": 16, "host": 32, "quota": False, "workers_auto": 15, "backup_threads_auto": 4,
+                                                   "cores": [[n] for n in range(8)] + [[8, 9]] + [[n] for n in range(10, 16)], "isolated": []})
+        # Those the host keeps isolated: not to choose from, and named; Auto stays as it was.
+        (sysfs / "isolated").write_text("9-14\n")
+        self.assertEqual(self.s().show()["cpus"], {"allowed": 16, "host": 32, "quota": False, "workers_auto": 15, "backup_threads_auto": 4,
+                                                   "cores": [[n] for n in range(9)] + [[15]], "isolated": [9, 10, 11, 12, 13, 14]})
+        (sysfs / "isolated").write_text("\n")
+        # A CPU quota changes the numbers, not which cores there are to choose from.
+        (cg / "cpu.max").write_text("400000 100000\n")
+        cpus = self.s().show()["cpus"]
+        self.assertEqual((cpus["allowed"], cpus["workers_auto"], sum(map(len, cpus["cores"]))), (4, 3, 16))
         self.assertNotIn("backup_threads", self.s().show()["ranges"])
 
     def test_join_port_is_webui_only(self):
@@ -3956,6 +4342,10 @@ class ServerSettings(Base):
         self.assertEqual(f("nebula_version", "0.9.x"), (False, None))
         self.assertEqual(f("workers", "AUTO"), (True, "auto"))
         self.assertEqual(f("workers", "07"), (True, "7"))
+        self.assertEqual([f("workers", v) for v in ("cpus:0-3,16-19", " Cpus:3, 0-2\n", "cpus:4,4", "cpus:0-9999")],
+                         [(True, "cpus:0-3,16-19"), (True, "cpus:0-3"), (True, "cpus:4"), (True, "cpus:0-9999")])
+        for v in ("cpus:", "cpus:3-0", "cpus:0-3,x", "cpus:0-10000", "cpus:0 1", "0-3"):
+            self.assertEqual(f("workers", v), (False, None), v)
         self.assertEqual(f("trash_days", "-4"), (True, 0))  # moved into range, as env_int did
         self.assertEqual(f("stop_wait", "100000"), (True, 3600))
         self.assertEqual(f("update_check_hours", "0.5"), (True, 0.5))
@@ -4031,6 +4421,35 @@ class ServerSettings(Base):
             p = subprocess.run([sys.executable, "-I", PATH, "settings", "get", key], capture_output=True, text=True,
                                env=dict(os.environ))
             self.assertEqual(p.stdout, want + "\n", key)
+
+    def test_chosen_cores_from_the_page_to_server_sh(self):
+        mods = str(Path(self.tmp.name) / "nomods")
+        self.shell("--started")
+        r, err = quiet(self.s().change, {"set": {"workers": "cpus:16-17,0-1"}})
+        self.assertEqual((r["values"]["workers"], r["origin"]["workers"]["from"]), ("cpus:0-1,16-17", "webui"))
+        self.assertIn("workers = cpus:0-1,16-17", err)
+        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["workers"])
+        self.assertEqual(self.shell("--started")["DSP_CFG_WORKERS"], "cpus:0-1,16-17")
+        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], [])
+        # The same cores written another way (by hand, in the file): no change that waits for a restart.
+        d = self.stored()
+        d["values"]["workers"] = "CPUS:17,16,1,0"
+        (self.data / "settings.json").write_text(json.dumps(d))
+        show = self.s().show(mods_dir=mods)
+        self.assertEqual((show["values"]["workers"], show["pending_restart"]), ("cpus:0-1,16-17", []))
+        self.assertEqual(self.shell()["DSP_CFG_WORKERS"], "cpus:0-1,16-17")
+        quiet(self.s().change, {"set": {"workers": "cpus:0-2"}})
+        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["workers"])
+        # Back to Auto; and the template's variable can name cores as well.
+        quiet(self.s().change, {"set": {"workers": "auto"}})
+        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["workers"])
+        quiet(self.s().change, {"reset": ["workers"]})
+        self.assertEqual(self.shell(WORKERS="cpus:3,2")["DSP_CFG_WORKERS"], "cpus:2-3")
+        # A list that is damaged in the file is as if it was not there.
+        d["values"]["workers"] = "cpus:0-"
+        (self.data / "settings.json").write_text(json.dumps(d))
+        self.assertEqual(self.s().effective("workers"), ("auto", "default"))
+        self.assertEqual(self.shell()["DSP_CFG_WORKERS"], "")
 
     def test_shell_passes_an_unreadable_mods_on_and_works_with_a_broken_file(self):
         sh = self.shell(MODS="Bad Mod!")

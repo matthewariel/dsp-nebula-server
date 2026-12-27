@@ -47,7 +47,7 @@ function startLog(s, since, { file = '_lastexit_', warning = '' } = {}) {
   s.log(`Versions: game ${game}, Nebula ${nebula} (made for game ${game}: a matching pair; this image was tested with the same pair)`, t - 70);
   s.log(`Backups: ${s.backups.filter((b) => b.world === save.id && b.at < t).length} kept in /backups/${save.id}; keeping 12, every 60 min while the server runs, compression 2 (zstd 3), 4 threads`, t - 70);
   if (warning) s.log(warning, t - 69);
-  s.log(`Workers: ${s.workers()}`, t - 69);
+  for (const line of s.workers()) s.log(line, t - 69);
   s.log('Starting Steam (-silent)', t - 69);
   s.log('Waiting for Steam (offline mode)', t - 69);
   s.log(`Saves: loading ${save.id} (${file}, ${size})...`, t - 48);

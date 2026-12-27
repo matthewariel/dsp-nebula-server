@@ -422,7 +422,7 @@ for (const seconds of [1, 12]) {
   page.net.down = false;
   await page.run(12);
   eq(`no answer for ${seconds} s: the tab opened meanwhile is there`, ['Running', true],
-    [page.$('hdr-badge-text').textContent, page.$('tab-settings').textContent.includes('Worker threads')]);
+    [page.$('hdr-badge-text').textContent, page.$('tab-settings').textContent.includes('CPU cores')]);
   page.close();
 }
 { // The setup page of a container without the WebUI closes by itself once the setup is done: its last message stays.
@@ -470,7 +470,103 @@ for (const seconds of [1, 12]) {
   page.$('dlg').querySelector('input').value = '2468';
   page.$('dlg').querySelector('form').fire('submit');
   await page.run(3);
-  eq('with the PIN: the settings are there', true, page.$('tab-settings').textContent.includes('Worker threads'));
+  eq('with the PIN: the settings are there', true, page.$('tab-settings').textContent.includes('CPU cores'));
+  page.close();
+}
+
+// ---- the page's own script: the CPU cores, by clicks: what is ticked, what is said and what is sent
+{
+  const page = await openPage(D, 'evening'), sent = [], handle = page.demo.handle.bind(page.demo);
+  page.demo.handle = async (method, path, headers, body) => { if (method === 'POST') sent.push([path, JSON.parse(body)]); return handle(method, path, headers, body); };
+  page.$('tabbtn-settings').click();
+  await page.run(3);
+  const row = () => page.$('setting-workers'), say = () => row().querySelectorAll('p').findLast((p) => ['live-value', 'warn-text'].includes(p.className)).textContent;
+  const ticked = () => row().querySelectorAll('input').filter((x) => x.checked).length, tiles = () => row().querySelectorAll('.core');
+  const press = (text, box = row()) => box.querySelectorAll('button').find((b) => b.textContent === text).click();
+  const choose = (mode) => { const el = row().querySelector('select'); el.value = mode; el.fire('change'); };
+  const save = async () => { sent.length = 0; press('Save game settings', page.$('card-game')); await page.run(3); return sent.map(([path, body]) => [path, body.set.workers]); };
+  // The stand-in for a list does not take the value of its chosen entry by itself.
+  const settle = () => { const el = row().querySelector('select'); el.value = el.querySelectorAll('option').find((o) => 'selected' in o.attrs).value; el.fire('change'); };
+  settle();
+  eq('cores: Auto', [true, 'Auto now: the 8 cores (16 CPU threads) this container may use.'], [page.find('.cores-pick').hidden, say()]);
+  choose('manual');
+  eq('cores: Manual begins with all', [false, 8, 16, 'Chosen: 8 of 8 cores (16 of 16 CPU threads).'], [page.find('.cores-pick').hidden, tiles().length, ticked(), say()]);
+  eq('cores: a tile, as it is read out', ['Both', 'Both: CPU 0 and HT 12', 'CPU 0', 'HT 12, hyperthread of CPU 0'],
+    [tiles()[0].children[0].textContent, tiles()[0].children[0].getAttribute('aria-label'), ...tiles()[0].querySelectorAll('input').map((x) => x.getAttribute('aria-label'))]);
+  press('Untick all');
+  eq('cores: Untick all', [0, 'Tick at least one core, or choose Auto.'], [ticked(), say()]);
+  eq('cores: nothing ticked is not sent', [[], 'CPU cores: tick at least one core, or choose Auto'], [await save(), page.$('note').textContent]);
+  const pressed = () => tiles().slice(0, 3).map((t) => t.children[0].getAttribute('aria-pressed')).join();
+  press('Both', tiles()[0]);
+  tiles()[1].querySelectorAll('input')[1].tick(true);
+  eq('cores: both of a core, and one box', [3, 'true,mixed,false', 'Chosen: 2 of 8 cores (3 of 16 CPU threads).'], [ticked(), pressed(), say()]);
+  press('Both', tiles()[1]);
+  eq('cores: Both of a half ticked core ticks the rest', [4, 'true,true,false'], [ticked(), pressed()]);
+  press('Both', tiles()[0]);
+  eq('cores: and of a ticked one unticks both', [2, 'false,true,false'], [ticked(), pressed()]);
+  choose('auto');
+  choose('manual');
+  eq('cores: Auto and back, the ticks are still there', 2, ticked());
+  const before = tiles()[0];
+  await handle('POST', '/api/settings', SENT.post, JSON.stringify({ set: { stop_wait: 100 } }));
+  await page.run(12);
+  eq('cores: the page drew itself anew, the ticks are still there', [false, 2, 'Chosen: 1 of 8 cores (2 of 16 CPU threads).'], [before === tiles()[0], ticked(), say()]);
+  settle();
+  eq('cores: saved', [['/api/settings', 'cpus:1,13']], await save());
+  eq('cores: as stored', ['cpus:1,13', 2, true], [page.demo.settings.get('workers'), ticked(), page.$('card-game').textContent.includes('Changed since the server started: CPU cores.')]);
+  settle();
+  eq('cores: saved again: nothing changed', [[], 'Nothing changed.'], [await save(), page.$('note').textContent]);
+  page.close();
+}
+
+// ---- the page's own script: the tiles of other CPUs, and of a setting that a variable fixes
+for (const [name, cores, isolated, fixed, both, starts, ticks] of [
+  ['numbered in pairs', [[0, 1], [2, 3], [4, 5]], [], '', ['Both: CPU 0 and HT 1', 'Both: CPU 2 and HT 3', 'Both: CPU 4 and HT 5'], [], 2],
+  ['two kinds of cores', [[0, 1], [2, 3], [4], [5], [6]], [], '', ['Both: CPU 0 and HT 1', 'Both: CPU 2 and HT 3'], [2], 2],
+  ['the other thread not here', [[0, 4], [1], [2, 6]], [], '', ['Both: CPU 0 and HT 4', 'Both: CPU 2 and HT 6'], [], 2],
+  ['no hyperthreads', [[0], [1], [2]], [], '', [], [], 2],
+  ['isolated ones', [[0, 4], [1, 5]], [2, 3, 6, 7], '', ['Both: CPU 0 and HT 4', 'Both: CPU 1 and HT 5'], [], 2],
+  ['fixed', [[0, 4], [1, 5]], [], 'WORKERS', [], [], 0],
+]) {
+  const page = await openPage(D, 'evening'), cpus = page.demo.cpus.bind(page.demo), show = page.demo.settingsShow.bind(page.demo);
+  page.demo.cpus = () => ({ ...cpus(), cores, isolated, allowed: 8, host: 8 });
+  page.demo.settingsShow = () => ({ ...show(), fixed: fixed ? { workers: fixed } : {} });
+  page.$('tabbtn-settings').click();
+  await page.run(3);
+  const tiles = page.all('.core'), buttons = page.find('.cores-pick').querySelectorAll('button');
+  eq(`cores: ${name}`, [both, starts, ticks], [buttons.filter((b) => b.textContent === 'Both').map((b) => b.getAttribute('aria-label')),
+    tiles.flatMap((t, i) => (t.className.split(' ').includes('row') ? [i] : [])), buttons.filter((b) => /ick all$/.test(b.textContent)).length]);
+  page.close();
+}
+
+// ---- the page's own script: Check backup. How it went is told at the button too, not only in the card above the list.
+{
+  const page = await openPage(D, 'evening'), note = () => page.$('note').textContent, handle = page.demo.handle.bind(page.demo);
+  const button = () => page.$('tab-backups').querySelectorAll('button').filter((b) => b.textContent === 'Check backup')[5], when = () => page.all('.b-when')[5].children[0].textContent;
+  const focus = () => globalThis.document.activeElement;
+  const check = async () => { button().focus(); button().click(); await page.run(1); };
+  page.$('tabbtn-backups').click();
+  await page.run(3);
+  await check();
+  eq('check: started, its button greyed out', ['Check started. The result shows here and at the top of this tab.', 'BODY'], [note(), focus().tagName]);
+  await page.run(8);
+  const said = (word) => `The backup from ${when().replace(/^\w+day,/, (x) => x.toLowerCase())} is ${word}.`;
+  eq('check: good', [said('good'), true, true], [note(), page.find('.job').textContent.startsWith(`Check backup: ${when()} ${page.demo.job.label}`), page.find('.job').textContent.includes('This backup is good')]);
+  eq('check: the button that was pressed has the focus again', true, focus() === button());
+  let bad = false;
+  page.demo.handle = async (method, path, ...x) => {
+    const got = await handle(method, path, ...x);
+    const job = path === '/api/state' && got.json.job;
+    if (bad && job && !job.running) got.json = { ...got.json, job: { ...job, exit: 2, result: { ok: false, error: 'damaged', message: 'Backups: x is damaged' } } };
+    return got;
+  };
+  await check();
+  bad = true;
+  page.$('tab-backups').querySelectorAll('button').find((b) => b.textContent === '24 h').focus();
+  await page.run(30);
+  eq('check: damaged: said until something else is done', [`${said('damaged')} What to do now is at the top of the Backups tab.`, 'note-line bad', true],
+    [note(), page.$('note').className, page.find('.job').textContent.includes('What the check found: x is damaged')]);
+  eq('check: the focus stays where it was put meanwhile', '24 h', focus().textContent);
   page.close();
 }
 
@@ -633,9 +729,19 @@ for (const seconds of [1, 12]) {
   s = await until('roll back the running save', ask, running);
   yes('roll back: a backup of what was there', (await read(ask)).backups.backups[0].reason === 'restore');
   await post(ask, 'backups/now');
-  const job = (await ask({ path: '/api/state' })).json.job;
+  let { job } = (await ask({ path: '/api/state' })).json;
   eq('stop a backup', 200, (await post(ask, 'job/cancel', { id: job.id })).status);
   eq('stop a backup', 1, (await until('stopped', ask, jobDone)).job.exit);
+  // A check: a good one, one that was stopped, and one of a backup that is not there.
+  const there = (await ask({ path: '/api/backups' })).json.backups[0], mine = `${there.world}/${there.name}`, checked = async (name) => V.jobView((await until(name, ask, jobDone)).job);
+  await post(ask, 'backups/verify', { backup: mine });
+  eq('check a backup: good', ['ok', true], ((v) => [v.tone, v.text.startsWith('This backup is good')])(await checked('check')));
+  await post(ask, 'backups/verify', { backup: mine });
+  await post(ask, 'job/cancel', { id: (await ask({ path: '/api/state' })).json.job.id });
+  eq('check a backup: stopped', ['bad', 'The check was stopped.'], ((v) => [v.tone, v.text])(await checked('check, stopped')));
+  await post(ask, 'backups/verify', { backup: 'x/2020-01-01_00-00-00_hourly_x' });
+  eq('check a backup: gone', [true, 'refused'], ((v) => [v.text.includes('no backup named'), v.error])(await checked('check, gone')));
+  job = (await ask({ path: '/api/state' })).json.job;
   eq('dismiss', [200, null], [(await post(ask, 'job/dismiss', { id: job.id })).status, (await ask({ path: '/api/state' })).json.job]);
 
   // The PIN and the passwords: used, never shown again.

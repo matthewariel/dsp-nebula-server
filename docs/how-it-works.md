@@ -505,7 +505,7 @@ counts what their backups take. `RESTORE` takes the running world's backups (for
 
 Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}`, or
 `{"ok": false, "error": CODE, "message": TEXT, ...}`. Log lines go to stderr. Exit codes: 0 done, 2 refused
-(`bad-request`, `not-found`, `exists`, `running`, `refused`, `no-room`, `copying`, `needs-confirm`, `fixed`, `settings-unreadable`, `io`),
+(`bad-request`, `not-found`, `exists`, `running`, `refused`, `no-room`, `copying`, `needs-confirm`, `fixed`, `settings-unreadable`, `damaged`, `io`),
 4 `players-connected` (with `players`), 5 `busy`. Ids and names are checked here; no command takes a path.
 
 | Command | Result fields |
@@ -519,15 +519,15 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world new ID [--name TEXT]` / `world rename ID TEXT` | `id` (, `name`) |
 | `world delete ID --confirm ID` | `id`, `trash` |
 | `world restore BACKUP --new [--id ID] [--name TEXT]` | `id`, `backup`, `from_world`. The display name: TEXT, else ID when it is given and does not end like the default id (`-restored-<date>-<time>`), else `<name> (restored <time>)` |
-| `world restore BACKUP --over [--now [--force]]` | `id`, `backup`, `done` (true: an idle world, done now; false: a request for the running one), `signalled`. An idle world: unpacked and checked first without the worlds lock (100 MB/s and paused while the game saves, when it runs), then renames only under the lock, its old set held in `previous.restore/` until done; a stop halfway is finished or undone by the next `world init` (the file `.all` in there says that the old set is complete in it, so what lies in its place is the backup's) (refused while a switch of that world is under way); a backup of no known world: `refused` |
+| `world restore BACKUP --over [--now [--force]]` | `id`, `backup`, `done` (true: an idle world, done now; false: a request for the running one), `signalled`. An idle world: unpacked and checked first without the worlds lock (100 MB/s and paused while the game saves, when it runs), then renames only under the lock, its old set held in `previous.restore/` until done; a stop halfway is finished or undone by the next `world init` (the file `.all` in there says that the old set is complete in it, so what lies in its place is the backup's) (refused while a switch of that world is under way); a backup of no known world: `refused`. The backup of a request is read only when the server has stopped for it, at the next start |
 | `world backups` | `folder`, `keep`, `backups` [{`name`, `world`, `legacy`, `reason`, `time`, `size`, `compressed`, `game_version`, `stem`, `play_time_h`}] |
 | `world restore BACKUP --over ... [--by web]` | also `world`: the world it restores over (the backup's own, not always the running one) |
-| `world verify BACKUP` | `backup`, `world`, `legacy`, `files`, `stem`, `game_version`; at the lowest priority and 100 MB/s |
+| `world verify BACKUP` | *Check backup* on the page: reads all of it and compares the size and sha256 of every file with its `backup.json`; changes nothing. `backup`, `world`, `legacy`, `files`, `stem`, `game_version`; at the lowest priority and 100 MB/s. A backup that does not match, or that the disk cannot read (EIO): `damaged`; `world restore` gives the same code when it reads the backup at once (`--new`, or `--over` an idle world). A folder backup in which every file is right and only one too many lies there (`Thumbs.db`, `.DS_Store`): `refused`, and the message names that file |
 | `world move-backups` | `moved`, `bytes`, `left` [{`name`, `why`}], `stopped` (why it ended early, or ""), `cancelled`, `over` and `over_later` (moved ones over Backups to keep: of the running save, of the others); `refused` when both folders are one (with `same`, unless the paths already show it); `busy` while another move runs. See Backups, Moving old backups |
 | `world dismiss` | `dismissed`: closes the `switch_failed` note |
 | `world retry` | `signalled`: with `needs_attention` or a journal, SIGHUP to `server.sh` (the switch resumes, or the world loads again); otherwise `refused` |
 | `now manual --json` | `backup` (its name as `world backups` lists it, or null) and `skipped` (why not); `busy` (exit 5) while another backup is written or moved: it and the keeper's worker share the non-blocking `flock` `data/.backup.lock` |
-| `settings show` | `values`, `origin` {key: {`from`: webui, template, default or env (`ENV_WINS=on`), `stored`}}, `fixed` {key: the variable that fixes it}, `env` {key: {`var`, `raw`, `valid`, `value`, `differs`}}, `defaults`, `ranges`, `cpus` {`allowed`: the CPU threads this container may use, `host`: the host's, `quota`: a CPU quota and not the cpu set is what limits it, `workers_auto`: the game's worker threads with `workers` on `auto`, `backup_threads_auto`: the compression threads with `backup_threads` on `auto` at the compression set now}, `pin` {`state`, `from`}, `mods_installed`, `restart_needed` (the mods), `restart_keys` (the settings read only at a start), `pending_restart` (those that changed since the server started), `restart` (the restart asked for, `data/.restart-request.json`, or null) |
+| `settings show` | `values`, `origin` {key: {`from`: webui, template, default or env (`ENV_WINS=on`), `stored`}}, `fixed` {key: the variable that fixes it}, `env` {key: {`var`, `raw`, `valid`, `value`, `differs`}}, `defaults`, `ranges`, `cpus` {`allowed`: the CPU threads this container may use, `host`: the host's, `quota`: a CPU quota and not the cpu set is what limits it, `workers_auto`: the game's worker threads with `workers` on `auto`, `backup_threads_auto`: the compression threads with `backup_threads` on `auto` at the compression set now, `cores`: the CPU threads of the container's cpu set by core, each with its hyperthread, `[[0,16],[1,17],...]`, without the isolated ones, `isolated`: the CPU threads left out of `cores` because the host keeps them isolated, usually `[]`}, `pin` {`state`, `from`}, `mods_installed`, `restart_needed` (the mods), `restart_keys` (the settings read only at a start), `pending_restart` (those that changed since the server started), `restart` (the restart asked for, `data/.restart-request.json`, or null) |
 | `settings set` | stdin `{"set": {...}, "reset": [...]}`, all or nothing; the answer is `settings show`'s |
 | `settings pin` | stdin `{"new": PIN}` or `{"remove": true}`: `pin` {`state`} |
 
@@ -585,7 +585,7 @@ at the seed, `setting_from_env` and `setting_env_note`; `EXTRA_ARGS` from a vari
 | `auto_update` | `AUTO_UPDATE` | on/off (a variable: anything but off, 0, false, no is on) | `update.sh` at a start, the keeper (live) |
 | `update_check_hours` | `UPDATE_CHECK_HOURS` | 0-720, fractions allowed | the keeper (live) |
 | `nebula_version` | `NEBULA_VERSION` | `""` (newest; `latest` too) or `X.Y.Z` | `firstrun.sh`, `update.sh` at a start |
-| `workers` | `WORKERS` | `auto`, `game` or 0-999 (as text) | `server.sh` at a start |
+| `workers` (*CPU cores*) | `WORKERS` | `auto` or `cpus:LIST` (stored sorted, as ranges: `cpus:0-3,16-19`); the older `game` or 0-999 (as text) still work | `server.sh` at a start |
 | `steam_offline` | `STEAM_OFFLINE` | on/off (a variable: 1/0, on/off, true/false, yes/no) | `server.sh` at a start |
 | `stop_wait` | `STOP_WAIT` | 5-3600 s | `server.sh` at the stop |
 | `world_load_timeout_min` | `WORLD_LOAD_TIMEOUT_MIN` | 0-1440 min (0: no limit) | the keeper (live) |
@@ -645,6 +645,22 @@ environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook'
   `server.sh` builds them again at its start (`mods_needed`). A restart request is shown, with *Cancel*, on each
   card that needs it, and on the Game card when none does any more (`views.restartBits`, `showRequest`), so a
   request whose setting was put back can still be cancelled.
+- CPU cores (`workers`): the game sizes its worker pool from the host's CPUs, so `server.sh` writes the number into the
+  game's `options.xml` at every start (`workers_pick`). `auto`: the CPU threads the container may use (cpu set or quota,
+  the smaller one) minus 1; 2 with 2, no workers with 1. `cpus:LIST` (the page's *Manual*): the same rule for the CPUs of LIST that are in the
+  container's cpu set and not isolated on the host (`cpus_pick`); when none is, a warning in the log and `auto`. Linux does not spread
+  threads over isolated CPUs (`isolcpus`, Unraid's *CPU Isolation*; `/sys/devices/system/cpu/isolated`): all that is started there stays on
+  one of them. `auto` is not changed by them. `game` (the game's own number) and a number,
+  both from 1.1, still work and limit no CPUs; the page shows such a value as *Set earlier* until *Auto* or *Manual* is saved
+  (a list too, when there is no core to choose from).
+  With `cpus:LIST` the script moves itself onto those CPUs (`taskset`) before it starts Steam, so Steam, Wine, the game
+  and the keeper with the regular backups start there. `dsp-web` and the jobs it runs were started by `entrypoint.sh`
+  and keep all CPUs; the first setup and an update at a start come before the move, so they have all CPUs too.
+  The game asks for all CPUs again for each thread it starts (`SetThreadGroupAffinity`), and Wine
+  grants it. So `cpus_hold` puts all threads of the game and of the wineserver back every 2 s while the game runs. It does not hold Steam:
+  Wine knows 64 CPUs, so Steam started only on CPUs numbered 64 and up may run on the first 64. The
+  affinity survives the script's own restart (`exec`): with `DSP_CPUS_PINNED` set, the next run first takes all CPUs
+  again. `backup_threads` on `auto` counts the container's CPU threads, not the ticked ones.
 - Ticks per second: not a setting (1.0 and the first 1.1 builds had `UPS`, passed as Nebula's `-ups`). Nebula sets
   the game's tick target right after the game starts, but the game puts it back to its own 60 while it loads, so on a
   dedicated server it never held (measured: the target was 0, the game's default, in every window). Holding one

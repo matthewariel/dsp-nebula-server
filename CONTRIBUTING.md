@@ -167,6 +167,8 @@ uv run scripts/screenshots.py                                   # or only some: 
 - On the same PC only what changed on the page is different. Another version of the browser draws letters slightly
   differently, which changes all five files.
 - The script stops when the edge of a picture cuts through a line of text: give that picture another window width in `PICTURES`.
+  `backups` and `settings` have no width there but the parts of the page they show; the script measures the width itself, and
+  stops when it gets so wide that the letters are too small. Then let that picture show less of the page.
 - The version in the header is `VERSION` in the script.
 
 ### Publishing it

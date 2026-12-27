@@ -491,17 +491,32 @@ cpu_list_count() {
   IFS=, read -ra parts <<<"${1//[[:space:]]/}"
   for part in "${parts[@]}"; do
     [[ "$part" =~ ^([0-9]+)(-([0-9]+))?$ ]] || continue
-    lo="${BASH_REMATCH[1]}"; hi="${BASH_REMATCH[3]:-$lo}"
+    lo=$((10#${BASH_REMATCH[1]})); hi=$((10#${BASH_REMATCH[3]:-$lo}))
     ((hi >= lo)) && ((n += hi - lo + 1))
   done
   echo "$n"
 }
+# The container's cpu set as a list like "0-3,8-11": cgroup v2, then v1, else the cpus this script may run on.
+cpus_set() {
+  local root="${DSP_CGROUP_ROOT:-/sys/fs/cgroup}" f set=""
+  for f in "$root/cpuset.cpus.effective" "$root/cpuset/cpuset.effective_cpus"; do
+    if [[ -r "$f" ]]; then set="$(tr -d '[:space:]' <"$f")"; break; fi
+  done
+  # Not Cpus_allowed_list in /proc/self/status: it also names cpus that this machine does not have.
+  [[ -n "$set" ]] || set="$(python -IS -c 'import os; print(*sorted(os.sched_getaffinity(0)), sep=",")' 2>/dev/null)" || true
+  echo "$set"
+}
+# The cpus the host keeps isolated (isolcpus; Unraid: CPU Isolation), as such a list; usually none. Linux spreads no threads
+# over them: whatever is started on one stays there, with all its threads.
+cpus_isolated() {
+  local list=""
+  { list="$(tr -d '[:space:]' <"${DSP_CPU_SYS:-/sys/devices/system/cpu}/isolated")"; } 2>/dev/null || true
+  [[ ! "$list" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || echo "$list"
+}
 # Cpus this container may use: the smaller of its cpu set and its cpu quota (rounded up). Cgroup v2, then v1.
 cpus_allowed() {
-  local root="${DSP_CGROUP_ROOT:-/sys/fs/cgroup}" set=0 quota=0 q p f
-  for f in "$root/cpuset.cpus.effective" "$root/cpuset/cpuset.effective_cpus"; do
-    if [[ -r "$f" ]]; then set="$(cpu_list_count "$(<"$f")")"; break; fi
-  done
+  local root="${DSP_CGROUP_ROOT:-/sys/fs/cgroup}" set quota=0 q p
+  set="$(cpu_list_count "$(cpus_set)")"
   ((set > 0)) || set="$(nproc)"
   if [[ -r "$root/cpu.max" ]]; then read -r q p <"$root/cpu.max" || true
   elif [[ -r "$root/cpu/cpu.cfs_quota_us" ]]; then q="$(<"$root/cpu/cpu.cfs_quota_us")"; p="$(<"$root/cpu/cpu.cfs_period_us")"
@@ -516,17 +531,63 @@ cpus_host() {
   ((n > 0)) || n="$(nproc --all)"
   echo "$n"
 }
+# cpus_pick WORKERS: for the setting "cpus:LIST" (CPU cores: Manual) the cpus of LIST this container may use, as "0,1,8,9",
+# without those the host keeps isolated; cpus_pick WORKERS isolated: only those.
+# Nothing when none of them is left, or the list is not one (cpu_list in dsp-backup has the same rules).
+cpus_pick() {
+  local list="${1#*:}" kind="${2:-}" part i; local -A want=() kinds=(); local -a parts out=()
+  [[ ! "$list" =~ [0-9][[:space:]]+[0-9] ]] || return 0
+  list="${list//[[:space:]]/}"
+  [[ "$list" =~ ^[0-9]{1,4}(-[0-9]{1,4})?(,[0-9]{1,4}(-[0-9]{1,4})?)*$ ]] || return 0
+  IFS=, read -ra parts <<<"$list"
+  for part in "${parts[@]}"; do
+    ((10#${part%-*} <= 10#${part#*-})) || return 0
+    for ((i = 10#${part%-*}; i <= 10#${part#*-}; i++)); do want[$i]=1; done
+  done
+  IFS=, read -ra parts <<<"$(cpus_isolated)"
+  for part in "${parts[@]}"; do
+    for ((i = 10#${part%-*}; i <= 10#${part#*-}; i++)); do kinds[$i]=isolated; done
+  done
+  IFS=, read -ra parts <<<"$(cpus_set)"
+  for part in "${parts[@]}"; do
+    for ((i = 10#${part%-*}; i <= 10#${part#*-}; i++)); do
+      if [[ -n "${want[$i]:-}" && "${kinds[$i]:-}" == "$kind" ]]; then out+=("$i"); fi
+    done
+  done
+  (IFS=,; echo "${out[*]}")
+}
+# cpus_hold CPUS PID (in the background): keeps the game (PID) and the wineserver on CPUS while the game runs. The game asks
+# for all cpus for each of its threads when they start (SetThreadGroupAffinity), and Wine grants it whatever the process was
+# started with. Not `taskset -a`: it stops at the first thread that ends while it goes through them.
+cpus_hold() {
+  # shellcheck disable=SC2046  # one argument for each wineserver
+  exec python -IS -c 'import os, sys, time
+cpus, every, game = {int(n) for n in sys.argv[1].split(",")}, float(sys.argv[2]), sys.argv[3]
+while os.path.exists(f"/proc/{game}"):
+    for pid in sys.argv[3:]:
+        try:
+            threads = os.listdir(f"/proc/{pid}/task")
+        except OSError:
+            continue
+        for t in threads:
+            try:
+                os.sched_setaffinity(int(t), cpus)
+            except OSError:
+                pass  # it has just ended
+    time.sleep(every)' "$1" "${DSP_CPUS_HOLD_EVERY:-2}" "$2" $(pgrep -x wineserver)
+}
 # workers_pick WORKERS ALLOWED_CPUS HOST_CPUS: prints the value for the game's "parallel thread count" option
 # (0 = the game's own automatic count, 1 = no worker threads, N >= 2 = N workers), or "game" to change nothing.
 # Returns 1 for a value it does not know.
 #   auto: 3 or more cpus -> cpus minus 1 (the main thread needs one too); 2 cpus -> 2 (the game cannot run
 #         exactly one worker); 1 cpu -> 1 (no workers).
+#   cpus:LIST: the same rule, ALLOWED_CPUS being how many of LIST can be used (cpus_pick).
 #   Never more than host cpus minus 1: the game drops a higher value and goes back to its automatic count.
 workers_pick() {
   local want="${1,,}" cpus="$2" host="$3" n max
   case "$want" in
     game) echo game; return 0 ;;
-    auto) if ((cpus >= 3)); then n=$((cpus - 1)); elif ((cpus == 2)); then n=2; else n=1; fi ;;
+    auto | cpus:*) if ((cpus >= 3)); then n=$((cpus - 1)); elif ((cpus == 2)); then n=2; else n=1; fi ;;
     *) [[ "$want" =~ ^[0-9]{1,3}$ ]] || return 1; n=$((10#$want)) ;;
   esac
   max=$((host > 1 ? host - 1 : 0))
