@@ -88,7 +88,7 @@ ARG IMAGE_SOURCE=https://github.com/matthewariel/dsp-nebula-server
 # The WebUI's About and Server tabs show it (and backup.json records it).
 ENV DSP_IMAGE_VERSION=${IMAGE_VERSION}
 LABEL org.opencontainers.image.title="Dyson Sphere Program Nebula server" \
-      org.opencontainers.image.description="Dyson Sphere Program (DSP) dedicated server with the Nebula multiplayer mod, under Wine with a real Steam client. The game is not in the image." \
+      org.opencontainers.image.description="Dyson Sphere Program (DSP) dedicated server with the Nebula Multiplayer Mod, under Wine with a real Steam client. The game is not in the image." \
       org.opencontainers.image.source="${IMAGE_SOURCE}" \
       org.opencontainers.image.url="${IMAGE_SOURCE}" \
       org.opencontainers.image.documentation="${IMAGE_SOURCE}#readme" \
