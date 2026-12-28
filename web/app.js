@@ -1774,7 +1774,7 @@ function multiplayerCard(c) {
   };
   return h('section', { class: 'card' }, title,
     h('p', { class: 'muted' }, 'Nebula has no admins. These are its own settings; the game reads them when it starts.'),
-    pwRows[0], swRows[0], pwRows[1], swRows[1], swRows[2],
+    pwRows[0], h('div', { class: 'pair' }, swRows[0], pwRows[1]), swRows[1], swRows[2],
     h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', disabled: !c.ok || [...v.passwords, ...v.switches].every((r) => r.fixed), onclick: save }, 'Save multiplayer settings')),
     restartPart(v, c));
 }

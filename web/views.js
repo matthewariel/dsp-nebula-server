@@ -1416,7 +1416,7 @@ export function fixedNote(rows) {
 // passwords come only as set or not set. Returns null while it is not loaded, { error } when the file cannot be read.
 const MP_SWITCHES = [
   ['commands_on', 'Player server commands', 'The /server commands in the game chat: login, list, save, load, info. '
-    + 'Anyone with the password below gets them. load can rewind the running save to one of its own saves.',
+    + 'Anyone with the password for commands gets them. load can rewind the running save to one of its own saves.',
   'Advice: Nebula has no per-player admins, so anyone with the commands password gets /server save, load, list and '
     + 'info. Keep player commands off and use this WebUI as the admin panel. Per-player admins are planned.'],
   ['auto_pause', 'Pause when nobody is on', 'The game stops while no player is connected.'],
