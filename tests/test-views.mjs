@@ -162,7 +162,7 @@ eq('banners: order', ['needs-attention', 'switch-failed', 'readonly'], ids(V.ban
     why('server-running', { job: { running: true, kind: 'backup' }, world: { active: 'a', request: { to: 'b', when: 'idle' } } }).ok]);
   eq('save and stop: names who is connected', [1, '2 players are connected and will be disconnected.'], [V.stopDialog(S('server-running')).text.length, V.stopDialog(S('server-running', { players: 2 })).text[1]]);
   const wait = S('stopped', { world: { active: 'main', request: { action: 'switch', to: 'two', when: 'idle' } } });
-  eq('stopped: a pending switch waits for the start, and can be cancelled', ['two is waiting to load', 'It waits until the server starts.', ['cancel'], true],
+  eq('stopped: a pending switch waits for the start, and can be canceled', ['two is waiting to load', 'It waits until the server starts.', ['cancel'], true],
     ((g) => [g.title, g.text, g.actions, V.can(wait, 'cancel').ok])(V.goingView(wait)));
   eq('stopped: loading another save starts the server or waits', ['now', 'idle'], V.loadDialog({ id: 'two' }, S('stopped')).options.map((o) => o.when));
   eq('stopping: no load, no roll back', [false, false], [V.can(S('stopping'), 'load', { id: 'two' }).ok, V.can(S('stopping'), 'restore').ok]);
@@ -214,7 +214,7 @@ eq('server: world from the state alone', { id: 'main', name: 'main', gameName: '
   // A start or a restart that nobody asked a save for; "Saving" is only said while something is saved.
   eq('going: a start without a switch', [['The server is starting', 'Checking for updates...'], ['The server is starting', 'Getting ready to start...'], ['Loading main', 'Loading the save...'], ['The server is restarting', 'Saving before the restart...'], ['The server is starting', 'Updating the game...']],
     [['update-check'], ['server-starting'], ['server-loading'], ['server-starting', 'Saving before the restart'], ['game-update']].map(([s, detail = '']) => ((v) => [v.title, v.text])(G(s, { active: 'main' }, { detail }))));
-  // Asked for while another save loads: that one is loading, this one waits, and can be cancelled.
+  // Asked for while another save loads: that one is loading, this one waits, and can be canceled.
   eq('going: asked for while another save loads', ['waits', 'two', 'two is waiting to load', 'main is loading first. After that it waits until nobody has been connected for 5 minutes.', ['cancel']],
     ((v) => [v.phase, v.to, v.title, v.text, v.actions])(G('server-loading', { active: 'main', request: req }, { detail: 'Loading the save main (2.1 GB)' })));
   eq('going: a restart that saves right now carries it out', 'Loading two', G('server-starting', { active: 'main', request: req }, { detail: 'Closing the game' }).title);
@@ -428,7 +428,7 @@ eq('move: went well: on the Backups tab only', [null, 'Moved 6 backups (29.0 GB)
 eq('move: some left: amber, everywhere', ['warn', 'Moved 5 backups (29.0 GB). 1 backup stayed in the old folder: main/x (it is a link).'], ((j) => [j.tone, j.text])(MV({ moved: 5, left: [{ name: 'main/x', why: 'it is a link' }] })));
 eq('move: many left', true, MV({ left: [1, 2, 3, 4, 5].map((x) => ({ name: `b${x}`, why: 'w' })) }).text.includes('b3 (w), and 2 more (see the log).'));
 eq('move: stopped', ['warn', 'No backups were moved. Stopped: no room.'], ((j) => [j.tone, j.text])(MV({ moved: 0, bytes: 0, stopped: 'no room' })));
-eq('move: cancelled', 'Moved 1 backup (1.0 GB). Stopped. Press "Move them here" to go on. 1 of the moved ones is over Backups to keep: the next backup deletes it. To keep it, raise Backups to keep first.', MV({ moved: 1, bytes: 1e9, cancelled: true, over: 1 }).text);
+eq('move: canceled', 'Moved 1 backup (1.0 GB). Stopped. Press "Move them here" to go on. 1 of the moved ones is over Backups to keep: the next backup deletes it. To keep it, raise Backups to keep first.', MV({ moved: 1, bytes: 1e9, cancelled: true, over: 1 }).text);
 eq('can: move, as restore', [true, false, false], [V.can(S('server-running'), 'move').ok, V.can(S('server-running', { job: { running: true } }), 'move').ok, V.can({ ...S('server-running'), auth: { writable: false } }, 'move').ok]);
 eq('server: the disk line turns amber', [['Backups', true]], V.serverView(S('server-running', { disk: { backups: { free: 1e12, total: 2e12, same_disk: true, used: 60e9, place: inShare } } }), now, list).disk.map((x) => [x.label, x.low]));
 // Times: this browser's clock, 12 or 24 hours, and how long ago.
@@ -481,7 +481,7 @@ eq('settings: fixed by a variable', [['set by BACKUP_KEEP', 'BACKUP_KEEP'], ['de
   [svF.backups[0], svF.backups[1], svF.backups[3], svF.mods].map((r) => [r.badge, r.fixed]));
 eq('settings: a fixed one is never sent', { set: { backup_every: 30 } }, V.serverSettingsChange({ rows: svF.backups }, { backup_keep: '99', backup_every: '30' }));
 eq('settings: the note only when a variable sets one', [true, ''],
-  [V.fixedNote(svF.backups).startsWith('Greyed out settings are set by variables (ENV_WINS=on).'), V.fixedNote(sv2.backups)]);
+  [V.fixedNote(svF.backups).startsWith('Grayed out settings are set by variables (ENV_WINS=on).'), V.fixedNote(sv2.backups)]);
 eq('settings: none yet', null, V.settingsView(null));
 
 // --- jobs
@@ -832,7 +832,7 @@ eq('upload: a file next to a save over 2 GB', 'larger than 2 GB; the files next 
 // Files next to a save that went in while their .dsv did not.
 const U = (...rows) => rows.map(([name, stem, dsv, state]) => ({ name, stem, dsv, state }));
 eq('upload leftovers: none', '', V.uploadLeftovers(U(['a.server', 'a', false, 'done'], ['a.dsv', 'a', true, 'done'])));
-eq('upload leftovers: the .dsv cancelled', 'a.server, a.moddsv are still in saves/import without a.dsv: drop the .dsv again, or delete them there.',
+eq('upload leftovers: the .dsv canceled', 'a.server, a.moddsv are still in saves/import without a.dsv: drop the .dsv again, or delete them there.',
   V.uploadLeftovers(U(['a.server', 'a', false, 'done'], ['a.moddsv', 'a', false, 'done'], ['a.dsv', 'a', true, 'cancelled'], ['b.dsv', 'b', true, 'done'])));
 eq('upload leftovers: one', 'a.server is still in saves/import without a.dsv: drop the .dsv again, or delete it there.',
   V.uploadLeftovers(U(['a.server', 'a', false, 'done'], ['a.dsv', 'a', true, 'failed'])));
@@ -1027,7 +1027,7 @@ scards = V.serverSettingsView(SRV({ pending: ['workers'], restart: { when: 'idle
 eq('server settings: restart requested, players on', [false, false, 'idle', '2 players are connected.'],
   [scards[0].canRestartIdle, scards[0].canRestartNow, scards[0].restart.when, scards[0].nowWhy]);
 eq('server settings: the request shows where it is needed', [true, false, false], scards.map((c) => c.showRequest));
-// A request that nothing needs any more (the setting was put back) still shows, on the Game card, so it can be cancelled.
+// A request that nothing needs anymore (the setting was put back) still shows, on the Game card, so it can be canceled.
 scards = V.serverSettingsView(SRV({ restart: { when: 'idle' } }), S('server-running', { players: { count: 0 } }));
 eq('server settings: an unneeded request shows on the Game card only', [[true, false, false], [false, false, false]],
   [scards.map((c) => c.showRequest), scards.map((c) => c.restartNeeded)]);
@@ -1078,7 +1078,7 @@ eq('change: steam online', { set: { steam_offline: false } }, V.serverSettingsCh
   r = row('cpus:0-3,8-11');
   eq('cores: a list', [{ mode: 'manual', cpus: [0, 1, 2, 3, 8, 9, 10, 11], gone: [], keep: '' }, 2], [r.value, V.coresModes(r).length]);
   r = row('cpus:2-5,20', HT.slice(0, 4));
-  eq('cores: some are not this container\'s any more', { mode: 'manual', cpus: [2, 3], gone: [4, 5, 20], keep: '' }, r.value);
+  eq('cores: some are not this container\'s anymore', { mode: 'manual', cpus: [2, 3], gone: [4, 5, 20], keep: '' }, r.value);
   eq('cores: and that is said', 'Chosen, but this container does not have them: CPU threads 4-5,20. Look at its CPU pinning.', V.coresHelp(r).gone);
   eq('cores: one that this host does not have: nothing about pinning', 'Chosen, but this container does not have it: CPU thread 30.', V.coresHelp(row('cpus:0,30')).gone);
   r = row('cpus:4-7', HT.slice(0, 4).map(([a]) => [a]));
@@ -1149,7 +1149,7 @@ eq('change: steam online', { set: { steam_offline: false } }, V.serverSettingsCh
   eq('change: cores: an old value stays, or is replaced', [{ error: '' }, { error: '' }, { set: { workers: 'cpus:0,8' } }], [save('game', { mode: 'keep', cpus: all }), save('6', { mode: 'keep', cpus: [1] }), save('6', manual(0, 8))]);
   eq('change: cores: nothing changed, in any order', [{ error: '' }, { error: '' }, { error: '' }], [save('cpus:0-1,8-9', manual(0, 8, 1, 9)), save('cpus:0-1,8-9', manual(9, 8, 1, 0)), save('auto', { mode: 'auto', cpus: [3] })]);
   eq('change: cores: nothing ticked', { error: 'CPU cores: tick at least one core, or choose Auto', key: 'workers' }, save('auto', manual()));
-  eq('change: cores: nothing ticked any more', 'workers', save('cpus:0-1', manual()).key);
+  eq('change: cores: nothing ticked anymore', 'workers', save('cpus:0-1', manual()).key);
   // A choice this container can only use a part of, or nothing: another setting can be saved, and the list stays as it was stored.
   for (const value of ['cpus:2-5', 'cpus:20-23']) {
     const c = card(value, HT.slice(0, 4).map(([a]) => [a]));

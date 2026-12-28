@@ -444,7 +444,7 @@ export function joinView(state, host) {
 }
 
 // A dev build (its image version is dev-<commit>; releases are x.y.z): the page then has a gold name with a DEV BUILD tag.
-// title and icon are the browser tab's: the orbit mark in the page's colour.
+// title and icon are the browser tab's: the orbit mark in the page's color.
 export function brandView(state) {
   const image = state && state.versions && state.versions.image;
   const dev = typeof image === 'string' && image.startsWith('dev-');
@@ -828,7 +828,7 @@ export function finderStatus({ busy, found, info = {} }) {
   return 'No saves (.dsv files) in that folder. Choose the Save folder (its path is under Where are my saves?).';
 }
 
-// After a batch of uploads: the files next to a save that went in while their .dsv did not (cancelled, refused).
+// After a batch of uploads: the files next to a save that went in while their .dsv did not (canceled, refused).
 // They wait alone in saves/import, where the import list does not show them. UPLOADS: [{ name, stem, dsv, state }].
 // Returns a sentence, or ''.
 export function uploadLeftovers(uploads) {
@@ -1080,7 +1080,7 @@ export function importStarted(uploads, scan, name, source) {
 // A backup by its place, as the program names it, and by its day and time in this browser's zone (else those in its name).
 const backupRef = (b) => (b.world ? `${b.world}/${b.name}` : b.name);
 const backupWhen = (b, now, h12) => ((t) => (t ? `${t.day}, ${t.time}` : String(b.time || '').replace(/^(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-\d\d$/, '$1 $2:$3')))(fmtClock(b.at, now, h12));
-// The backup that JOB checks or restores, in the words of the list; '' when the list does not have it (any more).
+// The backup that JOB checks or restores, in the words of the list; '' when the list does not have it (anymore).
 export function jobBackup(job, backups, now = Date.now() / 1000, h12 = false) {
   const b = job && ['verify', 'restore'].includes(job.kind) && ((backups && backups.backups) || []).find((x) => backupRef(x) === job.label);
   return b ? backupWhen(b, now, h12) : '';
@@ -1361,7 +1361,7 @@ export function coresNote(row, field) {
     rest ? 'Game updates, and backups you start on this page, may still use the other cores for a while.' : ''].filter(Boolean).join(' ');
 }
 const NO_CORE = 'Tick at least one core, or choose Auto.';
-// A setting its variable fixes (ENV_WINS=on): the page shows it greyed out, with this badge.
+// A setting its variable fixes (ENV_WINS=on): the page shows it grayed out, with this badge.
 const fixedBadge = (name) => `set by ${name}`;
 const BADGE = { template: 'seeded from template', webui: 'set here', default: 'default' };
 
@@ -1405,10 +1405,10 @@ export function settingsView(settings) {
   };
 }
 
-// The line that says why settings are greyed out, when variables fix some of them (ROWS: anything with `fixed`), else
+// The line that says why settings are grayed out, when variables fix some of them (ROWS: anything with `fixed`), else
 // ''. Which variable: each one's badge.
 export function fixedNote(rows) {
-  return rows.some((r) => r.fixed) ? 'Greyed out settings are set by variables (ENV_WINS=on). To change one, change its '
+  return rows.some((r) => r.fixed) ? 'Grayed out settings are set by variables (ENV_WINS=on). To change one, change its '
     + 'variable and start the container again. Without the variable, this page sets it.' : '';
 }
 
@@ -1430,7 +1430,7 @@ const MP_PASSWORD_ROWS = [
 // so): NEEDED (something waits for it), REQ (the restart asked for, data/.restart-request.json, or null). The same
 // two buttons on each card: Restart when nobody is on (POST /api/restart idle) and Restart now (only with nobody on).
 // A request is shown, with Cancel, on the cards that need it; SHOW also shows it on a card that does not (when no
-// card needs a restart any more, the Game card still shows it, so it can be cancelled). While the server waits (waits)
+// card needs a restart anymore, the Game card still shows it, so it can be canceled). While the server waits (waits)
 // there is only Restart now (ONLYNOW), and NOWNOTE says what it does.
 export function restartBits(needed, req, state, show = false) {
   // One from before the wait asks for the restart that led here, so it does not count: Restart now asks anew.
@@ -1551,7 +1551,7 @@ function settingRow(settings, [key, label, type, help], restartKeys, state) {
 
 // The cards, each with its rows and its restart part: the rows read only at a start that changed since the server
 // started (settings.pending_restart) make it needed; on the Game card also Extra mods that differ from the installed
-// ones (settings.restart_needed: a server restart builds them). A restart request that no card needs any more (the
+// ones (settings.restart_needed: a server restart builds them). A restart request that no card needs anymore (the
 // setting was put back) still shows on the Game card, with Cancel.
 export function serverSettingsView(settings, state) {
   if (!settings || !settings.values) return null;

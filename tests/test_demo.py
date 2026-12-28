@@ -166,7 +166,7 @@ class Words(unittest.TestCase):
         for name, line in self.TABLES.items():
             found = re.findall(line, source)
             known[name] = set(re.findall(r"[a-z-]+", " ".join(found))) if name == "reason" else set(re.findall(r'"([a-z-]+)"', " ".join(found)))
-            self.assertTrue(known[name], f"{name}: bin/ has no such line any more; see TABLES")
+            self.assertTrue(known[name], f"{name}: bin/ has no such line anymore; see TABLES")
         post = lambda path, **body: {"method": "POST", "path": f"/api/{path}", "body": body}
         look = [{"path": p, "wait": 1} for p in Answers.LISTS]
         with tempfile.TemporaryDirectory() as d:
@@ -565,7 +565,7 @@ class SwitchStates:
     @staticmethod
     def collect(t):
         t.leave()
-        (t.data / "settings.json").unlink()   # no PIN any more
+        (t.data / "settings.json").unlink()   # no PIN anymore
         t.cli("settings", "seed")
         t.say("server-loading", "Loading the save main (6 kB)")
         t.look()

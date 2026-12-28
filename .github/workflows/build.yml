@@ -20,7 +20,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Not for tags (a release half pushed) and not for dev (a cancelled run would leave :dev behind the branch).
+  # Not for tags (a release half pushed) and not for dev (a canceled run would leave :dev behind the branch).
   cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/dev' }}
 
 jobs:

@@ -444,7 +444,7 @@ def write_json(path, data, sync=True, mode=None):
 # environment variable) only seeds the first value (`dsp-backup settings seed`, at each start in mode server), and
 # after that it is ignored, with one log line, until the setting is reset in the WebUI. Rule, everywhere: the stored
 # value when the key is there, else a valid environment value, else the default. Modes that never seed (an image
-# built on this one) therefore keep the plain environment behaviour.
+# built on this one) therefore keep the plain environment behavior.
 # ENV_WINS=on turns this round, for a server without the WebUI: a variable with a valid value fixes its setting
 # (Settings.fixed). The stored value stays in the file, unused, and applies again when the variable is gone.
 #   {"version": 1, "values": {key: value}, "origin": {key: {"from": "template"|"webui", "raw", "at"}},
@@ -2895,7 +2895,7 @@ class Keeper:
 
     def step_restart(self):
         """A restart asked for in the WebUI: once the game has loaded and nobody has been connected for 5 minutes
-        ("now": at once; the WebUI has signalled server.sh already, this is the fallback). Returns True when
+        ("now": at once; the WebUI has signaled server.sh already, this is the fallback). Returns True when
         server.sh was asked to restart (SIGHUP; with no switch request it is a plain restart)."""
         req = self.mp.restart_request()
         if not req:
@@ -4234,9 +4234,9 @@ Backups are in the backups folder, one subfolder per save. Never change anything
             if not req:
                 return {"cancelled": False}
             if req.get("journal"):
-                raise Fail("busy", "the switch is under way and cannot be cancelled now")
+                raise Fail("busy", "the switch is under way and cannot be canceled now")
             self.drop_request()
-        log(f"Saves: cancelled the pending {req.get('action', 'request')}" + (f" to {req['to']}" if req.get("to") else ""))
+        log(f"Saves: canceled the pending {req.get('action', 'request')}" + (f" to {req['to']}" if req.get("to") else ""))
         return {"cancelled": True, "request": req}
 
     def new(self, wid="", name=""):
@@ -4510,7 +4510,7 @@ class Left(Exception):
 
 
 class Halt(Exception):
-    """The move ends here (why; "" when it was cancelled)."""
+    """The move ends here (why; "" when it was canceled)."""
 
 
 def old_root(cfg):
@@ -4863,7 +4863,7 @@ class MoveBackups:
             return False
 
     def pause(self):
-        """Asked before every piece that is read: ends the move when it was cancelled; true while the game saves."""
+        """Asked before every piece that is read: ends the move when it was canceled; true while the game saves."""
         if self.stopped:
             raise Halt("")
         self.tell()
@@ -5133,7 +5133,7 @@ class MoveBackups:
         return rec.get("stay") or {} if [rec.get("old"), rec.get("new")] == [str(self.old), str(self.new)] else {}
 
     def tidy_old(self):
-        """In the old folder: records whose backup is not there any more (but not one that did not get to the new folder
+        """In the old folder: records whose backup is not there anymore (but not one that did not get to the new folder
         with its backup), then the saves' folders that are empty."""
         for rel, folder in save_folders(self.old)[0]:
             try:
@@ -5399,11 +5399,11 @@ def world_main(cfg, argv):
         if c == "load":
             need(1)
             r = w.load(rest[0], a.now, a.force, a.by)
-            return out(r, f"Switch to {rest[0]} requested" + (" (server signalled)" if r["signalled"] else ""))
+            return out(r, f"Switch to {rest[0]} requested" + (" (server signaled)" if r["signalled"] else ""))
         if c == "cancel":
             need(0)
             r = w.cancel()
-            return out(r, "Cancelled" if r["cancelled"] else "Nothing was pending")
+            return out(r, "Canceled" if r["cancelled"] else "Nothing was pending")
         if c == "new":
             if len(rest) > 1:
                 raise Fail("bad-request", WORLD_USAGE)
@@ -5450,7 +5450,7 @@ def world_main(cfg, argv):
         if c == "retry":
             need(0)
             r = w.retry()
-            return out(r, "Signalled the server" if r["signalled"] else "The server is not running")
+            return out(r, "Signaled the server" if r["signalled"] else "The server is not running")
         if c == "backups":
             need(0)
             r = w.backups()
@@ -5599,7 +5599,7 @@ def cmd_now(cfg, reason, as_json=False):
     lower_priority()
 
     def term(*_):
-        raise Stop("cancelled")
+        raise Stop("canceled")
     signal.signal(signal.SIGTERM, term)  # Cancel in the WebUI: the partial file is removed (write_backup)
     try:
         if reason == "manual":  # "Back up save now" while the game may run: read as the keeper's worker does
@@ -6047,7 +6047,7 @@ class Multiplayer:
             had = self.restart_request()
             self.restart_path.unlink(missing_ok=True)
             if had:
-                log("Settings: cancelled the restart")
+                log("Settings: canceled the restart")
             return {"cancelled": bool(had)}
         if not w.server_pid():
             raise Fail("refused", "The server is not running; the settings apply when it starts.")
@@ -6109,7 +6109,7 @@ def multiplayer_main(cfg, argv, cmd):
             if args not in ([], ["--now"], ["--cancel"]):
                 raise Fail("bad-request", MULTIPLAYER_USAGE)
             r = mp.restart({"--now": "now", "--cancel": "cancel"}.get(args[0] if args else "", "idle"), by)
-            return out(r, "Restart cancelled" if "cancelled" in r else "Restart requested")
+            return out(r, "Restart canceled" if "cancelled" in r else "Restart requested")
         if args == ["show"]:
             r = mp.show()
             return out(r, "\n".join([f"{k:<20} {'on' if v else 'off'}" for k, v in r["values"].items()]

@@ -134,9 +134,9 @@ cp assets/icon.png "$tmp/repo/assets/icon.png"
 check "set-icon.sh: refuses a bad picture and leaves the icon" '! "$tmp/repo/scripts/set-icon.sh" "$tmp/wide.png" >/dev/null 2>&1 && cmp -s assets/icon.png "$tmp/repo/assets/icon.png"'
 check "set-icon.sh: copies a good one into assets/icon.png" '"$tmp/repo/scripts/set-icon.sh" "$tmp/ok512.png" >/dev/null && cmp -s "$tmp/ok512.png" "$tmp/repo/assets/icon.png"'
 
-# --- licence: one SPDX id for this project, the same in the image label, the templates, README and notices
+# --- license: one SPDX id for this project, the same in the image label, the templates, README and notices
 spdx="$(sed -n 's/.*org\.opencontainers\.image\.licenses="\([^"]*\)".*/\1/p' Dockerfile)"
-check "image licence label is GPL-3.0-only or GPL-3.0-or-later ($spdx)" '[[ "$spdx" == GPL-3.0-only || "$spdx" == GPL-3.0-or-later ]]'
+check "image license label is GPL-3.0-only or GPL-3.0-or-later ($spdx)" '[[ "$spdx" == GPL-3.0-only || "$spdx" == GPL-3.0-or-later ]]'
 for f in templates/*.xml; do check "$f: <License> is $spdx" 'grep -q "<License>$spdx</License>" "$f"'; done
 check "README names $spdx" 'grep -q "^$spdx, see \[LICENSE\](LICENSE)" README.md'
 check "THIRD-PARTY-NOTICES names $spdx" 'grep -q "are under the $spdx, see" THIRD-PARTY-NOTICES.md'
@@ -304,7 +304,7 @@ check "headless: every variable is one the README lists" '[[ -z "$(sed -n "/^   
 # UPS is gone (Nebula's -ups never holds on a dedicated server): nowhere offered as settable, only named as ignored.
 check "template has no UPS" '[[ "$(tpl_attr UPS Default)" == MISSING ]] && ! grep -q "\bUPS\b" "$tpl"'
 check "compose has no UPS, not even as an example" '! grep -q "\bUPS\b" docker-compose.yml'
-check "README: UPS is not used and is ignored" 'grep -qE "^\| \`UPS\` \| Not used any more\..*is ignored, with one line in the log" README.md'
+check "README: UPS is not used and is ignored" 'grep -qE "^\| \`UPS\` \| Not used anymore\..*is ignored, with one line in the log" README.md'
 check "README: no setting for ticks per second" '! grep -qiE "ticks per second, worker|\"ups\"|settings reset ups|Settings > Game\*\)\. Simulation speed" README.md'
 check "the template names no game speed setting" '! grep -qi "the game.s speed" "$tpl"'
 check "how-it-works: says why there is no ticks per second setting" 'grep -qF "Ticks per second: not a setting" docs/how-it-works.md && grep -qF "a later stats plugin" docs/how-it-works.md && ! grep -qF "| \`ups\` | \`UPS\` |" docs/how-it-works.md'
@@ -527,7 +527,7 @@ check "README: the import folder is not called a drop zone" '! grep -q "drop zon
 check "README: the upload names .dsv.<mod> files and the room it needs" 'grep -qF "\`.moddsv\` and \`.dsv.<mod>\` files. You can also drop or choose" README.md && grep -qF "the upload, then its copy when it is imported" README.md'
 check "README: game speed with nobody connected" 'grep -qF "With nobody connected, Nebula pauses the game and the line says so" README.md'
 check "page: the Server log panel and the game speed" 'grep -qF "h('"'"'h2'"'"', {}, '"'"'Server log'"'"')" web/app.js && grep -qF "h('"'"'p'"'"', { class: '"'"'kicker'"'"' }, '"'"'Game speed'"'"')" web/app.js'
-# --- theme Orbital: bundled fonts (OFL, licences next to them, in the notices), nothing loaded from the internet
+# --- theme Orbital: bundled fonts (OFL, licenses next to them, in the notices), nothing loaded from the internet
 for f in inter exo-2 jetbrains-mono; do
   check "web/fonts/$f.woff2 is a WOFF2 font" '[[ "$(head -c 4 "web/fonts/$f.woff2")" == wOF2 ]]'
   check "web/fonts/$f-OFL.txt is the OFL" 'grep -qF "SIL Open Font License, Version 1.1" "web/fonts/$f-OFL.txt"'

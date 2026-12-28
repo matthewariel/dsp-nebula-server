@@ -374,7 +374,7 @@ class Pin(Web):
         return headers["set-cookie"].split(";")[0]
 
     def test_no_pin_from_the_environment(self):
-        self.start(WEBUI_PIN="246810")  # the variable of the first 1.1 builds: not read any more
+        self.start(WEBUI_PIN="246810")  # the variable of the first 1.1 builds: not read anymore
         self.assertFalse(self.req("GET", "/api/state")[2]["auth"]["pin_set"])
         self.assertFalse((self.data / "settings.json").exists())
         self.assertEqual(self.post("/api/worlds/new", {"id": "two"})[0], 200)
@@ -770,7 +770,7 @@ class RealBackend(Web):
                               out["origin"]["workers"]["from"]), (200, "game", 120, "webui"))
             self.assertEqual(out["pending_restart"], ["nebula_version", "workers"])
             self.assertNotIn("ups", out["values"])
-            # Ticks per second is not a setting any more (Nebula's -ups never holds on a dedicated server).
+            # Ticks per second is not a setting anymore (Nebula's -ups never holds on a dedicated server).
             st, _, out = self.post("/api/settings", {"set": {"ups": 90, "stop_wait": 60}})
             self.assertEqual((st, out["error"]), (400, "bad-request"))
             st, _, out = self.post("/api/settings", {"reset": ["ups"]})
@@ -1673,7 +1673,7 @@ class Upload(Web):
         t.join(30)
         self.assertEqual(results["slow"][0], 200, results)  # about 5 s for the body
         self.assertIn("slow.dsv", self.imp())
-        # Cancelled halfway: nothing is left, and the next upload goes.
+        # Canceled halfway: nothing is left, and the next upload goes.
         self.assertEqual(self.up("cut.dsv", data, step=256 << 10, stop_after=512 << 10), (None, None))
         for _ in range(50):
             if "upload cut.dsv -> " in self.log():
@@ -2843,7 +2843,7 @@ class SaveAndStop(WholeServer):
         self.assertIn("the exit save waits until it is done", self.output())
 
     def test_an_autosave_that_is_stuck(self):
-        """It writes nothing any more, so the exit save is safe, and the stop goes on after a while."""
+        """It writes nothing anymore, so the exit save is safe, and the stop goes on after a while."""
         s = self.b / "bin" / "server.sh"
         s.write_text(s.read_text().replace("AUTOSAVE_QUIET_S=20", "AUTOSAVE_QUIET_S=3"))
         self.start()
@@ -2875,7 +2875,7 @@ class SaveAndStop(WholeServer):
         self.assertEqual(len(self.loads()), 1)
 
     def test_nothing_turns_it_into_a_restart(self):
-        """A restart or a switch signalled at the moment Save and stop begins, and a Start server left from before."""
+        """A restart or a switch signaled at the moment Save and stop begins, and a Start server left from before."""
         p = self.b / "bin" / "server.sh"
         s, at = p.read_text(), '\ncase "$next_step" in\n'
         self.assertEqual(s.count(at), 1)

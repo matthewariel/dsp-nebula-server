@@ -180,7 +180,7 @@ the right size and no error, and wrong buildings in them (shown with the real co
 `autosave_now` looks at the files, as BulletTime's log lines come up to 2 s late: `_autosave_tmp.*` changed in the last 20 s, or an
 unfinished `_autosave_errored.dsv`. One that has not changed for 20 s is stuck or left over and is not waited for. A
 container stop has Docker's time-out over it: the wait counts against *Stop wait*, and from 15 s before its end on there is no exit
-save any more (stage `wait-over`): a broken one would be loaded without a word, and the autosave, which gets the rest of the time to
+save anymore (stage `wait-over`): a broken one would be loaded without a word, and the autosave, which gets the rest of the time to
 finish, is as good. Only when that is not enough either does the next start load the autosave before, with the players' file
 of the newer one: Nebula moves the `.server` files one place on when an autosave begins, the game the `.dsv` files when it
 ends. Any kill during an autosave leaves that. Other stops wait up to 5 minutes. `keep-exit` runs before the wait, so nothing slow comes
@@ -270,7 +270,7 @@ signal changes nothing. It then starts the script again as a start of the contai
 updates are looked for). A stop of the container ends it with exit code 0.
 
 - An `idle` switch, restore or restart stays in its file and is carried out at that start, once. Save and stop wins over an
-  update or switch signalled at the same moment.
+  update or switch signaled at the same moment.
 - The two files in `/tmp` are removed at every start, so a restarted container starts the server. A `/tmp/dsp-start` left
   from an earlier start is removed when Save and stop begins, so it cannot start the server again.
 - A stop of the container that comes while any save is under way (Save and stop, a restart, a switch) lets that one
@@ -472,7 +472,7 @@ automatic update does not go by this: it always waits 5 minutes. SIGHUP sets
 `restart_for=switch` (trapped at the very top of `server.sh`): before Steam starts the script starts again at once;
 once the game runs, the switch branch does `keeper_end`, `save_and_stop`, then `exec server.sh`, whose `world apply`
 carries it out. An update restart pending at the same time is done by the same restart. While `server.sh` only waits
-(`needs-attention`, `waiting-for-nebula`) there is no keeper and nobody can be connected, so `when: idle` is signalled at once
+(`needs-attention`, `waiting-for-nebula`) there is no keeper and nobody can be connected, so `when: idle` is signaled at once
 too (`nobody_can_be_on`; `world load`, `world restore --over`, `restart`).
 
 Docker can start a container with SIGHUP ignored. On two Unraid servers about 1 in 6 starts did (18 of 102, December 2026), none of 41 on a PC with
@@ -492,7 +492,7 @@ land there again).
 
 **SAVE** (`world save-var`): never while a request is pending (it waits for the next start, and is not recorded);
 a world id that is not running becomes a switch request; a stem in `Save/` is loaded
-at this start (1.0 behaviour) when its `.dsv` is complete; either is recorded in `.save-applied` with its identity
+at this start (1.0 behavior) when its `.dsv` is complete; either is recorded in `.save-applied` with its identity
 (the world's `created`, or the save's header time, tick and size) and not applied again until SAVE changes, the file
 is replaced, or SAVE is emptied (which clears the record).
 
@@ -609,7 +609,7 @@ start in mode server, before `world init`: each key the file does not have and t
 stored with origin `template`; a stored key the environment now contradicts stays, with one log line
 (`Settings: BACKUP_KEEP=24 in the template is ignored; the WebUI's value 12 is used ...`). Resetting a key deletes it,
 so the environment (or the default) applies at once. Modes that never seed (an image built on this one) keep plain
-environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turns backups off whatever is stored.
+environment behavior. `ENV_WINS=on` puts the environment first (below). A hook's `backups=off` is `DSP_BACKUPS_OFF=1`, which turns backups off whatever is stored.
 
 - `ENV_WINS=on` (on, 1, true, yes; default off, because the 1.0 template put nine of these variables into every
   install): `Settings.fixed` is asked first in `effective`, and a variable with a valid value wins (origin `env`). The
@@ -631,7 +631,7 @@ environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook'
   itself again for a restart (`exec`), and a value written over them would come back at the next seed as the
   template's. Every reader takes `${DSP_CFG_X-${X:-default}}`: the setting when it is set (also when empty, such as
   the newest Nebula over a pinned `NEBULA_VERSION`), else the variable, so other modes (no `settings_load`) and a
-  `dsp-backup` that cannot answer keep plain environment behaviour. `workers` left at its default prints `""`, so a
+  `dsp-backup` that cannot answer keep plain environment behavior. `workers` left at its default prints `""`, so a
   hook's `WORKERS_DEFAULT` still applies. A `MODS` this version cannot read (not stored) is passed on as it is, as
   in 1.0, and `dsp-mods` reports it.
 - `--started` also writes `data/.settings-started.json`: the values of the settings read only at a start
@@ -643,8 +643,8 @@ environment behaviour. `ENV_WINS=on` puts the environment first (below). A hook'
   `update_check_hours` and `world_load_timeout_min` with the backup settings, so none of those needs a restart.
   Extra mods that differ from the installed ones (`restart_needed`) make the Game card offer the same restart:
   `server.sh` builds them again at its start (`mods_needed`). A restart request is shown, with *Cancel*, on each
-  card that needs it, and on the Game card when none does any more (`views.restartBits`, `showRequest`), so a
-  request whose setting was put back can still be cancelled.
+  card that needs it, and on the Game card when none does anymore (`views.restartBits`, `showRequest`), so a
+  request whose setting was put back can still be canceled.
 - CPU cores (`workers`): the game sizes its worker pool from the host's CPUs, so `server.sh` writes the number into the
   game's `options.xml` at every start (`workers_pick`). `auto`: the CPU threads the container may use (cpu set or quota,
   the smaller one) minus 1; 2 with 2, no workers with 1. `cpus:LIST` (the page's *Manual*): the same rule for the CPUs of LIST that are in the

@@ -201,7 +201,7 @@ STATIC = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "
 SPEED_HISTORY = 24
 # How often dsp-web looks at the autosaves for the trend line, whether or not a page is open (only test runs change it).
 SPEED_SAMPLE_S = float(E.get("DSP_SPEED_SAMPLE_S") or 30)
-# The WebUI's own fonts (web/fonts/: woff2 files and their licences); the page loads nothing from the internet.
+# The WebUI's own fonts (web/fonts/: woff2 files and their licenses); the page loads nothing from the internet.
 FONT_PATH = re.compile(r"/fonts/[A-Za-z0-9-]+\.(woff2|txt)")
 NOVNC_PATH = re.compile(r"/(core|vendor)/[A-Za-z0-9_./-]+")
 
@@ -2365,7 +2365,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # Only a name the folder holds right now: the name itself is never joined to a path here.
         sets = self.app.worlds().scan()["sets"]
         if not any(s.get("name") == name and s.get("source") == source for s in sets):
-            raise Refuse(404, "not-found", f"{name} is not in the import folder (any more).", field="name")
+            raise Refuse(404, "not-found", f"{name} is not in the import folder (anymore).", field="name")
         wid = self.want_id(body, required=False)
         display = self.want_text(body, "display")
         mismatch = self.want_flag(body, "allow_server_mismatch")

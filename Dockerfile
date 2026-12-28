@@ -80,7 +80,7 @@ HEALTHCHECK --interval=60s --timeout=10s --start-period=30m --retries=3 CMD ["/u
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["server"]
 # Last, so a new date or version does not rebuild the layers above. The base image's own labels (Arch Linux's
-# authors, source and licence) are replaced, so none of them describes this image.
+# authors, source and license) are replaced, so none of them describes this image.
 ARG IMAGE_VERSION=dev
 ARG IMAGE_COMMIT=unknown
 ARG IMAGE_CREATED=unknown

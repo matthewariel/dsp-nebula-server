@@ -74,7 +74,7 @@ export async function openPage(D, moment) {
   const stop = (id) => { timers = timers.filter((t) => t.id !== id); };
   const globals = {
     document: { body, documentElement: Object.assign(new Node('html'), { dataset: { host: '192.0.2.10' } }), hidden: false, title: '',
-      // As in a browser: what has gone from the page, or is greyed out, has no focus any more.
+      // As in a browser: what has gone from the page, or is grayed out, has no focus anymore.
       focused: body, get activeElement() { return body.contains(this.focused) && !this.focused.disabled ? this.focused : body; },
       getElementById: $, createElement: (tag) => new Node(tag), createElementNS: (ns, tag) => new Node(tag), createTextNode: (text) => new Node('#text', text),
       addEventListener() {}, querySelector: (s) => body.querySelector(s), querySelectorAll: (s) => body.querySelectorAll(s) },

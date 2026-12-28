@@ -107,7 +107,7 @@ python3 tests/torture_prove.py                                       # after a c
 ```
 
 The last one takes one safety step at a time out of a copy of `dsp-backup` and runs scenarios until one fails; a copy
-that gets through means the runner is blind there. When it says that a step "does not fit this dsp-backup any more",
+that gets through means the runner is blind there. When it says that a step "does not fit this dsp-backup anymore",
 the code it takes out was changed: correct the text in `WITHOUT`.
 
 The runner is one file and needs nothing else of this repository, so it also runs inside the image, with the image's
@@ -179,6 +179,6 @@ last step, once the image is out (`.github/workflows/demo.yml`, called by `build
 gets there. If that step failed: *Actions > demo > Run workflow* publishes the newest release once more. Nothing is
 published until Pages is switched on; the steps are at the top of `demo.yml`.
 
-## Licence
+## License
 
-Contributions are under the licence of the repository, GPL-3.0-or-later ([LICENSE](LICENSE)).
+Contributions are under the license of the repository, GPL-3.0-or-later ([LICENSE](LICENSE)).

@@ -54,7 +54,7 @@ css = re.sub(r"(?s)/\*.*?\*/|\{[^{}]*\}", " ", part("page.css"))
 names = re.findall(r"([#.])([A-Za-z][\w-]*)", css + " ".join(re.findall(r": '([^']+)'", part("places.js"))))
 gone = sorted({kind + name for kind, name in names if not name.startswith("demo-") and name not in (ids if kind == "#" else classes)})
 if gone:
-    sys.exit(f"demo/places.js or demo/page.css names what web/index.html and web/app.js do not have (any more): {', '.join(gone)}")
+    sys.exit(f"demo/places.js or demo/page.css names what web/index.html and web/app.js do not have (anymore): {', '.join(gone)}")
 (out / "index.html").write_text(page)
 PY
 echo "The demo is in $out ($(du -sh "$out" | cut -f1)). Look at it: python3 -m http.server -b 127.0.0.1 -d $out 8000"

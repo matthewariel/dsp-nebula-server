@@ -2840,7 +2840,7 @@ class Switch(WBase):
             req = self.w().request()
             self.assertEqual(req["journal"]["step"], stop_at)
             with self.assertRaises(bk.Fail):
-                self.w().cancel()  # under way: cannot be cancelled
+                self.w().cancel()  # under way: cannot be canceled
             r, _ = quiet(self.w().apply)
             self.assertTrue(r["applied"], stop_at)
             self.check_done(self.w())
@@ -3376,7 +3376,7 @@ class WorldCommands(WBase):
         self.assertNotIn("needs_attention", self.w().state())
 
     def test_apply_stopped_by_a_full_disk(self):
-        """Nothing can be written any more, not even that the save needs attention: exit 3 all the same."""
+        """Nothing can be written anymore, not even that the save needs attention: exit 3 all the same."""
         w = self.w()
         w.make_world("two", "Two", "t")
         self.set_of(self.root / "worlds" / "two", "two")
@@ -3436,7 +3436,7 @@ class WorldCommands(WBase):
             self.assertEqual(w.request()["when"], "now")
         finally:
             proc.kill()
-        self.pidfile.write_text(f"{os.getpid()}\n")  # a pid that is not server.sh is never signalled
+        self.pidfile.write_text(f"{os.getpid()}\n")  # a pid that is not server.sh is never signaled
         self.assertEqual(self.w().server_pid(), 0)
 
     def test_idle_is_now_while_the_server_waits(self):
@@ -4274,7 +4274,7 @@ class ServerSettings(Base):
                            ("cpus:0,1,2,3", "cpus:0-3"), ("cpus:7", "cpus:7"), ("cpus:0-9999", "cpus:0-9999")):
             r, _ = quiet(self.s().change, {"set": {"workers": sent}})
             self.assertEqual((r["values"]["workers"], self.stored()["values"]["workers"]), (want, want), sent)
-        # Ticks per second is gone (Nebula's -ups never holds on a dedicated server): not a setting any more.
+        # Ticks per second is gone (Nebula's -ups never holds on a dedicated server): not a setting anymore.
         self.assertEqual(bk.setting_check("ups", 90), (False, "not a setting"))
         for payload in ({"set": {"ups": 90}}, {"set": {"ups": None}}, {"reset": ["ups"]}):
             with self.subTest(payload=payload), self.assertRaises(bk.Fail) as f:

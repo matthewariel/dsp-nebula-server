@@ -303,7 +303,7 @@ The user in `PUID` must be able to read `join_password.txt`. If you made it as r
   `extra_args`, `nebula_version`, ...), then restart.
 - One log line at each start names the variables in use. A value that is not valid is named in the log and sets
   nothing.
-- **It works with the WebUI too.** The settings your variables set are greyed out there, with a badge such as *set by
+- **It works with the WebUI too.** The settings your variables set are grayed out there, with a badge such as *set by
   BACKUP_KEEP*; the others can be changed as usual. The value set in the WebUI is kept and is used again when the
   variable is gone.
 - **Passwords:** `JOIN_PASSWORD` and `COMMANDS_PASSWORD`, or better `JOIN_PASSWORD_FILE` and `COMMANDS_PASSWORD_FILE`
@@ -438,7 +438,7 @@ with a line in the log, and the default applies: also a number out of range for 
 | `STEAM_WAIT` | First value only. Seconds a start waits for Steam before giving up, default `180`. |
 | `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
 | `UPDATE_NOTICES` | First value only (*Settings > Updates*). `on` (default): the WebUI and the log say when an important release of this image is out. `off`, or a word it does not know: never asks. See [Important updates](#important-updates). |
-| `UPS` | Not used any more. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
+| `UPS` | Not used anymore. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
 
 `SAVE` and `RESTORE` are for Compose and `docker run` (and for `WEBUI=off`); the WebUI's *Load* and *Roll back*
 buttons do the same without restarting the container (only the game restarts), so they are not in the Unraid template
@@ -546,7 +546,7 @@ saves/
      those files yourself. A single-player save has no `.server`: factories, research and the galaxy come over, and
      players join with fresh mechas.
      It needs free room for the save twice (the upload, then its copy when it is imported) plus 5 GB. Each file shows
-     its progress and can be cancelled; keep the page open until they are in. This works from any PC that opens the
+     its progress and can be canceled; keep the page open until they are in. This works from any PC that opens the
      WebUI, also a gaming PC in another room. The server can keep running.
   3. Or copy every file with that name (`.dsv`, plus `.server`, `.moddsv`, `.dsv.<mod>` when there) into
      `saves/import/` in the appdata share, for example `\\TOWER\appdata\dsp-nebula\saves\import`,
@@ -690,7 +690,7 @@ are kept, plus the newest one made before an update. *Backup settings* on the We
   before you start. A backup that cannot be moved, such as one whose name is taken by another backup in the new folder,
   stays, and the page says why. In the console: `dsp-backup world move-backups`.
 
-  When the old *Backups* path was another folder, the container cannot see it any more. Then stop the container and move
+  When the old *Backups* path was another folder, the container cannot see it anymore. Then stop the container and move
   what is in the old folder (the folders named after your saves, and any backup files next to them) into the new one
   yourself, whole folders and with their times (`cp -a`), as the server keeps the newest. Copy first, and delete the old
   folder once the WebUI shows the backups.
@@ -975,13 +975,13 @@ How the scripts work, and how to build an image on top of this one: [docs/how-it
   Dyson Sphere Program with Nebula, for showing that it can be done in a container. No code from it is used here.
 - [BepInEx](https://github.com/BepInEx/BepInEx), [Wine](https://www.winehq.org/), [noVNC](https://novnc.com/)
   and the mod authors on [Thunderstore](https://thunderstore.io/c/dyson-sphere-program/).
-- The app icon (`assets/icon.png`, and the colour versions in `assets/icons/`) was made by Matthew with Nano
+- The app icon (`assets/icon.png`, and the color versions in `assets/icons/`) was made by Matthew with Nano
   Banana; see `assets/ICON.md`.
 
-## Licence
+## License
 
 GPL-3.0-or-later, see [LICENSE](LICENSE). What the image contains and what it downloads at the first start, with their
-licences: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The game and the Steam client are never in the
+licenses: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The game and the Steam client are never in the
 image; your own Steam account downloads them.
 
 Dyson Sphere Program is a trademark of its owners.

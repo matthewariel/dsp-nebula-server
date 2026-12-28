@@ -451,12 +451,12 @@ export class Demo {
   cancel() {
     const request = this.request;
     if (!request) return this.done('cancel', '', { cancelled: false });
-    if (request.journal) fail(409, 'busy', 'the switch is under way and cannot be cancelled now');
+    if (request.journal) fail(409, 'busy', 'the switch is under way and cannot be canceled now');
     this.request = null;
     this.notIdle();
     // The stop for it has begun already: it goes on, and the save that ran is loaded again (goAgain).
     if (this.status.state === 'switching') this.say('server-starting', this.status.detail);
-    this.log(`Saves: cancelled the pending ${request.action}${request.to ? ` to ${request.to}` : ''}`);
+    this.log(`Saves: canceled the pending ${request.action}${request.to ? ` to ${request.to}` : ''}`);
     return this.done('cancel', '', { cancelled: true, request });
   }
   newSave(body) {
@@ -537,7 +537,7 @@ export class Demo {
     if (!job.cancellable) fail(409, 'refused', 'Only a backup, a check or a move of old backups can be stopped.');
     this.drop('job');
     this.after(1, 'job', () => {
-      if (job.kind === 'backup') this.endJob({ ok: false, error: 'refused', message: 'the backup stopped: cancelled' }, 1);
+      if (job.kind === 'backup') this.endJob({ ok: false, error: 'refused', message: 'the backup stopped: canceled' }, 1);
       else if (job.kind === 'move') this.endJob({ ok: true, ...this.moveSome(this.jobNow().progress.done), cancelled: true }, 0);
       else this.endJob({ ok: false, error: 'refused', message: 'The check was stopped.' }, 2);
     });
@@ -666,7 +666,7 @@ export class Demo {
     const source = this.wantChoice(body, 'source', ['import', 'save-folder'], 'import'), { name } = body;
     if (typeof name !== 'string' || !name || name.startsWith('-') || name.length > 200) fail(400, 'bad-request', 'Not a save in the import folder.', { field: 'name' });
     const set = this.scan().sets.find((s) => s.name === name && s.source === source)
-      || fail(404, 'not-found', `${name} is not in the import folder (any more).`, { field: 'name' });
+      || fail(404, 'not-found', `${name} is not in the import folder (anymore).`, { field: 'name' });
     const wanted = this.wantId(body, false, true), display = this.wantText(body, 'display'), anyway = this.wantFlag(body, 'allow_server_mismatch');
     const load = this.wantChoice(body, 'load', ['no', 'idle', 'now'], 'no');
     if (load !== 'no') this.notWhileStopping();
@@ -720,7 +720,7 @@ export class Demo {
     if (when === 'cancel') {
       const had = !!this.settings.restart;
       this.settings.restart = null;
-      if (had) { this.notIdle(); this.log('Settings: cancelled the restart'); }
+      if (had) { this.notIdle(); this.log('Settings: canceled the restart'); }
       return this.done('restart', when, { cancelled: had });
     }
     const n = this.people.length;
@@ -911,10 +911,10 @@ export class Demo {
     if (this.ending) return;           // Save and stop wins
     this.play([...this.stopping('server-starting', 'restart'), [2, () => { this.log('Restarting the server for the new settings'); this.goAgain(); }]]);
   }
-  // STOPPED: after Save and stop, so nothing runs any more.
+  // STOPPED: after Save and stop, so nothing runs anymore.
   goSwitch(stopped = false) {
     const req = this.request;
-    if (!req || this.ending) return;   // cancelled just before, or Save and stop wins
+    if (!req || this.ending) return;   // canceled just before, or Save and stop wins
     const { to } = req, waiting = !!this.attention, copy = req.action === 'restore';
     // Without a game that runs (it needs attention) there is nothing to save and close first.
     const stop = waiting || req.back || stopped ? [] : this.stopping('switching', copy ? 'restore' : 'switch', to ? ` to ${to}` : '');
@@ -929,7 +929,7 @@ export class Demo {
     }], [3, () => this.goAgain()]]);
   }
   // The start after a stop. As `world apply` in bin/dsp-backup it looks only now at what is asked for: a request that
-  // was cancelled during the stop is gone, a newer one counts.
+  // was canceled during the stop is gone, a newer one counts.
   goAgain() {
     const req = this.request;
     if (req && req.action === 'restore') this.applyRestore();

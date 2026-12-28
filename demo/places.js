@@ -1,5 +1,5 @@
 // The places of the real page (web/index.html, web/app.js) that page.js puts its notes at. scripts/build-demo.sh stops
-// when an id or a class in here, or one page.css names, is not in web/ any more: a note would be missing without a word.
+// when an id or a class in here, or one page.css names, is not in web/ anymore: a note would be missing without a word.
 export const PLACES = {
   window: '#screen',                       // where a real server shows Steam's window
   windowLine: '#vnc-state',

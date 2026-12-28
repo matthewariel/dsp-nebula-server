@@ -19,7 +19,7 @@
 #   STEAM_OFFLINE (default 1), STEAM_WAIT (seconds, default 180), STOP_WAIT (default 90; read again at the stop),
 #   AUTO_UPDATE (update.sh), NEBULA_VERSION and MODS (firstrun.sh). The keeper reads AUTO_UPDATE, UPDATE_CHECK_HOURS,
 #   WORLD_LOAD_TIMEOUT_MIN and the backup settings itself; dsp-backup reads TRASH_DAYS. Other modes keep plain
-#   environment behaviour (the DSP_CFG_* variables are not set there).
+#   environment behavior (the DSP_CFG_* variables are not set there).
 # Worlds (dsp-backup world; on in mode server): saves/ holds one folder per world, the Save folder only the running
 # one. SAVE names a world id (or a save in the Save folder, as in 1.0) and is applied once per value: later starts,
 # update restarts too, carry on from the newest progress. A switch (SIGHUP to this script, from `dsp-backup world
@@ -162,14 +162,14 @@ if [[ "$mode" == server ]]; then
   with_passwords dsp-backup settings seed || log "WARNING: Settings: could not read or write data/settings.json"
   settings_load --started
 fi
-# The first 1.1 test builds had a PIN variable in the template. It is not read any more, and the game, Steam and the mods get
+# The first 1.1 test builds had a PIN variable in the template. It is not read anymore, and the game, Steam and the mods get
 # no copy of it.
 if [[ -n "${WEBUI_PIN:-}" ]]; then
   log "WebUI: WEBUI_PIN in the template is no longer used; set the PIN in the WebUI (Settings, Access) and remove the variable"
 fi
 # 1.0 and the first 1.1 builds passed UPS to the game as -ups. Nebula sets it right after the game starts, but the
 # game puts it back to 0 (its own 60) while it loads, so on a dedicated server it never held (docs/how-it-works.md,
-# Settings, "Ticks per second"). It is not passed any more; a UPS still set (an old template, Compose) gets this
+# Settings, "Ticks per second"). It is not passed anymore; a UPS still set (an old template, Compose) gets this
 # one line.
 if [[ -n "${UPS:-}" ]]; then
   log "Settings: UPS=$UPS is ignored: Nebula's -ups does not hold on a dedicated server (the game always runs at 60 ticks per second)."

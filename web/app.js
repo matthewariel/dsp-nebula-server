@@ -380,7 +380,7 @@ function drawBanner(b) {
 // Redraws the open tab when what it shows changed, unless an input in it has the focus (the next poll does it then).
 // The save finder's tick boxes do not count: their state is kept in `finder`. Nor do the fields of a save to import
 // (kept in `importDrafts`) when the import list, the saves or the import itself have news.
-// What had the focus gets it back after the redraw, a text field with its cursor. A button that is greyed out for now, as
+// What had the focus gets it back after the redraw, a text field with its cursor. A button that is grayed out for now, as
 // Check backup is while it checks, gets it back later, unless something else has it by then.
 let lastImports = '';
 let greyed = null;
@@ -412,7 +412,7 @@ function drawTab() {
     if (inp && !inp.disabled) inp.focus({ preventScroll: true });
   }
 }
-// True: it has the focus again. Null: it is there, but greyed out.
+// True: it has the focus again. Null: it is there, but grayed out.
 function refocus(box, had) {
   const again = [...box.querySelectorAll(had.tag)].filter((el) => focusSig(box, el).text === had.text)[had.nth];
   if (!again || again.disabled) return again ? null : false;
@@ -803,7 +803,7 @@ function drawGoing() {
         const r = id && await sendLoad(id, 'now', loadDialog({ id }, state).confirmNow);
         if (r) run(async () => r);
       } }, 'Load now'),
-      cancel: h('button', { type: 'button', onclick: () => run(() => post('/api/worlds/cancel', {}), 'Cancelled.') }, 'Cancel') };
+      cancel: h('button', { type: 'button', onclick: () => run(() => post('/api/worlds/cancel', {}), 'Canceled.') }, 'Cancel') };
     $('going').append(goingEl.dot, h('div', { class: 'going-text' }, say, goingEl.hint), goingEl.time, goingEl.now, goingEl.cancel);
   }
   const s = state && state.status && state.status.state;
@@ -1171,7 +1171,7 @@ function drawUploads() {
     const bar = h('span', {});
     bar.style.width = `${u.state === 'done' ? 100 : pct}%`;
     const what = { waiting: 'waiting', sending: `${pct}% of ${fmtBytes(u.size)}`, done: `in the import folder (${fmtBytes(u.size)})`,
-      failed: u.error, cancelled: 'cancelled' }[u.state];
+      failed: u.error, cancelled: 'canceled' }[u.state];
     return h('div', { class: `upload ${u.state}` },
       h('div', { class: 'upload-head' }, h('code', {}, u.name), h('span', { class: u.state === 'failed' ? 'bad-text' : 'muted' }, what),
         ['waiting', 'sending'].includes(u.state) ? h('button', { type: 'button', onclick: () => cancelUpload(u) }, 'Cancel') : null),
@@ -1530,7 +1530,7 @@ function drawSettings() {
   ];
 }
 
-// Extra mods: greyed examples in the empty box (not saved), and where to find more.
+// Extra mods: grayed examples in the empty box (not saved), and where to find more.
 const MODS_EXAMPLE = 'For example:\nAuthor-ModName\nAuthor-OtherMod-1.2.3';
 const THUNDERSTORE = 'https://thunderstore.io/c/dyson-sphere-program/';
 
@@ -1574,7 +1574,7 @@ function kept(key, el) {
   return el;
 }
 
-// The line that says why settings are greyed out (Settings: at the top; Backups: in the settings card), or null.
+// The line that says why settings are grayed out (Settings: at the top; Backups: in the settings card), or null.
 function fixedLine(rows) {
   const text = fixedNote(rows);
   return text ? h('p', { class: 'fixed-note' }, text) : null;
@@ -1684,7 +1684,7 @@ function restartPart(v, c) {
   if (v.restart && v.showRequest) {
     out.push(h('p', { class: 'muted' }, v.restart.text),
       h('div', { class: 'actions' }, h('button', { type: 'button', disabled: !c.ok,
-        onclick: () => run(() => post('/api/restart', { when: 'cancel' }), 'Restart cancelled.') }, 'Cancel restart')));
+        onclick: () => run(() => post('/api/restart', { when: 'cancel' }), 'Restart canceled.') }, 'Cancel restart')));
   } else if (v.restartNeeded) {
     if (v.nowNote) out.push(h('p', { class: 'muted' }, v.nowNote));
     out.push(h('div', { class: 'actions' },
@@ -1780,7 +1780,7 @@ function multiplayerCard(c) {
 }
 
 // ---- dialogs: { title, text (one paragraph, or a list of them), fields: [{ name, label, ... }], choice: { name, options }, ok, danger }
-// Resolves to the values, or null when cancelled.
+// Resolves to the values, or null when canceled.
 function dialog(spec) {
   return new Promise((resolve) => {
     const dlg = $('dlg');

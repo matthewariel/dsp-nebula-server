@@ -100,7 +100,7 @@ steam_sign_in() {
     fi
     sleep 3
   done
-  # Nobody needs the window any more: close the view of it at once, before Steam saves (the page covers it).
+  # Nobody needs the window anymore: close the view of it at once, before Steam saves (the page covers it).
   vnc_stop
   login_status saving
   log "Steam is signed in. Saving the session, about a minute."

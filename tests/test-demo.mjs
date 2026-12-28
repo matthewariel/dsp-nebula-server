@@ -308,7 +308,7 @@ for (const wait of [0, 0.6, 1, 1.6, 2.2, 3, 4]) {
   await ask({ wait: 13, method: 'POST', path: '/api/worlds/cancel', body: {} });
   for (let i = 0; i < 200; i++) {
     const { speed } = (await ask({ wait: 3, path: '/api/state' })).json;
-    yes('cancelled after 13 s: the speed stays', speed.ups > 58 && speed.ups <= 60);
+    yes('canceled after 13 s: the speed stays', speed.ups > 58 && speed.ups <= 60);
   }
 }
 // Cancel at every second: before the stop and during it nothing is switched, later it is refused.
@@ -548,7 +548,7 @@ for (const [name, cores, isolated, fixed, both, starts, ticks] of [
   page.$('tabbtn-backups').click();
   await page.run(3);
   await check();
-  eq('check: started, its button greyed out', ['Check started. The result shows here and at the top of this tab.', 'BODY'], [note(), focus().tagName]);
+  eq('check: started, its button grayed out', ['Check started. The result shows here and at the top of this tab.', 'BODY'], [note(), focus().tagName]);
   await page.run(8);
   const said = (word) => `The backup from ${when().replace(/^\w+day,/, (x) => x.toLowerCase())} is ${word}.`;
   eq('check: good', [said('good'), true, true], [note(), page.find('.job').textContent.startsWith(`Check backup: ${when()} ${page.demo.job.label}`), page.find('.job').textContent.includes('This backup is good')]);
@@ -614,7 +614,7 @@ for (const [name, cores, isolated, fixed, both, starts, ticks] of [
     writable = true;
     await page.run(12);
     const after = buttons(page);
-    eq('going: read-only: greyed out, and not any more after the PIN', [[['Load now', true], ['Cancel', true]], [['Load now', false], ['Cancel', false]]], [off, after.map((b) => [b.textContent, b.disabled])]);
+    eq('going: read-only: grayed out, and not anymore after the PIN', [[['Load now', true], ['Cancel', true]], [['Load now', false], ['Cancel', false]]], [off, after.map((b) => [b.textContent, b.disabled])]);
     eq('going: the words follow the players', [true, true], [said.includes('2 players are connected'), text(page).includes('Nobody is connected')]);
     yes('going: the buttons stay the same elements', before.length === 2 && before.every((b, i) => b === after[i]));
     page.close();
@@ -670,7 +670,7 @@ for (const [name, cores, isolated, fixed, both, starts, ticks] of [
   let s = (await ask({ path: '/api/state' })).json;
   eq('load when idle: waits, with Cancel', ['idle', true], [s.world.request.when, V.can(s, 'cancel').ok]);
   await post(ask, 'worlds/cancel');
-  await until('load when idle: cancelled, players come back', ask, (x) => !x.world.request && x.players.count > 1, 400);
+  await until('load when idle: canceled, players come back', ask, (x) => !x.world.request && x.players.count > 1, 400);
   // A restart and a switch asked for together: the one start does both, and nothing stays pending.
   await post(ask, 'settings', { set: { workers: '6', mods: ['Author-ModName'] } });
   await post(ask, 'restart', { when: 'idle' });

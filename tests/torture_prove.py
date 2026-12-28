@@ -140,7 +140,7 @@ NEED_MOUNT = ("a backup there is no room for deletes one too many", "the room to
 def change(text, changes, what):
     for old, new in changes:
         if text.count(old) != 1:
-            raise SystemExit(f"\"{what}\" does not fit this dsp-backup any more: its text is there {text.count(old)} times:\n{old}")
+            raise SystemExit(f"\"{what}\" does not fit this dsp-backup anymore: its text is there {text.count(old)} times:\n{old}")
         text = text.replace(old, new)
     return text
 
