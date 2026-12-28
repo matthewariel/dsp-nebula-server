@@ -1,10 +1,12 @@
 # Dyson Sphere Program (DSP) dedicated server with Nebula, in Docker
 
+This Docker image runs a Dyson Sphere Program server for you and your friends, on Unraid or another Linux Docker host.
+Everything is managed from a built-in WebUI.
+
 ### **[Try the WebUI demo in your browser](https://matthewariel.github.io/dsp-nebula-server/demo/)**
 
-It's the real WebUI with a pretend server behind it. Click anything you like, there is nothing to install.
+It's that same WebUI with a pretend server behind it. Click anything you like, there is nothing to install.
 
-This Docker image runs a Dyson Sphere Program server for you and your friends, on Unraid or another Linux Docker host.
 **Install it:** [Unraid](#quick-start-on-unraid) · [Docker Compose](#docker-compose) · [docker run](#docker-run)
 
 [![The WebUI's Server tab: the join address, the game speed, the running save, two players and the server log](docs/screenshots/server.png)](https://matthewariel.github.io/dsp-nebula-server/demo/)
@@ -105,7 +107,8 @@ The server runs Steam in offline mode, which is meant to leave your account free
 ## Other Docker hosts
 
 **Tested on Unraid.** The image is the same everywhere, so Docker Compose and other Linux Docker hosts should
-work the same way, but they have not been tested there yet. If you run it somewhere else, a report in the
+work the same way. So far that is little tested: a test build made from this image ran on one PC with CachyOS for speed
+tests, but nobody has reported a normal install there yet. If you run it somewhere else, a report in the
 [issue tracker](https://github.com/matthewariel/dsp-nebula-server/issues) is welcome, working or not.
 
 - The host needs a 64-bit x86 CPU (amd64). The image does not run on ARM: no Raspberry Pi, no ARM NAS, and no

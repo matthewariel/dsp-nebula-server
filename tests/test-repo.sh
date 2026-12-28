@@ -382,7 +382,7 @@ done
 for what in "47 s" "not like-for-like"; do check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'; done
 # Links between the documents: the file is there, and the heading a link names too.
 check "README and docs: every link inside the repo leads somewhere" 'python3 tests/check_links.py'
-check "README: the demo comes first" '[[ "$(sed -n 3p README.md)" == *"(https://matthewariel.github.io/dsp-nebula-server/demo/)"* ]]'
+check "README: first what it is, then the demo, before the picture" '[[ "$(sed -n 3p README.md)" == "This Docker image runs"* && "$(sed -n 6p README.md)" == *"(https://matthewariel.github.io/dsp-nebula-server/demo/)"* ]]'
 # Unraid's stop time-outs: recommended (not required), with the real mechanism, everywhere it is explained: the
 # README and the WebUI's Stop wait help (the template no longer has a Stop wait field).
 for what in "Strongly recommended" "Docker stop timeout" "Shutdown time-out" "*Stop* button" "last"; do
