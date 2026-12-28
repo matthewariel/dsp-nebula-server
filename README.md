@@ -13,7 +13,7 @@ It's that same WebUI with a pretend server behind it. Click anything you like, t
 
 Run [Dyson Sphere Program](https://store.steampowered.com/app/1366540/) on a server instead of your gaming PC. The
 server takes over the heavy factory simulation, so your PC mostly just handles the graphics and the factories around
-you. **That's worth it even if you play solo**, and with the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula)
+you. **That's worth it even if you play solo**, and with the [Nebula Multiplayer Mod](https://github.com/NebulaModTeam/nebula)
 your friends can join a galaxy that's always up. It needs no screen: the Windows game runs under Wine, next to a real Steam
 client.
 
@@ -969,7 +969,7 @@ How the scripts work, and how to build an image on top of this one: [docs/how-it
 
 ## Credits
 
-- [NebulaModTeam](https://github.com/NebulaModTeam/nebula) for the Nebula multiplayer mod and its
+- [NebulaModTeam](https://github.com/NebulaModTeam/nebula) for the Nebula Multiplayer Mod and its
   headless server mode.
 - [Plutainer](https://github.com/Ayymoss/Plutainer) by Ayymoss, a game server image that also runs
   Dyson Sphere Program with Nebula, for showing that it can be done in a container. No code from it is used here.
