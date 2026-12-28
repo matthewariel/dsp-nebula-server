@@ -1,15 +1,26 @@
 # Dyson Sphere Program (DSP) dedicated server with Nebula, in Docker
 
+### **[Try the WebUI demo in your browser](https://matthewariel.github.io/dsp-nebula-server/demo/)**
+
+It's the real WebUI with a pretend server behind it. Click anything you like, there is nothing to install.
+
+[![The WebUI's Server tab: the join address, the game speed, the running save, two players and the server log](docs/screenshots/server.png)](https://matthewariel.github.io/dsp-nebula-server/demo/)
+
 Run [Dyson Sphere Program](https://store.steampowered.com/app/1366540/) on a server instead of your gaming PC. The
 server takes over the heavy factory simulation, so your PC mostly just handles the graphics and the factories around
-you. **That's worth it even if you play solo**, and with the Nebula multiplayer mod your friends can join a galaxy
-that's always up. Saves, backups, settings and updates are all managed from a built-in [WebUI](#webui).
+you. **That's worth it even if you play solo**, and with the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula)
+your friends can join a galaxy that's always up.
 
-It is a headless server that uses the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula). It runs the Windows game
-under Wine, next to a real Steam client. Made and tested on Unraid; the same image runs on other Linux
-Docker hosts (see [Other Docker hosts](#other-docker-hosts)).
+- **Everything in a built-in [WebUI](#webui):** saves, backups, settings, updates, who's playing and a live log.
+- **Bring your own saves.** Drop them on the page, keep several and switch between them. See [Saves](#saves).
+- **Updates itself.** The game, Nebula and the mods stay a matching set, and an update that doesn't load is undone. See [Updating](#updating).
+- **Hourly backups**, with one button to go back to one. See [Backups](#backups).
+- **The real game with a real Steam login.** You need a Steam account that owns it.
 
-![The WebUI's Server tab: the join address, the game speed, the running save, two players and the server log](docs/screenshots/server.png)
+**Get started:** [Unraid](#quick-start-on-unraid) (search for `Dyson Sphere Program` in *Apps*), [Docker Compose](#docker-compose) or
+[docker run](#docker-run). Look at [how much memory it needs](#memory-ram) first. The image is
+`ghcr.io/matthewariel/dsp-nebula-server:latest` (other tags: [Releases](#releases)). Made and tested on Unraid; the same image should run on
+other x86-64 Linux Docker hosts (see [Other Docker hosts](#other-docker-hosts)).
 
 <details>
 <summary>More pictures: setup, saves, backups, settings</summary>
@@ -32,15 +43,7 @@ Settings: change them here instead of in the container's template.
 
 </details>
 
-<!-- When the demo is online (.github/workflows/demo.yml), put its link here:
-**[Try the WebUI in your browser](https://matthewariel.github.io/dsp-nebula-server/demo/)**: a demo with a pretend server, nothing to install.
--->
-
-Image: `ghcr.io/matthewariel/dsp-nebula-server` (tag `latest`; each release also has a version tag like `1.0.0`,
-see [Releases](#releases)).
-The game, Nebula and its mods update by themselves (see [Updating](#updating)), and the saves are backed up
-(see [Backups](#backups)). A small [WebUI](#webui) shows the server and its log, switches and imports saves,
-restores backups and holds the settings.
+It is a headless server: the Windows game runs under Wine, next to a real Steam client.
 
 This is an unofficial community project. It is not made or supported by Youthcat Studio, Gamera Games,
 Valve or the Nebula team. **Questions and problems go to the
