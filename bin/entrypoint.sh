@@ -29,6 +29,9 @@ if [[ "${1:-}" == health ]]; then
     server-starting|server-loading|rolled-back) if (($(date +%s) - ${since:-0} < 1800)); then echo "server starting after setup"; exit 0; fi ;;
     # A switch of worlds: the stop's save, then the next world's load (large worlds take minutes).
     switching) if (($(date +%s) - ${since:-0} < 1800)); then echo "switching worlds"; exit 0; fi ;;
+    # Save and stop (WebUI): the save, then the game stays stopped on purpose until Start server is pressed.
+    stopping) if (($(date +%s) - ${since:-0} < 1800)); then echo "saving and stopping"; exit 0; fi ;;
+    stopped) echo "the server was stopped from the WebUI"; exit 0 ;;
     # No world could be loaded; the server waits on purpose for another to be picked (WebUI, or dsp-backup world
     # load). Healthy, like waiting-for-nebula: a restart (an autoheal container) would only land here again and
     # interrupt the WebUI, where it is fixed.
@@ -82,7 +85,7 @@ if [[ "$(id -u)" == 0 ]]; then
   if [[ -d /backups && -w /backups/. && "$(stat -c %u:%g /backups/.)" != "$PUID:$PGID" ]]; then chown "$PUID:$PGID" /backups/.; fi
   # Written again below by the dsp user, whose id may differ from the last start's. The setup page's status is from
   # the last start too (a restarted container keeps /tmp): without this, the health check would read it.
-  rm -f /tmp/dsp-mode /tmp/dsp-login/status.json /tmp/dsp-web.pid
+  rm -f /tmp/dsp-mode /tmp/dsp-login/status.json /tmp/dsp-web.pid /tmp/dsp-save-stop /tmp/dsp-start
   rm -rf /tmp/dsp-web  # the WebUI's job files, made by the user of the last start
   exec setpriv --reuid "$PUID" --regid "$PGID" --init-groups "$0" "$@"
 fi
@@ -123,9 +126,16 @@ if [[ "$mode" == server && "${WEBUI:-on}" != [Oo][Ff][Ff] ]]; then
       n=$((n + 1)); sleep $((n < 6 ? 5 : 60))
     done ) &
 fi
+# Update notices (bin/dsp-notice): one small loop per container, also with WEBUI=off, that looks twice a day for an
+# important release. Started here for the same reasons as the WebUI; it does nothing in a dev build or with the setting off.
+# It gets no copy of the multiplayer passwords.
+if [[ "$mode" == server ]]; then
+  ( trap '' HUP; unset JOIN_PASSWORD COMMANDS_PASSWORD; exec nice -n 19 "${DSP_NOTICE_CMD:-/usr/local/bin/dsp-notice}" loop ) &
+fi
 case "$mode" in
   shell)       start_display; exec bash "$@" ;;
-  steam-login) exec /usr/local/bin/steam-login.sh "$@" ;;
+  # Steam gets no copy of the multiplayer passwords (server.sh does the same).
+  steam-login) unset JOIN_PASSWORD COMMANDS_PASSWORD; exec /usr/local/bin/steam-login.sh "$@" ;;
   # DSP_MODE is set here, never taken from outside: server.sh reads it.
   server)      DSP_MODE=server exec /usr/local/bin/server.sh "$@" ;;
   *)           DSP_MODE="$mode" exec "$modes_dir/$mode" "$@" ;;

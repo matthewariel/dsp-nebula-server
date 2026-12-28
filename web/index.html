@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DSP server</title>
-<link rel="icon" href="data:,">
+<title>DSP Nebula server</title>
+<link id="tab-icon" rel="icon" href="data:,">
 <!-- The WebUI, served by bin/dsp-web inside the container; loads nothing from the internet. No inline script (the
      Content-Security-Policy forbids it): app.js draws the page, views.js says what to show (tested in node),
      tracker.js turns the setup's status into the list of steps. The Steam window's viewer is noVNC (core/ and
@@ -20,6 +20,7 @@
     --text: #dbe4f3; --bright: #e8f6ff; --soft: #b6c2d9; --muted: #8a97b0; --muted2: #7d8aa6; --logtext: #9fb0cc;
     --accent: #38c8ff; --link: #7fdcff; --on-accent: #04121c;
     --ok: #3ee6a4; --ok-bg: #0b2a22; --ok-line: #1f6b52; --ok-text: #7ff0c4;
+    --gold: #ffd75e; /* a dev build */
     --wait: #ffb547; --wait-bg: #2a1f0c; --wait-line: #6b4f1f;
     --bad: #ff6b7a; --bad-bg: #2a0f16; --bad-line: #7a2a36;
     --head: "Exo 2", "Inter", system-ui, sans-serif;
@@ -46,10 +47,14 @@
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-  /* The brand: the orbit mark and DSP SERVER. */
+  /* The brand: the orbit mark and the name; gold, with a tag, on a dev build (body.dev). */
   .brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
-  .brand svg { flex: none; }
-  .brand-name { font: 700 21px/1.2 var(--head); letter-spacing: .06em; color: var(--bright); }
+  .brand svg { flex: none; color: var(--accent); }
+  .brand-name { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; font: 700 21px/1.2 var(--head); letter-spacing: .06em; color: var(--bright); }
+  .brand-line { font: 600 14px/1.4 var(--head); letter-spacing: .03em; color: var(--soft); }
+  .dev-tag { padding: 2px 8px; border-radius: 6px; font: 700 12px/1.3 var(--head);
+             letter-spacing: .08em; white-space: nowrap; background: var(--gold); color: #1d1503; }
+  .dev .brand svg, .dev .brand-name { color: var(--gold); }
   .brand-sub { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 
   /* ---- The setup view: the steps on the left, the Steam window on the right. */
@@ -183,11 +188,16 @@
   .card.state { border-left: 3px solid var(--wait); }
   .card.ok, .card.state.ok { border-left: 3px solid var(--ok); }
   .card.bad, .card.state.bad { border-left: 3px solid var(--bad); }
+  .card.job.warn { border-left: 3px solid var(--wait); }
   .card.state.warn, .card.state.busy { border-left: 3px solid var(--wait); }
   .card.state h2 { font-size: 19px; letter-spacing: .01em; text-transform: none; color: var(--bright); margin-bottom: 4px; }
   .card.world.running { border-color: var(--ok-line); }
+  .card.world.going { border-color: var(--wait); }
   .world-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
   .world-head b { font-family: var(--head); font-size: 18px; color: var(--bright); }
+  /* Set by a variable (ENV_WINS=on): greyed out, still readable. */
+  .setting.fixed input, .setting.fixed select, .setting.fixed textarea { opacity: .6; cursor: not-allowed; }
+  .fixed-note { padding: 8px 12px; border-left: 3px solid var(--line2); color: var(--soft); font-size: 14px; overflow-wrap: anywhere; }
   .badge { font: 500 11.5px/1.6 var(--body); padding: 0 8px; border-radius: 999px; border: 1px solid var(--line2);
            color: var(--muted); white-space: nowrap; }
   .badge.ok { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok-text); }
@@ -206,10 +216,60 @@
   .banner.bad { border-left-color: var(--bad); }
   .banner.warn, .banner.busy { border-left-color: var(--wait); }
   .banner .actions { margin: 0; }
+  .banner .steps { flex-basis: 100%; margin: 0; padding-left: 20px; }
+  .banner > b, .banner > span { min-width: 0; overflow-wrap: anywhere; }
+  .banner .how { flex: 1 1 100%; margin: 4px 0; padding: 0; list-style: none; color: var(--soft); }
+  .banner .how li { margin: 2px 0; }
+  .banner .how code { user-select: all; overflow-wrap: anywhere; }
+  .notice-line { margin: 0 0 12px; overflow-wrap: anywhere; }
+  /* Stays in view while the page scrolls: the button that was pressed may be far down. */
+  .stick { position: sticky; top: 8px; z-index: 5; }
   .note-line { padding: 8px 12px; border-radius: 8px; margin: 0 0 12px; font-size: 14px; background: var(--panel); border: 1px solid var(--line); }
+  /* The save that is being loaded, or waits for it. */
+  #going { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; margin: 0 0 12px; padding: 12px 16px; border: 1px solid var(--wait); border-left-width: 4px;
+           border-radius: var(--r); background: linear-gradient(var(--wait-bg), var(--wait-bg)), var(--panel); box-shadow: 0 8px 24px rgba(0, 0, 0, .45); }
+  #going[hidden] { display: none; }
+  #going .going-text { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; }
+  #going p { margin: 0; }
+  #going b { color: var(--bright); margin-right: 6px; }
+  #going .muted { color: var(--soft); }
+  #going .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--wait); box-sizing: border-box; }
+  #going .dot.on { background: var(--wait); animation: pulse 1.4s ease-in-out infinite; }
+  #going .going-time { font-variant-numeric: tabular-nums; color: var(--wait); font-weight: 600; }
   .note-line.bad { color: var(--bad); border-color: var(--bad-line); }
   .note-line.ok { color: var(--ok-text); border-color: var(--ok-line); }
-  .import-row { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
+  .import-row { border-top: 1px solid var(--line); padding-top: 12px; margin: 12px 0; overflow-wrap: anywhere; }
+  /* A save that waits for a name and a press on Import: amber, with bigger buttons. */
+  .import-row.ask { border: 1px solid var(--wait); border-left-width: 4px; border-radius: var(--r); padding: 16px 18px; background: var(--wait-bg); }
+  .import-row.ask .muted { color: var(--soft); }
+  .import-row .hint-line { margin: 6px 0; color: var(--soft); }
+  .row-error { margin: 8px 0 0; font-weight: 600; color: var(--bad); }
+  .name-row input[aria-invalid=true] { border-color: var(--bad); }
+  /* The import that runs, and how it ended, where the save's row was. */
+  .import-now { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 12px 0; padding: 16px 18px; border: 1px solid var(--wait);
+                border-left-width: 4px; border-radius: var(--r); background: var(--wait-bg); overflow-wrap: anywhere; }
+  .import-now[hidden] { display: none; }
+  .import-now:focus { outline: none; }
+  .import-now .now-text { flex: 1 1 12em; min-width: 0; }
+  .import-now p { margin: 0; }
+  .import-now p[role=status] { font: 600 16px/1.4 var(--body); color: var(--wait); }
+  .import-now .muted { color: var(--soft); }
+  .import-now .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--wait); animation: pulse 1.4s ease-in-out infinite; }
+  .import-now:not(.busy) .dot { display: none; }
+  .import-now.ok { border-color: var(--ok); background: var(--ok-bg); }
+  .import-now.ok p[role=status] { color: var(--ok-text); }
+  .import-now.bad { border-color: var(--bad); background: var(--bad-bg); }
+  .import-now.bad p[role=status] { color: var(--bad); }
+  .import-row b { font-family: var(--head); font-size: 18px; color: var(--bright); }
+  .ask-line { margin: 6px 0; font: 600 16px/1.4 var(--body); color: var(--wait); }
+  .name-row { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-top: 12px; }
+  .name-row label { font-weight: 600; color: var(--bright); }
+  .name-row input { min-width: 0; font-family: var(--mono); }
+  label.tick { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+  button.go, button.go2 { min-height: 52px; padding: 0 28px; font-size: 16px; font-weight: 700; border-color: var(--wait); color: var(--wait); }
+  button.go { min-width: 160px; background: var(--wait); color: #1a1204; }
+  button.go:hover:not([disabled]) { background: #ffc875; border-color: #ffc875; color: #1a1204; }
+  button.go2:hover:not([disabled]) { border-color: #ffc875; color: #ffc875; }
   .bad-list { color: var(--bad); margin: 4px 0; font-size: 14px; }
   .warn-list, .warn-text { color: var(--wait); margin: 4px 0; font-size: 14px; }
   .setting { border-top: 1px solid var(--line); padding: 12px 0 6px; }
@@ -218,13 +278,44 @@
   .setting .label, dialog .label { min-width: 200px; display: inline-block; }
   .setting p { margin: 4px 0; font-size: 13.5px; }
   .setting input.short { width: 9em; }
+  .setting select { flex: 0 1 auto; min-width: 0; }
+  .setting .live-value { color: var(--link); }
+  /* Settings > Game > CPU cores: one tile per core, "Both" on top of the boxes for its CPU thread and its hyperthread. */
+  /* At most 8 in a row, fewer when they get narrow. */
+  .cores { display: grid; grid-template-columns: repeat(auto-fill, minmax(max(96px, (100% - 64px) / 8), 1fr)); gap: 8px; margin: 12px 0 8px; }
+  .core { border: 1px solid var(--line2); border-radius: 8px; background: var(--panel2); }
+  .core.row { grid-column-start: 1; }
+  .core.on { border-color: rgba(56, 200, 255, .38); background: rgba(56, 200, 255, .06); }
+  .core button { display: block; width: 100%; min-height: 34px; padding: 0 12px; text-align: left; font-size: 13px;
+                 border: 0; border-bottom: 1px solid var(--line2); border-radius: 7px 7px 0 0; }
+  .core.on button { border-bottom-color: rgba(56, 200, 255, .22); color: var(--link); }
+  .core button:hover:not([disabled]) { background: rgba(56, 200, 255, .12); }
+  .core button:focus-visible { outline-offset: -2px; }
+  .setting .core label { flex-wrap: nowrap; gap: 8px; min-height: 36px; padding: 0 0 0 12px; color: var(--soft); font-size: 14px; white-space: nowrap; cursor: pointer; }
+  .core input { flex: none; margin: 0; }
+  .core b { color: var(--bright); font-family: var(--mono); font-weight: 500; }
+  .setting.fixed .core label { cursor: not-allowed; }
+  .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 28px; }
+  .pair .setting .label { min-width: 160px; }
+  .pair .setting select { max-width: 100%; }
+  .ways { margin: 0 0 14px; font-size: 14px; color: var(--soft); }
+  .ways > div { margin: 0 0 6px; }
+  .ways dt { display: inline; font-weight: 600; color: var(--bright); }
+  .ways dt::after { content: ':'; }
+  .ways dd { display: inline; margin: 0 0 0 4px; }
   .setting input.wide { flex: 1 1 18em; min-width: 0; }
   .setting h3 { margin: 0 0 4px; font-size: 15px; }
   .pin-fields { display: flex; gap: 12px 20px; flex-wrap: wrap; }
   .pin-fields label { display: flex; align-items: center; gap: 10px; }
   .actions + p { margin-top: 12px; }
+  .actions + .setting { margin-top: 18px; }
 
   /* The Server tab: GAME SPEED (widest), SAVE, PLAYERS; the log under them. */
+  /* The join address: big and easy to copy, at the top of the Server tab. */
+  .card.join { display: flex; flex-direction: column; gap: 6px; border-left: 3px solid var(--accent); }
+  .join-row { display: flex; align-items: center; gap: 12px 16px; flex-wrap: wrap; min-width: 0; }
+  .join-addr { font: 500 30px/1.15 var(--mono); color: var(--bright); overflow-wrap: anywhere; user-select: all;
+               font-variant-numeric: tabular-nums; min-width: 0; }
   .cards3 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px; margin: 0 0 16px; }
   .cards3 .card { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .kicker { font: 500 12px/1.4 var(--body); letter-spacing: .1em; text-transform: uppercase; color: var(--muted2); margin: 0; }
@@ -243,6 +334,8 @@
   .plist li { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; color: var(--text); margin: 0;
               padding: 6px 0; border-top: 1px solid var(--line); min-width: 0; }
   .plist li span:first-child { overflow-wrap: anywhere; }
+  .plist li.joining > span:first-child { color: var(--muted); }
+  .plist .ptag { margin-left: 6px; font: 600 10px/1 var(--head); letter-spacing: .1em; text-transform: uppercase; color: var(--wait); }
   .plist .vals { font-family: var(--mono); font-size: 12px; color: var(--muted2); text-align: right; white-space: nowrap; }
   .card-note { font-size: 12px; color: var(--muted2); }
   .card-note.low { color: var(--wait); }
@@ -255,25 +348,77 @@
   .log-body { padding: 12px 20px 14px; }
   pre.log { margin: 0 0 8px; max-height: 440px; min-height: 220px; overflow: auto; padding: 0; background: none; border: 0;
             font: 13px/1.75 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--logtext); }
-  /* Uploads of saves: the drop zone and one line per file. */
-  .drop { margin: 12px 0; padding: 20px 14px; text-align: center; border: 2px dashed var(--line2); border-radius: var(--r); background: var(--panel2); }
-  .drop.over { border-color: var(--accent); }
+  /* What the server does now, while it does not run: a pulsing dot, the text, the time so far. */
+  .log-live { display: flex; align-items: baseline; gap: 10px; margin: 0 0 8px; font: 13px/1.75 var(--mono); color: var(--wait); }
+  .log-live .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--wait); animation: pulse 1.4s ease-in-out infinite; }
+  .log-live.still .dot { animation: none; }
+  .log-live .live-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  /* Uploads of saves: the drop area with its two tiles, and one line per file. */
+  .drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; min-height: 340px;
+          margin: 4px 0 14px; padding: 22px 20px; text-align: center; border: 2px dashed var(--field-line); border-radius: var(--r);
+          background: radial-gradient(ellipse at 50% 0, rgba(56, 200, 255, .07), transparent 70%) var(--panel2);
+          transition: border-color .15s, background-color .15s; }
+  .drop-title { font: 600 20px/1.2 var(--head); color: var(--bright); }
+  .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; width: 100%; max-width: 860px; }
+  .tile { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 20px 16px 18px; border-radius: var(--r);
+          border: 1px solid rgba(56, 200, 255, .22); background: rgba(56, 200, 255, .045); color: var(--soft); font-size: 14px;
+          transition: border-color .15s, background-color .15s; }
+  .tile .ext { font: 700 64px/1.1 var(--head); letter-spacing: .01em; color: rgba(56, 200, 255, .62); transition: color .15s; }
+  .tile b { font: 600 17px/1.3 var(--head); color: var(--bright); }
+  .tile > span:last-child { max-width: 34ch; }
+  .drop .actions { margin: 0; justify-content: center; }
+  /* A file is dragged over it: the area and both tiles light up. */
+  .drop.over { border-color: var(--accent); border-style: solid; background-color: #0c1f33; }
+  .drop.over .tile { border-color: var(--accent); background: rgba(56, 200, 255, .13); }
+  .drop.over .ext { color: var(--link); }
   .drop.off { opacity: .6; }
-  .drop p { margin: 2px 0; }
-  .linkish { color: var(--accent); text-decoration: underline; cursor: pointer; display: inline-block; padding: 12px 2px; margin: -12px 0; }
-  .drop.off .linkish { cursor: not-allowed; }
+  .drop p { margin: 0; }
+  .uploads:not(:empty) { margin: 14px 0; }
   .upload { padding: 8px 0; border-top: 1px solid var(--line); font-size: 14px; }
   .upload-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .upload-head code { flex: 0 1 auto; }
   .upload-head .muted, .upload-head .bad-text { flex: 1; }
   .bad-text { color: var(--bad); }
+  /* The save finder: the saves found in the chosen folder, and the help with the folder's path. */
+  .card.import h3 { margin: 20px 0 4px; font-size: 16px; }
+  .finder > p:empty { display: none; }
+  .finder-steps { margin: 12px 0; padding-left: 22px; overflow-wrap: anywhere; }
+  .finder-steps > li { margin: 0 0 14px; }
+  .path-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .path-row code { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; user-select: all; }
+  .os-pick { display: inline-flex; gap: 6px; flex-wrap: wrap; vertical-align: middle; }
+  .os-pick button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
+  .found-list { list-style: none; margin: 8px 0 12px; padding: 0; }
+  .found { display: flex; gap: 12px; align-items: center; padding: 8px 4px; border-top: 1px solid var(--line); cursor: pointer; }
+  .found.off { cursor: not-allowed; }
+  .found.off img { opacity: .5; }
+  .found input { flex: none; }
+  .found img, .no-shot { flex: none; width: 96px; height: 54px; object-fit: cover; border-radius: 6px; background: var(--panel2); }
+  .found-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+  .found-text .badge { margin-left: 8px; }
   .track { list-style: none; margin: 10px 0 0; padding: 0; font-size: 14px; }
-  .card.backup b { font-family: var(--mono); font-weight: 500; color: var(--bright); }
+  .backups { list-style: none; margin: 0 0 12px; padding: 0; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); }
+  .backup { display: flex; align-items: center; gap: 6px 20px; padding: 8px 16px; }
+  .backup + .backup { border-top: 1px solid var(--line); }
+  .b-when { flex: 0 0 190px; display: flex; flex-direction: column; }
+  .b-when b { font: 600 15px/1.4 var(--body); color: var(--bright); }
+  .b-ago { font-size: 13px; color: var(--link); }
+  .b-what { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; font-size: 14px; overflow-wrap: anywhere; }
+  .b-what .muted { font-size: 13px; }
+  .b-what .badge { margin-left: 8px; }
+  .b-do { flex: none; display: flex; gap: 6px; flex-wrap: wrap; }
+  .b-do button { min-height: 34px; padding: 4px 12px; font-size: 13px; }
+  .seg { display: inline-flex; }
+  .seg button { border-radius: 0; padding: 0 12px; }
+  .seg button:first-child { border-radius: 8px 0 0 8px; }
+  .seg button:last-child { border-radius: 0 8px 8px 0; margin-left: -1px; }
+  .seg button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); position: relative; }
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line2); border-radius: var(--r);
            padding: 20px 22px; max-width: min(520px, calc(100vw - 32px)); }
   dialog h2 { margin-top: 0; font-size: 18px; letter-spacing: .01em; text-transform: none; color: var(--bright); }
   dialog::backdrop { background: rgba(3, 6, 14, .75); }
   dialog label { display: block; margin: 10px 0; }
+  dialog .label { margin-bottom: 6px; }
   dialog label.radio { display: flex; gap: 10px; align-items: center; min-height: 44px; margin: 4px 0; }
   dialog input:not([type=radio]) { width: 100%; }
 
@@ -285,6 +430,9 @@
     .cards3 .speed { grid-column: 1 / -1; }
   }
   @media (max-width: 860px) {
+    /* The buttons of a backup under its text, all of them on the screen. */
+    .backup { flex-wrap: wrap; }
+    .b-do { flex: 1 1 100%; }
     #setup-view { display: block; height: auto; }
     aside { border-right: 0; border-bottom: 1px solid var(--line); padding: 18px 16px; }
     main { height: 70vh; }
@@ -300,6 +448,15 @@
     .facts { grid-template-columns: 1fr; }
     .setting .label, dialog .label { min-width: 0; }
     .big { font-size: 34px; }
+    .tiles, .pair { grid-template-columns: minmax(0, 1fr); }
+    .core button, .setting .core label { min-height: 40px; padding: 0 0 0 8px; }
+    .b-when { flex: 1 1 100%; flex-direction: row; gap: 10px; align-items: baseline; }
+    .b-what { flex: 1 1 100%; }
+    .b-do button { min-height: 44px; }
+    .drop { padding: 18px 12px; }
+    .tile { padding: 14px 12px; }
+    .tile .ext { font-size: 52px; }
+    button.go, button.go2 { flex: 1 1 100%; }
     .log-head, .log-body { padding-left: 14px; padding-right: 14px; }
     pre.log { max-height: 60vh; font-size: 12px; }
   }
@@ -310,7 +467,8 @@
      start. The same layout as 1.0's setup page. -->
 <div id="setup-view" hidden>
 <aside>
-  <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="#38c8ff"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg><div class="brand-name">DSP SERVER</div></div>
+  <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="currentColor"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg><div><div class="brand-name">DYSON SPHERE PROGRAM <span class="dev-tag" hidden>DEV BUILD</span></div><div class="brand-line">Nebula multiplayer server</div></div></div>
+  <div id="setup-banners"></div>
   <h1>Set up the server</h1>
   <p id="setup-eta" class="muted eta" hidden></p>
 
@@ -326,13 +484,11 @@
         by itself.</li>
   </ol>
 
-  <p class="muted note">This is the normal Steam sign-in, done once. Your account downloads the game, and the
-     game needs Steam running next to it. Steam runs in offline mode there, which is meant to leave the account
-     free for your own PC.</p>
-
   <p id="why-steam" class="muted note"><b>Why a Steam sign-in?</b> Dyson Sphere Program has no separate dedicated-server
-     download, so the server runs the full game, which needs a Steam account that owns it. It uses a real Steam
-     login, the same Steam client you use at home: no Steam emulator, no cracked or patched files.</p>
+     download, so the server runs the full game, which needs a Steam account that owns it and Steam running next to
+     it. This is the normal Steam sign-in, done once, in the same Steam client you use at home:
+     no Steam emulator, no cracked or patched files. Steam runs in offline mode there, which is meant to leave the
+     account free for your own PC.</p>
 
   <details>
     <summary>More details</summary>
@@ -366,8 +522,8 @@
 <!-- The WebUI: Server | Saves | Backups | Settings. app.js fills the tabs. -->
 <div id="tabs-view" hidden>
   <header class="top">
-    <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="#38c8ff"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="#38c8ff" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg>
-      <div><div class="brand-name">DSP SERVER</div><div id="hdr-facts" class="brand-sub"></div></div>
+    <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="currentColor"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg>
+      <div><div class="brand-name">DYSON SPHERE PROGRAM <span class="dev-tag" hidden>DEV BUILD</span></div><div class="brand-line">Nebula multiplayer server</div><div id="hdr-facts" class="brand-sub"></div></div>
     </div>
     <div class="hdr-right">
       <div class="hdr-versions"><div id="hdr-image"></div><div id="hdr-nebula"></div></div>
@@ -383,7 +539,7 @@
     <button id="tabbtn-settings" role="tab" type="button" aria-controls="tab-settings">Settings</button>
   </nav>
   <div id="banners"></div>
-  <p id="note" class="note-line" role="status" hidden></p>
+  <div class="stick"><div id="going" hidden></div><p id="note" class="note-line" role="status" hidden></p></div>
   <section id="tab-server" role="tabpanel"></section>
   <div id="server-log" hidden></div>
   <section id="tab-saves" role="tabpanel" hidden></section>

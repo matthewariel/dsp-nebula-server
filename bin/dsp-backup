@@ -4,7 +4,7 @@
   dsp-backup keeper             run by server.sh once the game process runs (see keeper()): backups while it
                                 runs, the update check, and the restart for an update once nobody is connected
   dsp-backup now REASON [--json]  back up the newest save at once (server.sh, while the game is not running; the
-                                WebUI's "Back up now" is `now manual --json`, see cmd_now)
+                                WebUI's "Back up save now" is `now manual --json`, see cmd_now)
   dsp-backup settings ...       the WebUI's settings (data/settings.json): show, get, set, pin, reset, seed; see
                                 SETTINGS_USAGE and the Settings section below
   dsp-backup multiplayer ...    Nebula's own settings in nebula.cfg (join password, player commands, ...): show, set,
@@ -28,9 +28,10 @@ A save is a set of files with one name: <name>.dsv (the game), <name>.server (Ne
 any other <name>.<something> a mod adds. Links are skipped (the lab links its seed saves in).
 A backup is <time>_<reason>_<name>.tar.zst (zstd in a tar, with backup.json inside), or a plain folder of the same
 name at compression 0. Reasons: start (the save the server loaded), hourly (the game's newest autosave, every
-BACKUP_EVERY minutes), update (before an update), restore (before a restore), manual (`now manual`, "Back up now").
+BACKUP_EVERY minutes), activity (an extra one between those after big changes, see big_change), update (before an
+update), restore (before a restore), manual (`now manual`, "Back up save now").
 Only names of that form are ever deleted from the backups folder; the newest BACKUP_KEEP of start/hourly/restore/
-manual are kept, plus the newest update one, per world: with worlds, each world's backups are in backups/<world>/
+manual are kept, plus the newest update one and the newest ACTIVITY_KEEP activity ones (on top of BACKUP_KEEP), per world: with worlds, each world's backups are in backups/<world>/
 (the 1.0 ones, in the folder itself, count as the world made from the 1.0 saves, main).
 
 The game writes an autosave to _autosave_tmp and then renames it; a renamed _autosave_N file is never written again.
@@ -42,28 +43,37 @@ backup), so the game writing it over again later cannot spoil a long compression
 A backup opens all files of a set at once and reads them through those open files, so a rename or delete by the
 game does not change what it reads. Before and after reading, the size and time of each file are compared; a file
 that changed (_lastexit_ is rewritten in place at a stop, or by a save command) discards that backup.
-The worker runs with nice 19, the idle CPU class and the idle disk class, on one thread; it reads at most
-READ_MB_S MB/s, drops what it read from the page cache, and pauses while the game writes a save.
+The worker runs with nice 19, the idle CPU class and the idle disk class, all its threads too. It compresses on
+backup_threads threads (auto: a quarter of the CPU threads this container may use, 1 when a CPU quota limits it, see
+threads_for), reads at most
+READ_MB_S MB/s per thread (READ_MAX_MB_S in all), drops what it read from the page cache, and pauses while the game
+writes a save.
 
 Environment: BACKUP_KEEP (12; 0 = no backups), BACKUP_EVERY (minutes, 60; 0 = only at start and before updates),
-  BACKUP_COMPRESSION (0-4, default 2: see LEVELS); these three only when data/settings.json has no value of its own
-  (Settings: the WebUI wins), DSP_BACKUPS_OFF=1 (no backups in this mode), DSP_BACKUPS (the folder; default /backups when it is mounted, else
+  BACKUP_COMPRESSION (0-4, default 2: see LEVELS), BACKUP_THREADS (auto, or 1 to 64); these four only when data/settings.json has no value of its own
+  (Settings: the WebUI wins, unless ENV_WINS=on), DSP_BACKUPS_OFF=1 (no backups in this mode), DSP_BACKUPS (the folder; default /backups when it is mounted, else
   /appdata/backups, else /data/backups), DSP_SAVES (the Save folder), DSP_WORLDS (saves/: /appdata/saves, else
   /data/saves), DSP_WORLD (the running world; default: data/.world-state.json), DSP_DATA (/data), TRASH_DAYS (14).
   For the keeper (set by server.sh): DSP_SERVER_PID, DSP_GAME_LOG, DSP_LOADED_SAVE, AUTO_UPDATE, UPDATE_CHECK_HOURS,
-  DSP_UPDATE_SPEC, DSP_UPDATE_RECORD, DSP_GAME_DIR, WORLD_LOAD_TIMEOUT_MIN (30).
+  DSP_LOAD_STARTED (when the game was started), DSP_UPDATE_SPEC, DSP_UPDATE_RECORD, DSP_GAME_DIR, WORLD_LOAD_TIMEOUT_MIN (30).
 """
+import concurrent.futures
+import contextlib
+import copy
+import ctypes
 import datetime
 import errno
 import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import random
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -81,10 +91,19 @@ except ImportError:  # Python before 3.14: only compression 0 works (the image h
 LEVELS = {0: None, 1: 1, 2: 3, 3: 9, 4: 19}
 DEFAULT_STEP = 2
 REASONS = ("start", "hourly", "update", "restore", "manual")
-NAME = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_(start|hourly|update|restore|manual)_(.+?)(\.tar\.zst)?$")
+# The reasons `now` takes; the keeper also writes activity (big_change). A backup of any of them is listed and pruned.
+NAME = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_(start|hourly|activity|update|restore|manual)_(.+?)(\.tar\.zst)?$")
 CHUNK = 4 << 20
 SYNC_EVERY = 64 << 20
 READ_MB_S = 100
+# Compression threads (backup_threads): auto is a quarter of the CPU threads this container may use, 1 to
+# THREADS_AUTO_MAX, and 1 when a CPU quota is what limits the container (threads_for). A backup reads READ_MB_S per
+# thread, READ_MAX_MB_S at most: 100 MB/s would hold several threads back at the fast levels. At the strong levels each
+# thread needs much more memory, so fewer run there (THREADS_AT_STEP keeps a backup under about 1 GB).
+THREADS_MAX = 64
+THREADS_AUTO_MAX = 8
+THREADS_AT_STEP = {3: 16, 4: 4}
+READ_MAX_MB_S = 400
 GB = 1e9
 # The game's own saves need room: a backup is skipped when it would leave less than this on the save disk.
 SAVE_DISK_MIN = 5 * GB
@@ -93,11 +112,25 @@ WARN_FREE = 10 * GB
 # Lowest share of the save a backup needs at compression 1 and above (measured: 33-82 % smaller).
 WORST_RATIO = 0.65
 IDLE_PLAYERS_S = 300
+ASK_AGAIN_S = 600  # a server that was asked to save and restart, and still runs, is asked again after this long
 POLL_S = 15
+LOAD_POLL_S = 3
 # The game's autosaves, the hourly backup's candidates (the newer one is backed up). _autosave_errored is written
 # over in place (see the top), so it is copied before it is compressed.
 AUTOSAVES = ("_autosave_0", "_autosave_errored")
 IN_PLACE = ("_autosave_errored",)
+# The extra backup after big changes (backup_activity, see big_change): at most one per ACTIVITY_GAP_S after the
+# keeper's last backup, and only when the settled autosave is at least ACTIVITY_TICKS of play (60 ticks a second)
+# past the last backup and its size changed by at least ACTIVITY_CHANGE of it (and ACTIVITY_MIN_BYTES). Measured: one more
+# building or belt piece is 450 to 830 bytes in the save, real saves grew 0.2 to 1.1 % an hour on average over their whole
+# play, and saves of 960 MB and 2 GB kept their size to the megabyte from autosave to autosave while nobody built.
+ACTIVITY_GAP_S = 15 * 60
+ACTIVITY_TICKS = 15 * 60 * 60
+ACTIVITY_CHANGE = 0.01
+ACTIVITY_MIN_BYTES = 1 << 20
+# Activity backups have their own few slots, on top of BACKUP_KEEP: a long building session never pushes out the
+# timed ones (and the start backup), so the history still reaches BACKUP_KEEP x BACKUP_EVERY back.
+ACTIVITY_KEEP = 3
 
 
 LOG_MAX = 4 << 20  # the server log (DSP_LOG_FILE) moves to .1 past this
@@ -192,28 +225,179 @@ class Config:
         on, on_from = self.settings.effective("backups_on", d, warn)
         self.keep_setting = self.settings.effective("backup_keep", d, warn)[0]
         self.every = self.settings.effective("backup_every", d, warn)[0]
+        self.activity = self.settings.effective("backup_activity", d, warn)[0]
         step = self.settings.effective("backup_compression", d, warn)[0]
         # Days a deleted world waits in saves/trash (Settings > Advanced).
         self.trash_days = self.settings.effective("trash_days", d, warn)[0]
         if self.env.get("DSP_BACKUPS_OFF") == "1":
             on, on_from = False, "mode"
-        self.off_why = "" if on else {"template": "BACKUP_KEEP=0", "mode": "not in this mode"}.get(
+        self.off_why = "" if on else {"template": "BACKUP_KEEP=0", "env": "BACKUP_KEEP=0", "mode": "not in this mode"}.get(
             on_from, "turned off in the WebUI (Backups tab)")
         self.keep = self.keep_setting if on else 0
         if LEVELS[step] is not None and zstd is None:
             step = 0
         self.step, self.level = step, LEVELS[step]
+        self.threads = threads_for(self.settings.effective("backup_threads", d, warn)[0], cpus_allowed(self.env), step,
+                                   cpu_quota_limits(self.env))
+
+    @property
+    def rate(self):
+        """Bytes/s a backup may read while the game may run."""
+        return min(READ_MB_S * (self.threads if self.level is not None else 1), READ_MAX_MB_S) * 1e6
+
+    @property
+    def threads_text(self):
+        return f"{self.threads} thread{'' if self.threads == 1 else 's'}"
 
     @property
     def on(self):
         return self.keep > 0
 
 
+# --- The CPU threads this container may use: the same rules as cpus_allowed, cpus_host and workers_pick in bin/lib.sh
+# (tests/test_backup.py checks that both give the same numbers).
+
+def cpu_list_count(text):
+    """How many cpus a list like "0-3,8,10-11" names."""
+    n = 0
+    for part in re.sub(r"\s", "", text).split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if m:
+            n += max(0, int(m[2] or m[1]) - int(m[1]) + 1)
+    return n
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text()
+    except (OSError, ValueError):
+        return None
+
+
+def cpu_list(text):
+    """The cpus a list like "0-3,8,10-11" names, sorted, or None when it is not such a list (or names none)."""
+    out = set()
+    for part in text.split(","):
+        m = re.fullmatch(r"\s*([0-9]{1,4})\s*(?:-\s*([0-9]{1,4})\s*)?", part)
+        if not m or int(m[2] or m[1]) < int(m[1]):
+            return None
+        out.update(range(int(m[1]), int(m[2] or m[1]) + 1))
+    return sorted(out)
+
+
+def cpu_list_text(cpus):
+    """The same the other way round, as short as it gets: [0, 1, 2, 8] is "0-2,8"."""
+    runs = []
+    for n in sorted(cpus):
+        if runs and runs[-1][1] == n - 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def cpu_set(env=None):
+    """The cpus of the container's cpu set, sorted. Cgroup v2, then v1."""
+    root = Path((os.environ if env is None else env).get("DSP_CGROUP_ROOT") or "/sys/fs/cgroup")
+    for f in ("cpuset.cpus.effective", "cpuset/cpuset.effective_cpus"):
+        text = read_text(root / f)
+        if text is not None:
+            return cpu_list(text) or sorted(os.sched_getaffinity(0))
+    return sorted(os.sched_getaffinity(0))
+
+
+def cpu_isolated(env=None):
+    """Those of the container's cpus that the host keeps isolated (isolcpus; Unraid: CPU Isolation), sorted; usually none.
+    Linux spreads no threads over them: a game that is started on one stays there, with all its threads."""
+    env = os.environ if env is None else env
+    text = read_text(Path(env.get("DSP_CPU_SYS") or "/sys/devices/system/cpu") / "isolated")
+    return sorted(set(cpu_list(text or "") or []) & set(cpu_set(env)))
+
+
+def cpu_cores(env=None):
+    """The container's cpus by core, as the WebUI shows them: [[0, 16], [1, 17], ...], each CPU thread with its
+    hyperthread. A core whose other thread this container may not use has one. Without the isolated ones."""
+    env = os.environ if env is None else env
+    isolated = cpu_isolated(env)
+    mine = [n for n in cpu_set(env) if n not in isolated]
+    left, cores = set(mine), []
+    for n in mine:
+        if n in left:
+            text = read_text(Path(env.get("DSP_CPU_SYS") or "/sys/devices/system/cpu") / f"cpu{n}/topology/thread_siblings_list")
+            core = [c for c in cpu_list(text or "") or [] if c in left]
+            core = core if n in core else [n]
+            left.difference_update(core)
+            cores.append(core)
+    return cores
+
+
+def cpu_limits(env=None):
+    """(the size of the container's cpu set, its cpu quota rounded up or None). Cgroup v2, then v1."""
+    root = Path((os.environ if env is None else env).get("DSP_CGROUP_ROOT") or "/sys/fs/cgroup")
+    cpus = len(cpu_set(env))
+    text = read_text(root / "cpu.max")
+    if text is None:
+        text = f"{read_text(root / 'cpu/cpu.cfs_quota_us') or ''} {read_text(root / 'cpu/cpu.cfs_period_us') or ''}"
+    m = re.match(r"\s*([1-9]\d*)\s+([1-9]\d*)\s*$", text)
+    return cpus, -(-int(m[1]) // int(m[2])) if m else None
+
+
+def cpus_allowed(env=None):
+    """The smaller of the container's cpu set and its cpu quota."""
+    cpus, quota = cpu_limits(env)
+    return cpus if quota is None else min(cpus, quota)
+
+
+def cpu_quota_limits(env=None):
+    """Whether the cpu quota, not the cpu set, is what limits this container."""
+    cpus, quota = cpu_limits(env)
+    return quota is not None and quota < cpus
+
+
+def cpus_host(env=None):
+    env = os.environ if env is None else env
+    return cpu_list_count(read_text(env.get("DSP_CPU_ONLINE") or "/sys/devices/system/cpu/online") or "") \
+        or os.cpu_count() or 1
+
+
+def workers_auto(cpus, host):
+    """What worker threads "auto" gives the game (1: no workers, the main thread only)."""
+    return min(cpus - 1 if cpus >= 3 else 2 if cpus == 2 else 1, host - 1 if host > 1 else 0)
+
+
+def threads_for(setting, cpus, step=DEFAULT_STEP, quota=False):
+    """The compression threads of a backup for the setting backup_threads ("auto" or a number as text). QUOTA: a CPU
+    quota limits the container. The idle priority does not protect the game there: every thread spends the quota the
+    game needs too, and once it is used up the kernel stops the whole container for a moment. So auto uses one."""
+    n = (1 if quota else min(cpus // 4, THREADS_AUTO_MAX)) if setting == "auto" else min(int(setting), cpus)
+    return max(1, min(n, THREADS_AT_STEP.get(step, THREADS_MAX)))
+
+
+def just_replaced(path):
+    """PATH could not be found a moment ago: is it there again, or its old version, which is still open somewhere?"""
+    for n in os.listdir(path.parent):
+        try:
+            if n == path.name or n.startswith(".fuse_hidden") and abs(time.time() - os.lstat(path.parent / n).st_ctime) < 5:
+                return True
+        except OSError:
+            continue  # gone meanwhile
+    return False
+
+
 def read_json_checked(path):
     """(object, problem): ({}, "") when PATH is missing; ({}, why) when it is there but cannot be read or is not a
     JSON object (a hand edit, a file owned by root, a write cut short)."""
+    path = Path(path)
     try:
-        data = json.loads(Path(path).read_text())
+        for more in range(4, -1, -1):
+            try:
+                data = json.loads(path.read_text())
+                break
+            except OSError as err:
+                # On an Unraid user share (FUSE) a file that is just being replaced can look gone for a moment. Its folder tells.
+                if err.errno not in (errno.ENOENT, errno.ESTALE) or not more or not just_replaced(path):
+                    raise
+                time.sleep(0.01)
     except FileNotFoundError:
         return {}, ""
     except OSError as err:
@@ -261,27 +445,36 @@ def write_json(path, data, sync=True, mode=None):
 # after that it is ignored, with one log line, until the setting is reset in the WebUI. Rule, everywhere: the stored
 # value when the key is there, else a valid environment value, else the default. Modes that never seed (an image
 # built on this one) therefore keep the plain environment behaviour.
+# ENV_WINS=on turns this round, for a server without the WebUI: a variable with a valid value fixes its setting
+# (Settings.fixed). The stored value stays in the file, unused, and applies again when the variable is gone.
 #   {"version": 1, "values": {key: value}, "origin": {key: {"from": "template"|"webui", "raw", "at"}},
 #    "pin": {"state": "set", "salt", "hash", "iter", "from", "at", "ver"} | {"state": "off", ...}}
 # The file is mode 0600 (it holds the PIN's hash) and written whole under the flock data/.settings.lock.
 
 SETTINGS_DEFAULTS = {"backups_on": True, "backup_keep": 12, "backup_every": 60, "backup_compression": DEFAULT_STEP,
-                     "mods": [],
+                     "backup_threads": "auto", "backup_activity": True, "mods": [],
                      # The server settings (Settings tab: Updates, Game, Advanced). nebula_version "": the
-                     # newest; workers "auto", "game" or a number as text.
+                     # newest; workers "auto", "cpus:0-3,8-11" (these CPU threads), or from 1.1 "game" or a number as text.
                      "auto_update": True, "update_check_hours": 6, "nebula_version": "", "workers": "auto",
                      "steam_offline": True, "stop_wait": 90, "world_load_timeout_min": 30, "trash_days": 14,
-                     "steam_wait": 180, "extra_args": ""}
+                     "steam_wait": 180, "extra_args": "",
+                     # Important releases of the image: bin/dsp-notice looks twice a day, the page and the log say so.
+                     "update_notices": True,
+                     # The port players join on, as the header and the Server tab show it. The container cannot see
+                     # Docker's port mapping, so a host port other than 8469 is set here. WebUI only: no variable.
+                     "join_port": 8469}
 SETTINGS_ENV = {"backups_on": "BACKUP_KEEP", "backup_keep": "BACKUP_KEEP", "backup_every": "BACKUP_EVERY",
-                "backup_compression": "BACKUP_COMPRESSION", "mods": "MODS", "auto_update": "AUTO_UPDATE",
-                "update_check_hours": "UPDATE_CHECK_HOURS", "nebula_version": "NEBULA_VERSION",
+                "backup_compression": "BACKUP_COMPRESSION", "backup_threads": "BACKUP_THREADS",
+                "backup_activity": "BACKUP_ACTIVITY", "mods": "MODS",
+                "auto_update": "AUTO_UPDATE", "update_check_hours": "UPDATE_CHECK_HOURS", "nebula_version": "NEBULA_VERSION",
                 "workers": "WORKERS", "steam_offline": "STEAM_OFFLINE", "stop_wait": "STOP_WAIT",
                 "world_load_timeout_min": "WORLD_LOAD_TIMEOUT_MIN", "trash_days": "TRASH_DAYS",
-                "steam_wait": "STEAM_WAIT", "extra_args": "EXTRA_ARGS"}
+                "steam_wait": "STEAM_WAIT", "extra_args": "EXTRA_ARGS", "update_notices": "UPDATE_NOTICES"}
 SETTINGS_RANGE = {"backup_keep": (1, 1000), "backup_every": (0, 100000), "backup_compression": (0, 4),
                   "update_check_hours": (0, 720), "stop_wait": (5, 3600),
-                  "world_load_timeout_min": (0, 1440), "trash_days": (0, 100000), "steam_wait": (10, 3600)}
-SETTINGS_BOOL = ("backups_on", "auto_update", "steam_offline")
+                  "world_load_timeout_min": (0, 1440), "trash_days": (0, 100000), "steam_wait": (10, 3600),
+                  "join_port": (1, 65535)}
+SETTINGS_BOOL = ("backups_on", "auto_update", "steam_offline", "backup_activity", "update_notices")
 # Numbers that may have a fraction (hours: 0.5 is half an hour); the others are whole numbers.
 SETTINGS_FRACTION = ("update_check_hours",)
 # Read once when the game starts (server.sh): a change waits for the next restart of the server. The others apply
@@ -338,7 +531,15 @@ def setting_check(key, value):
         v = str(value).strip().lower() if isinstance(value, (str, int)) and not isinstance(value, bool) else None
         if v in ("auto", "game") or (v is not None and WORKERS_RE.fullmatch(v)):
             return True, v if v in ("auto", "game") else str(int(v))
-        return False, "auto, game or a whole number from 0 to 999"
+        cpus = cpu_list(v[5:]) if v is not None and v.startswith("cpus:") else None
+        if cpus:
+            return True, "cpus:" + cpu_list_text(cpus)
+        return False, "auto, or at least one CPU thread, as cpus:0-3,8-11"
+    if key == "backup_threads":
+        v = str(value).strip().lower() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+        if v == "auto" or (WORKERS_RE.fullmatch(v) and 1 <= int(v) <= THREADS_MAX):
+            return True, v if v == "auto" else str(int(v))
+        return False, f"auto or a whole number from 1 to {THREADS_MAX}"
     if key == "extra_args":
         if not isinstance(value, str) or len(value) > EXTRA_ARGS_MAX or not value.isprintable():
             return False, f"up to {EXTRA_ARGS_MAX} characters on one line"
@@ -357,23 +558,41 @@ def setting_check(key, value):
 ENV_TRUE, ENV_FALSE = ("on", "1", "true", "yes"), ("off", "0", "false", "no")
 
 
+def env_wins(env):
+    """ENV_WINS=on: the variables overrule the WebUI. Off by default: the 1.0 template put nine of them into every
+    install."""
+    return (env.get("ENV_WINS") or "").strip().lower() in ENV_TRUE
+
+
+def fixed_names(env):
+    """The variables that fix a setting now (ENV_WINS=on), by name, multiplayer ones last."""
+    s = Settings("/", env)
+    return list(dict.fromkeys([SETTINGS_ENV[k] for k in SETTINGS_ENV if s.fixed(k)[0]] + list(mp_fixed(env)[1].values())))
+
+
+def fixed_fail(name, var, **extra):
+    return Fail("fixed", f"{name} is set by {var} (ENV_WINS=on). Change or remove that variable, then start the "
+                "container again.", **extra)
+
+
 def setting_from_env(key, raw):
     """A template (environment) value: (True, value) when it is set and valid, else (False, None). Numbers out of
-    range are moved into it, as the scripts did before these settings moved to the WebUI."""
+    range are moved into it, as the scripts did before these settings moved to the WebUI. A setting without a
+    variable (SETTINGS_ENV) never has one."""
     raw = (raw or "").strip()
-    if not raw:
+    if not raw or key not in SETTINGS_ENV:
         return False, None
     if key == "mods":
         got = mods_list(raw)
         return got is not None, got
-    if key in ("auto_update", "steam_offline"):
+    if key in ("auto_update", "steam_offline", "backup_activity", "update_notices"):
         low = raw.lower()
         if key == "auto_update":  # as before: anything but off, 0, false or no is on
             return True, low not in ENV_FALSE
         return (True, low in ENV_TRUE) if low in ENV_TRUE + ENV_FALSE else (False, None)
     if key == "extra_args":  # tabs and line breaks split arguments too, as the scripts split them before
         raw = " ".join(raw.split())
-    if key in ("nebula_version", "workers", "extra_args"):
+    if key in ("nebula_version", "workers", "backup_threads", "extra_args"):
         ok, v = setting_check(key, raw)
         return (True, v) if ok else (False, None)
     try:
@@ -502,18 +721,52 @@ class Settings:
                 return True, v
         return False, None
 
+    def fixed(self, key):
+        """(True, value) when ENV_WINS is on and KEY's variable has a valid value: it overrules the WebUI's."""
+        raw = (self.env.get(SETTINGS_ENV.get(key, "")) or "").strip()
+        if not raw or not env_wins(self.env):
+            return False, None
+        if key == "auto_update" and raw.lower() not in ENV_TRUE + ENV_FALSE:  # setting_from_env takes any word for on
+            return False, None
+        return setting_from_env(key, raw)
+
+    def overruled_note(self, key, d):
+        """A log line when KEY's variable (ENV_WINS=on) gives another value than the stored one, as a list; a WARNING
+        when that means fewer backups, as the next one deletes those over the number."""
+        var, v = SETTINGS_ENV[key], self.fixed(key)[1]
+        raw = " ".join(self.env[var].split())
+        ok, cur = self.stored(d, key)
+        if key == "backups_on" and not v:
+            if (cur if ok else self.stored(d, "backup_keep")[0]) or raw.startswith("-"):
+                return [f"Settings: WARNING: {var}={raw} turns backups off, over the WebUI"]
+            return []
+        if not ok or cur == v:
+            return []
+        if key == "backups_on":
+            return [f"Settings: {var}={raw} turns backups on; they are off in the WebUI"]
+        text = f"{var}={raw} is used instead of the WebUI's {setting_text(key, cur)}"
+        if key == "backup_keep" and v < cur:
+            return [f"Settings: WARNING: {text}; the next backup deletes the older ones over that number"]
+        return [f"Settings: {text}"]
+
     def effective(self, key, d=None, warn=False):
-        """(value, where from: webui|template|default). WARN: one log line for a template value that is not valid."""
+        """(value, where from: env|webui|template|default; env: fixed by its variable). WARN: one log line for a
+        template value that is not valid."""
+        ok, v = self.fixed(key)
+        if ok:
+            return v, "env"
         d = self.read() if d is None else d
         ok, v = self.stored(d, key)
         if ok:
             return v, str((d["origin"].get(key) or {}).get("from") or "webui")
-        raw = (self.env.get(SETTINGS_ENV[key]) or "").strip()
+        raw = (self.env.get(SETTINGS_ENV.get(key, "")) or "").strip()
         ok, v = setting_from_env(key, raw)
         if ok:
             if warn and setting_env_note(key, raw):
                 log(setting_env_note(key, raw))
             return v, "template"
+        if raw and key == "update_notices":  # a word that is not known (disabled, never): rather no request
+            return False, "template"
         if warn and raw and key in ("backups_on", "backup_every", "backup_compression"):
             var = SETTINGS_ENV[key]
             if key == "backup_compression" and re.fullmatch(r"-?\d+", raw):
@@ -522,6 +775,15 @@ class Settings:
                 log(f"Backups: {var}={raw!r} is not a number; using {setting_text(key, SETTINGS_DEFAULTS[key])}")
         v = SETTINGS_DEFAULTS[key]
         return (list(v) if isinstance(v, list) else v), "default"
+
+    def notices_on(self):
+        """update_notices, but off when it cannot be told: a settings file that cannot be read may say off. A variable
+        that fixes it (ENV_WINS=on) needs no file."""
+        ok, v = self.fixed("update_notices")
+        if ok:
+            return v
+        d = self.read()
+        return not d.get("_unreadable") and self.effective("update_notices", d)[0]
 
     def values(self, d=None):
         d = self.read() if d is None else d
@@ -565,10 +827,10 @@ class Settings:
                     "template's values")
                 d = {"values": {}, "origin": {}}
                 for key in SETTINGS_DEFAULTS:  # the template's values, as at a first start
-                    ok, v = setting_from_env(key, self.env.get(SETTINGS_ENV[key]))
-                    if ok:
+                    ok, v = setting_from_env(key, self.env.get(SETTINGS_ENV.get(key, "")))
+                    if ok and not self.fixed(key)[0]:
                         d["values"][key] = v
-                        d["origin"][key] = {"from": "template", "raw": str(self.env.get(SETTINGS_ENV[key])).strip(),
+                        d["origin"][key] = {"from": "template", "raw": str(self.env.get(SETTINGS_ENV.get(key, ""))).strip(),
                                             "at": int(time.time())}
             r = change(d)
             d.pop("_unreadable", None)
@@ -580,8 +842,10 @@ class Settings:
 
     def seed(self):
         """Stores the template's value of every setting the file does not have yet (from: template). A stored value
-        that the template now contradicts stays, with one log line saying so."""
+        that the template now contradicts stays, with one log line saying so. With ENV_WINS=on a variable fixes its
+        setting instead and nothing is stored for it; one line names them all (never a value: some are passwords)."""
         lines = []
+        wins = env_wins(self.env)
 
         def go(d):
             now = int(time.time())
@@ -589,8 +853,24 @@ class Settings:
                 d["values"].pop(key, None)
                 d["origin"].pop(key, None)
             for key in SETTINGS_DEFAULTS:
-                var = SETTINGS_ENV[key]
+                var = SETTINGS_ENV.get(key, "")
                 raw = (self.env.get(var) or "").strip()
+                if self.fixed(key)[0]:
+                    if setting_env_note(key, raw):
+                        lines.append(setting_env_note(key, raw))
+                    lines.extend(self.overruled_note(key, d))
+                    continue
+                if wins and not raw and (d["origin"].get(key) or {}).get("from") == "template":
+                    ok, v = self.stored(d, key)
+                    if ok and v != SETTINGS_DEFAULTS[key]:  # kept on purpose: fewer backups or mods could cost progress
+                        lines.append(f"Settings: {var} is not set, so its value from an earlier start is still used: "
+                                     f"{setting_text(key, v)}. `dsp-backup settings reset {key}` in the container's "
+                                     f"console goes back to the default ({setting_text(key, SETTINGS_DEFAULTS[key])})")
+                if wins and raw:
+                    if key != "backup_keep":  # its variable is backups_on's too: 0 is valid there, the rest said there
+                        lines.append(f"Settings: {var}={raw!r} is not valid, so it sets nothing; using "
+                                     f"{setting_text(key, self.effective(key, d)[0])}")
+                    continue
                 ok, v = setting_from_env(key, raw)
                 present, cur = self.stored(d, key)
                 if not present:
@@ -608,6 +888,16 @@ class Settings:
                     lines.append(f"Settings: {var}={raw} in the template is ignored; the WebUI's value "
                                  f"{setting_text(key, cur)} is used ({where} tab, Use template value)")
         self.update(go)
+        lines += [f"Multiplayer: WARNING: {x}" for x in mp_fixed(self.env)[2]]
+        said = (self.env.get("ENV_WINS") or "").strip()
+        if wins:
+            lines.append("Settings: ENV_WINS=on; set by variables, over the WebUI: "
+                         + (", ".join(fixed_names(self.env)) or "none (no settings variable has a valid value)"))
+        elif said and said.lower() not in ENV_FALSE:
+            lines.append(f"Settings: ENV_WINS={said!r} is not on or off; the WebUI's values win")
+        unused = [] if wins else [n for n in MP_ENV_NAMES if (self.env.get(n) or "").strip()]
+        if unused:
+            lines.append(f"Settings: WARNING: {', '.join(unused)} set, but used only with ENV_WINS=on")
         for line in dict.fromkeys(lines):
             log(line)
         return lines
@@ -625,9 +915,9 @@ class Settings:
             if present and isinstance(d["origin"].get(key), dict) and d["origin"][key].get("at"):
                 o["at"] = d["origin"][key]["at"]
             origin[key] = o
-            raw = (self.env.get(SETTINGS_ENV[key]) or "").strip()
+            raw = (self.env.get(SETTINGS_ENV.get(key, "")) or "").strip()
             ok, ev = setting_from_env(key, raw)
-            env[key] = {"var": SETTINGS_ENV[key], "raw": raw, "valid": ok, "value": ev,
+            env[key] = {"var": SETTINGS_ENV.get(key, ""), "raw": raw, "valid": ok, "value": ev,
                         "differs": bool(present and ok and ev != v)}
         # The PIN is set in the WebUI only (Settings, Access); no template variable gives one.
         rec = d.get("pin") if isinstance(d.get("pin"), dict) else None
@@ -639,9 +929,16 @@ class Settings:
         started = started if isinstance(started, dict) else {}
         pending = [k for k in SETTINGS_RESTART if k in started and started[k] != values[k]]
         restart = read_json(self.data / ".restart-request.json") or None
-        return {"values": values, "origin": origin, "env": env,
+        # The CPU threads this container may use and the host has, and what the two "auto" settings give with them.
+        # quota: a CPU quota (docker --cpus) is what limits it, not the cpu set.
+        allowed, host, quota = cpus_allowed(self.env), cpus_host(self.env), cpu_quota_limits(self.env)
+        cpus = {"allowed": allowed, "host": host, "quota": quota, "workers_auto": workers_auto(allowed, host),
+                "backup_threads_auto": threads_for("auto", allowed, values["backup_compression"], quota),
+                "cores": cpu_cores(self.env), "isolated": cpu_isolated(self.env)}
+        fixed = {k: SETTINGS_ENV[k] for k in SETTINGS_DEFAULTS if origin[k]["from"] == "env"}
+        return {"values": values, "origin": origin, "env": env, "fixed": fixed,
                 "defaults": {k: (list(v) if isinstance(v, list) else v) for k, v in SETTINGS_DEFAULTS.items()},
-                "ranges": {k: list(v) for k, v in SETTINGS_RANGE.items()}, "pin": pin,
+                "ranges": {k: list(v) for k, v in SETTINGS_RANGE.items()}, "cpus": cpus, "pin": pin,
                 "mods_installed": installed or [],
                 "restart_needed": installed is not None and sorted(installed) != sorted(values["mods"]),
                 "restart_keys": list(SETTINGS_RESTART), "pending_restart": pending, "restart": restart}
@@ -658,7 +955,7 @@ class Settings:
             text = setting_shell(key, v)
             if key == "mods" and src == "default":
                 raw = (self.env.get("MODS") or "").strip()
-                if raw and mods_list(raw) is None:
+                if raw and mods_list(raw) is None and not env_wins(self.env):
                     text = raw
             if key == "workers" and src == "default":
                 text = ""
@@ -691,6 +988,9 @@ class Settings:
         for k in resets:
             if k not in SETTINGS_DEFAULTS or k in clean:
                 raise Fail("bad-request", f"cannot reset {k}")
+        for k in [*clean, *resets]:
+            if self.fixed(k)[0]:
+                raise fixed_fail(k, SETTINGS_ENV[k], key=k)
 
         def go(d):
             now = int(time.time())
@@ -760,7 +1060,8 @@ def read_header(path):
     """The header of a .dsv: {"complete", "version", "tick", "utc"}; None when it is not a save.
     complete: the length the game writes last (offset 6) equals the file's size. While the game writes, it is 0."""
     try:
-        with open(path, "rb") as f:
+        # Unbuffered: a buffered read of 64 bytes reads a whole buffer (128 KB on Python 3.14).
+        with open(path, "rb", buffering=0) as f:
             head = f.read(64)
             size = os.fstat(f.fileno()).st_size
     except OSError:
@@ -820,6 +1121,25 @@ def identity(header):
     return [header["utc"], header["tick"], header["size"]] if header else None
 
 
+def big_change(base, header):
+    """Whether a settled autosave (HEADER) is worth an extra backup (reason activity): compared with BASE, the
+    identity of the last backup (state last_identity: [save time, tick, size]), at least ACTIVITY_TICKS of play
+    went by (the tick only moves while the game runs, so a paused or empty server never counts) and the save grew or
+    shrank by at least ACTIVITY_CHANGE (building, or tearing down, a lot). Headers only: no file is read past its
+    first 64 bytes. Returns a short reason for the log, or "" (no extra backup; also when BASE is missing or newer,
+    as after an older save was loaded)."""
+    try:
+        _, tick0, size0 = (int(x) for x in base)
+    except (TypeError, ValueError):
+        return ""
+    played = header["tick"] - tick0
+    change = header["size"] - size0
+    if size0 <= 0 or played < ACTIVITY_TICKS or abs(change) < max(ACTIVITY_MIN_BYTES, size0 * ACTIVITY_CHANGE):
+        return ""
+    return (f"{played / 3600:.0f} min played, the save {'grew' if change > 0 else 'shrank'} "
+            f"{100 * abs(change) / size0:.0f}% since the last backup")
+
+
 def save_set(saves, stem):
     """The regular files of save STEM: STEM.dsv and every STEM.<something>, not those of a longer save name."""
     try:
@@ -852,13 +1172,50 @@ def by_time(saves, links=False, tmp=False):
     return [p for _, p in sorted(found, key=lambda x: x[0], reverse=True)]
 
 
+# At a stop Nebula writes _lastexit_ with its .server file (the players' mechas and inventories). When the game has shown
+# an error in this run (common on a headless server), the game then saves once more on its own as it closes
+# (GameMain.End: _autosave_errored), and by then Nebula has ended its session: that newer .dsv gets no .server, or
+# keeps an older one. Loading it would make every player new. So of the saves of one moment (this many game ticks and
+# seconds apart at most) the one with the newest .server is taken.
+SAME_MOMENT_TICKS = 60 * 60
+SAME_MOMENT_S = 15 * 60
+
+
+def with_players(newest, paths):
+    """NEWEST (the newest complete .dsv of PATHS), or, when it is _autosave_errored (no other save is written that way),
+    the save of the same moment whose .server file is newer."""
+    if newest.name != "_autosave_errored.dsv":
+        return newest
+    def facts(p):
+        try:
+            header, at = read_header(p), p.stat().st_mtime
+        except OSError:
+            return None
+        try:
+            server = p.with_name(p.name[:-4] + ".server").stat().st_mtime
+        except OSError:
+            server = 0
+        return (header, at, server) if header and header["complete"] else None
+    mine = facts(newest)
+    if mine is None:
+        return newest
+    best, best_server = newest, mine[2]
+    for p in paths:
+        f = facts(p) if p != newest else None
+        if (f and abs(f[0]["tick"] - mine[0]["tick"]) <= SAME_MOMENT_TICKS and abs(f[1] - mine[1]) <= SAME_MOMENT_S
+                and f[2] > best_server):
+            best, best_server = p, f[2]
+    return best
+
+
 def newest_save(saves):
     """The stem of the newest complete .dsv (a regular file, not a link), or "". An incomplete one (an exit save
-    cut short) is passed over, as pick_save does."""
-    for p in by_time(saves):
+    cut short) is passed over, and of one moment the one with the players is taken, as pick_save does."""
+    paths = by_time(saves)
+    for p in paths:
         header = read_header(p)
         if header and header["complete"]:
-            return p.name[:-4]
+            return with_players(p, paths).name[:-4]
     return ""
 
 
@@ -884,10 +1241,15 @@ def pick_save(saves):
     running when this is asked). Nothing is renamed or deleted: a broken file stays for a look, and the game's next save of that
     name (the exit save writes _lastexit_ anew) replaces it."""
     skipped = []
-    for p in by_time(saves, links=True, tmp=True):
+    paths = by_time(saves, links=True, tmp=True)
+    for p in paths:
         why = why_not(read_header(p))
         if not why:
-            return p.name[:-4], skipped
+            best = with_players(p, paths)
+            if best != p:
+                skipped.append((p.name[:-4], f"the game wrote it while closing, without the players; {best.name} is of "
+                                             "the same moment and has them"))
+            return best.name[:-4], skipped
         skipped.append((p.name[:-4], why))
     return "", skipped
 
@@ -897,8 +1259,11 @@ def keep_exit(saves):
     _lastexit_prev.*, so an exit save cut short cannot take the last good one with it (the game opens
     _lastexit_.dsv with FileMode.Create: truncated, then rewritten). A rename, not a copy or a hard link: no time, no
     room, and a hard link would be truncated with the file. Only a complete _lastexit_ is kept: an incomplete one
-    (an earlier stop cut short) leaves the _lastexit_prev there is. Returns a line for the log, or ""."""
+    (an earlier stop cut short) leaves the _lastexit_prev there is. The order (the other files of the older set go,
+    then the .dsv is renamed, then the rest) is what finish_exit knows a kill halfway by. Returns a line for the log,
+    or ""."""
     saves = Path(saves)
+    finish_exit(saves)
     dsv = saves / f"{LAST_EXIT}.dsv"
     if dsv.is_symlink() or not dsv.is_file():
         return ""
@@ -906,25 +1271,43 @@ def keep_exit(saves):
     if why:
         return f"Saves: {LAST_EXIT} is {why.split(':')[0]}; the earlier exit save stays as {LAST_EXIT_PREV}"
     files = save_set(saves, LAST_EXIT)
-    suffixes = {p.name[len(LAST_EXIT):] for p in files}
     for p in save_set(saves, LAST_EXIT_PREV):
-        if p.name[len(LAST_EXIT_PREV):] not in suffixes:
-            p.unlink()  # a file of the older set that the new one does not have (a mod since removed)
-    for p in sorted(files, key=lambda p: p.name == dsv.name):  # the .dsv last
+        if p.name != f"{LAST_EXIT_PREV}.dsv":
+            p.unlink()
+    for p in sorted(files, key=lambda p: p.name != dsv.name):  # the .dsv first
         os.replace(p, saves / (LAST_EXIT_PREV + p.name[len(LAST_EXIT):]))
     return ""
 
 
+def finish_exit(saves):
+    """After a keep_exit that was killed halfway (at the next start, before a save is picked): _lastexit_.dsv is
+    _lastexit_prev.dsv by now, and files of its set, such as the players' .server, still have the old name. They follow
+    it. A _lastexit_.* whose name _lastexit_prev has already, or that is newer than _lastexit_prev.dsv (more than a
+    mod needs to write its file after the .dsv), is of a later exit save that never got its .dsv, and stays."""
+    saves = Path(saves)
+    rest = save_set(saves, LAST_EXIT)
+    have = {p.name[len(LAST_EXIT_PREV):] for p in save_set(saves, LAST_EXIT_PREV)}
+    if (os.path.lexists(saves / f"{LAST_EXIT}.dsv") or ".dsv" not in have
+            or any(p.name[len(LAST_EXIT):] in have for p in rest)):
+        return
+    newest = (saves / f"{LAST_EXIT_PREV}.dsv").stat().st_mtime + 5  # as in write_backup's note
+    for p in rest:
+        if p.stat().st_mtime <= newest:
+            os.replace(p, saves / (LAST_EXIT_PREV + p.name[len(LAST_EXIT):]))
+
+
 def saving_now(saves, now=None):
-    """The game (or Nebula, or a mod) is in the middle of an autosave: its temporary files exist, or it is writing
-    _autosave_errored over in place (changed in the last minute and its header not complete yet)."""
+    """The game (or Nebula, or a mod) is in the middle of an autosave: it writes its temporary files (one that has not
+    changed for two minutes was left by a kill or a crash), or _autosave_errored over in place (changed in the last
+    minute and its header not complete yet)."""
+    now = time.time() if now is None else now
     try:
-        if any(Path(saves).glob("_autosave_tmp.*")):
+        if any(abs(now - m / 1e9) < 120 for _, _, m in signature(Path(saves).glob("_autosave_tmp.*"))):
             return True
         m = (Path(saves) / "_autosave_errored.dsv").stat().st_mtime
     except OSError:
         return False
-    if (time.time() if now is None else now) - m > 60:
+    if now - m > 60:
         return False
     header = read_header(Path(saves) / "_autosave_errored.dsv")
     return not (header and header["complete"])
@@ -939,6 +1322,23 @@ def signature(files):
         except OSError:
             out.append((p.name, -1, -1))
     return tuple(out)
+
+
+HALF_SAVED_S = 60
+
+
+def half_saved(folder, sig, now=None):
+    """An autosave is halfway: Nebula writes the .server file first and gives it its final name (_autosave_0.server)
+    before the game even begins with the .dsv, so until the game is done the .server is newer than the .dsv next to
+    it and belongs to another save. Or the .dsv has its final name and another file is still to follow. SIG: the
+    signature of the set. Only for a minute after the last of these writes: a set that stays like that (a crash) is
+    what there is."""
+    tmp = {n: m for n, _, m in signature(Path(folder).glob("_autosave_tmp.*"))}
+    server = max((m for n, _, m in sig if n.endswith(".server")), default=0)
+    dsv = max((m for n, _, m in sig if n.endswith(".dsv")), default=0)
+    if server <= dsv + 5e9 and (not tmp or "_autosave_tmp.dsv" in tmp):
+        return False
+    return abs((time.time() if now is None else now) - max(server, *tmp.values(), 0) / 1e9) < HALF_SAVED_S
 
 
 class Settle:
@@ -993,7 +1393,8 @@ def backup_name(reason, stem, when=None):
 
 
 def entries(folder):
-    """Our backups in FOLDER, newest first: [(name without .tar.zst, path, reason, time text)]."""
+    """Our backups in FOLDER: [(name without .tar.zst, path, reason, time text)], by the time in their names, latest
+    first. Which one is the newest is another question: entry_order."""
     out = []
     try:
         for p in Path(folder).iterdir():
@@ -1006,47 +1407,141 @@ def entries(folder):
     return sorted(out, key=lambda e: (e[3], e[0]), reverse=True)
 
 
-def entry_time(entry):
+ZONES_S = 27 * 3600  # two time zones are at most 26 hours apart
+WRITE_S = 2 * 3600  # longer than a backup takes to write (a large save at the strongest level: over an hour)
+
+
+def entry_meta(entry):
+    """A backup's record: the small one next to it, or a plain backup's own backup.json; {} when there is none."""
+    path = entry[1]
+    return read_json_checked(meta_path(path))[0] or (read_json_checked(path / "backup.json")[0] if path.is_dir() else {})
+
+
+def created_time(meta):
+    """"created" in a backup's record META, in seconds since 1970, or None."""
+    try:
+        return datetime.datetime.strptime(meta["created"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def name_time(entry):
+    """The time in a backup's name, read as the container's local time of today (0: it is none)."""
     try:
         return time.mktime(time.strptime(entry[3], "%Y-%m-%d_%H-%M-%S"))
-    except ValueError:
+    except (ValueError, OverflowError):
         return 0.0
+
+
+def entry_time(entry, meta=None):
+    """When a backup was written, in seconds since 1970. Not from its name when there is better: that has the
+    container's local time, which another time zone or the end of summer time puts hours off. "created" in its
+    record; 1.0 has no record next to an archive: the file's own time (of a folder whose record is damaged, its oldest
+    file's), as long as it can be the name's in some time zone. But not when it is more than WRITE_S after the name: a
+    copy made without its times has such a one. (Written in a zone further west it has too; then the name puts it some
+    hours too early, which leaves it older than all that came later.) META: its record, when it was read already."""
+    meta = entry_meta(entry) if meta is None else meta
+    created, named = created_time(meta), name_time(entry)
+    if created is not None:
+        return created
+    try:
+        files = list(entry[1].iterdir()) if entry[1].is_dir() else [entry[1]]
+        written = min((p.stat().st_mtime for p in files), default=named)
+    except OSError:
+        return named
+    return written if -ZONES_S < written - named < WRITE_S else named
+
+
+def entry_order(entry, meta=None):
+    """What "newest" goes by (newest_first): "order" in the record (see next_backup), else its time."""
+    meta = entry_meta(entry) if meta is None else meta
+    return good_order(meta.get("order")) or entry_time(entry, meta)
+
+
+def newest_first(have):
+    """The backups HAVE (entries), newest first, wherever that matters: by entry_order. Once a clock was ahead the orders
+    stay ahead of the time. So one without an order (1.1.0 ran again, or its record is lost) that was written later than
+    another one counts as newer, whatever that one's order: its time is after the other one's "clock" and "seen"
+    (next_backup), or only after "seen" when that clock was ahead: a later backup has an earlier one. Without those that
+    are gone by now (another process deletes too): their record could not be read, so they would take the place of one
+    that is there (prune)."""
+    metas = [(e, entry_meta(e)) for e in have]
+    known, earliest = [], float("inf")  # [(time, order)]: what is later than the time was written after that one
+    places = [tuple(good_order(m.get(k)) for k in ("order", "clock", "seen")) for _, m in metas]
+    for order, clock, seen in sorted(places, reverse=True):
+        if order and clock:
+            seen += 1  # another file system may keep the time of a file less exactly
+            known.append((seen if clock > earliest else max(clock, seen), order))
+            earliest = min(earliest, clock)
+
+    def rank(x):
+        e, meta = x
+        order = entry_order(e, meta)
+        if good_order(meta.get("order")):
+            return order, 0, 0, e[0]
+        return max([order] + [o for t, o in known if t < order]), 1, order, e[0]
+    ranked = [e for e, _ in sorted(metas, key=rank, reverse=True)]
+    return [e for e in ranked if os.path.lexists(e[1])]
+
+
+def good_order(order):
+    return float(order) if isinstance(order, (int, float)) and 0 < order < 1e12 else 0.0
+
+
+def next_backup(cfg, reason, stem):
+    """(name, {order, clock, seen}: its place among the others, for its record) of a backup written now. The name is one no
+    backup of this save has (a clock that went back comes by the same second again). The order is the time, but always
+    after every backup there is: with a clock that went back, or was ahead before, the new one still counts as the newest
+    (prune). After a change of the backups folder the ones before count too, here for "Move them here" later: those still
+    in the old folder, for their names and order, and the last order in the backup state. Clock: the time by this clock;
+    seen: that of the latest backup without an order there is (0: none). They tell whether one without an order was written
+    before this one or after it (newest_first)."""
+    have, now = own_entries(cfg) + own_entries_left(cfg), time.time()
+    taken, when = {e[0] for e in have}, now
+    while backup_name(reason, stem, when) in taken:
+        when += 1
+    order = round(max([now, good_order(state_read(cfg).get("last_order")) + 1] + [entry_order(e) + 1 for e in have]), 3)
+    seen = max([entry_time(e, m) for e, m in ((e, entry_meta(e)) for e in have) if not good_order(m.get("order"))], default=0)
+    state_write(cfg, last_order=order)
+    return backup_name(reason, stem, when), {"order": order, "clock": now, "seen": seen}
 
 
 def root_world(cfg, entry):
     """The world a backup in the root of the backups folder belongs to: the world made from the 1.0 saves when it was
     written before that migration; "" (unknown) when there was no migration, or when it is newer (an older version,
-    run again after a switch, backed up whatever world was in the Save folder there)."""
+    run again after a switch, backed up whatever world was in the Save folder there). Without a record the file's time or
+    the name's, whichever is earlier: a copy made after the migration, without its times, is still of that world."""
     if not cfg.legacy_world:
         return ""
-    if cfg.migrated_at is not None and entry_time(entry) >= cfg.migrated_at:
-        return ""
+    if cfg.migrated_at is not None:
+        created = created_time(entry_meta(entry))
+        if (min(entry_time(entry, {}), name_time(entry)) if created is None else created) >= cfg.migrated_at:
+            return ""
     return cfg.legacy_world
 
 
 def own_entries(cfg):
-    """The backups of this world, newest first: its own folder, plus the 1.0 backups (in the root of the backups
-    folder) written before the migration, when this is the world made from them (main). With worlds off (no
+    """The backups of this world, newest first (entry_order): its own folder, plus the 1.0 backups (in the root of the
+    backups folder) written before the migration, when this is the world made from them (main). With worlds off (no
     world), the root folder is this one."""
     have = entries(cfg.backups)
     if cfg.world:
         legacy = [e for e in entries(cfg.backup_root) if root_world(cfg, e) == cfg.world]
-        if legacy:
-            have = sorted(have + legacy, key=lambda e: (e[3], e[0]), reverse=True)
-    return have
+        have += legacy
+    return newest_first(have)
 
 
 def all_entries(cfg):
     """Every backup: [(world, legacy, entry)], newest first. legacy: in the root of the folder (1.0); its world is ""
     when it is not known (see root_world): those are only restored as a new world, and never pruned."""
-    out = [(root_world(cfg, e), True, e) for e in entries(cfg.backup_root)]
+    out = {e[1]: (root_world(cfg, e), True, e) for e in entries(cfg.backup_root)}
     try:
         subs = sorted(p for p in cfg.backup_root.iterdir() if p.is_dir() and WORLD_ID.fullmatch(p.name))
     except OSError:
         subs = []
     for d in subs:
-        out += [(d.name, False, e) for e in entries(d)]
-    return sorted(out, key=lambda x: (x[2][3], x[2][0]), reverse=True)
+        out.update({e[1]: (d.name, False, e) for e in entries(d)})
+    return [out[e[1]] for e in newest_first(x[2] for x in out.values())]
 
 
 def meta_path(path):
@@ -1065,21 +1560,104 @@ def size_of(path):
         return 0
 
 
-def prune(cfg):
-    """Keeps the newest BACKUP_KEEP of start/hourly/restore and the newest update backup; deletes the rest of ours."""
-    kept, update_kept, gone = 0, False, []
+def asked_for(cfg):
+    """The name of the backup of the running save that a restore was asked of and waits for its turn, or ""."""
+    req = Worlds(cfg).request() or {}
+    return str(req.get("backup") or "").split("/")[-1] if req.get("action") == "restore" else ""
+
+
+@contextlib.contextmanager
+def being_read(path):
+    """While the backup PATH is read: a backup that is written meanwhile, by whatever process, does not delete it
+    (delete_lock). SystemExit when one just did. A file system without locks goes without."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        raise SystemExit(f"Backups: {path.name} was deleted meanwhile (Backups to keep)")
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        except OSError:
+            pass
+        if not os.path.lexists(path):
+            raise SystemExit(f"Backups: {path.name} was deleted meanwhile (Backups to keep)")
+        yield
+    finally:
+        os.close(fd)
+
+
+def delete_lock(path):
+    """The open lock of a backup that is to be deleted (-1: it cannot be locked), or None when it is being read
+    (being_read) or gone already."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return -1
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError:
+        pass
+    return fd
+
+
+def prune(cfg, spare=()):
+    """Keeps the newest BACKUP_KEEP of start/hourly/restore/manual, the newest update backup and the newest
+    ACTIVITY_KEEP activity ones (not counted in BACKUP_KEEP); deletes the rest of ours. SPARE (paths), and the backup
+    a restore was asked of that waits for its turn, stay this time even when they are over the number, and so does one that
+    is being read."""
+    asked = asked_for(cfg)
+    kept, update_kept, activity_kept, gone = 0, False, 0, []
     # Per world: one world's hourly backups never push out another's.
     for name, path, reason, _ in own_entries(cfg):
         if reason == "update" and not update_kept:
             update_kept = True
             continue
-        if reason != "update" and kept < cfg.keep:
+        if reason == "activity":
+            if activity_kept < ACTIVITY_KEEP:
+                activity_kept += 1
+                continue
+        elif reason != "update" and kept < cfg.keep:
             kept += 1
             continue
-        shutil.rmtree(path) if path.is_dir() else path.unlink()
+        if path in spare or name == asked:
+            continue
+        lock = delete_lock(path)
+        if lock is None:
+            continue
+        try:
+            if path.is_dir():  # renamed first: a delete that is cut short leaves no half backup that looks like a whole one
+                half = path.with_name(f".{path.name}.partial")
+                shutil.rmtree(half, ignore_errors=True)
+                os.replace(path, half)
+                rmtree_open(half)
+            else:
+                path.unlink()
+        except FileNotFoundError:
+            pass  # another process that deletes too was faster (it had the lock until just before)
+        finally:
+            if lock >= 0:
+                os.close(lock)
         meta_path(path).unlink(missing_ok=True)
         gone.append(name)
     return gone
+
+
+ROOM_BACK_S = 10  # an Unraid user share (FUSE) gives the room of a deleted backup back a moment later
+
+
+def rmtree_open(folder):
+    """Deletes FOLDER. On an Unraid user share (FUSE) a file that somebody has open stays in it until it is closed, and the
+    folder with it: that is no failure, the next start takes the rest (clear_partials, recover)."""
+    try:
+        shutil.rmtree(folder)
+    except OSError as err:
+        if err.errno != errno.ENOTEMPTY:
+            raise
 
 
 def free_bytes(path):
@@ -1117,14 +1695,35 @@ def space_warning(cfg, dsv_size, free=None):
     mine = {e[1] for e in own_entries(cfg)}
     every = [e[2][1] for e in all_entries(cfg)]
     others = sum(size_of(p) for p in every if p not in mine)
-    total = cfg.keep * one + others
+    extra = ACTIVITY_KEEP if getattr(cfg, "activity", False) and cfg.every else 0
+    total = (cfg.keep + extra) * one + others
     ours = sum(size_of(p) for p in every)
     free = free_bytes(cfg.backups) if free is None else free
     if free + ours - total >= min(WARN_FREE, (free + ours) / 2):
         return ""
-    return (f"Backups: {cfg.keep} backups of about {human(one)}" + (f" plus {human(others)} of other saves" if others else "")
+    return (f"Backups: {cfg.keep} backups" + (f" (and {extra} after big changes)" if extra else "") + f" of about {human(one)}"
+            + (f" plus {human(others)} of other saves" if others else "")
             + f" need about {human(total)}; the backups disk has "
             f"{human(free)} free. Keep fewer, or point Backups at a bigger disk.")
+
+
+def backups_floor(total):
+    """The free room a backups disk of TOTAL bytes always keeps: a tenth of it, at least 1 GB, at most 10 GB."""
+    return min(WARN_FREE, max(BACKUP_DISK_MIN, (total or 0) / 10))
+
+
+def saves_floor(dsv_size):
+    """The free room the disk the game saves to always keeps: 5 GB, or twice the save."""
+    return max(SAVE_DISK_MIN, 2 * dsv_size)
+
+
+def backup_reserve(cfg, total):
+    """What room_for keeps free on the backups disk (TOTAL bytes) for the running save, for the WebUI's estimate."""
+    if not same_disk(cfg.backup_root, cfg.saves):
+        return int(backups_floor(total))
+    stem = newest_save(cfg.saves)
+    header = read_header(cfg.saves / f"{stem}.dsv") if stem else None
+    return int(max(backups_floor(total), saves_floor(header["size"] if header else 0)))
 
 
 def room_for(cfg, size, dsv_size, free_saves=None, free_backups=None, disk_backups=None):
@@ -1135,12 +1734,11 @@ def room_for(cfg, size, dsv_size, free_saves=None, free_backups=None, disk_backu
         free_b, disk_backups = free_bytes(cfg.backups), disk_bytes(cfg.backups)
     else:
         free_b = free_backups
-    floor = min(WARN_FREE, max(BACKUP_DISK_MIN, (disk_backups or 0) / 10))
-    if free_b - size < floor:
+    if free_b - size < backups_floor(disk_backups):
         return f"the backups disk has only {human(free_b)} free"
     if free_saves is not None or same_disk(cfg.backups, cfg.saves):
         free_s = free_b if free_saves is None else free_saves
-        need = max(SAVE_DISK_MIN, 2 * dsv_size)
+        need = saves_floor(dsv_size)
         if free_s - size < need:
             return f"it would leave less than {human(need)} free on the disk the game saves to"
     return ""
@@ -1217,14 +1815,83 @@ class Sink(io.RawIOBase):
         self.synced = self.n
 
 
-def open_set(files):
-    """Opens every file of a set at once; [(name, file, stat)]."""
+LEFT = []  # compressors given up halfway: their threads may still be at work, so the process ends at once (finish)
+
+
+class Packer:
+    """The zstd stream of an archive, compressed on THREADS threads and written to SINK. zstd's own calls run on a
+    thread of ours: one can take many seconds (strong levels, several threads), and Python only acts on a stop
+    request between two calls, so the main thread has to be free for it. Every thread is started by the worker after
+    lower_priority, so all of them have its priority."""
+
+    def __init__(self, sink, level, threads=1):
+        P = zstd.CompressionParameter
+        options = {P.compression_level: level, P.checksum_flag: 1}
+        threads = min(threads, P.nb_workers.bounds()[1])  # 0 when this zstd was built without threads
+        if threads > 1:
+            options[P.nb_workers] = threads
+        self.sink, self.z = sink, zstd.ZstdCompressor(options=options)
+        self.pool = concurrent.futures.ThreadPoolExecutor(1)
+        self.given_up = False
+
+    def write(self, b):
+        if self.given_up:  # tarfile hands over its last piece also when the backup failed
+            return len(b)
+        self.sink.write(self.pool.submit(self.z.compress, b).result())
+        return len(b)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, *_):
+        LEFT.append(self)  # until the end is written: a stop may come during these last pieces too
+        if kind is None:
+            self.sink.write(self.pool.submit(self.z.flush).result())
+            LEFT.remove(self)
+        self.pool.shutdown(wait=False)
+        return False
+
+
+def finish(code):
+    """Ends the process with CODE. After a backup that was stopped: at once, without waiting for the pieces its
+    threads still compress (freeing the compressor would)."""
+    if LEFT:
+        for f in (sys.stdout, sys.stderr):
+            try:
+                f.flush()
+            except (OSError, ValueError):
+                pass
+        os._exit(code or 0)
+    sys.exit(code)
+
+
+def same_file(st, path):
+    """PATH is the file with the stat ST: the same size, and the same file on the disk or the same time."""
+    try:
+        now = path.stat()
+    except OSError:
+        return False
+    return now.st_size == st.st_size and (os.path.samestat(now, st) or now.st_mtime_ns == st.st_mtime_ns)
+
+
+def open_set(files, live=False):
+    """Opens every file of a set at once; [(name, file, stat)]. Stop when they are not one whole save: the game renamed its
+    autosaves after they were listed or the first was opened (the names lead to other files now, or there is one
+    more), or, with LIVE (the game may be running), it is halfway through one (half_saved). The very same file with
+    another time is fine: some network disks give the time of an open file and of its name differently, and a write
+    is seen at the end (unchanged)."""
     out = []
+    folder, stem = files[0].parent, next(p.name[:-len(".dsv")] for p in files if p.name.endswith(".dsv"))
     try:
         for p in files:
             f = open(p, "rb")
             out.append((p.name, f, os.fstat(f.fileno())))
-    except OSError:
+        sig = tuple((n, st.st_size, st.st_mtime_ns) for n, _, st in out)
+        # In this order: what is renamed after the first look is seen by the second.
+        half, now = live and half_saved(folder, sig), {p.name: p for p in save_set(folder, stem)}
+        if half or now.keys() != {n for n, _, _ in out} or not all(same_file(st, now[n]) for n, _, st in out):
+            raise Stop("the save changed before it was read")
+    except (OSError, Stop):
         for _, f, _ in out:
             f.close()
         raise
@@ -1243,10 +1910,10 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
     """Writes one backup of FILES (a save set). Returns (name, size). Raises Stop when it was stopped or a file
     changed while it was read; nothing of it is left then. EXPECT: the header identity the set must still have."""
     cfg.backups.mkdir(parents=True, exist_ok=True)
-    name = backup_name(reason, stem)
+    name, place = next_backup(cfg, reason, stem)
     final = cfg.backups / (name + (".tar.zst" if cfg.level is not None else ""))
     partial = cfg.backups / f".{final.name}.partial"
-    opened = open_set(files)
+    opened = open_set(files, live=bool(pause))
     try:
         dsv = next((f for n, f, _ in opened if n == f"{stem}.dsv"), None)
         header = read_header(f"/proc/self/fd/{dsv.fileno()}") if dsv else None
@@ -1255,7 +1922,8 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
         if expect is not None and identity(header) != expect:
             raise Stop("the save changed before it was read")
         meta = {"created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "reason": reason, "stem": stem, "world": cfg.world, "compression": cfg.step, "zstd_level": cfg.level,
+                **place, "reason": reason, "stem": stem, "world": cfg.world,
+                "compression": cfg.step, "zstd_level": cfg.level,
                 "game_version": header["version"] if header else "", "game_tick": header["tick"] if header else None,
                 "saved_utc_ticks": header["utc"] if header else None, "files": {}}
         meta.update(extra or {})
@@ -1263,6 +1931,15 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
         dsv_st = next((st for n, _, st in opened if n == f"{stem}.dsv"), None)
         if server and dsv_st and not (dsv_st.st_mtime - 600 <= server.st_mtime <= dsv_st.st_mtime + 5):
             meta["note"] = "the .server file may belong to another save than the .dsv"
+
+        def record(**more):
+            try:
+                write_json(meta_path(final), {**{k: v for k, v in meta.items() if k != "files"}, **more})
+            except OSError:
+                pass
+        # The small record is there before the backup is: without its order (a disk that is full at the end, a kill) it
+        # could be taken for an old one (prune).
+        record()
         if cfg.level is None:
             shutil.rmtree(partial, ignore_errors=True)
             partial.mkdir()
@@ -1281,30 +1958,30 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
         else:
             with open(partial, "wb") as out:
                 sink = Sink(out)
-                P = zstd.CompressionParameter
-                with zstd.ZstdFile(sink, "w", options={P.compression_level: cfg.level, P.checksum_flag: 1}) as z:
-                    with tarfile.open(fileobj=z, mode="w|", format=tarfile.PAX_FORMAT, copybufsize=CHUNK) as tar:
-                        for n, f, st in opened:
-                            info = tarfile.TarInfo(n)
-                            info.size, info.mtime, info.mode = st.st_size, int(st.st_mtime), 0o644
-                            src = Source(f, st.st_size, rate, pause, st)
-                            tar.addfile(info, src)
-                            meta["files"][n] = {"size": st.st_size, "sha256": src.sha.hexdigest()}
-                        changed = unchanged(opened)
-                        if changed:
-                            raise Stop(f"{changed} changed while it was read")
-                        data = (json.dumps(meta, indent=1) + "\n").encode()
-                        info = tarfile.TarInfo("backup.json")
-                        info.size, info.mtime, info.mode = len(data), int(time.time()), 0o644
-                        tar.addfile(info, io.BytesIO(data))
+                with Packer(sink, cfg.level, cfg.threads) as z:
+                    # bufsize: with tarfile's own 10 kB pieces every chunk is copied hundreds of times.
+                    with tarfile.open(fileobj=z, mode="w|", format=tarfile.PAX_FORMAT, bufsize=CHUNK,
+                                      copybufsize=CHUNK) as tar:
+                        try:
+                            for n, f, st in opened:
+                                info = tarfile.TarInfo(n)
+                                info.size, info.mtime, info.mode = st.st_size, int(st.st_mtime), 0o644
+                                src = Source(f, st.st_size, rate, pause, st)
+                                tar.addfile(info, src)
+                                meta["files"][n] = {"size": st.st_size, "sha256": src.sha.hexdigest()}
+                            changed = unchanged(opened)
+                            if changed:
+                                raise Stop(f"{changed} changed while it was read")
+                            data = (json.dumps(meta, indent=1) + "\n").encode()
+                            info = tarfile.TarInfo("backup.json")
+                            info.size, info.mtime, info.mode = len(data), int(time.time()), 0o644
+                            tar.addfile(info, io.BytesIO(data))
+                        except BaseException:
+                            z.given_up = True
+                            raise
                 sink.sync()
         os.replace(partial, final)
-        try:
-            small = {k: v for k, v in meta.items() if k != "files"}
-            small["size"] = size_of(final)
-            write_json(meta_path(final), small)
-        except OSError:
-            pass
+        record(size=size_of(final))
         try:
             fd = os.open(cfg.backups, os.O_RDONLY)
             os.fsync(fd)
@@ -1317,6 +1994,8 @@ def write_backup(cfg, reason, stem, files, rate=0, pause=None, expect=None, extr
             shutil.rmtree(partial, ignore_errors=True)
         else:
             partial.unlink(missing_ok=True)
+        if not final.exists():
+            meta_path(final).unlink(missing_ok=True)
         raise
     finally:
         for _, f, _ in opened:
@@ -1328,7 +2007,7 @@ def stage_copy(files, folder, rate=0, pause=None):
     paused while the game saves, stopped when a file changes), with the files' times kept. Returns the copies."""
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir()
-    opened = open_set(files)
+    opened = open_set(files, live=bool(pause))
     try:
         out = []
         for n, f, st in opened:
@@ -1364,12 +2043,27 @@ def state_write(cfg, **fields):
         pass
 
 
-def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False):
+def note_skip(cfg, reason, why):
+    """A backup of REASON was skipped (no room, the folder, a write error): no extra backups until one works again
+    (activity_held), and "skipped" for the WebUI (dsp-web backup_skipped): the first one since the last backup that
+    worked, the latest one and its reason. An extra backup (activity) that is skipped is no backup that was due."""
+    cfg.last_skip, more = why, {}
+    if reason != "activity":
+        now, old = time.time(), state_read(cfg).get("skipped")
+        since = good_order(old.get("since")) if isinstance(old, dict) else 0
+        more["skipped"] = {"since": since or now, "at": now, "why": why}
+    state_write(cfg, activity_held=True, **more)
+
+
+def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False, spare=None):
     """One backup of save STEM with every check: room on the disks, the archive, the record, the prune.
     STAGE (the keeper's worker, for a save the game writes over in place): at compression 1 and above the set is
     copied into the backups folder first and compressed from that copy (room for both is checked).
+    SPARE: a backup (its path) that is not deleted after this one: the one a restore is about to read.
     Returns the backup's name, or "" when it was skipped."""
     cfg.last_skip = ""
+    while pause and half_saved(cfg.saves, signature(save_set(cfg.saves, stem))):
+        time.sleep(1)
     files = save_set(cfg.saves, stem)
     dsv = cfg.saves / f"{stem}.dsv"
     if dsv not in files:
@@ -1389,13 +2083,19 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False):
         cfg.backups.mkdir(parents=True, exist_ok=True)
         extra_room = sum(p.stat().st_size for p in files) if staged else 0
         why = room_for(cfg, estimate_one(cfg, dsv_size) + extra_room, dsv_size)
+        # Backups to keep may be lower than when these were made: what is over it goes now, or it would never go.
+        if why and cfg.on and (gone := prune(cfg, (spare,))):
+            log(f"Backups: removed {len(gone)} older (keeping {cfg.keep}), as {why}")
+            until = time.monotonic() + ROOM_BACK_S
+            while (why := room_for(cfg, estimate_one(cfg, dsv_size) + extra_room, dsv_size)) and time.monotonic() < until:
+                time.sleep(0.2)
     except OSError as err:
         log(f"Backups: cannot use the backups folder {cfg.backups} ({err.strerror or err}); no backup of {stem}.")
-        cfg.last_skip = f"cannot use the backups folder ({err.strerror or err})"
+        note_skip(cfg, reason, f"cannot use the backups folder ({err.strerror or err})")
         return ""
     if why:
         log(f"Backups: skipped a backup of {stem}: {why}.")
-        cfg.last_skip = why
+        note_skip(cfg, reason, why)
         return ""
     t0 = time.monotonic()
     folder = cfg.backups / f".stage-{stem}.partial" if staged else None
@@ -1411,14 +2111,22 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False):
     except OSError as err:
         # A full or read-only disk, a folder with the wrong owner: one line, not a traceback; nothing is left.
         log(f"Backups: no backup of {stem} this time: {err.strerror or err} ({cfg.backups}).")
-        cfg.last_skip = f"{err.strerror or err}"
+        note_skip(cfg, reason, f"{err.strerror or err}")
         return ""
     finally:
         if folder is not None:
             shutil.rmtree(folder, ignore_errors=True)
-    state_write(cfg, last_identity=identity(header), last_name=name, last_at=time.time())
-    gone = prune(cfg)
-    saved = f", {100 - 100 * size / max(1, sum(p.stat().st_size for p in files)):.0f}% smaller" if cfg.level is not None else ""
+    # last_timed_at: the keeper's timed backups count from it; an activity backup does not push them back.
+    # activity_held, skipped: see note_skip.
+    timed = {} if reason == "activity" else {"last_timed_at": time.time()}
+    state_write(cfg, last_identity=identity(header), last_name=name, last_at=time.time(), activity_held=False, skipped=None,
+                **timed)
+    gone = prune(cfg, (cfg.backups / name, spare))
+    try:
+        whole = sum(p.stat().st_size for p in files)
+    except OSError:
+        whole = 0  # the game has replaced one of them meanwhile
+    saved = f", {100 - 100 * size / whole:.0f}% smaller" if cfg.level is not None and whole else ""
     log(f"Backups: {name} ({human(size)}{saved}, {time.monotonic() - t0:.0f} s)"
         + (f"; removed {len(gone)} older" if gone else ""))
     return name
@@ -1445,11 +2153,9 @@ def find(cfg, name):
     return find_entry(cfg, name)[2][1]
 
 
-SAFE_MEMBER = re.compile(r"[A-Za-z0-9 _.()+,'&!#@-]{1,200}")
-
-
 def safe_name(n):
-    return bool(SAFE_MEMBER.fullmatch(n)) and n not in (".", "..") and not n.startswith(".") and "/" not in n
+    """A plain file name, in any language: no folder, not hidden, no control characters."""
+    return 1 <= len(n) <= 200 and n.isprintable() and "/" not in n and "\\" not in n and not n.startswith(".")
 
 
 class Discard:
@@ -1512,20 +2218,37 @@ class Throttled:
         self.f.close()
 
 
+class Damaged(SystemExit):
+    """A backup that is not what was written when it was made."""
+
+
 def unpack(cfg, path, dest, rate=0, pause=None):
+    """unpack_it, with the backup safe from being deleted meanwhile."""
+    with being_read(path):
+        return unpack_it(cfg, path, dest, rate, pause)
+
+
+def unpack_it(cfg, path, dest, rate, pause):
     """Unpacks a backup into DEST (a new, empty folder) and checks it; with DEST None it only checks. Returns its
     backup.json. Refuses anything but plain files with plain names; every file must match its size and sha256.
     RATE: read at most that many bytes/s (verify, and restores while the game runs); PAUSE(): wait while it is true
-    (the game writing a save). What is written is synced and dropped from the page cache every 64 MB."""
+    (the game writing a save). What is written is synced and dropped from the page cache every 64 MB.
+    A folder that is whole but for files that Windows or macOS put into it (Thumbs.db, .DS_Store): refused, not Damaged."""
     target = (lambda n: Paced(open(Path(dest) / n, "xb"))) if dest is not None else (lambda n: Discard())
-    meta = None
+    meta, hidden, folder = None, [], path.is_dir()
     seen = {}
-    if path.is_dir():
+    if folder:
         for p in sorted(path.iterdir()):
-            if not safe_name(p.name) or p.is_symlink() or not p.is_file():
-                raise SystemExit(f"Backups: {path.name} holds something that is not a plain file: {p.name!r}")
+            if not stat.S_ISREG(os.lstat(p).st_mode):  # OSError when it cannot be told (no permission)
+                raise Damaged(f"Backups: {path.name} holds something that is not a plain file: {p.name!r}")
+            if not safe_name(p.name):
+                hidden.append(p.name)  # never read nor unpacked
+                continue
             if p.name == "backup.json":
-                meta = json.loads(p.read_text())
+                try:
+                    meta = json.loads(p.read_text())
+                except ValueError as err:
+                    raise Damaged(f"Backups: {path.name} is damaged (backup.json: {err})")
                 continue
             h = hashlib.sha256()
             with open(p, "rb") as raw, target(p.name) as out:
@@ -1542,13 +2265,13 @@ def unpack(cfg, path, dest, rate=0, pause=None):
                     tarfile.open(fileobj=z, mode="r|") as tar:
                 for m in tar:
                     if not m.isreg() or not safe_name(m.name):
-                        raise SystemExit(f"Backups: {path.name} holds something that is not a plain file: {m.name!r}")
+                        raise Damaged(f"Backups: {path.name} holds something that is not a plain file: {m.name!r}")
                     src = tar.extractfile(m)
                     if m.name == "backup.json":
                         meta = json.loads(src.read(1 << 20))
                         continue
                     if m.name in seen:
-                        raise SystemExit(f"Backups: {path.name} holds {m.name} twice")
+                        raise Damaged(f"Backups: {path.name} holds {m.name} twice")
                     h, n = hashlib.sha256(), 0
                     with target(m.name) as out:
                         while chunk := src.read(CHUNK):
@@ -1557,15 +2280,21 @@ def unpack(cfg, path, dest, rate=0, pause=None):
                             out.write(chunk)
                     seen[m.name] = (n, h.hexdigest())
         except (tarfile.TarError, zstd.ZstdError, EOFError, ValueError) as err:
-            raise SystemExit(f"Backups: {path.name} is damaged ({err})")
+            raise Damaged(f"Backups: {path.name} is damaged ({err})")
     if not isinstance(meta, dict) or not isinstance(meta.get("files"), dict):
-        raise SystemExit(f"Backups: {path.name} has no readable backup.json")
+        raise Damaged(f"Backups: {path.name} has no readable backup.json")
     stem = str(meta.get("stem") or "")
     want = {k: (v.get("size"), v.get("sha256")) for k, v in meta["files"].items() if isinstance(v, dict)}
-    if want != seen:
-        raise SystemExit(f"Backups: {path.name} does not match its own list of files (damaged)")
-    if not stem or f"{stem}.dsv" not in seen or any(not n.startswith(f"{stem}.") for n in seen):
-        raise SystemExit(f"Backups: {path.name} is not one save set")
+    # Not one that is named like the save's own files: it may belong to the save, and the list is what is wrong.
+    extra = [n for n in [*hidden, *seen] if n not in want and stem and not n.startswith(f"{stem}.")] if folder else []
+    if want != {n: v for n, v in seen.items() if n not in extra} or not set(hidden) <= set(extra):
+        raise Damaged(f"Backups: {path.name} does not match its own list of files (damaged)")
+    if not stem or f"{stem}.dsv" not in want or any(not n.startswith(f"{stem}.") for n in want):
+        raise Damaged(f"Backups: {path.name} is not one save set")
+    if extra:
+        names = ", ".join(n if n.isprintable() else repr(n) for n in extra)
+        raise SystemExit(f"Backups: {path.name} holds " + (f"a file that is not part of it: {names}. Delete that file" if len(extra) == 1
+                                                           else f"files that are not part of it: {names}. Delete them") + " and check again")
     return meta
 
 
@@ -1583,7 +2312,7 @@ def status_line(cfg):
     if not cfg.on:
         off = f"Backups: off ({cfg.off_why or 'BACKUP_KEEP=0'})"
         return f"{off}; {len(have)} older ones in {cfg.backups}" if have else off
-    level = f"compression {cfg.step}" + (f" (zstd {cfg.level})" if cfg.level is not None else " (plain copies)")
+    level = f"compression {cfg.step}" + (f" (zstd {cfg.level}), {cfg.threads_text}" if cfg.level is not None else " (plain copies)")
     every = f"every {cfg.every} min while the server runs" if cfg.every else "at start and before updates only"
     if not have:
         return f"Backups: none yet in {cfg.backups}; keeping {cfg.keep}, {every}, {level}"
@@ -1592,6 +2321,12 @@ def status_line(cfg):
 
 
 def restore(cfg, name):
+    """restore_it, with the backup safe from being deleted by the one that is made first, or by any other."""
+    with being_read(find(cfg, name)):
+        return restore_it(cfg, name)
+
+
+def restore_it(cfg, name):
     """Puts backup NAME into the Save folder as restored-<time>.<ext>. Backs up the newest save first.
     Only a backup of the running world (or a 1.0 one): another world's backup goes through `world restore`."""
     world, legacy, entry = find_entry(cfg, name)
@@ -1604,8 +2339,12 @@ def restore(cfg, name):
                          f"older version). `dsp-backup world restore {entry[0]} --new` makes it a save of its own.")
     newest = newest_save(cfg.saves)
     if newest and cfg.on:
+        # From the console the game may be running, so it goes first. At a start (RESTORE, server.sh) the server waits for
+        # this: at idle priority a busy host would hold it up for a long time.
+        if not os.environ.get("DSP_AT_START"):
+            lower_priority()
         try:
-            backup_set(cfg, "restore", newest)
+            backup_set(cfg, "restore", newest, spare=path)
         except Stop:
             pass
     stamp = time.strftime("%Y-%m-%d_%H%M")
@@ -1624,7 +2363,12 @@ def restore(cfg, name):
         for p in parts:
             target = cfg.saves / (new + p.name[len(stem):])
             try:
-                os.link(p, target)  # never over an existing file
+                try:
+                    os.link(p, target)  # never over an existing file, in one step on every file system
+                except FileExistsError:
+                    raise
+                except OSError:  # Unraid can have hard links switched off
+                    rename_new(p, target)
             except FileExistsError:
                 raise SystemExit(f"Backups: {target.name} exists already; nothing more restored")
     finally:
@@ -1653,7 +2397,7 @@ def lower_priority():
 
 def backup_lock(cfg):
     """data/.backup.lock, held by whatever writes a backup while the game runs (the keeper's worker and "Back up
-    now"), so two never run at once. Returns the open lock (kept until the process ends), or None when it is held."""
+    save now"), so two never run at once. Returns the open lock (kept until the process ends), or None when it is held."""
     try:
         cfg.data.mkdir(parents=True, exist_ok=True)
         fd = os.open(cfg.data / ".backup.lock", os.O_RDWR | os.O_CREAT, 0o644)
@@ -1670,8 +2414,8 @@ def backup_lock(cfg):
 def worker(cfg, job_path):
     job = json.loads(Path(job_path).read_text())
     Path(job_path).unlink(missing_ok=True)
-    if backup_lock(cfg) is None:
-        log("Backups: another backup is being written (Back up now); this one is skipped")
+    if backup_lock(cfg) is None and not wait_for_move(cfg, job):
+        log("Backups: another backup is being written (Back up save now); this one is skipped")
         return 0
     lower_priority()
 
@@ -1680,7 +2424,7 @@ def worker(cfg, job_path):
     # A stop request: the partial file is removed on the way out (write_backup), at once.
     signal.signal(signal.SIGTERM, term)
     try:
-        backup_set(cfg, job["reason"], job["stem"], rate=READ_MB_S * 1e6, pause=lambda: saving_now(cfg.saves),
+        backup_set(cfg, job["reason"], job["stem"], rate=cfg.rate, pause=lambda: saving_now(cfg.saves),
                    expect=job.get("identity"), stage=job["stem"] in IN_PLACE)
     except Stop:
         return 1
@@ -1710,12 +2454,12 @@ def log_says_loaded(game_log):
         return False
 
 
-def listen_port(game_log):
+def listen_port(game_log, default=8469):
     try:
         m = re.search(r"Listening server on port (\d+)", Path(game_log).read_text(errors="replace"))
     except OSError:
         m = None
-    return int(m.group(1)) if m else 8469
+    return int(m.group(1)) if m else default
 
 
 def count_players(ss_output):
@@ -1758,6 +2502,7 @@ class Keeper:
       3. Every UPDATE_CHECK_HOURS (the first one hour after the start): `dsp-mods check`. When it would update,
          the new mods are downloaded ahead, one line says so, and once nobody has been connected for 5 minutes
          the server is asked to save and restart (SIGUSR1 to server.sh). Players are never kicked.
+    Asking for a restart does not end it (see ask): it runs, and backs up, until server.sh ends it.
     Automatic updates, the check interval and the save load time-out come from the settings (Settings > Updates
     and Advanced; the template's AUTO_UPDATE, UPDATE_CHECK_HOURS and WORLD_LOAD_TIMEOUT_MIN only seed them) and
     apply live, like the backup settings. DSP_UPDATES_OFF=1 (server.sh: SETUP=off, or a mode without updates)
@@ -1784,10 +2529,21 @@ class Keeper:
         self.me = e.get("DSP_BACKUP_CMD") or os.path.abspath(__file__)
         self.mods_cmd = e.get("DSP_MODS_CMD", "dsp-mods")
         self.settle = Settle(cfg.saves)
+        self.activity_seen = None
         self.worker = None
+        self.worker_began = self.worker_told = time.monotonic()
         self.loaded = False
+        self.load_told = False
         now = clock()
-        self.last_at = float(state_read(cfg).get("last_at") or 0)
+        try:
+            self.load_started = float(e.get("DSP_LOAD_STARTED") or now)
+        except ValueError:
+            self.load_started = now
+        st = state_read(cfg)
+        # last_at: the last backup of any kind (the 15 minutes between extra ones); last_timed_at: the last one that
+        # was not an activity backup (the BACKUP_EVERY timer), so extra backups never push the timed one back.
+        self.last_at = float(st.get("last_at") or 0)
+        self.last_timed_at = float(st.get("last_timed_at") or self.last_at)
         self.next_check = now + min(3600, self.check_s) if self.check_s > 0 else None
         self.ready = None
         self.idle_since = None
@@ -1800,13 +2556,19 @@ class Keeper:
         # asks game_loaded(), and runs first.
         self.world_confirmed = False
         self.load_given_up = False
-        self.switch_idle_since = None
         self.switch_logged = None
+        # Who is connected, looked at in every round (see look): so the time before a request counts, too.
+        self.port = None
+        self.was_on = False
+        self.left_at = None  # when the last player left, in this run of the game; None: nobody has been on yet
+        self.left_file = Path(e.get("DSP_LAST_LEFT_FILE") or "/tmp/dsp-last-left")
+        if self.server_pid:
+            self.left_file.unlink(missing_ok=True)
         self.settings_key = self.settings_stat()
         # A restart asked for in the WebUI (Settings > Multiplayer): data/.restart-request.json.
         self.mp = Multiplayer(cfg)
-        self.restart_idle_since = None
         self.restart_logged = None
+        self.asked_at = None  # see ask
         # Loads in this run of the game: Nebula's /server load loads another save in the running game, with a new
         # "Game load completed" line. Read from the log a piece at a time (only what is new).
         self.log_pos, self.log_tail, self.loads, self.loads_known = 0, b"", 0, 1
@@ -1839,11 +2601,13 @@ class Keeper:
             return False
         self.settings_key = key
         c = self.cfg
-        before = (c.on, c.keep, c.every, c.step)
+        before = (c.on, c.keep, c.every, c.step, c.threads, c.activity)
         c.apply_settings()
-        if (c.on, c.keep, c.every, c.step) != before:
-            log(f"Backups: settings changed: " + (f"keeping {c.keep}, every {c.every} min, compression {c.step}"
-                                                   if c.on else f"off ({c.off_why})"))
+        if (c.on, c.keep, c.every, c.step, c.threads, c.activity) != before:
+            log("Backups: settings changed: "
+                + (f"keeping {c.keep}, every {c.every} min, compression {c.step}, "
+                   + (f"{c.threads_text}, " if c.level is not None else "")
+                   + f"extra after big changes {'on' if c.activity else 'off'}" if c.on else f"off ({c.off_why})"))
         updates, check_s, self.load_timeout = self.live_settings()
         if (updates, check_s) != (self.updates, self.check_s):
             now = self.clock()
@@ -1867,15 +2631,33 @@ class Keeper:
     def log_loaded(self):
         return log_says_loaded(self.game_log)
 
+    def step_loaded(self):
+        """One log line once the game has loaded its save, with backups and saves off too."""
+        if self.load_told or not self.game_loaded():
+            return
+        self.load_told = True
+        log(f"Saves: {self.cfg.world or self.loaded_stem or 'the new game'} is loaded "
+            f"({max(0, self.clock() - self.load_started):.0f} s); players can join")
+
     def spawn(self, reason, stem, ident):
         job = self.cfg.state.with_name(f".backup-job-{reason}-{int(self.clock())}.json")
         job.write_text(json.dumps({"reason": reason, "stem": stem, "identity": ident}))
         self.worker = subprocess.Popen([sys.executable, "-I", self.me, "worker", str(job)])
+        self.worker_began = self.worker_told = time.monotonic()
+        self.started_backup(reason)
+
+    def started_backup(self, reason):
         self.last_at = self.clock()
+        if reason != "activity":
+            self.last_timed_at = self.last_at
 
     def busy(self):
         if self.worker is not None and self.worker.poll() is not None:
             self.worker = None
+        if self.worker is not None and (now := time.monotonic()) - self.worker_told >= WRITE_S:
+            self.worker_told = now
+            log(f"Backups: the backup that began {(now - self.worker_began) / 3600:.0f} hours ago is still not done, and no other "
+                "one is made until it is. A very busy server, a long move of old backups, or a disk that does not answer?")
         return self.worker is not None
 
     def stop_worker(self):
@@ -1885,7 +2667,28 @@ class Keeper:
                 self.worker.wait(5)
             except subprocess.TimeoutExpired:
                 self.worker.kill()
+                try:
+                    self.worker.wait(5)
+                except subprocess.TimeoutExpired:
+                    pass  # stuck in a disk that does not answer: the stop's time is the game's
+                self.clear_partials()
         self.worker = None
+
+    def clear_partials(self):
+        """What a backup that was killed left behind. In the folders of other saves (one of them may have been running
+        then) only what is a day old: another server with the same Backups folder may be writing there now. The same in the
+        old folder, once Backups points elsewhere (a move takes only whole backups from there)."""
+        roots = [self.cfg.backup_root] + ([] if one_place(self.cfg) else [old_root(self.cfg)])
+        for p in [p for r in roots if r.is_dir() for x in (".*.partial", "*/.*.partial") for p in r.glob(x)]:
+            try:
+                left = p.parent == self.cfg.backups or time.time() - p.stat().st_mtime > 86400
+            except OSError:  # finished meanwhile
+                continue
+            if left and (p.parent in roots or WORLD_ID.fullmatch(p.parent.name)):
+                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+                backup = p.with_name(p.name[1:-len(".partial")])
+                if not backup.exists():
+                    meta_path(backup).unlink(missing_ok=True)
 
     def step_backup(self):
         if not self.cfg.on or self.busy():
@@ -1899,12 +2702,34 @@ class Keeper:
             if header and header["complete"] and identity(header) != state_read(self.cfg).get("last_identity"):
                 self.spawn("start", stem, identity(header))
             return
-        if not self.cfg.every or self.clock() - self.last_at < self.cfg.every * 60:
+        # Timed backups (every BACKUP_EVERY minutes) and, between them, the extra one after big changes
+        # (big_change): both look only at the newest settled autosave, its header and its files' sizes and times.
+        now = self.clock()
+        # A clock that was ahead and is right now: count from now, not from a time that is still to come.
+        self.last_at, self.last_timed_at = min(self.last_at, now), min(self.last_timed_at, now)
+        hourly = bool(self.cfg.every) and now - self.last_timed_at >= self.cfg.every * 60
+        activity = bool(self.cfg.every) and self.cfg.activity and now - self.last_at >= ACTIVITY_GAP_S
+        if not (hourly or activity):
             self.settle.prev = None
             return
         got = self.settle.poll()
-        if got and identity(got[1]) != state_read(self.cfg).get("last_identity"):
-            self.spawn("hourly", self.settle.stem, identity(got[1]))
+        if not got:
+            return
+        ident = identity(got[1])
+        if hourly:
+            if ident != state_read(self.cfg).get("last_identity"):
+                self.spawn("hourly", self.settle.stem, ident)
+            return
+        if ident == self.activity_seen:  # this autosave was weighed already
+            return
+        self.activity_seen = ident
+        st = state_read(self.cfg)
+        if st.get("activity_held"):  # the last backup was skipped (no room): wait for the next timed one
+            return
+        why = big_change(st.get("last_identity"), got[1])
+        if why:
+            log(f"Backups: an extra backup after big changes ({why})")
+            self.spawn("activity", self.settle.stem, ident)
 
     def step_update(self):
         if not self.updates or self.next_check is None or not self.spec:
@@ -1944,23 +2769,65 @@ class Keeper:
         # A backup under way finishes first (it is the newest restore point), for at most 30 minutes.
         if self.busy() and now - self.last_at < 1800:
             return False
-        log("Nobody has been connected for 5 minutes: saving and restarting to apply the update.")
-        self.stop_worker()
+        return self.ask(signal.SIGUSR1, "Nobody has been connected for 5 minutes: saving and restarting to apply the update.")
+
+    def ask(self, sig, why):
+        """Asks server.sh to save and restart (SIG), which first ends this keeper and a backup under way. Until it does, all
+        goes on here: a server that never reacts must not be left without backups."""
+        log(why)
+        self.asked_at = time.monotonic()
         if self.server_pid:
-            os.kill(self.server_pid, signal.SIGUSR1)
+            os.kill(self.server_pid, sig)
         return True
 
+    def asked(self):
+        """server.sh was asked to restart in the last ASK_AGAIN_S: not again yet."""
+        if self.asked_at is None:
+            return False
+        if time.monotonic() - self.asked_at < ASK_AGAIN_S:
+            return True
+        self.asked_at = None
+        log(f"WARNING: The server was asked to save and restart {ASK_AGAIN_S // 60} minutes ago and still runs. The backups go "
+            "on, and it is asked again. If that does not help, restart the container.")
+        return False
+
     def hup(self, why):
-        log(why)
-        self.stop_worker()
-        if self.server_pid:
-            os.kill(self.server_pid, signal.SIGHUP)
-        return True
+        return self.ask(signal.SIGHUP, why)
+
+    def look(self):
+        """The players connected now (None: cannot be read, which counts as somebody). Notes when the last one left, for nobody()
+        and, in left_file, for the WebUI."""
+        if self.port is None:  # once the log tells it: it stays the same while the game runs
+            self.port = listen_port(self.game_log, None)
+        n = players(self.port or 8469)
+        if n != 0:
+            self.was_on = True
+        elif self.was_on:
+            self.was_on, self.left_at = False, self.clock()
+            try:
+                self.left_file.write_text(f"{int(self.left_at)}\n")
+            except OSError:
+                pass
+        return n
+
+    def nobody(self):
+        """Whether nobody has been connected for 5 minutes, for what somebody asked for (a switch, a roll back, a restart). When
+        nobody has been on since the game loaded there is nobody who could come back in a moment, so nothing to wait for. An
+        automatic update does not use this: it waits 5 minutes in any case (step_update)."""
+        if self.look() != 0:
+            return False
+        now = self.clock()
+        if self.left_at is not None and now < self.left_at:  # the clock was set back
+            self.left_at = now
+        return self.left_at is None or now - self.left_at >= self.idle_s
+
+    def nobody_text(self):
+        return "nobody is connected" if self.left_at is None else "nobody has been connected for 5 minutes"
 
     def step_world(self):
         """The load after a switch: confirmed once the log says loaded, or given up after WORLD_LOAD_TIMEOUT_MIN
         (30) minutes (then back to the world before, through a restart). A switch request: at once for "now", else
-        once the world has loaded and nobody has been connected for 5 minutes. Returns True when server.sh was asked
+        once the world has loaded and nobody has been connected for 5 minutes (nobody). Returns True when server.sh was asked
         to restart (SIGHUP)."""
         w = self.worlds
         if w is None:
@@ -1978,27 +2845,20 @@ class Keeper:
                     return self.hup("Saves: restarting to switch back")
         req = w.request()
         if not req or req.get("journal"):
-            self.switch_idle_since = None
             return False
         what = f"switch to {req.get('to')}" if req.get("action") == "switch" else "restore"
         if req.get("when") == "now":
             return self.hup(f"Saves: saving and restarting for the {what}")
         if not self.load_seen:
             return False
-        count = players(listen_port(self.game_log))
-        if self.switch_logged != req.get("created"):
-            self.switch_logged = req.get("created")
-            log(f"Saves: the {what} happens once nobody has been connected for 5 minutes")
-        if count is None or count > 0:
-            self.switch_idle_since = None
-            return False
-        if self.switch_idle_since is None:
-            self.switch_idle_since = now
-        if now - self.switch_idle_since < self.idle_s:
+        if not self.nobody():
+            if self.switch_logged != req.get("created"):
+                self.switch_logged = req.get("created")
+                log(f"Saves: the {what} happens once nobody has been connected for 5 minutes")
             return False
         if self.busy() and now - self.last_at < 1800:
             return False  # a backup under way finishes first
-        return self.hup(f"Saves: nobody has been connected for 5 minutes: saving and restarting for the {what}")
+        return self.hup(f"Saves: {self.nobody_text()}: saving and restarting for the {what}")
 
     def count_loads(self):
         """How often the game's log says "Game load completed", reading only the bytes added since the last call."""
@@ -2039,27 +2899,19 @@ class Keeper:
         server.sh was asked to restart (SIGHUP; with no switch request it is a plain restart)."""
         req = self.mp.restart_request()
         if not req:
-            self.restart_idle_since = None
             return False
         if req.get("when") == "now":
             return self.hup("Settings: restarting for the new settings")
         if not self.load_seen:
             return False
-        if self.restart_logged != req.get("created"):
-            self.restart_logged = req.get("created")
-            log("Settings: the restart happens once nobody has been connected for 5 minutes")
-        count = players(listen_port(self.game_log))
-        if count is None or count > 0:
-            self.restart_idle_since = None
+        if not self.nobody():
+            if self.restart_logged != req.get("created"):
+                self.restart_logged = req.get("created")
+                log("Settings: the restart happens once nobody has been connected for 5 minutes")
             return False
-        now = self.clock()
-        if self.restart_idle_since is None:
-            self.restart_idle_since = now
-        if now - self.restart_idle_since < self.idle_s:
-            return False
-        if self.busy() and now - self.last_at < 1800:
+        if self.busy() and self.clock() - self.last_at < 1800:
             return False  # a backup under way finishes first
-        return self.hup("Settings: nobody has been connected for 5 minutes: saving and restarting for the new settings")
+        return self.hup(f"Settings: {self.nobody_text()}: saving and restarting for the new settings")
 
     def run(self):
         def end(*_):
@@ -2067,8 +2919,7 @@ class Keeper:
             sys.exit(0)
         signal.signal(signal.SIGTERM, end)
         signal.signal(signal.SIGINT, end)
-        for p in self.cfg.backups.glob(".*.partial") if self.cfg.backups.is_dir() else []:
-            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+        self.clear_partials()
         while True:
             if self.server_pid:
                 try:
@@ -2076,11 +2927,15 @@ class Keeper:
                 except ProcessLookupError:
                     end()
             self.reload_settings()
+            self.step_loaded()
             self.step_backup()
             self.step_reload()
-            if self.step_world() or self.step_restart() or self.step_update():
-                return
-            time.sleep(min(POLL_S, max(1.0, self.idle_s / 5)))
+            if self.load_seen:
+                self.look()
+            if not self.asked():
+                any(step() for step in (self.step_world, self.step_restart, self.step_update))  # until one of them asks
+            # While the save loads: a look at the game's log every LOAD_POLL_S, so "is loaded" comes in time.
+            time.sleep(min(POLL_S if self.load_seen or self.load_given_up else LOAD_POLL_S, max(1.0, self.idle_s / 5)))
 
 
 # --- Save details: the whole header, for the world list and the import checks
@@ -2202,7 +3057,8 @@ def save_details(path):
             if dv >= 10:
                 r.i32()
             r.i32()  # player proto
-            out["resource_multiplier"] = round(r.f32(), 3) if dv >= 2 else 1.0
+            many = r.f32() if dv >= 2 else 1.0
+            out["resource_multiplier"] = round(many, 3) if math.isfinite(many) else None  # NaN is not valid JSON
             if dv >= 1:
                 n = r.i32()
                 if not 0 <= n <= 4096:
@@ -2241,7 +3097,8 @@ RESERVED_IDS = {"import", "previous", "trash", "worlds", "done", "rejected", "sa
 LARGE_WORLD = 1 * GB
 READY_AFTER_S = 60  # a file in import/ changed in the last minute may still be being copied in
 EXIT = {"bad-request": 2, "refused": 2, "not-found": 2, "exists": 2, "running": 2, "no-room": 2, "copying": 2,
-        "needs-confirm": 2, "settings-unreadable": 2, "busy": 5, "players-connected": 4}
+        "needs-confirm": 2, "settings-unreadable": 2, "fixed": 2, "busy": 5, "players-connected": 4,
+        "no-join-password": 3}
 
 
 class Fail(Exception):
@@ -2401,10 +3258,12 @@ def move_file(src, dst):
 
 
 def newest_complete(folder):
-    """The stem of the newest complete regular .dsv in FOLDER (an _autosave_tmp left by a crash counts), or ""."""
-    for p in by_time(folder, links=False, tmp=True):
+    """The stem of the newest complete regular .dsv in FOLDER (an _autosave_tmp left by a crash counts), or "".
+    Of one moment the one with the players (with_players)."""
+    paths = by_time(folder, links=False, tmp=True)
+    for p in paths:
         if not why_not(read_header(p)):
-            return p.name[:-4]
+            return with_players(p, paths).name[:-4]
     return ""
 
 
@@ -2416,6 +3275,9 @@ def pid_alive(pid):
         return False
     except PermissionError:
         return True
+
+
+HELD_ALL = ".all"  # in previous.restore/: every file of the save before is in there, the backup's come in now
 
 
 class Worlds:
@@ -2639,8 +3501,9 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         return gone
 
     def clean_staging(self):
-        """Staging folders of imports or restores that were cut short (their process is gone)."""
-        for p in list(self.dir.glob(".import-*")) + list(self.dir.glob(".restore-*")):
+        """Staging folders of imports or restores that were cut short (their process is gone), also those of a restore into
+        the Save folder (restore_it)."""
+        for p in [*self.dir.glob(".import-*"), *self.dir.glob(".restore-*"), *self.saves.glob(".restore-[0-9]*")]:
             m = re.search(r"-(\d+)$", p.name)
             if m and pid_alive(int(m.group(1))) and int(m.group(1)) != os.getpid():
                 continue
@@ -2653,6 +3516,12 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         where the saves are: nothing moves), the import folder, the trash. Returns the imported world ids."""
         self.layout()
         with self.lock(None):
+            try:
+                # Not halfway through a switch (it goes on in apply): it moves these files one by one, which looks the same.
+                if not (self.request() or {}).get("journal"):
+                    finish_exit(self.saves)
+            except OSError as err:
+                log(f"Saves: WARNING: could not finish keeping the earlier exit save: {err.strerror or err}")
             self.clean_staging()
             self.purge_trash()
             self.recover_restores()
@@ -2667,6 +3536,7 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                 self.make_world(a, a, "made again: its folder was missing")
                 self.mark_running(a)
         self.write_readme()
+        move_tidy(self.cfg)
         return imported
 
     def migrate(self):
@@ -2717,7 +3587,8 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         e["save"] = {k: d.get(k) for k in ("game_name", "saved_with", "game_tick", "play_time_h", "save_time_utc",
                                            "galaxy_seed", "star_count", "dark_fog", "resource_multiplier",
                                            "created_utc", "header_version") if k in d}
-        young = files and now - max(p.stat().st_mtime for p in files) < READY_AFTER_S
+        # A time ahead of the clock (a PC whose clock is wrong) says nothing; a copy under way shows in the length below.
+        young = any(-5 <= now - p.stat().st_mtime < READY_AFTER_S for p in files)
         if not d.get("magic_ok"):
             e["refused"].append("not a Dyson Sphere Program save")
         elif not d.get("length_ok"):
@@ -2817,6 +3688,8 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         if e["status"] == "needs-confirm" and not allow_mismatch:
             raise Fail("needs-confirm", f"{name}.server may belong to another save; confirm to import it anyway",
                        check=e)
+        # An id the user chose is what the save is called from then on; with the suggested one, the in-game name.
+        display = display or (wid if wid and wid != e["suggested_id"] else None)
         wid = wid or e["suggested_id"]
         why = id_problem(wid)
         if why:
@@ -3102,17 +3975,35 @@ Backups are in the backups folder, one subfolder per save. Never change anything
 
     def apply_restore(self, req):
         """Restore over the running world: the 1.0 restore (the newest save is backed up first, then the backup goes
-        into the Save folder as restored-<time>, which is the newest save and is loaded)."""
-        self.drop_request()
-        try:
-            new = restore(self.cfg, str(req.get("backup", "")))
-        except SystemExit as err:
-            why = str(err.code if err.code is not None else "")
+        into the Save folder as restored-<time>, which is the newest save and is loaded). When it fails, the save there is
+        loads. The request is marked begun meanwhile: one that is found begun was cut short, and is not tried again by
+        itself (what cut it short, such as too little memory, would do so at every start)."""
+        why = ""
+        if req.get("begun"):
+            self.drop_request()
+            why = "the roll back was cut short by a restart; ask for it again"
+        else:
+            try:
+                self.put_request({**req, "begun": True})
+                new = restore(self.cfg, str(req.get("backup", "")))
+            except (SystemExit, OSError) as err:
+                why = str(err.code or "") if isinstance(err, SystemExit) else f"{err.strerror or err}"
+                why = why or "no reason given"
+            finally:
+                self.drop_request()
+        if why:
             self.set_state(switch_failed={"world": self.active(), "back_to": self.active(), "error": why,
                                           "at": int(time.time())})
             log(f"Saves: ERROR: the restore did not happen: {why}")
             return {"applied": False, "error": why}
+        self.try_again()  # a save that needed attention: the restored one is tried
         return {"applied": True, "restored": new, "to": self.active()}
+
+    def try_again(self):
+        """Under the lock: one more go for the save that needs attention (apply --final). A switch that stopped halfway
+        goes on by itself."""
+        if self.state().get("needs_attention") and not (self.request() or {}).get("journal"):
+            self.set_state(retry=True)
 
     def loaded(self):
         """The game has loaded the running world (the keeper saw it in the log). Under the worlds lock (a Load or a
@@ -3294,14 +4185,14 @@ Backups are in the backups folder, one subfolder per save. Never change anything
             st, req = self.state(), self.request()
             if not st.get("needs_attention") and not (req and req.get("journal")):
                 raise Fail("refused", "there is nothing to try again")
-            if st.get("needs_attention") and not (req and req.get("journal")):
-                self.set_state(retry=True)  # one more go for the world that needs attention (apply --final)
+            self.try_again()
         signalled = self.signal_server()
         log("Saves: trying again" + ("" if signalled else " at the next start (the server is not running)"))
         return {"signalled": signalled}
 
     def load(self, wid, now=False, force=False, by="console"):
-        """Asks for a switch to WID: when nobody is connected (the keeper waits 5 minutes with nobody on), or NOW.
+        """Asks for a switch to WID: when nobody is connected (the keeper waits 5 minutes with nobody on; at once while the
+        server only waits), or NOW.
         With NOW and players on: Fail players-connected unless FORCE."""
         why = id_problem(wid)
         if why:
@@ -3330,6 +4221,7 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                    "created": int(time.time())}
             self.put_request(req)
             self.set_state(switch_failed=None)
+        now = now or nobody_can_be_on()
         signalled = self.signal_server() if now else False
         log(f"Saves: switch to {wid} requested by {by}, " + (
             "now" if now else "once nobody has been connected for 5 minutes")
@@ -3403,6 +4295,9 @@ Backups are in the backups folder, one subfolder per save. Never change anything
     def restore_new(self, backup, wid=None, display=None):
         """A backup becomes a new world (default id <world>-restored-<time>); nothing running is touched."""
         world, legacy, entry = find_entry(self.cfg, backup)
+        # As for an import: an id the user chose is also the name, one like the default below is not.
+        if wid and not re.search(r"-restored-\d{8}-\d{4}(-\d+)?$", wid):
+            display = display or wid
         if not wid:
             stamp = time.strftime("%Y%m%d-%H%M")
             base = (world or "world")[:40 - len("-restored-") - len(stamp)]
@@ -3478,6 +4373,8 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                     fsync_dir(folder)
                     for p in sorted(save_set(folder, world), key=lambda p: p.name != f"{world}.dsv"):
                         os.replace(p, hold / p.name)  # the .dsv first: no half-old set is ever taken for whole
+                    (hold / HELD_ALL).touch()
+                    fsync_dir(hold)
                     for p in sorted(stage.iterdir(), key=lambda p: p.name == f"{stem}.dsv"):
                         os.replace(p, folder / (world + p.name[len(stem):]))
                     fsync_dir(folder)
@@ -3496,18 +4393,22 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                     raise Fail("players-connected", f"{n} player(s) are connected", players=n)
             self.put_request({"action": "restore", "backup": f"{world}/{entry[0]}" if not legacy else entry[0],
                               "when": "now" if now else "idle", "by": by, "created": int(time.time())})
+            self.set_state(switch_failed=None)  # as load does: "ask for it again" is done with
+        now = now or nobody_can_be_on()
         signalled = self.signal_server() if now else False
         log(f"Saves: restore of {entry[0]} over {world} requested by {by}, "
             + ("now" if now else "once nobody has been connected for 5 minutes"))
         return {"id": world, "world": world, "backup": entry[0], "done": False, "signalled": signalled}
 
     def finish_restore(self, folder):
-        """previous.restore/ (the save before a restore) becomes previous/ (one generation)."""
+        """previous.restore/ (the save before a restore) becomes previous/ (one generation). Its mark goes last: until
+        the folder has its new name, a start has to know that the restore is only to be finished."""
         hold, cur, old = folder / "previous.restore", folder / "previous", folder / "previous.old"
         if cur.is_dir():
             shutil.rmtree(old, ignore_errors=True)
             os.rename(cur, old)
         os.rename(hold, cur)
+        (cur / HELD_ALL).unlink(missing_ok=True)
         shutil.rmtree(old, ignore_errors=True)
 
     def interrupted(self, wid):
@@ -3524,13 +4425,21 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         for wid in self.ids():
             folder = self.dir / wid
             hold = folder / "previous.restore"
-            if wid == a or wid in busy or not hold.is_dir():
+            if wid == a or wid in busy:
                 continue
             try:
-                if (folder / f"{wid}.dsv").is_file() and not why_not(read_header(folder / f"{wid}.dsv")):
+                if not hold.is_dir():
+                    (folder / "previous" / HELD_ALL).unlink(missing_ok=True)  # cut short at its very last step
+                    continue
+                begun = (hold / HELD_ALL).exists() or (hold / f"{wid}.dsv").exists()  # else the .dsv there is the old one
+                if begun and (folder / f"{wid}.dsv").is_file() and not why_not(read_header(folder / f"{wid}.dsv")):
                     self.finish_restore(folder)
                     log(f"Saves: finished a restore over {wid} that was cut short")
                 else:
+                    if (hold / HELD_ALL).exists():  # what is in its place is the backup's: gone, also what has no older one
+                        for p in save_set(folder, wid):
+                            p.unlink()
+                        (hold / HELD_ALL).unlink()
                     for p in sorted(hold.iterdir(), key=lambda p: p.name == f"{wid}.dsv"):
                         if p.is_file() and not p.is_symlink():
                             os.replace(p, folder / p.name)
@@ -3544,7 +4453,14 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         """Reads a backup through and checks every file against its record, at the lowest priority and 100 MB/s."""
         world, legacy, entry = find_entry(self.cfg, backup)
         t0 = time.monotonic()
-        meta = unpack(self.cfg, entry[1], None, rate=READ_MB_S * 1e6)
+        try:
+            meta = unpack(self.cfg, entry[1], None, rate=READ_MB_S * 1e6)
+        except OSError as err:
+            if err.errno not in (errno.EIO, errno.EUCLEAN, errno.EBADMSG):  # what a failing disk or a broken file system says
+                raise
+            raise Fail("damaged", f"{entry[0]} cannot be read from the disk ({err.strerror})")
+        except Damaged as err:
+            raise Fail("damaged", str(err.code).removeprefix("Backups: "))
         log(f"Backups: {entry[0]} is OK ({len(meta['files'])} files, {time.monotonic() - t0:.0f} s)")
         return {"backup": entry[0], "world": world, "legacy": legacy, "files": len(meta["files"]),
                 "stem": meta["stem"], "game_version": meta.get("game_version")}
@@ -3559,6 +4475,782 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                         "game_version": meta.get("game_version"), "stem": meta.get("stem"),
                         "play_time_h": round(tick / 60 / 3600, 1) if isinstance(tick, int) else None})
         return {"folder": str(self.cfg.backup_root), "keep": self.cfg.keep, "backups": out}
+
+
+# --- Moving old backups to the Backups folder in use ("Move them here" on the WebUI's Backups tab)
+#
+# Backups were in Appdata (/appdata/backups) and the Backups path now points elsewhere (/backups): `world move-backups`
+# moves the old ones there. Only backups and their records move; links and anything else stay. Whatever happens (a stop,
+# a kill, a full disk), every backup is whole in at least one of the two folders:
+#   1. Both paths may lead to one real folder (Unraid: /mnt/cache/appdata/... and /mnt/user/appdata/...), with
+#      nothing in stat to show it. A file with a random name, made in one, must not turn up in the other (check_apart
+#      before anything, pair_apart for each save's folder and again before each delete).
+#   2. The copy is made as .<name>.<random>.moving, read back, compared by sha256, and only then gets its name.
+#      data/.move.json names it before it is made: another server may use the same Backups folder, and only a copy of
+#      our own is ever cleaned up.
+#   3. The original is renamed to .<name>.moved, and the new one is opened again: were both the same folder after all, it
+#      is gone now, and the original gets its name back. Only then the original is deleted (a plain folder as
+#      .<name>.deleting, so one that is half deleted never looks like a backup).
+# The keeper removes only .*.partial, never these names; move_tidy cleans up at each start what a kill left.
+# The backup lock is held for one backup at a time; a scheduled backup that comes meanwhile waits for it (wait_for_move).
+
+MOVING, ASIDE, DELETING = ".moving", ".moved", ".deleting"
+PROBE = re.compile(r"\.dsp-move-[0-9a-f]{16}\.probe")
+META = re.compile(r"\.(.+)\.meta\.json")
+DISK_FULL = (errno.ENOSPC, errno.EDQUOT, errno.EROFS)
+RENAME_NOREPLACE = 1
+
+
+class Left(Exception):
+    """This backup stays where it is (why); the move goes on with the next. STAYS: the next move would leave it too."""
+
+    def __init__(self, why, stays=False):
+        super().__init__(why)
+        self.stays = stays
+
+
+class Halt(Exception):
+    """The move ends here (why; "" when it was cancelled)."""
+
+
+def old_root(cfg):
+    return Path(cfg.env.get("DSP_OLD_BACKUPS") or "/appdata/backups")
+
+
+def flock_held(path):
+    """Whether another process holds the lock PATH right now."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def wait_for_move(cfg, job):
+    """The worker found the backup lock held. While a move of old backups runs it waits for the lock (data/.backup.wait
+    tells the move, which then lets it go first) and JOB gets the newest finished autosave, when that is a newer one by
+    then. Returns False when no move runs: the backup is skipped, as ever."""
+    moving = cfg.data / ".move.lock"
+    if not flock_held(moving):
+        return False
+    log("Backups: old backups are being moved; this backup waits for the one under way")
+    ask = os.open(cfg.data / ".backup.wait", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(ask, fcntl.LOCK_EX)
+        while True:
+            runs = flock_held(moving)  # before the lock is tried: a move that ends in between has let go of it
+            if backup_lock(cfg) is not None:
+                break
+            if not runs:
+                return False
+            time.sleep(0.5)
+    finally:
+        os.close(ask)
+    if job["stem"] in AUTOSAVES:
+        header = read_header(cfg.saves / f"{job['stem']}.dsv")
+        if not header or identity(header) != job.get("identity"):
+            settle = Settle(cfg.saves)
+            for _ in range(40):  # 10 minutes at most
+                if got := settle.poll():
+                    job.update(stem=settle.stem, identity=identity(got[1]))
+                    break
+                time.sleep(POLL_S)
+    return True
+
+
+def rename_new(src, dst):
+    """Renames SRC to DST, never over something that is there (FileExistsError)."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), RENAME_NOREPLACE) == 0:
+            return
+        code = ctypes.get_errno()
+    except (OSError, AttributeError):
+        code = errno.ENOSYS
+    if code not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        raise OSError(code, os.strerror(code), str(dst))
+    if os.path.lexists(dst):  # a file system that cannot do it in one step (some FUSE ones)
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
+    os.rename(src, dst)
+
+
+def sync_dir(path):
+    """fsync of a folder; an error that means lost data is raised (some file systems just cannot do it)."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError as err:
+        if err.errno in (errno.EIO, *DISK_FULL):
+            raise
+    finally:
+        os.close(fd)
+
+
+def save_folders(root):
+    """The folders of ROOT that hold backups: ([(save id, folder)], [links]); "" is ROOT itself (backups from 1.0)."""
+    out, links = [("", Path(root))], []
+    try:
+        for p in sorted(Path(root).iterdir()):
+            if WORLD_ID.fullmatch(p.name) and p.is_dir():
+                links.append(p.name) if p.is_symlink() else out.append((p.name, p))
+    except OSError:
+        pass
+    return out, links
+
+
+def old_items(root):
+    """What a move takes from ROOT: ([(save id, entry)] newest first, [{name, why}] of what it leaves there)."""
+    items, left = [], []
+    folders, links = save_folders(root)
+    left += [{"name": f"{n}/", "why": "this folder is a link"} for n in links if entries(Path(root) / n)]
+    for rel, folder in folders:
+        try:
+            os.listdir(folder)
+        except OSError as err:
+            left.append({"name": f"{rel}/", "why": f"{err.strerror or err}"})
+        for e in entries(folder):
+            if e[1].is_symlink():
+                left.append({"name": f"{rel}/{e[0]}".lstrip("/"), "why": "it is a link"})
+            else:
+                items.append((rel, e))
+    rel = {e[1]: r for r, e in items}
+    return [(rel[e[1]], e) for e in newest_first(e for _, e in items)], left
+
+
+def over_keep(cfg, items):
+    """How many of ITEMS are over Backups to keep once they are in the folder in use: (of the running save, deleted by
+    its next backup; of the other saves, deleted when those run again). The rule is prune's."""
+    now = later = 0
+    if not cfg.on:
+        return 0, 0
+    groups = {}
+    for rel, e in items:
+        wid = rel or root_world(cfg, e)
+        if wid or not cfg.world:  # backups of no known save are never deleted
+            groups.setdefault(wid, {})[e[0]] = e
+    for wid, mine in groups.items():
+        c = copy.copy(cfg)
+        if wid:
+            c.world, c.backups = wid, cfg.backup_root / wid
+        have = {**mine, **{e[0]: e for e in own_entries(c)}}
+        kept, update, activity, over = 1, False, 0, 0  # 1: the next backup itself
+        for name, _, reason, _ in newest_first(have.values()):
+            if reason == "update" and not update:
+                update = True
+            elif reason == "activity" and activity < ACTIVITY_KEEP:
+                activity += 1
+            elif reason not in ("update", "activity") and kept < cfg.keep:
+                kept += 1
+            else:
+                over += name in mine
+        if wid == cfg.world:
+            now += over
+        else:
+            later += over
+    return now, later
+
+
+def own_entries_left(cfg):
+    """The backups of this world that are still in the old folder, when that is another one: a move brings them here."""
+    if one_place(cfg):
+        return []
+    c = copy.copy(cfg)
+    c.backup_root = old_root(cfg)
+    c.backups = c.backup_root / c.world if c.world else c.backup_root
+    return own_entries(c)
+
+
+def one_place(cfg):
+    """The old folder is missing, a link, or (as far as the paths tell) the folder in use."""
+    old, new = old_root(cfg), cfg.backup_root
+    try:
+        return old.is_symlink() or not old.is_dir() or os.path.realpath(old) == os.path.realpath(new) \
+            or os.path.samefile(old, new)
+    except OSError:
+        return True
+
+
+def stay_mark(cfg, rel, path):
+    """What the reason to leave the old backup PATH hangs on: its own time, and whether the new folder has that name."""
+    name = path.name.removesuffix(".tar.zst")
+    try:
+        return [os.lstat(path).st_mtime_ns, any(os.path.lexists(cfg.backup_root / rel / n) for n in (name, f"{name}.tar.zst"))]
+    except OSError:
+        return []
+
+
+def old_backups(cfg):
+    """{count, size, over, over_later, stay} of the backups a move would take, or None: for the WebUI, which asks often,
+    so nothing is written here. Whether both paths are one folder was found out at the start (move_tidy, the record).
+    stay: [{name, why}] of those the last move had to leave; not counted, as the next one would leave them too."""
+    rec = read_json(cfg.data / ".old-backups.json")
+    if one_place(cfg) or rec.get("same", True) is True \
+            or [rec.get("old"), rec.get("new")] != [str(old_root(cfg)), str(cfg.backup_root)]:
+        return None
+    items, _ = old_items(old_root(cfg))
+    if not items:
+        return None
+    known, stay, go = rec.get("stay") or {}, [], []
+    for rel, e in items:
+        why, *mark = known.get(f"{rel}/{e[1].name}") or [""]
+        if why and mark == stay_mark(cfg, rel, e[1]):
+            stay.append({"name": f"{rel}/{e[0]}".lstrip("/"), "why": why})
+        else:
+            go.append((rel, e))
+    now, later = over_keep(cfg, go)
+    return {"count": len(go), "size": sum(size_of(e[1]) for _, e in go), "over": now, "over_later": later, "stay": stay}
+
+
+def move_tidy(cfg):
+    """At every start (world init): what a move that was killed left behind, and whether there is something to move.
+    Never stops the start."""
+    m = MoveBackups(cfg)
+    try:
+        m.lock()
+    except (Fail, OSError):
+        return  # a move runs (it goes on through a restart of the server), or there is no data folder
+    try:
+        m.recover()
+        m.record()
+    except OSError as err:
+        log(f"Backups: could not look for old backups to move: {err.strerror or err}")
+    finally:
+        m.unlock()
+
+
+class MoveBackups:
+    def __init__(self, cfg):
+        self.cfg, self.old, self.new = cfg, old_root(cfg), cfg.backup_root
+        self.stopped, self.lock_fd, self.held = False, None, None
+        self.rate = READ_MB_S * 1e6
+        self.largest = 0  # the largest backup of the running save moved so far: the next one may be as large
+        self.count = self.total = self.done = self.bytes = 0
+        self.part, self.told = 0, 0.0
+        self.copies = []  # the working copies named in data/.move.json
+        self.stay = {}  # {save id/file name: [why, *stay_mark]} of the backups that cannot be moved
+
+    def cancel(self, *_):
+        """SIGTERM: noticed at the next piece read, or before the next backup; never while an original is deleted."""
+        self.stopped = True
+
+    # -- locks
+
+    def lock(self):
+        """data/.move.lock, for the whole move: one at a time."""
+        self.cfg.data.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.cfg.data / ".move.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        for n in range(10):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.lock_fd = fd
+                return
+            except BlockingIOError:  # also for an instant while a worker looks whether a move runs
+                time.sleep(0.1)
+        os.close(fd)
+        raise Fail("busy", "Old backups are being moved already.")
+
+    def unlock(self):
+        if self.lock_fd is not None:
+            os.close(self.lock_fd)
+            self.lock_fd = None
+
+    def take(self):
+        """The backup lock for the next backup; a scheduled backup that waits for it goes first."""
+        while True:
+            if self.stopped:
+                raise Halt("")
+            if not flock_held(self.cfg.data / ".backup.wait"):
+                fd = backup_lock(self.cfg)
+                if fd == -1:
+                    raise Fail("refused", "The data folder cannot be used, so nothing was moved.")
+                if fd is not None:
+                    self.held = fd
+                    return
+            self.tell(waiting=True)
+            time.sleep(0.5)
+
+    def release(self):
+        if self.held is not None:
+            os.close(self.held)
+            self.held = None
+
+    # -- are the two folders apart?
+
+    def shows_in(self, here, there, maybe=()):
+        """Whether a file made in HERE shows in one of the folders THERE. An error, or a file that is gone again: no
+        answer (OSError). MAYBE: folders looked at too, but one that cannot be read does not matter."""
+        p = Path(here) / f".dsp-move-{os.urandom(8).hex()}.probe"
+        os.close(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        try:
+            found = any([p.name in os.listdir(d) or os.path.lexists(Path(d) / p.name) for d in there]
+                        + [os.path.lexists(Path(d) / p.name) for d in maybe])
+            if p.name not in os.listdir(here):
+                raise OSError(errno.ENOENT, "a test file disappeared")
+        finally:
+            p.unlink(missing_ok=True)
+        return found
+
+    def check_apart(self):
+        """Fail unless the two backups folders are proved to be two folders, neither inside the other."""
+        same = Fail("refused", "The old and the new backups folder are the same folder, or one is inside the other. "
+                               "Nothing was moved.", same=True)
+        a, b = os.path.realpath(self.old), os.path.realpath(self.new)
+        if one_place(self.cfg) or os.path.commonpath([a, b]) in (a, b):
+            raise same
+        try:
+            subs = [p for p in self.new.iterdir() if p.is_dir()]
+            olds = [f for _, f in save_folders(self.old)[0]]
+            if self.shows_in(self.new, olds, self.old.parents) \
+                    or self.shows_in(self.old, [self.new], [*subs, *self.new.parents]):
+                raise same
+        except OSError as err:
+            raise Fail("refused", "It could not be made sure that the old and the new backups folder are two folders "
+                                  f"({err.strerror or err}). Nothing was moved.")
+
+    def pair_apart(self, rel):
+        a, b = self.old / rel, self.new / rel
+        try:
+            if not self.shows_in(b, [a]) and not self.shows_in(a, [b]):
+                return
+        except OSError as err:
+            raise Left("it could not be made sure that this folder is not the same one in both places "
+                       f"({err.strerror or err})")
+        raise Left("this folder is the same one in both places", stays=True)
+
+    # -- one backup
+
+    @staticmethod
+    def part_of(path, name):
+        return path / name if name else path
+
+    def files(self, path):
+        """{name: (size, time)} of a backup's files; "" is the name of an archive. Left when it is not plain files."""
+        def plain(p):
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode):
+                raise Left("it holds something that is not a plain file", stays=True)
+            return st.st_size, st.st_mtime_ns
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            return {n: plain(path / n) for n in sorted(os.listdir(path))}
+        return {"": plain(path)}
+
+    def there(self, path, have):
+        """PATH holds exactly the files of HAVE, in full size. Opened and listed, not only asked for: a network or
+        FUSE file system may remember for a moment what is gone already."""
+        try:
+            if path.name not in os.listdir(path.parent) or path.is_symlink():
+                return False
+            if "" not in have and sorted(os.listdir(path)) != sorted(have):
+                return False
+            for n, (size, _) in have.items():
+                fd = os.open(self.part_of(path, n), os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size != size or (size and not os.pread(fd, 1, size - 1)):
+                        return False
+                finally:
+                    os.close(fd)
+            return True
+        except OSError:
+            return False
+
+    def pause(self):
+        """Asked before every piece that is read: ends the move when it was cancelled; true while the game saves."""
+        if self.stopped:
+            raise Halt("")
+        self.tell()
+        return saving_now(self.cfg.saves)
+
+    def read(self, path, want=None, write=None):
+        """Reads PATH at the move's pace; the sha256. WANT: (size, time) it must have. WRITE: gets every piece."""
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with open(fd, "rb") as f:
+            st = os.fstat(fd)
+            if want is not None and (st.st_size, st.st_mtime_ns) != want:
+                raise Left("it changed while it was read")
+            src = Source(f, st.st_size, self.rate, self.pause, st)
+            try:
+                while piece := src.read(CHUNK):
+                    if write:
+                        write(piece)
+                    self.part += len(piece) / 2  # each byte is read twice
+            except Stop as err:
+                raise Left(str(err))
+            return src.sha.hexdigest()
+
+    def equal(self, src, dst, have):
+        """DST (there already) is the same backup as SRC, byte for byte."""
+        try:
+            if dst.is_symlink() or {n: x[0] for n, x in self.files(dst).items()} != {n: x[0] for n, x in have.items()}:
+                return False
+        except Left:
+            return False
+        for n in have:
+            if self.read(self.part_of(src, n), have[n]) != self.read(self.part_of(dst, n)):
+                return False
+            fd = os.open(self.part_of(dst, n), os.O_RDONLY)  # somebody else's copy may not be on the disk yet
+            try:
+                try:
+                    os.utime(self.part_of(dst, n), ns=(have[n][1], have[n][1]))  # nor have its time (entry_time)
+                except OSError:
+                    pass
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return True
+
+    def copy(self, src, tmp, have):
+        """SRC to TMP, on the disk and read back."""
+        if "" not in have:
+            tmp.mkdir()
+        for n, want in have.items():
+            to = self.part_of(tmp, n)
+            with open(to, "xb") as o:
+                sink = Sink(o)
+                sha = self.read(self.part_of(src, n), want, sink.write)
+                sink.sync()
+                os.utime(to, ns=(want[1], want[1]))
+                os.fsync(o.fileno())
+            if self.read(to) != sha:
+                raise Left("its copy did not match, so the old one stays")
+        if "" not in have:
+            t = src.stat().st_mtime_ns
+            os.utime(tmp, ns=(t, t))
+            sync_dir(tmp)
+
+    def to_come(self, one, size, own):
+        """How many more bytes the running save's backups, ONE each, take until every new one replaces an old one: only
+        its own backups are ever deleted for a new one, never those of other saves, and the new one is written first.
+        OWN: the reason of the backup of SIZE bytes that is moved now, when it is one of them. Only ONE when both folders
+        are on one disk: a move takes nothing there (a device number 0:x does not tell: all Unraid shares have the same)."""
+        c = self.cfg
+        if not c.on or same_disk(self.old, self.new) and os.major(os.stat(self.new).st_dev):
+            return one
+        left = {"": c.keep, "update": 1, "activity": ACTIVITY_KEEP if c.activity and c.every else 0}  # as prune keeps them
+        need = one * (1 + sum(left.values()))
+        asked = asked_for(c)  # not deleted while its restore waits (prune), so no new one replaces it
+        for reason, n in [(e[2], size_of(e[1])) for e in own_entries(c) if e[0] != asked] + ([(own, size)] if own else []):
+            kind = reason if reason in left else ""
+            if left[kind]:
+                left[kind] -= 1
+                need -= min(n, one)
+        return need
+
+    def room(self, folder, size, own):
+        """Halt when SIZE more bytes would leave too little: what the server keeps free, and room for all the backups
+        the running save still makes before old ones make room for new ones (to_come). OWN: as there."""
+        c = self.cfg
+        stem = newest_save(c.saves)
+        header = read_header(c.saves / f"{stem}.dsv") if stem else None
+        dsv_size = header["size"] if header else 0
+        following = self.to_come(max(estimate_one(c, dsv_size), self.largest, size if own else 0), size, own)
+        if c.level is not None and (c.saves / f"{IN_PLACE[0]}.dsv").exists():
+            following += sum(p.stat().st_size for p in save_set(c.saves, IN_PLACE[0]))  # copied there first (stage_copy)
+        free, total = free_bytes(folder), disk_bytes(folder)
+        if room_for(c, size + following, dsv_size, free if same_disk(folder, c.saves) else None, free, total):
+            raise Halt(f"there is no room for more: the next one takes {human(size)} and {human(free)} is free. The server "
+                       f"keeps {human(backup_reserve(c, total))} free, and {human(following)} for the next backups of the "
+                       f"running save (Backups to keep: {c.keep})")
+
+    def move_one(self, rel, entry):
+        """Moves one backup. Left: it stays. Halt: the move ends."""
+        src = entry[1]
+        folder = self.new / rel
+        dst, mark = folder / src.name, f".{os.urandom(4).hex()}{MOVING}"
+        tmp, tmp_meta = folder / f".{src.name}{mark}", folder / f".{meta_path(src).name}{mark}"
+        have = self.files(src)
+        size = sum(x[0] for x in have.values())
+        own = (rel or root_world(self.cfg, entry)) == self.cfg.world
+        try:
+            if not folder.is_dir():
+                folder.mkdir()
+                sync_dir(self.new)
+            self.pair_apart(rel)
+            self.note_copies([tmp, tmp_meta])
+            twin = entry[0] if src.name != entry[0] else f"{entry[0]}.tar.zst"  # the same one, stored the other way
+            if os.path.lexists(folder / twin) or (os.path.lexists(dst) and not self.equal(src, dst, have)):
+                raise Left("the new folder has another backup with this name", stays=True)
+            if not os.path.lexists(dst):
+                self.room(folder, size, entry[2] if own else "")
+                try:
+                    self.copy(src, tmp, have)
+                    if not os.path.lexists(dst):
+                        meta_path(dst).unlink(missing_ok=True)  # left over from another one, with another order
+                    rename_new(tmp, dst)
+                except FileExistsError:
+                    raise Left("the new folder has another backup with this name")
+                finally:
+                    if os.path.lexists(tmp):
+                        shutil.rmtree(tmp, ignore_errors=True) if tmp.is_dir() else tmp.unlink(missing_ok=True)
+            self.move_meta(meta_path(src), tmp_meta, meta_path(dst))
+            sync_dir(folder)
+        except OSError as err:
+            if err.errno in DISK_FULL:
+                raise Halt(f"the new folder cannot take more ({err.strerror})")
+            raise
+        self.drop(rel, src, dst, have)
+        if own:
+            self.largest = max(self.largest, size)
+        return size
+
+    def note_copies(self, paths):
+        """data/.move.json: the working copies this move makes (PATHS, before they are there), for recover."""
+        self.copies = [p for p in self.copies if os.path.lexists(p)] + paths
+        try:
+            write_json(self.cfg.data / ".move.json", {"copies": [str(p) for p in self.copies]})
+        except OSError as err:
+            raise Halt(f"the data folder cannot be written ({err.strerror or err})")
+
+    @staticmethod
+    def move_meta(src, tmp, dst):
+        """The record next to it (.<name>.meta.json). A backup without one is as good, and so is one whose record cannot
+        be read (it stays in the old folder). One that cannot be written is an error: the old backup stays."""
+        try:
+            if src.is_symlink() or not src.is_file() or os.path.lexists(dst):
+                return
+            data = src.read_bytes()
+        except OSError:
+            return
+        try:
+            with open(tmp, "xb") as o:
+                o.write(data)
+                o.flush()
+                os.fsync(o.fileno())
+            rename_new(tmp, dst)
+        except FileExistsError:
+            tmp.unlink(missing_ok=True)  # another one is there by now
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    def drop(self, rel, src, dst, have):
+        """Deletes the original, once it is sure that the new one is another file and whole."""
+        self.pair_apart(rel)
+        if not self.there(dst, have):
+            raise Halt(f"the new copy of {src.name} is gone again; the old one stays")
+        aside = src.with_name(f".{src.name}{ASIDE}")
+        rename_new(src, aside)
+        sure = changed = False
+        try:
+            sync_dir(src.parent)
+            sure = self.there(dst, have)
+            changed = self.files(aside) != have
+        except (OSError, Left):
+            sure = False
+        if not sure or changed:
+            rename_new(aside, src)
+            sync_dir(src.parent)
+            if changed:
+                raise Left("it changed while it was moved")
+            raise Halt(f"the new copy of {src.name} was gone once the old one was set aside, so the old one was put back")
+        try:
+            if "" in have:
+                aside.unlink()
+            else:
+                gone = src.with_name(f".{src.name}{DELETING}")
+                rename_new(aside, gone)
+                rmtree_open(gone)
+        except OSError as err:
+            raise Left(f"it was copied, but the old one could not be deleted ({err.strerror or err})")
+        if os.path.lexists(meta_path(dst)):
+            meta_path(src).unlink(missing_ok=True)
+
+    # -- before and after
+
+    def recover(self):
+        """What a move that was killed left: its half copies and test files go, an original that was set aside gets its
+        name back (the next move compares it with the new one again), one that was being deleted goes. A half copy that
+        data/.move.json does not name may be the one another server is making in the same Backups folder: it stays."""
+        named = self.cfg.data / ".move.json"
+        for p in map(Path, read_json(named).get("copies") or []):
+            try:
+                if p.suffix == MOVING and os.path.lexists(p):
+                    shutil.rmtree(p) if p.is_dir() else p.unlink()
+            except OSError as err:
+                log(f"Backups: could not tidy up {p}: {err.strerror or err}")
+                self.copies.append(p)  # named again by the next move
+        if not self.copies:
+            named.unlink(missing_ok=True)
+        roots = [self.new, self.old] if self.old.is_dir() else [self.new]
+        for folder in [f for r in roots for _, f in save_folders(r)[0]]:
+            try:
+                found = [p for p in folder.iterdir() if p.name.startswith(".") and not p.is_symlink()]
+            except OSError:
+                continue
+            for p in found:
+                try:
+                    end = p.suffix
+                    name = p.name[1:-len(end)] if end else ""
+                    if PROBE.fullmatch(p.name):
+                        p.unlink()
+                    elif end not in (ASIDE, DELETING) or not NAME.match(name):
+                        continue
+                    elif end == ASIDE or self.whole(p):
+                        rename_new(p, folder / name)
+                    else:
+                        shutil.rmtree(p)
+                except OSError as err:
+                    log(f"Backups: could not tidy up {p}: {err.strerror or err}")
+
+    @staticmethod
+    def whole(folder):
+        """A plain folder backup that still has every file of its backup.json."""
+        try:
+            want = json.loads((folder / "backup.json").read_text())["files"]
+            return bool(want) and all((folder / n).stat().st_size == x["size"] for n, x in want.items())
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+
+    def record(self):
+        """data/.old-backups.json: whether the old folder holds backups and is another folder (same: true, false, or null
+        when it cannot be told), and which of them cannot be moved (stay). Written at a start and by a move, read by
+        old_backups."""
+        path = self.cfg.data / ".old-backups.json"
+        items = [] if one_place(self.cfg) else old_items(self.old)[0]
+        if not items:
+            path.unlink(missing_ok=True)
+            return
+        try:
+            self.check_apart()
+            same = False
+        except Fail as f:
+            same = True if f.extra.get("same") else None
+        have = {f"{rel}/{e[1].name}" for rel, e in items}
+        write_json(path, {"old": str(self.old), "new": str(self.new), "same": same,
+                          "stay": {k: v for k, v in {**self.known_stay(), **self.stay}.items() if v and k in have}})
+
+    def known_stay(self):
+        """The stay of the record there is, when it is about these two folders."""
+        rec = read_json(self.cfg.data / ".old-backups.json")
+        return rec.get("stay") or {} if [rec.get("old"), rec.get("new")] == [str(self.old), str(self.new)] else {}
+
+    def tidy_old(self):
+        """In the old folder: records whose backup is not there any more (but not one that did not get to the new folder
+        with its backup), then the saves' folders that are empty."""
+        for rel, folder in save_folders(self.old)[0]:
+            try:
+                names = set(os.listdir(folder))
+                there = set(os.listdir(self.new / rel)) if (self.new / rel).is_dir() else set()
+                for n in names:
+                    m = META.fullmatch(n)
+                    if m and n not in there and there & {m[1], f"{m[1]}.tar.zst"}:
+                        continue
+                    if m and NAME.match(m[1]) and not names & {m[1], f"{m[1]}.tar.zst", f".{m[1]}{ASIDE}", f".{m[1]}.tar.zst{ASIDE}"}:
+                        (folder / n).unlink()
+                if rel:
+                    folder.rmdir()
+            except OSError:
+                pass  # not empty: it stays
+
+    def tell(self, waiting=False, now=False):
+        """How far it is, for the page: DSP_JOB_PROGRESS (dsp-web), at most once a second."""
+        path = self.cfg.env.get("DSP_JOB_PROGRESS")
+        if not path or (not now and time.monotonic() - self.told < 1):
+            return
+        self.told = time.monotonic()
+        try:
+            tmp = Path(f"{path}.tmp")
+            tmp.write_text(json.dumps({"done": self.done, "count": self.count, "bytes": int(self.bytes + self.part),
+                                       "size": self.total, "waiting": waiting}))
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def run(self):
+        if one_place(self.cfg):
+            if self.old.is_dir():
+                raise Fail("refused", "The backups folder in use is the old one: point Backups at another folder first.")
+            return {"moved": 0, "bytes": 0, "left": [], "stopped": "", "cancelled": False, "over": 0, "over_later": 0}
+        self.lock()
+        try:
+            self.recover()
+            items, left = old_items(self.old)
+            sizes = {e[1]: size_of(e[1]) for _, e in items}
+            self.count, self.total = len(items), sum(sizes.values())
+            moved, stopped, cancelled = [], "", False
+            if items:
+                try:
+                    self.check_apart()
+                except Fail:
+                    self.record()
+                    raise
+                log(f"Backups: moving {len(items)} older backup{'' if len(items) == 1 else 's'} ({human(self.total)}) "
+                    f"from {self.old} to {self.new}")
+            for rel, e in items:
+                self.part, key = 0, f"{rel}/{e[1].name}"
+                try:
+                    self.take()
+                    self.stay[key] = None  # looked at again
+                    self.now_running()
+                    self.tell(now=True)
+                    self.bytes += self.move_one(rel, e)
+                    self.done += 1
+                    moved.append((rel, e))
+                except Left as err:
+                    left.append({"name": f"{rel}/{e[0]}".lstrip("/"), "why": str(err)})
+                    if err.stays:
+                        self.stay[key] = [str(err), *stay_mark(self.cfg, rel, e[1])]
+                    self.total -= sizes[e[1]]
+                except OSError as err:
+                    left.append({"name": f"{rel}/{e[0]}".lstrip("/"), "why": f"{err.strerror or err}"})
+                    self.total -= sizes[e[1]]
+                except Halt as err:
+                    stopped, cancelled = str(err), not str(err)
+                    break
+                finally:
+                    self.release()
+            self.tidy_old()
+            try:
+                if not any(os.path.lexists(p) for p in self.copies):
+                    (self.cfg.data / ".move.json").unlink(missing_ok=True)
+                self.record()
+            except OSError:
+                pass  # only the offer on the page may be out of date
+            # As they are in the new folder: their records, and so their order, are there now.
+            here = {(rel, e[0]): (rel, e) for rel, f in save_folders(self.new)[0] for e in entries(f)}
+            now, later = over_keep(self.cfg, [here[rel, e[0]] for rel, e in moved if (rel, e[0]) in here])
+            r = {"moved": len(moved), "bytes": self.bytes, "left": left, "stopped": stopped, "cancelled": cancelled,
+                 "over": now, "over_later": later}
+            if items or left:
+                log(f"Backups: {self.text(r)}")
+            return r
+        finally:
+            self.unlock()
+
+    def now_running(self):
+        """The running save and the backup settings may change during a long move (a switch, the WebUI)."""
+        c = copy.copy(self.cfg)
+        c.apply_settings()
+        active = str(read_json(c.data / ".world-state.json").get("active") or "")
+        if WORLD_ID.fullmatch(active) and not c.env.get("DSP_WORLD"):
+            c.world, c.backups = active, c.backup_root / active
+        self.cfg = c
+
+    @staticmethod
+    def text(r):
+        return (f"moved {r['moved']} older backup{'' if r['moved'] == 1 else 's'} ({human(r['bytes'])})"
+                + ("; stopped on request" if r["cancelled"] else f"; stopped: {r['stopped']}" if r["stopped"] else "")
+                + (f"; left {len(r['left'])} in the old folder: " + ", ".join(f"{x['name']} ({x['why']})" for x in r["left"])
+                   if r["left"] else ""))
+
+
+def status_state(path=None):
+    """What the server does now, as status.json says it ("" when it does not say)."""
+    return str(read_json(path or os.environ.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json").get("state") or "")
+
+
+def nobody_can_be_on():
+    """The server waits with no game running (for another save, or for a Nebula release): nobody can be connected and no
+    keeper runs, so what is asked for "once nobody is connected" is due at once."""
+    return status_state() in ("needs-attention", "waiting-for-nebula")
 
 
 def status_reloaded(path=None, now=None):
@@ -3621,6 +5313,7 @@ WORLD_USAGE = """dsp-backup world COMMAND [--json]   (worlds: see the top of thi
   restore BACKUP (--new [--id ID] [--name TEXT] | --over [--now [--force]])
   backups                               every backup, by world (1.0 ones as legacy)
   verify BACKUP                         read a backup through and check it (lowest priority, 100 MB/s)
+  move-backups                          move the backups left in the old folder (/appdata/backups) to the one in use
   dismiss                               close the "switch failed" note
   retry                                 try again after a switch stopped halfway or a world did not load
  internal (server.sh, the keeper): init, apply, save-var VALUE, failed WHY, loaded, active"""
@@ -3694,9 +5387,15 @@ def world_main(cfg, argv):
             need(1)
             lower_priority()
             r = w.import_set(rest[0], a.source, a.id, a.name, a.allow_server_mismatch)
+            text = f"Imported as save {r['id']}"
             if a.load:
-                r["load"] = w.load(r["id"], a.now, a.force, a.by)
-            return out(r, f"Imported as save {r['id']}")
+                try:
+                    r["load"] = w.load(r["id"], a.now, a.force, a.by)
+                except (Fail, OSError) as err:  # the import is done all the same: both are said
+                    code, why = (err.code, err.message) if isinstance(err, Fail) else ("io", f"{err.strerror or err}")
+                    r["load_error"] = {"error": code, "message": why}
+                    text += f". It was not loaded: {why}"
+            return out(r, text)
         if c == "load":
             need(1)
             r = w.load(rest[0], a.now, a.force, a.by)
@@ -3730,9 +5429,21 @@ def world_main(cfg, argv):
             return out(r, "Restored" if r["done"] else "Restore requested (applied at the switch)")
         if c == "verify":
             need(1)
+
+            def term(*_):
+                raise Fail("refused", "The check was stopped.")
+            signal.signal(signal.SIGTERM, term)  # Stop in the WebUI; a check changes nothing
             lower_priority()
             r = w.verify(rest[0])
             return out(r, f"{r['backup']}: OK, {r['files']} files of save {r['stem']}")
+        if c == "move-backups":
+            need(0)
+            lower_priority()
+            m = MoveBackups(cfg)
+            for sig in (signal.SIGTERM, signal.SIGINT):  # Stop in the WebUI: it ends at the next safe point
+                signal.signal(sig, m.cancel)
+            r = m.run()
+            return out(r, m.text(r))
         if c == "dismiss":
             need(0)
             return out(w.dismiss(), "Dismissed")
@@ -3765,8 +5476,11 @@ def world_main(cfg, argv):
                 else:
                     why = f"the switch stopped halfway: {type(err).__name__}: {err}"
                 w.unlock()
-                w.set_state(needs_attention={"world": (w.request() or {}).get("to", ""), "error": why,
-                                             "at": int(time.time())})
+                try:
+                    w.set_state(needs_attention={"world": (w.request() or {}).get("to", ""), "error": why,
+                                                 "at": int(time.time())})
+                except OSError as err:  # a full disk takes this too; exit 3 all the same, or the server would start a new game
+                    log(f"WARNING: Saves: could not note that: {err.strerror or err}")
                 log(f"Saves: ERROR: {why}. It goes on from there at the next try (a restart, or a new request).")
                 return out({"applied": False, "error": why, "active": w.active()}, None, 3)
             if r.get("needs_attention"):
@@ -3799,8 +5513,11 @@ def world_main(cfg, argv):
         return EXIT.get(f.code, 2)
     except SystemExit as err:
         if isinstance(err.code, str):
+            # A damaged backup: the same answer from a restore as from verify.
+            damaged = isinstance(err, Damaged)
             if as_json:
-                print(json.dumps({"ok": False, "error": "refused", "message": err.code}))
+                print(json.dumps({"ok": False, "error": "damaged" if damaged else "refused",
+                                  "message": err.code.removeprefix("Backups: ") if damaged else err.code}))
             else:
                 log(err.code)
             return 2
@@ -3819,6 +5536,10 @@ def world_main(cfg, argv):
 def cmd_pick(saves, name):
     """dsp-backup pick [NAME]: prints the save to load. Exit 0: printed (NAME as given when it has no .dsv yet: the
     game says so); 1: no .dsv at all (a new game); 2: NAME, or every .dsv, cannot be loaded (logged)."""
+    try:
+        finish_exit(saves)  # here too: without worlds there is no `world init`
+    except OSError as err:
+        log(f"Saves: WARNING: could not finish keeping the earlier exit save: {err.strerror or err}")
     if name:
         stem = name[:-4] if name.endswith(".dsv") else name
         path = Path(saves) / f"{stem}.dsv"
@@ -3835,7 +5556,7 @@ def cmd_pick(saves, name):
     stem, skipped = pick_save(saves)
     for bad, why in skipped:
         log(f"Saves: skipped {bad}.dsv, {why}. "
-            + (f"Loading {stem} instead, the newest complete save. " if stem else "")
+            + (f"Loading {stem} instead{'' if 'has them' in why else ', the newest complete save'}. " if stem else "")
             + f"{bad}.dsv is left as it is.")
     if stem:
         print(stem)
@@ -3848,7 +5569,7 @@ def cmd_pick(saves, name):
 
 
 def cmd_now(cfg, reason, as_json=False):
-    """dsp-backup now REASON [--json]: a backup of the newest save at once. With --json (the WebUI's "Back up now"):
+    """dsp-backup now REASON [--json]: a backup of the newest save at once. With --json (the WebUI's "Back up save now"):
     {"ok": true, "backup": NAME or null, "skipped": WHY}; {"ok": false, "error": "busy"} (exit 5) while another
     backup is written."""
     def out(code=0, **fields):
@@ -3881,8 +5602,8 @@ def cmd_now(cfg, reason, as_json=False):
         raise Stop("cancelled")
     signal.signal(signal.SIGTERM, term)  # Cancel in the WebUI: the partial file is removed (write_backup)
     try:
-        if reason == "manual":  # "Back up now" while the game may run: read as the keeper's worker does
-            name = backup_set(cfg, "manual", stem, rate=READ_MB_S * 1e6, pause=lambda: saving_now(cfg.saves),
+        if reason == "manual":  # "Back up save now" while the game may run: read as the keeper's worker does
+            name = backup_set(cfg, "manual", stem, rate=cfg.rate, pause=lambda: saving_now(cfg.saves),
                               stage=stem in IN_PLACE)
         else:
             name = backup_set(cfg, reason, stem)
@@ -3911,6 +5632,12 @@ def cmd_now(cfg, reason, as_json=False):
 # data/.multiplayer-restart: a change made since the game last started (apply removes it); data/.restart-request.json:
 # a restart asked for in the WebUI (`restart`), carried out by the keeper once nobody has been connected for 5
 # minutes, or at once (SIGHUP to server.sh) for "now" with nobody connected. Every start removes it.
+# ENV_WINS=on (see Settings): the variables of MP_ENV overrule the WebUI here too (mp_fixed). apply writes them into
+# nebula.cfg, which is also where the WebUI's values live, so it first keeps the WebUI's own value of each switch in
+# data/.multiplayer-webui.json and puts it back when the variable is gone. Not so for a password: the last one stays
+# in nebula.cfg, so a variable that goes missing never opens the server. A join password that is asked for but cannot
+# be used, with no other one set, stops the start (apply: Fail "no-join-password", exit code 3). Player commands turned
+# on without a password stay off, as Nebula would give them to everybody.
 
 NEBULA_SECTION = "Nebula - Settings"
 # The WebUI's names -> (Nebula's key, type, Nebula's default).
@@ -3920,6 +5647,12 @@ MP_KEYS = {"join_password": ("ServerPassword", "str", ""),
            "auto_pause": ("AutoPauseEnabled", "bool", True),
            "invincible": ("EnableInvincibleMode", "bool", False)}
 MP_PASSWORDS = ("join_password", "commands_password")
+# The variables, used only with ENV_WINS=on. A password's may be NAME_FILE instead: a file that holds it (a Docker
+# secret). server.sh keeps the first two out of the environment of Steam, Wine and the game (with_passwords).
+MP_ENV = {"join_password": "JOIN_PASSWORD", "commands_on": "PLAYER_COMMANDS", "commands_password": "COMMANDS_PASSWORD",
+          "auto_pause": "AUTO_PAUSE", "invincible": "INVINCIBLE"}
+MP_ENV_NAMES = [n for k, var in MP_ENV.items() for n in ((var, f"{var}_FILE") if k in MP_PASSWORDS else (var,))]
+MP_JOIN_NAMES = ("JOIN_PASSWORD", "JOIN_PASSWORD_FILE")
 MP_PASSWORD_MAX = 64
 CFG_SECTION = re.compile(r"^\s*\[(.*)\]\s*$")
 CFG_ENTRY = re.compile(r"^(\s*([^#=\s][^=]*?)\s*=[ \t]*)(.*?)([ \t]*)$")
@@ -4032,12 +5765,72 @@ def cfg_set(text, section, changes, kinds=None):
     return "".join(b + e for b, e in lines)
 
 
+def mp_fixed(env):
+    """({key: value}, {key: its variable}, [what is wrong]) of the multiplayer settings the variables fix; all empty
+    unless ENV_WINS is on. A text never holds a password."""
+    values, names, problems = {}, {}, []
+    if not env_wins(env):
+        return values, names, problems
+    for key, var in MP_ENV.items():
+        raw = env.get(var) or ""
+        if MP_KEYS[key][1] == "bool":
+            low = raw.strip().lower()
+            if low in ENV_TRUE + ENV_FALSE:
+                values[key], names[key] = low in ENV_TRUE, var
+            elif low:  # the value is not named: it may be a password in the wrong place
+                problems.append(f"{var} is not on or off, so it sets nothing")
+            continue
+        path = (env.get(f"{var}_FILE") or "").strip()
+        for name in [var] * bool(raw.strip()) + [f"{var}_FILE"] * bool(path):  # the first one that can be used
+            why = ""
+            if name != var:
+                raw, why = mp_password_file(path)
+            if not why:
+                ok, why = mp_check(key, raw)
+                if ok:
+                    values[key], names[key] = raw, name
+                    break
+            problems.append(f"{name} cannot be used, so it sets nothing. {why}")
+        if path and (env.get(var) or "").strip() and key in names:
+            problems.append(f"{var} and {var}_FILE are both set; using {names[key]}")
+    return values, names, problems
+
+
+def mp_password_file(path):
+    """(the password in the file PATH, "") or ("", why not). A PATH that is not one may be the password itself, so it
+    is not repeated."""
+    if not path.startswith("/"):
+        return "", "It must be the full path of a file that holds the password."
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            raw = f.read(4096).rstrip("\r\n")
+    except (OSError, UnicodeDecodeError) as err:
+        return "", f"{path} cannot be read ({getattr(err, 'strerror', None) or 'not text'})."
+    return (raw, "") if raw.strip() else ("", f"{path} is empty.")
+
+
+def mp_join_asked(env):
+    """ENV_WINS is on and a variable asks for a join password, whether it can be used or not."""
+    return env_wins(env) and any((env.get(n) or "").strip() for n in MP_JOIN_NAMES)
+
+
+def mp_secrets(env):
+    """The passwords in the variables, valid or not and whatever ENV_WINS says, also as nebula.cfg has them: for the
+    support bundle, which cuts them out of the logs."""
+    found = {(env.get(MP_ENV[k]) or "").strip() for k in MP_PASSWORDS}
+    paths = {(env.get(f"{MP_ENV[k]}_FILE") or "").strip() for k in MP_PASSWORDS}
+    found |= {p for p in paths if not p.startswith("/")}  # a password given where its file's path belongs
+    found |= {v for k, v in mp_fixed(env)[0].items() if k in MP_PASSWORDS}
+    return {x for v in found if v for x in (v, cfg_escape(v))}
+
+
 class Multiplayer:
     def __init__(self, cfg):
         self.cfg = cfg
         e = cfg.env
         self.path = Path(e.get("DSP_NEBULA_CFG") or cfg.data / "game" / "BepInEx" / "config" / "nebula.cfg")
         self.pending_path = cfg.data / ".multiplayer-pending.json"
+        self.webui_path = cfg.data / ".multiplayer-webui.json"
         self.changed_path = cfg.data / ".multiplayer-restart"
         self.restart_path = cfg.data / ".restart-request.json"
         self.lock_path = cfg.data / ".multiplayer.lock"
@@ -4055,16 +5848,23 @@ class Multiplayer:
         except FileNotFoundError:
             return None
 
-    def pending(self):
-        d, problem = read_json_checked(self.pending_path)
+    def kept(self, path):
+        """The valid values in one of this module's own files (pending_path, webui_path)."""
+        d, problem = read_json_checked(path)
         if problem:
-            log(f"Multiplayer: WARNING: {self.pending_path.name} {problem}; treated as empty")
+            log(f"Multiplayer: WARNING: {path.name} {problem}; treated as empty")
         v = d.get("values") if isinstance(d.get("values"), dict) else {}
         return {k: v[k] for k in MP_KEYS if k in v and mp_check(k, v[k])[0]}
 
-    def values(self, text=None):
-        """The values in effect at the next start: the file's (or Nebula's defaults), then the pending ones."""
-        text = self.read_text() if text is None else text
+    def pending(self):
+        return self.kept(self.pending_path)
+
+    def own(self):
+        """The WebUI's own values of switches a variable overrules, or overruled until this start (see apply)."""
+        return self.kept(self.webui_path)
+
+    def file_values(self, text):
+        """What nebula.cfg says (TEXT, None when there is none), or Nebula's defaults."""
         found = cfg_read(text or "")
         out = {}
         for k, (key, kind, default) in MP_KEYS.items():
@@ -4075,7 +5875,21 @@ class Multiplayer:
                 out[k] = raw.strip().lower() == "true" if raw.strip().lower() in ("true", "false") else default
             else:
                 out[k] = cfg_unescape(raw)
-        out.update(self.pending())
+        return out
+
+    def wanted(self, text, fixed):
+        """The file's values, over them the WebUI's own ones that come back, the pending ones and the fixed ones."""
+        return {**self.file_values(text), **self.own(), **self.pending(), **fixed}
+
+    def values(self, text=None, fixed=None):
+        """The values in effect at the next start."""
+        text = self.read_text() if text is None else text
+        fixed = mp_fixed(self.cfg.env)[0] if fixed is None else fixed
+        out = self.wanted(text, fixed)
+        # On by a variable, back on after one, or waiting since a password variable that is gone now, with no password:
+        # off (the WebUI itself refuses that, see change). Only a file edited by hand is left as it is.
+        if any("commands_on" in x for x in (fixed, self.own(), self.pending())) and not mp_password_set(out["commands_password"]):
+            out["commands_on"] = False
         return out
 
     def restart_request(self):
@@ -4083,9 +5897,11 @@ class Multiplayer:
 
     def show(self):
         text = self.read_text()
-        v = self.values(text)
+        fixed, names, _ = mp_fixed(self.cfg.env)
+        v = self.values(text, fixed)
         return {"values": {k: v[k] for k in MP_KEYS if k not in MP_PASSWORDS},
                 "passwords": {k: mp_password_set(v[k]) for k in MP_PASSWORDS},
+                "fixed": names, "commands_need_password": bool(fixed.get("commands_on")) and not v["commands_on"],
                 "file": text is not None, "pending": bool(self.pending()),
                 "restart_needed": self.changed_path.exists(), "restart": self.restart_request()}
 
@@ -4117,7 +5933,8 @@ class Multiplayer:
             os.fsync(f.fileno())
 
     def change(self, payload):
-        """{"set": {name: value}}: all or nothing. A password "" removes it. Player commands on need a password."""
+        """{"set": {name: value}}: all or nothing. A password "" removes it. Player commands on need a password. A
+        setting its variable fixes is refused."""
         if not isinstance(payload, dict) or set(payload) - {"set"} or not isinstance(payload.get("set"), dict):
             raise Fail("bad-request", 'send {"set": {...}}')
         clean = {}
@@ -4128,22 +5945,35 @@ class Multiplayer:
             if not ok:
                 raise Fail("bad-request", why, field=k)
             clean[k] = v
+        fixed, names, _ = mp_fixed(self.cfg.env)
+        for k in clean:
+            if k in fixed:
+                raise fixed_fail(k, names[k], field=k)
         fd = self.lock()
         try:
             text = self.read_text()
             # Values already in effect (in the file, or waiting for the next start) are no change: no restart mark.
-            now = dict(self.values(text), **self.pending())
-            clean = {k: v for k, v in clean.items() if now.get(k) != v}
-            after = dict(self.values(text), **clean)
+            now = self.wanted(text, fixed)
+            clean = {k: v for k, v in clean.items() if now[k] != v}
+            after = {**now, **clean}
             if after["commands_on"] and not mp_password_set(after["commands_password"]):
-                raise Fail("bad-request", "Set a password for player commands, or leave them off.",
-                           field="commands_password")
+                if fixed.get("commands_on") and "commands_password" in clean:
+                    raise Fail("bad-request", "PLAYER_COMMANDS turns player commands on, and they need a password.",
+                               field="commands_password")
+                # On by a variable and still without a password: off (values), so no reason to refuse other changes.
+                if self.values(text, fixed)["commands_on"] or {"commands_on", "commands_password"} & set(clean):
+                    raise Fail("bad-request", "Set a password for player commands, or leave them off.",
+                               field="commands_password")
             if clean:
                 # The wanted values: the older ones still waiting and this change on top. Into the file now when
                 # there is one, and kept for the next start's apply either way (see the top of this section).
                 pend = dict(self.pending(), **clean)
                 if text is not None:
-                    self.write_cfg(text, pend)
+                    # Fixed ones are apply's to write; commands go on together with a password only apply writes, and
+                    # never without one.
+                    self.write_cfg(text, {k: v for k, v in pend.items() if k not in fixed
+                                          and not (k == "commands_on" and ("commands_password" in fixed or
+                                                                          (v and not mp_password_set(after["commands_password"]))))})
                 write_json(self.pending_path, {"values": pend, "at": int(time.time())}, mode=0o600)
                 self.changed_path.write_text(f"{int(time.time())}\n")
         finally:
@@ -4157,17 +5987,57 @@ class Multiplayer:
         """server.sh, before the game starts: the wanted values into the file (made when there is none), then they
         and the mark "applies at the next restart" are dropped (the game now reads what the WebUI shows). The
         restart request is used up first, so a file that cannot be written never restarts the server again and
-        again; the wanted values then stay for the next start."""
+        again; the wanted values then stay for the next start. Fail("no-join-password"), with nothing written: a
+        variable asks for a join password, but there is none to use."""
         fd = self.lock()
         try:
             self.restart_path.unlink(missing_ok=True)
-            pend = self.pending()
-            if pend and self.write_cfg(self.read_text(), pend):
-                log("Multiplayer: applied " + ", ".join(mp_text(k, v) for k, v in pend.items()))
+            fixed, names, problems = mp_fixed(self.cfg.env)
+            text, pend, own = self.read_text(), self.pending(), self.own()
+            before, after = self.file_values(text), self.values(text, fixed)
+            asked_on = self.wanted(text, fixed)["commands_on"]  # before the WebUI's own value is put away below
+            if mp_join_asked(self.cfg.env) and not mp_password_set(after["join_password"]):
+                for x in problems:
+                    if x.startswith("JOIN_PASSWORD"):
+                        log(f"Multiplayer: WARNING: {x}")
+                raise Fail("no-join-password", "ERROR: there is no join password, so anyone who can reach the game "
+                           "port could join")
+            # The WebUI's own value of a switch a variable now overrules is kept first: the file is about to lose it.
+            keep = {**own, **{k: pend.get(k, own.get(k, before[k])) for k in fixed if k not in MP_PASSWORDS}}
+            if keep != own:
+                write_json(self.webui_path, {"values": keep}, mode=0o600)
+            write = {k: after[k] for k in MP_KEYS if k in pend or k in own or k in fixed}
+            if write and self.write_cfg(text, write):
+                said = [mp_text(k, v) for k, v in write.items() if k in pend or v != before[k]]
+                if said:
+                    log("Multiplayer: applied " + ", ".join(said))
+            # The others are back in the file.
+            left = {k: v for k, v in keep.items() if k in fixed}
+            if not left:
+                self.webui_path.unlink(missing_ok=True)
+            elif left != keep:
+                write_json(self.webui_path, {"values": left}, mode=0o600)
+            if fixed.get("commands_on") and not after["commands_on"]:
+                log("Multiplayer: WARNING: PLAYER_COMMANDS is on, but there is no password for them; they stay off")
+            elif asked_on and not after["commands_on"]:
+                log("Multiplayer: WARNING: player commands were turned on, but there is no password for them; they stay off")
+            empty = [n for n in MP_JOIN_NAMES if n in self.cfg.env]  # set, but empty: such as an unset ${VAR} in Compose
+            if empty and env_wins(self.cfg.env) and not mp_password_set(after["join_password"]):
+                log(f"Multiplayer: WARNING: {empty[0]} is empty and no other join password is set: anyone who can reach "
+                    "the game port can join")
             self.pending_path.unlink(missing_ok=True)
             self.changed_path.unlink(missing_ok=True)
         finally:
             os.close(fd)
+
+    def join_missing(self):
+        """After an apply that failed: nebula.cfg does not have the join password the variables ask for."""
+        want = mp_fixed(self.cfg.env)[0].get("join_password")
+        try:
+            have = self.file_values(self.read_text())["join_password"]
+        except OSError:
+            have = ""
+        return have != want if want else mp_join_asked(self.cfg.env) and not mp_password_set(have)
 
     def restart(self, when, by="console"):
         """A restart for the settings: "idle" (once nobody has been connected for 5 minutes), "now" (only with nobody
@@ -4181,15 +6051,20 @@ class Multiplayer:
             return {"cancelled": bool(had)}
         if not w.server_pid():
             raise Fail("refused", "The server is not running; the settings apply when it starts.")
+        if status_state() in ("stopping", "stopped"):  # Save and stop: server.sh waits, and a restart would not start it
+            raise Fail("refused", "The server is stopped; the settings apply when it starts.")
         if when == "now":
             n = w.players_now()
             if n:
                 raise Fail("players-connected", f"{n} player(s) are connected; restart once nobody is on.", players=n)
+        now = when == "now" or nobody_can_be_on()
+        if now and w.state().get("needs_attention"):
+            with w.lock():
+                w.try_again()  # or the server would wait again, and never try the changed settings
         req = {"when": when, "by": by, "created": int(time.time())}
         write_json(self.restart_path, req)
-        signalled = w.signal_server() if when == "now" else False
-        log(f"Settings: restart requested by {by}, " + ("now" if when == "now"
-                                                         else "once nobody has been connected for 5 minutes"))
+        signalled = w.signal_server() if now else False
+        log(f"Settings: restart requested by {by}, " + ("now" if now else "once nobody has been connected for 5 minutes"))
         return {"requested": req, "signalled": signalled}
 
 
@@ -4212,7 +6087,8 @@ def mp_text(key, value):
 MULTIPLAYER_USAGE = """dsp-backup multiplayer COMMAND [--json]   (Nebula's nebula.cfg; the WebUI's Settings > Multiplayer)
   show                 the values (passwords: set or not), whether a restart is needed
   set                  stdin: {"set": {NAME: VALUE}}; NAME: """ + ", ".join(MP_KEYS) + """
-  apply                (server.sh, before the game starts) the values saved since the last start into nebula.cfg
+  apply                (server.sh, before the game starts) the values saved since the last start, and those of
+                       variables with ENV_WINS=on, into nebula.cfg
 dsp-backup restart [--by web] [--now|--cancel] [--json]   restart the server once nobody has been connected for 5 minutes
                        (--now: at once, only with nobody connected)"""
 
@@ -4245,7 +6121,13 @@ def multiplayer_main(cfg, argv, cmd):
                 d = None
             return out(mp.change(d), "Saved")
         if args == ["apply"]:
-            mp.apply()
+            try:
+                mp.apply()
+            except Exception as err:
+                if isinstance(err, Fail) or not mp.join_missing():
+                    raise
+                why = err if isinstance(err, OSError) else err.__class__.__name__
+                raise Fail("no-join-password", f"ERROR: could not write the join password to nebula.cfg ({why})") from err
             return 0
         raise Fail("bad-request", MULTIPLAYER_USAGE)
     except Fail as f:
@@ -4302,9 +6184,12 @@ def settings_main(cfg, argv):
                        + f"\npin                      {r['pin']['state']}")
         if len(args) == 2 and args[0] == "get" and args[1] in SETTINGS_DEFAULTS:
             key = args[1]
+            if key == "update_notices":
+                print(setting_text(key, s.notices_on()))
+                return 0
             d = s.read()
             raw = (s.env.get("MODS") or "").strip()
-            if key == "mods" and not s.stored(d, key)[0] and raw and mods_list(raw) is None:
+            if key == "mods" and not s.stored(d, key)[0] and raw and mods_list(raw) is None and not env_wins(s.env):
                 print(raw)  # not a list this version can read: passed on as it is (dsp-mods says what is wrong)
                 return 0
             v = s.effective(key, d)[0]
@@ -4350,10 +6235,10 @@ def settings_main(cfg, argv):
         return 2
 
 
-def drop_root(argv):
+def drop_root(argv, program=__file__):
     """Run as root (the Unraid console, docker exec), dsp-backup would leave files the server (PUID:PGID) cannot
     read or write: settings.json, world and backup folders. It starts itself again as PUID:PGID, as entrypoint.sh
-    does for everything else."""
+    does for everything else. PROGRAM: dsp-stop does the same with itself."""
     if os.geteuid() != 0 or os.environ.get("DSP_BACKUP_AS_ROOT") == "1":
         return
     uid, gid = os.environ.get("PUID") or "1000", os.environ.get("PGID") or "1000"
@@ -4361,7 +6246,7 @@ def drop_root(argv):
         return
     try:
         os.execvp("setpriv", ["setpriv", "--reuid", uid, "--regid", gid, "--init-groups", sys.executable, "-I",
-                              os.path.abspath(__file__), *argv])
+                              os.path.abspath(program), *argv])
     except OSError as err:
         log(f"WARNING: running as root (could not switch to {uid}:{gid}: {err.strerror or err}); files written now "
             "may not be readable by the server")
@@ -4419,4 +6304,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    finish(main(sys.argv[1:]))

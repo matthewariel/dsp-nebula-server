@@ -11,6 +11,7 @@ import unittest
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 _path = str(Path(__file__).resolve().parent.parent / "bin" / "dsp-mods")
@@ -245,6 +246,49 @@ class Build(unittest.TestCase):
         self.build("nebula-NebulaMultiplayerMod-0.9.27", "some-Extra-1.0.0")
         self.assertNotIn("cache/nebula-NebulaMultiplayerMod-0.9.28.zip", tree(self.root))
 
+    def test_a_folder_that_cannot_be_removed_yet(self):
+        """An open file on an Unraid user share keeps its folder until it is closed: neither an update nor a roll back fails."""
+        self.build("nebula-NebulaMultiplayerMod-0.9.27")
+        self.build("nebula-NebulaMultiplayerMod-0.9.28")
+        real = mods.shutil.rmtree
+
+        def rmtree(path, ignore_errors=False, **kw):
+            path = Path(path)
+            if path.exists() and path.name != ".build":
+                (path / ".fuse_hidden01").touch()
+                if not ignore_errors:
+                    raise OSError(39, "Directory not empty", str(path))
+        with mock.patch.object(mods.shutil, "rmtree", rmtree):
+            self.build("nebula-NebulaMultiplayerMod-0.9.27")
+            self.assertEqual(mods.lock_versions(self.root / ".previous" / "profile.lock")["nebula-NebulaMultiplayerMod"], "0.9.28")
+            with redirect_stdout(io.StringIO()):
+                mods.rollback(self.root)
+        self.assertEqual(mods.lock_versions(self.root / "profile.lock")["nebula-NebulaMultiplayerMod"], "0.9.28")
+        self.assertTrue((self.root / "BepInEx" / "core").is_dir())
+        self.assertTrue(mods.complete(self.root))
+        # What stayed goes the next time.
+        self.assertTrue(list((self.root / "cache").glob("old-*")))
+        self.build("nebula-NebulaMultiplayerMod-0.9.27")
+        self.assertEqual(list((self.root / "cache").glob("old-*")), [])
+        self.assertIs(mods.shutil.rmtree, real)
+
+    def test_a_cache_folder_from_elsewhere(self):
+        """On another file system nothing can be renamed into it."""
+        self.build("nebula-NebulaMultiplayerMod-0.9.27")
+        real = Path.rename
+
+        def rename(path, target):
+            if (self.root / "cache") in Path(target).parents:
+                raise OSError(18, "Invalid cross-device link")
+            return real(path, target)
+        with mock.patch.object(Path, "rename", rename):
+            for ver in ("0.9.28", "0.9.27"):
+                self.build(f"nebula-NebulaMultiplayerMod-{ver}")
+            with redirect_stdout(io.StringIO()):
+                mods.rollback(self.root)
+        self.assertEqual(mods.lock_versions(self.root / "profile.lock")["nebula-NebulaMultiplayerMod"], "0.9.28")
+        self.assertTrue(mods.complete(self.root))
+
     def test_rollback_without_previous(self):
         with self.assertRaises(mods.Problem):
             mods.rollback(self.root)
@@ -463,6 +507,26 @@ class Plan(unittest.TestCase):
         # Nebula's own words: never again.
         rec = {"bad": [{"game": B, "nebula": "0.9.28", "at": 1e9 - 3600}]}
         self.assertEqual(self.p(nebula="0.9.28", needs=B, record=rec, now=1e9 + 30 * 24 * 3600)["action"], "keep")
+
+    def test_a_change_of_the_other_mods_that_did_not_load(self):
+        """The rollback put the old mods back: the server runs with them (never "wait": Nebula does support the game), and
+        starts as usual once the change is taken back."""
+        for why in ({"why": "crash", "at": 1e9 - 3600}, {}):
+            rec = {"bad": [{"game": A, "nebula": "0.9.27", **why}]}
+            r = self.p(others=["X-Y none \u2192 1.0.0"], record=rec)
+            self.assertEqual((r["action"], r["text"]), ("keep", "The last change of the mods did not load; staying with the "
+                                                       "ones installed. Held back: X-Y none \u2192 1.0.0"))
+            self.assertEqual(self.p(record=rec)["action"], "none")
+        rec["bad"][0].update(why="crash", at=1e9 - 25 * 3600)
+        self.assertEqual(self.p(others=["X-Y none \u2192 1.0.0"], record=rec)["action"], "mods")
+        # The same where Nebula is made for an older game and ran with this one; "mods": noted by the rollback.
+        behind = dict(game=B, needs=A)
+        rec = {"bad": [{"game": B, "nebula": "0.9.27", "mods": "nebula-NebulaMultiplayerMod X-Y"}]}
+        self.assertEqual(self.p(**behind, others=["X-Y none \u2192 1.0.0"], record=rec)["action"], "keep")
+        self.assertEqual([self.p(**behind, record=rec)[k] for k in ("action", "watch")], ["none", True])
+        # Without a change of the mods it was Nebula itself.
+        del rec["bad"][0]["mods"]
+        self.assertEqual(self.p(**behind, others=["X-Y none \u2192 1.0.0"], record=rec)["action"], "wait")
 
     def test_failed_game_update_waits_a_day(self):
         # No room, a sign-in needed, no download: not tried again at every check (each one is a restart).

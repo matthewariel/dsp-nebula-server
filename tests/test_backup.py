@@ -4,12 +4,15 @@ reading and restoring backups, keeping the newest N, the disk checks, the worker
 and update steps (with stand-ins for the clock, the players and dsp-mods). Worlds: the full header parser, world ids,
 migration from 1.0, the import folder, world apply (happy path, a failure injected at each step, a stop after each
 journal step, then resume), switch back and needs attention, SAVE once per value, per-world backups and prune,
-trash, restore, the JSON commands, and the request plus SIGHUP against a stand-in server.sh.
+trash, restore, the JSON commands, and the request plus SIGHUP against a stand-in server.sh. Moving old backups: killed
+at every file operation, two paths to one folder, no room, and a scheduled backup that waits.
 Compression needs Python 3.14 (compression.zstd, as in the image); with an older Python those checks are skipped.
 Usage: python3 tests/test_backup.py"""
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import itertools
 import json
 import re
 import os
@@ -23,7 +26,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -66,10 +69,16 @@ class Base(unittest.TestCase):
                     "DSP_BACKUP_STATE": str(base / "state.json"), "BACKUP_COMPRESSION": "2", "BACKUP_KEEP": "12",
                     "DSP_DATA": str(base / "data"), "DSP_WORLDS": str(base / "saves"),
                     "DSP_GAME_DIR": str(base / "game"), "DSP_SERVER_PIDFILE": str(base / "server.pid"),
+                    "DSP_OLD_BACKUPS": str(base / "old"), "DSP_LAST_LEFT_FILE": str(base / "last-left"),
                     # CI also runs these as root in the image: no switch to PUID for the CLI runs (drop_root)
                     "DSP_BACKUP_AS_ROOT": "1"}
         self.old_env = dict(os.environ)
         os.environ.update(self.env)
+        # Not in this process: it cannot be undone, and the rest of the tests would run at idle priority.
+        self.priority = []
+        p = mock.patch.object(bk, "lower_priority", lambda: self.priority.append(1))
+        p.start()
+        self.addCleanup(p.stop)
         # Plenty of room unless a test says otherwise.
         self.real_free, self.real_disk = bk.free_bytes, bk.disk_bytes
         bk.free_bytes = lambda path: 500 * bk.GB
@@ -280,6 +289,43 @@ class ExitSave(Base):
         self.assertEqual((self.saves / "_lastexit_.dsv").stat().st_size, 1500)  # nothing renamed or deleted
         self.assertTrue((self.saves / "_lastexit_.server").exists())
 
+    def test_the_exit_save_with_the_players_wins(self):
+        """After an error the game saves once more while closing, without Nebula's .server file: that newer save must
+        never take the place of the exit save of the same moment, which has the players."""
+        now = time.time()
+
+        def put(stem, tick, at, server=None):
+            p = dsv(self.saves / f"{stem}.dsv", tick=tick)
+            os.utime(p, (now + at, now + at))
+            s = self.saves / f"{stem}.server"
+            s.unlink(missing_ok=True)
+            if server is not None:
+                s.write_bytes(stem.encode())
+                os.utime(s, (now + server, now + server))
+
+        def picks():
+            return bk.pick_save(self.saves)[0], bk.newest_save(self.saves), bk.newest_complete(self.saves)
+        put("_autosave_0", 40000, -400, -400)
+        put("_lastexit_", 50000, -20, -20)
+        put("_autosave_errored", 50060, -10)                  # no .server at all
+        self.assertEqual(picks(), ("_lastexit_",) * 3)
+        self.assertIn("without the players", bk.pick_save(self.saves)[1][0][1])
+        put("_autosave_errored", 50060, -10, -300)            # the .server of its autosave 5 minutes before
+        self.assertEqual(picks(), ("_lastexit_",) * 3)
+        put("_autosave_errored", 50060, -10, -10)             # written with its own players: the newest wins
+        self.assertEqual(picks(), ("_autosave_errored",) * 3)
+        put("_autosave_errored", 50000 + 60 * 60 * 20, -10)   # 20 minutes further on: progress counts more
+        self.assertEqual(picks(), ("_autosave_errored",) * 3)
+        put("_autosave_errored", 50060, -10)
+        put("named", 50060, -5)                               # any other newest save is taken as it is
+        self.assertEqual(picks(), ("named",) * 3)
+        (self.saves / "named.dsv").unlink()
+        put("_lastexit_", 50000, -20 - 3600, -20 - 3600)      # not of this stop
+        self.assertEqual(picks(), ("_autosave_errored",) * 3)
+        put("_lastexit_", 50000, -20, -20)                    # an exit save cut short never wins
+        dsv(self.saves / "_lastexit_.dsv", tick=50000, complete=False)
+        self.assertEqual(picks(), ("_autosave_errored",) * 3)
+
     def test_newest_complete_wins_and_links_count(self):
         self.save("_autosave_0")
         self.age("_autosave_0", 300)
@@ -327,6 +373,61 @@ class ExitSave(Base):
         self.assertEqual(bk.read_header(self.saves / "_lastexit_prev.dsv")["tick"], 900)
         self.assertEqual((self.saves / "_lastexit_prev.server").read_bytes(), b"side.server")
         self.assertEqual(quiet(bk.main, ["keep-exit"]), (0, ""))  # nothing to keep: nothing happens
+
+    def test_keep_exit_killed_halfway_is_finished_at_the_next_start(self):
+        """Killed before any of its steps: the start still loads the newest exit save, with its own players' file."""
+        class Killed(BaseException):
+            pass
+        for at in range(1, 7):
+            for p in self.saves.iterdir():
+                p.unlink()
+            self.save("_lastexit_prev", tick=100, sidecars=())
+            for ext in (".server", ".old-mod"):
+                (self.saves / f"_lastexit_prev{ext}").write_bytes(b"of the older save")
+            self.age("_lastexit_prev", 3600)
+            self.save("_lastexit_", tick=900, sidecars=(".server", ".moddsv"))
+            steps = []
+
+            def step(real):
+                def run(*a, **k):
+                    steps.append(1)
+                    if len(steps) == at:
+                        raise Killed
+                    return real(*a, **k)
+                return run
+            with mock.patch.object(bk.os, "replace", step(os.replace)), \
+                    mock.patch.object(bk.Path, "unlink", step(Path.unlink)):
+                try:
+                    bk.keep_exit(self.saves)
+                except Killed:
+                    pass
+            stem = self.pick()[1]
+            self.assertEqual(bk.read_header(self.saves / f"{stem}.dsv")["tick"], 900, at)
+            self.assertEqual({p.name[len(stem):]: p.read_bytes() for p in bk.save_set(self.saves, stem) if p.suffix != ".dsv"},
+                             {".server": b"side.server", ".moddsv": b"side.moddsv"}, at)
+        self.assertEqual(len(steps), 5)  # the last round was not killed
+
+    def test_an_exit_save_cut_short_before_its_dsv_keeps_its_file(self):
+        """Nebula had written the new _lastexit_.server and the game no .dsv yet: that file is not _lastexit_prev's."""
+        self.save("_lastexit_prev", tick=900)
+        (self.saves / "_lastexit_.server").write_bytes(b"new")
+        self.assertEqual(self.pick()[1], "_lastexit_prev")
+        self.assertEqual((self.saves / "_lastexit_prev.server").read_bytes(), b"side.server")
+        self.assertEqual((self.saves / "_lastexit_.server").read_bytes(), b"new")
+
+    def test_a_later_exit_save_without_its_dsv_gives_nothing_to_the_one_before(self):
+        """The same, and _lastexit_prev has no file of that kind: still not its players, nor its mod's file."""
+        for have, late in (((), ".server"), ((".server",), ".moddsv")):
+            for p in self.saves.iterdir():
+                p.unlink()
+            self.save("_lastexit_prev", tick=900, sidecars=have)
+            self.age("_lastexit_prev", 60)
+            (self.saves / f"_lastexit_{late}").write_bytes(b"of a later save")
+            self.assertEqual(self.pick()[1], "_lastexit_prev")
+            quiet(bk.main, ["keep-exit"])
+            self.assertEqual({p.name for p in bk.save_set(self.saves, "_lastexit_prev")},
+                             {f"_lastexit_prev{x}" for x in (".dsv", *have)})
+            self.assertEqual((self.saves / f"_lastexit_{late}").read_bytes(), b"of a later save")
 
     def test_keep_exit_leaves_a_good_prev_for_a_broken_exit_save(self):
         self.save("_lastexit_prev", tick=100)
@@ -378,6 +479,10 @@ class Settled(Base):
         (self.saves / "_autosave_tmp.server").write_bytes(b"x")
         self.assertIsNone(s.poll(now))
         self.assertIsNone(s.poll(now))
+        # One a kill or a crash left there an hour ago is no autosave under way: a backup would wait for it for ever.
+        self.assertTrue(bk.saving_now(self.saves))
+        os.utime(self.saves / "_autosave_tmp.server", (now - 3600, now - 3600))
+        self.assertFalse(bk.saving_now(self.saves))
         (self.saves / "_autosave_tmp.server").unlink()
         s.poll(now)
         self.assertIsNotNone(s.poll(now))
@@ -446,17 +551,331 @@ class Retention(Base):
         self.assertEqual(len(gone), 8)
         self.assertTrue(all(f.exists() for f in foreign))
 
+    def test_activity_has_its_own_slots(self):
+        """Hours of building (an activity backup every 15 minutes) never push out the timed or start backups."""
+        self.make("2026-12-01_08-00-00_start_mysave")
+        for h in range(9, 12):
+            self.make(f"2026-12-01_{h:02d}-00-00_hourly__autosave_0")
+        acts = [f"2026-12-01_{h:02d}-{m:02d}-00_activity__autosave_0" for h in range(8, 12) for m in (15, 30, 45)]
+        for n in acts:
+            self.make(n)
+        gone = bk.prune(self.cfg(BACKUP_KEEP=4))
+        left = sorted(e[0] for e in bk.entries(self.backups))
+        self.assertIn("2026-12-01_08-00-00_start_mysave", left)
+        self.assertEqual([n for n in left if "_hourly_" in n], [f"2026-12-01_{h:02d}-00-00_hourly__autosave_0"
+                                                                for h in range(9, 12)])
+        self.assertEqual([n for n in left if "_activity_" in n], acts[-bk.ACTIVITY_KEEP:])
+        self.assertEqual(sorted(gone), acts[:-bk.ACTIVITY_KEEP])
+
+    def test_a_delete_cut_short_leaves_no_half_backup(self):
+        """A plain backup is renamed before its files go; what is left of it is no backup, and the keeper removes it."""
+        for d in (1, 2):
+            p = self.make(f"2026-12-0{d}_10-00-00_hourly_x", kind="dir")
+            (p / "x.dsv").write_bytes(b"x")
+
+        def cut(path, *a, **k):
+            if Path(path).exists():
+                raise KeyboardInterrupt
+        with mock.patch.object(bk.shutil, "rmtree", cut), self.assertRaises(KeyboardInterrupt):
+            bk.prune(self.cfg(BACKUP_KEEP=1))
+        self.assertEqual([e[0] for e in bk.entries(self.backups)], ["2026-12-02_10-00-00_hourly_x"])
+        c = self.cfg(DSP_WORLD="main")  # in the root: a backup from 1.0
+        left = list(self.backups.glob(".*.partial"))
+        self.assertEqual(len(left), 1)
+        os.utime(left[0], (time.time() - 90000,) * 2)
+        bk.Keeper(c).clear_partials()
+        self.assertEqual([p.name for p in self.backups.iterdir()], ["2026-12-02_10-00-00_hourly_x"])
+
+    def test_the_backup_another_server_is_writing_stays(self):
+        """Another server with the same Backups folder: what it writes now stays, what was left a day ago goes."""
+        c = self.cfg(DSP_WORLD="main")
+        name = "2026-12-23_10-00-00_hourly_x.tar.zst"
+        for d in (self.backups / "main", self.backups / "other", self.backups):
+            d.mkdir(exist_ok=True)
+            for n, age in ((name, 0), (name.replace("23", "20"), 90000)):
+                (d / f".{n}.partial").write_bytes(b"half")
+                os.utime(d / f".{n}.partial", (time.time() - age,) * 2)
+                bk.write_json(bk.meta_path(d / n), {"order": 1})
+        bk.Keeper(c).clear_partials()
+        self.assertEqual(sorted(str(p.relative_to(self.backups)) for p in self.backups.rglob(".*.partial")),
+                         [f".{name}.partial", f"other/.{name}.partial"])
+        self.assertEqual({d.name: bk.meta_path(d / name).exists() for d in (self.backups / "main", self.backups / "other")},
+                         {"main": False, "other": True})
+
     def test_entries_match_kind(self):
         self.make("2026-12-01_10-00-00_hourly_x", kind="dir")
         (self.backups / "2026-12-01_10-00-01_hourly_y.tar.zst").mkdir()  # a folder named like an archive
         self.assertEqual([e[0] for e in bk.entries(self.backups)], ["2026-12-01_10-00-00_hourly_x"])
 
 
+class Clock(Base):
+    """A clock or a time zone that goes back: the new backup is still the newest, and none is written over."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(time.tzset)  # after tearDown: with the old TZ again
+
+    def zone(self, tz):
+        os.environ["TZ"] = tz
+        time.tzset()
+
+    def backup(self, tick, at=None, **env):
+        self.save(tick=tick)
+        c = self.cfg(**{"BACKUP_COMPRESSION": "0", "BACKUP_KEEP": "2", **env})
+        with mock.patch.object(bk.time, "time", (lambda: at) if at else time.time):
+            return quiet(bk.backup_set, c, "hourly", "_autosave_0")[0]
+
+    def ticks(self):
+        return sorted(json.loads((e[1] / "backup.json").read_text())["game_tick"] for e in bk.entries(self.backups))
+
+    def forget(self, *keys):
+        """The records as an older version wrote them; without KEYS there are none."""
+        for p in [*self.backups.glob(".*.meta.json"), *self.backups.glob("*/backup.json")]:
+            if p.name != "backup.json" and not keys:
+                p.unlink()
+                continue
+            d = json.loads(p.read_text())
+            for k in keys or ("order",):
+                d.pop(k, None)
+            p.write_text(json.dumps(d))
+
+    def test_time_zone_goes_back(self):
+        self.zone("XXX-10")
+        t = time.time()
+        self.backup(1, t - 7200)
+        self.backup(2, t - 3600)
+        self.zone("XXX+5")
+        for tick in (3, 4, 5):
+            self.assertTrue(self.backup(tick, t + tick))
+            self.assertEqual(self.ticks(), [tick - 1, tick])
+
+    def test_end_of_summer_time(self):
+        self.zone("EST5EDT,M3.2.0,M11.1.0")
+        first = 1793510999  # 2026-11-01 01:29:59, the first of the two
+        self.backup(1, first)
+        self.backup(2, first + 1200)
+        self.backup(3, first + 3600 - 600)  # 01:19:59 again
+        self.assertEqual(self.ticks(), [2, 3])
+
+    def test_clock_wrong_at_boot(self):
+        t = time.time()
+        self.backup(1, t - 7200)
+        self.backup(2, t - 3600)
+        self.backup(3, 1000.0)  # 1970, until the time is set
+        self.assertEqual(self.ticks(), [2, 3])
+        self.backup(4, t)
+        self.assertEqual(self.ticks(), [3, 4])
+        self.backup(5, t + 5 * 365 * 86400)  # years ahead, then right again
+        self.backup(6, t + 60)
+        self.backup(7, t + 120)
+        self.assertEqual(self.ticks(), [6, 7])
+        before = max(bk.entry_order(e) for e in bk.entries(self.backups))
+        self.backups = self.backups.with_name("another-folder")  # the ones there may be moved here later
+        self.backup(8, t + 180, DSP_BACKUPS=str(self.backups))
+        self.assertGreater(bk.entry_order(bk.entries(self.backups)[0]), before)
+
+    def test_backups_from_before_there_was_an_order(self):
+        """1.1.0: "created" (UTC) is in the record. The one written last is the newest, whatever the names say."""
+        self.zone("XXX-10")
+        self.backup(1)
+        self.zone("XXX+5")
+        self.backup(2, BACKUP_KEEP="3")
+        for p in self.backups.glob(".*.meta.json"):  # an hour apart, as the timed ones are
+            d = json.loads(p.read_text())
+            if d["game_tick"] == 1:
+                d["created"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+            p.write_text(json.dumps(d))
+        self.forget("order")
+        self.backup(3)
+        self.assertEqual(self.ticks(), [2, 3])
+
+    def test_archives_from_1_0_have_only_their_own_time(self):
+        now = time.time()
+        self.zone("XXX+5")
+
+        def make(name, written):
+            p = self.backups / f"{name}.tar.zst"
+            p.write_bytes(b"x")
+            os.utime(p, (written, written))
+        named = lambda t, h: time.strftime("%Y-%m-%d_%H-%M-%S", time.gmtime(t + h * 3600)) + "_hourly_x"
+        a, b = named(now - 7200, 10), named(now - 3600, -5)
+        make(a, now - 7200)  # written in another time zone: its name is the later one
+        make(b, now - 3600)
+        self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=1)), [a])
+        # A folder whose record is damaged: its oldest file's time, not the name's and not the folder's.
+        d = self.backups / named(now - 3700, 3)
+        d.mkdir()
+        for f, t in (("x.dsv", now - 3700), ("backup.json", now)):
+            (d / f).write_bytes(b"{")
+            os.utime(d / f, (t, t))
+        self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=1)), [d.name])
+        # Copied without its time within a day: the name says more. A backup that took an hour to write has its own time.
+        for hours, name in ((5, 5), (1, 0)):
+            p = self.backups / (time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(now - hours * 3600)) + "_hourly_y.tar.zst")
+            p.write_bytes(b"x")
+            os.utime(p, (now, now))
+            self.assertAlmostEqual(bk.entry_time([e for e in bk.entries(self.backups) if e[1] == p][0]), now - name * 3600, delta=1)
+            p.unlink()
+        # Copied without their times: the names say more.
+        make("2026-01-02_10-00-00_hourly_x", now - 20)
+        make("2026-01-01_10-00-00_hourly_x", now - 10)
+        self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=2)), ["2026-01-01_10-00-00_hourly_x"])
+
+    def test_two_delete_at_once(self):
+        """One that the other process deleted after it was listed, before its time was read, takes no other one's place."""
+        now = time.time()
+        for h in (4, 3, 2, 1):  # 1.0, in another time zone: only the file's own time is right
+            p = self.backups / (time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(now + (9 - h) * 60 + (4 == h) * 3600)) + "_hourly_x.tar.zst")
+            p.write_bytes(b"x")
+            os.utime(p, (now - h * 3600,) * 2)
+        left = sorted(self.backups.iterdir(), key=lambda p: p.stat().st_mtime)
+        real = bk.entry_order
+
+        def order(*a):
+            left[0].unlink(missing_ok=True)
+            return real(*a)
+        with mock.patch.object(bk, "entry_order", order):
+            self.assertEqual(bk.prune(self.cfg(BACKUP_KEEP=3)), [])
+        self.assertEqual(sorted(self.backups.iterdir()), sorted(left[1:]))
+
+    def test_the_other_one_deletes_it_just_before(self):
+        """Between the open and the lock: the rest is still pruned, and what called it (a restore) goes on."""
+        for kind in ("dir", "file"):
+            for d in (1, 2, 3, 4):
+                p = self.backups / (f"2026-12-0{d}_10-00-00_hourly_x" + (".tar.zst" if kind == "file" else ""))
+                p.mkdir() if kind == "dir" else p.write_bytes(b"x")
+                bk.write_json(bk.meta_path(p), {"order": d})
+            real, gone = bk.fcntl.flock, []
+
+            def flock(fd, how):
+                if not gone:
+                    p = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                    gone.append(p)
+                    shutil.rmtree(p) if kind == "dir" else p.unlink()
+                return real(fd, how)
+            with mock.patch.object(bk.fcntl, "flock", flock):
+                bk.prune(self.cfg(BACKUP_KEEP=2))
+            self.assertEqual(len(gone), 1)
+            self.assertEqual([e[0][:10] for e in bk.entries(self.backups)], ["2026-12-04", "2026-12-03"])
+            self.assertEqual(len(list(self.backups.iterdir())), 4)  # with their small records, and nothing else
+            for e in bk.entries(self.backups):
+                shutil.rmtree(e[1]) if kind == "dir" else e[1].unlink()
+                bk.meta_path(e[1]).unlink()
+
+    def as_1_1_0(self, name, at):
+        """The backup NAME as 1.1.0 writes it at the time AT."""
+        for p in (bk.meta_path(self.backups / name), self.backups / name / "backup.json"):
+            d = json.loads(p.read_text())
+            for k in ("order", "clock", "seen"):
+                d.pop(k, None)
+            d["created"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+            p.write_text(json.dumps(d))
+
+    def newest(self):
+        """The ticks of the backups, newest first."""
+        return [bk.entry_meta(e)["game_tick"] for e in bk.own_entries(self.cfg())]
+
+    def test_1_1_0_again_after_a_clock_that_was_ahead(self):
+        """The orders stay ahead of the time from then on; the backups 1.1.0 makes later are newer all the same."""
+        t = time.time() - 86400
+        self.backup(1, t + 400 * 86400, BACKUP_KEEP="9")
+        self.backup(2, t + 60, BACKUP_KEEP="9")
+        self.backup(3, t + 120, BACKUP_KEEP="9")
+        for tick in (4, 5, 6):
+            self.as_1_1_0(self.backup(tick, t + 60 * tick, BACKUP_KEEP="9"), t + 60 * tick)
+        self.assertEqual(self.newest(), [6, 5, 4, 3, 2, 1])
+        self.backup(7, t + 1000, BACKUP_KEEP="3")
+        self.assertEqual(self.newest(), [7, 6, 5])
+        self.backup(8, t + 1100, BACKUP_KEEP="3")
+        self.assertEqual(self.newest(), [8, 7, 6])
+
+    def test_1_1_0_left_only_the_one_that_was_ahead(self):
+        """1.1.0 keeps by the names: of the backups before it only the one of the clock that was ahead is left."""
+        t = time.time() - 86400
+        self.backup(1, t + 400 * 86400, BACKUP_KEEP="9")
+        for tick in (2, 3, 4):
+            self.as_1_1_0(self.backup(tick, t + 60 * tick, BACKUP_KEEP="9"), t + 60 * tick)
+        self.backup(5, t + 600, BACKUP_KEEP="3")
+        self.assertEqual(self.newest(), [5, 4, 3])
+
+    def test_a_clock_that_is_behind_after_a_file_time_changed_a_little(self):
+        """An archive of 1.0 moved to a disk that keeps times less exactly is still older than what was made after it."""
+        t = time.time() - 7200
+        p = self.backups / (time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(t)) + "_hourly_x.tar.zst")
+        p.write_bytes(b"x")
+        os.utime(p, (t, t))
+        self.backup(2, t + 3600, BACKUP_KEEP="9")
+        os.utime(p, (t + 0.3, t + 0.3))
+        self.backup(3, 1000.0)
+        self.assertEqual(self.newest(), [3, 2])
+
+    def test_an_old_one_that_was_brought_in_without_its_record(self):
+        """By hand, after newer ones were made: its own time counts, also when the orders are ahead of the time."""
+        t = time.time() - 86400
+        for ahead in (0, 400 * 86400):
+            for e in bk.entries(self.backups):
+                shutil.rmtree(e[1])
+            self.backup(1, t + ahead, BACKUP_KEEP="9")
+            self.backup(2, t + 300, BACKUP_KEEP="9")
+            self.backup(3, t + 600, BACKUP_KEEP="9")
+            self.as_1_1_0(self.backup(4, t + 900, BACKUP_KEEP="9"), t + 400)
+            self.assertEqual(self.newest(), [3, 4, 2, 1])
+
+    def test_1_1_0_before_a_clock_that_is_behind(self):
+        """The first backups after the update are made with a clock that is behind: still newer than those of 1.1.0."""
+        t = time.time() - 86400
+        self.as_1_1_0(self.backup(1, t, BACKUP_KEEP="9"), t)
+        (Path(self.tmp.name) / "state.json").unlink()
+        for tick, at in ((2, 1000.0), (3, t - 3600), (4, t + 60)):
+            self.backup(tick, at, BACKUP_KEEP="9")
+        self.assertEqual(self.newest(), [4, 3, 2, 1])
+        self.backup(5, t + 120)
+        self.assertEqual(self.newest(), [5, 4])
+
+    def test_without_its_record_and_a_name_that_is_taken(self):
+        t = time.time()
+        first = self.backup(1, t, BACKUP_COMPRESSION="1" if HAVE_ZSTD else "0")
+        self.backup(2, t)  # the same second again: a name of its own, also next to an archive
+        self.assertEqual(len(bk.entries(self.backups)), 2)
+        real, calls = bk.write_json, []
+
+        def full(*a, **k):  # the disk is full at the end of the backup
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError(28, "No space left on device")
+            return real(*a, **k)
+        with mock.patch.object(bk, "write_json", full):
+            last = self.backup(3, t - 5 * 365 * 86400)
+        self.assertNotIn(first, [p.name for p in self.backups.iterdir()])
+        self.backup(4, t - 36000)
+        self.assertIn(last, [p.name for p in self.backups.iterdir()])
+        self.assertEqual(self.ticks(), [3, 4])
+
+    def test_timed_backups_go_on_when_the_clock_was_ahead(self):
+        c = self.cfg(BACKUP_EVERY=60)
+        now = time.time()
+        bk.state_write(c, last_at=now + 10 ** 8, last_timed_at=now + 10 ** 8)
+        k = bk.Keeper(c, clock=lambda: now)
+        k.loaded, seen = True, []
+        k.spawn = lambda reason, *_: seen.append(reason)
+        k.settle.poll = lambda: ([], bk.read_header(self.saves / f"{self.save()}.dsv"))
+        k.step_backup()
+        self.assertEqual(seen, [])
+        now += 3601
+        k.step_backup()
+        self.assertEqual(seen, ["hourly"])
+
+
 class Disk(Base):
     @needs_zstd
     def test_warning(self):
-        cfg = self.cfg(BACKUP_KEEP=12)
+        cfg = self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="off")
         self.assertEqual(bk.space_warning(cfg, 860_000_000, free=50 * bk.GB), "")
+        # With extra backups after big changes on, their own few slots count too.
+        on = self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="on")
+        self.assertEqual(bk.space_warning(on, 860_000_000, free=12 * bk.GB),
+                         "Backups: 12 backups (and 3 after big changes) of about 559 MB need about 8.4 GB; the backups "
+                         "disk has 12.0 GB free. Keep fewer, or point Backups at a bigger disk.")
         w = bk.space_warning(cfg, 860_000_000, free=12 * bk.GB)
         self.assertEqual(w, "Backups: 12 backups of about 559 MB need about 6.7 GB; the backups disk has 12.0 GB "
                             "free. Keep fewer, or point Backups at a bigger disk.")
@@ -469,7 +888,8 @@ class Disk(Base):
         self.assertEqual(bk.space_warning(cfg, 200_000, free=6.9 * bk.GB), "")
         # Once a backup exists, its size is the estimate, and what our backups use counts as free.
         (self.backups / "2026-12-01_10-00-00_hourly_x.tar.zst").write_bytes(b"x" * 1000)
-        self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=12), 860_000_000, free=10 * bk.GB + 12000), "")
+        self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="off"), 860_000_000,
+                                          free=10 * bk.GB + 12000), "")
 
     def test_hard_stop(self):
         cfg = self.cfg()
@@ -487,6 +907,21 @@ class Disk(Base):
                                      disk_backups=20 * bk.GB), "")
         self.assertEqual(bk.room_for(cfg, 1 * bk.GB, 1, free_saves=1e12, free_backups=2.5 * bk.GB,
                                      disk_backups=20 * bk.GB), "the backups disk has only 2.5 GB free")
+
+    def test_reserve_for_the_page(self):
+        """What the page's estimate counts with is what room_for keeps free."""
+        cfg = self.cfg()
+        self.save(size=3_000_000)
+        with mock.patch.object(bk, "same_disk", lambda a, b: False):
+            self.assertEqual([bk.backup_reserve(cfg, n * bk.GB) for n in (2, 50, 1000)], [1e9, 5e9, 10e9])
+        # On the game's own disk: 5 GB or twice the save at least.
+        self.assertEqual([bk.backup_reserve(cfg, n * bk.GB) for n in (2, 1000)], [5e9, 10e9])
+        with mock.patch.object(bk, "read_header", lambda p: {"size": 12 * bk.GB, "complete": True}):
+            self.assertEqual(bk.backup_reserve(cfg, 1000 * bk.GB), 24e9)
+        bk.disk_bytes = lambda path: 200 * bk.GB
+        reserve = bk.backup_reserve(cfg, 200 * bk.GB)
+        bk.free_bytes = lambda path: reserve + 1000
+        self.assertEqual((bk.room_for(cfg, 1000, 1), bk.room_for(cfg, 1001, 1) != ""), ("", True))
 
     def test_backups_folder_made_or_named(self):
         stem = self.save()
@@ -510,6 +945,149 @@ class Disk(Base):
         self.assertIn("Backups: skipped a backup of _autosave_0: it would leave less than 5.0 GB free", err)
         self.assertEqual(list(self.backups.iterdir()), [])
 
+    def test_a_skip_is_noted_for_the_page(self):
+        """"skipped" in the state: the first skip since the last backup that worked, the latest one, its reason."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        noted = lambda: bk.state_read(cfg).get("skipped")
+        no_room = mock.patch.object(bk, "room_for", lambda *a, **kw: "no room")
+        with no_room:
+            quiet(bk.backup_set, cfg, "activity", stem)
+            self.assertIsNone(noted())  # it was not due
+            t0 = time.time()
+            quiet(bk.backup_set, cfg, "hourly", stem)
+            first = noted()
+            self.assertEqual((first["why"], first["since"]), ("no room", first["at"]))
+            self.assertTrue(t0 <= first["at"] <= time.time())
+        with mock.patch.object(bk, "write_backup", side_effect=OSError(28, "No space left on device")):
+            quiet(bk.backup_set, cfg, "manual", stem)
+        self.assertEqual((noted()["since"], noted()["why"]), (first["since"], "No space left on device"))
+        self.assertGreater(noted()["at"], first["at"])
+        with mock.patch.object(bk, "room_for", side_effect=OSError(5, "Input/output error")):
+            quiet(bk.backup_set, cfg, "start", stem)
+        self.assertEqual(noted()["why"], "cannot use the backups folder (Input/output error)")
+        # One that was stopped, or whose save changed meanwhile, is no skip and clears nothing.
+        before = noted()
+        with mock.patch.object(bk, "write_backup", side_effect=bk.Stop("the save changed")):
+            with self.assertRaises(bk.Stop):
+                quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertEqual(noted(), before)
+        self.assertTrue(quiet(bk.backup_set, cfg, "hourly", stem)[0])
+        self.assertIsNone(noted())
+
+    def test_keeping_fewer_makes_room(self):
+        """No room, and more backups than Backups to keep (it was lowered): those go, by the rules of every prune, and
+        the backup is made when that is enough."""
+        stem = self.save()
+        cfg = self.cfg(BACKUP_COMPRESSION=0, BACKUP_KEEP=6)
+        have = []
+        for n in range(6):
+            with mock.patch.object(bk.time, "time", lambda n=n: 1_800_000_000 + 60 * n):
+                have.append(quiet(bk.backup_set, cfg, "hourly", stem)[0])
+        there = lambda: sorted(p.name for p in self.backups.iterdir() if not p.name.startswith("."))
+        self.assertEqual(there(), have)
+        bk.disk_bytes = lambda path: 10 * bk.GB
+        bk.free_bytes = lambda path: 5 * bk.GB + 100_000 * (3 - len(there()))  # room for one more with two left
+        # Nothing is over the number: nothing goes.
+        name, err = quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertEqual((name, there()), ("", have))
+        # Not enough yet: the ones over it go, the ones to keep stay, and so does the one a restore is about to read.
+        with mock.patch.object(bk, "ROOM_BACK_S", 0):
+            name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=4), "restore", stem, spare=self.backups / have[0])
+        self.assertEqual((name, there()), ("", have[:1] + have[2:]))
+        self.assertIn("Backups: removed 1 older (keeping 4), as it would leave less than 5.0 GB free", err)
+        self.assertIn("Backups: skipped a backup of _autosave_0", err)
+        name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=2), "hourly", stem)
+        self.assertEqual(there(), sorted([have[5], name]))
+        self.assertIn("removed 3 older (keeping 2)", err)
+
+
+class UserShare(Base):
+    """What an Unraid user share (FUSE) does otherwise. tests/torture_backup.py runs on such a file system in GitHub's checks
+    (scripts/test-user-share.sh); these are the cases that need more luck."""
+
+    def test_a_file_that_is_just_being_replaced(self):
+        """It can look gone for a moment. Missing settings mean the defaults, and those would delete backups."""
+        path = Path(self.tmp.name) / "settings.json"
+        path.write_text('{"backup_keep": 100}')
+        real, gone = Path.read_text, []
+
+        def read_text(p, *a, **kw):
+            if p == path and len(gone) < 2:
+                gone.append(1)
+                raise OSError((bk.errno.ENOENT, bk.errno.ESTALE)[len(gone) - 1], "gone", str(p))
+            return real(p, *a, **kw)
+        with mock.patch.object(Path, "read_text", read_text):
+            self.assertEqual(bk.read_json_checked(path), ({"backup_keep": 100}, ""))
+        self.assertEqual(len(gone), 2)
+        # In the moment itself only the old file is there, under the name the library gives it.
+        path.rename(path.with_name(".fuse_hidden0000000300000001"))
+        with mock.patch.object(bk.time, "sleep", lambda s: path.write_text('{"backup_keep": 7}')):
+            self.assertEqual(bk.read_json_checked(path), ({"backup_keep": 7}, ""))
+        # Really missing, with and without its folder, or with an old one that was left behind: at once.
+        path.unlink()
+        left = path.with_name(".fuse_hidden0000000300000001")
+        with mock.patch.object(bk.time, "time", lambda: left.stat().st_ctime + 60), \
+                mock.patch.object(bk.time, "sleep", side_effect=AssertionError("waited")):
+            self.assertEqual(bk.read_json_checked(path), ({}, ""))
+        left.unlink()
+        with mock.patch.object(bk.time, "sleep", side_effect=AssertionError("waited")):
+            self.assertEqual(bk.read_json_checked(path), ({}, ""))
+            self.assertEqual(bk.read_json_checked(path.parent / "no" / "x.json"), ({}, ""))
+            self.assertIn("cannot be read", bk.read_json_checked(path.parent)[1])
+
+    def test_room_that_comes_back_a_moment_later(self):
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0, BACKUP_KEEP=3)
+        for n in range(3):
+            with mock.patch.object(bk.time, "time", lambda n=n: 1_800_000_000 + 60 * n):
+                quiet(bk.backup_set, cfg, "hourly", stem)
+        says = iter(["no room", "no room", "no room", ""])
+        with mock.patch.object(bk, "room_for", lambda *a, **kw: next(says)), mock.patch.object(bk.time, "sleep", lambda s: None):
+            name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=2), "hourly", stem)
+        self.assertTrue(name)
+        self.assertNotIn("skipped", err)
+
+    def test_an_old_backup_that_somebody_reads(self):
+        """A plain folder with an open file cannot be removed yet: the new backup is made all the same."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0, BACKUP_KEEP=1)
+        with mock.patch.object(bk.time, "time", lambda: 1_800_000_000):
+            old = quiet(bk.backup_set, cfg, "hourly", stem)[0]
+        real, why = shutil.rmtree, [bk.errno.ENOTEMPTY]
+
+        def rmtree(p, *a, **kw):
+            if Path(p).name == f".{old}.partial" and Path(p).exists():
+                raise OSError(why[0], "Directory not empty", str(p))
+            return real(p, *a, **kw)
+        with mock.patch.object(bk.shutil, "rmtree", rmtree):
+            name, err = quiet(bk.backup_set, cfg, "hourly", stem)
+            self.assertTrue(name)
+            self.assertIn("removed 1 older", err)
+            self.assertEqual([x[0] for x in bk.own_entries(cfg)], [name])
+            why[0] = bk.errno.EACCES  # anything else is still an error
+            with self.assertRaises(PermissionError):
+                bk.rmtree_open(self.backups / f".{old}.partial")
+
+    def test_restore_without_hard_links(self):
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        name = quiet(bk.backup_set, cfg, "manual", stem)[0]
+        with mock.patch.object(bk.os, "link", side_effect=OSError(bk.errno.EOPNOTSUPP, "Operation not supported")):
+            new = quiet(bk.restore, cfg, name)[0]
+        for ext in (".dsv", ".server", ".moddsv"):
+            self.assertEqual((self.saves / f"{new}{ext}").read_bytes(), (self.saves / f"{stem}{ext}").read_bytes())
+        self.assertEqual([p.name for p in self.saves.iterdir() if p.name.startswith(".")], [])
+
+    def test_a_save_replaced_just_after_its_backup(self):
+        """Only the log line wants its size again: the backup is made, and that is no error."""
+        stem, real = self.save(), bk.write_backup
+
+        def write_backup(*a, **kw):
+            r = real(*a, **kw)
+            (self.saves / f"{stem}.server").unlink()
+            return r
+        with mock.patch.object(bk, "write_backup", write_backup):
+            name, err = quiet(bk.backup_set, self.cfg(), "hourly", stem)
+        self.assertTrue(name)
+        self.assertRegex(err, rf"Backups: {name} \(\d+ kB, \d+ s\)")
+
 
 @needs_zstd
 class RoundTrip(Base):
@@ -531,6 +1109,21 @@ class RoundTrip(Base):
         for n in ("mysave.dsv", "mysave.server", "mysave.moddsv"):
             self.assertEqual((out / n).read_bytes(), (self.saves / n).read_bytes())
         self.assertEqual(json.loads(Path(self.tmp.name, "state.json").read_text())["last_name"], name)
+
+    def test_names_in_any_language(self):
+        """A save's name may hold what a file name can: its backups are restorable too, packed or plain."""
+        for step in (2, 0):
+            for stem in ("M\u00fcll", "\u6211\u7684\u5b58\u6863", "My Save [v2]"):
+                with self.subTest(step=step, stem=stem):
+                    self.save(stem)
+                    name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=step), "manual", stem)
+                    out = Path(tempfile.mkdtemp(dir=self.tmp.name))
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(bk.main(["verify", name]), 0)
+                        self.assertEqual(bk.main(["extract", name, str(out)]), 0)
+                    self.assertEqual((out / f"{stem}.dsv").read_bytes(), (self.saves / f"{stem}.dsv").read_bytes())
+                    new, _ = quiet(bk.restore, bk.Config(), name)
+                    self.assertEqual((self.saves / f"{new}.server").read_bytes(), b"side.server")
 
     def test_plain_folder_at_0(self):
         stem = self.save("mysave")
@@ -558,7 +1151,11 @@ class RoundTrip(Base):
         original = (self.saves / "mysave.dsv").read_bytes()
         dsv(self.saves / "_lastexit_.dsv", tick=5000)
         os.utime(self.saves / "_lastexit_.dsv")
-        new, err = quiet(bk.restore, bk.Config(), name[: -len(".tar.zst")])
+        self.priority.clear()
+        real, order = bk.backup_set, []
+        with mock.patch.object(bk, "backup_set", lambda *a, **k: order.append(len(self.priority)) or real(*a, **k)):
+            new, err = quiet(bk.restore, bk.Config(), name[: -len(".tar.zst")])
+        self.assertEqual(order, [1])  # the backup before the restore runs at the lowest priority
         self.assertRegex(new, r"^restored-\d{4}-\d\d-\d\d_\d{4}$")
         self.assertEqual((self.saves / f"{new}.dsv").read_bytes(), original)
         self.assertEqual((self.saves / f"{new}.server").read_bytes(), b"side.server")
@@ -569,10 +1166,130 @@ class RoundTrip(Base):
         self.assertFalse([p for p in self.saves.iterdir() if p.name.startswith(".restore")])
         # The same backup again, the same minute: another new name, never over the first one.
         again, _ = quiet(bk.restore, bk.Config(), name)
-        self.assertEqual(again, f"{new}-2")
+        # -2, or the next minute when the clock moved on in between.
+        self.assertTrue(again == f"{new}-2" or again[:len(new)] != new, again)
         with self.assertRaises(SystemExit) as ctx:
             quiet(bk.restore, bk.Config(), "2026-01-01_00-00-00_hourly_nothing")
         self.assertIn("no backup named", str(ctx.exception))
+        # At a start (server.sh with RESTORE) the server waits for it: not at idle priority.
+        self.priority.clear()
+        with mock.patch.dict(os.environ, {"DSP_AT_START": "1"}):
+            quiet(bk.restore, bk.Config(), name)
+        self.assertEqual(self.priority, [])
+
+    def test_restore_of_the_oldest_kept(self):
+        """The backup made before a restore may be one too many: the one to restore is not what goes for it."""
+        c = self.cfg(BACKUP_KEEP=2, BACKUP_COMPRESSION=0)
+        names = []
+        for tick in (1, 2):
+            self.save(tick=tick)
+            names.append(quiet(bk.backup_set, c, "hourly", "_autosave_0")[0])
+        self.save(tick=3)
+        new, _ = quiet(bk.restore, c, names[0])
+        self.assertEqual(bk.read_header(self.saves / f"{new}.dsv")["tick"], 1)
+        have = [e[0] for e in bk.entries(self.backups)]
+        self.assertIn(names[0], have)
+        self.assertEqual(len(have), 3)  # one more than Backups to keep, until the next backup
+        self.save(tick=4)
+        quiet(bk.backup_set, c, "hourly", "_autosave_0")
+        self.assertEqual(len(bk.entries(self.backups)), 2)
+        self.assertNotIn(names[0], [e[0] for e in bk.entries(self.backups)])
+
+    def test_a_backup_waiting_to_be_restored_stays(self):
+        """Asked for "when nobody is on": the backups that go on until then do not delete it."""
+        c = self.cfg(BACKUP_KEEP=1, BACKUP_COMPRESSION=0)
+        self.save(tick=1)
+        first, _ = quiet(bk.backup_set, c, "hourly", "_autosave_0")
+        bk.write_json(self.path_of_data() / ".world-request.json", {"action": "restore", "backup": f"main/{first}", "when": "idle"})
+        for tick in (2, 3):
+            self.save(tick=tick)
+            quiet(bk.backup_set, c, "hourly", "_autosave_0")
+        self.assertEqual(len(bk.entries(self.backups)), 2)
+        self.assertIn(first, [e[0] for e in bk.entries(self.backups)])
+
+    def path_of_data(self):
+        p = Path(self.env["DSP_DATA"])
+        p.mkdir(exist_ok=True)
+        return p
+
+    def test_rotation_between_two_opens(self):
+        """The game renames its autosaves after the first file was opened: never the .dsv of one and the .server of
+        the other."""
+        stem = self.save(tick=1)
+        before = os.stat(self.saves / f"{stem}.server").st_mtime
+        real, opened = open, []
+
+        def opens(p, *a, **k):
+            if opened == [".dsv"]:
+                for ext in (".dsv", ".server", ".moddsv"):
+                    os.replace(self.saves / f"_autosave_0{ext}", self.saves / f"_autosave_1{ext}")
+                self.save(tick=2)
+                for q in self.saves.glob("_autosave_0.*"):
+                    os.utime(q, (before + 30, before + 30))
+            if str(p).startswith(str(self.saves)):
+                opened.append(Path(p).suffix)
+            return real(p, *a, **k)
+        header = bk.read_header(self.saves / f"{stem}.dsv")
+        with mock.patch.object(bk, "read_header", lambda p: header), mock.patch.object(bk, "open", opens, create=True), \
+                self.assertRaises(bk.Stop):
+            quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "hourly", stem)
+        self.assertEqual(bk.entries(self.backups), [])
+
+    def test_rotation_between_the_list_and_the_opens(self):
+        """The new autosave has a file the old one had not: a backup without it would be half a save."""
+        stem = self.save(tick=1, sidecars=(".server",))
+        files = bk.save_set(self.saves, stem)
+        self.save(tick=2)
+        with self.assertRaises(bk.Stop):
+            bk.write_backup(self.cfg(), "manual", stem, files)
+        self.assertEqual(bk.entries(self.backups), [])
+
+    def test_a_disk_that_gives_a_file_two_times(self):
+        """A network disk may give the time of an open file and of its name differently: it is still the same file. Another
+        one of the same size is not."""
+        stem = self.save(tick=1)
+        real = Path.stat
+
+        def rounded(p, **k):
+            st = real(p, **k)
+            if p.parent != self.saves:
+                return st
+            ns = st.st_mtime_ns - 7_000_000
+            return mock.Mock(wraps=st, st_mtime_ns=ns, st_mtime=ns / 1e9, st_size=st.st_size, st_mode=st.st_mode,
+                             st_ino=st.st_ino + other, st_dev=st.st_dev)
+        for other in (0, 1):
+            with mock.patch.object(bk.Path, "stat", rounded):
+                files = bk.save_set(self.saves, stem)
+                if other:
+                    with self.assertRaises(bk.Stop):
+                        bk.open_set(files)
+                else:
+                    self.assertEqual(len(bk.write_backup(self.cfg(BACKUP_COMPRESSION=0), "manual", stem, files)), 2)
+        self.assertEqual(len(bk.entries(self.backups)), 1)
+
+    def test_an_autosave_that_is_halfway(self):
+        """Nebula's .server has its final name before the game begins with the .dsv: that pair is of two saves."""
+        stem, now = self.save(tick=1), time.time()
+        sig = lambda: bk.signature(bk.save_set(self.saves, stem))
+        self.assertFalse(bk.half_saved(self.saves, sig()))
+        os.utime(self.saves / f"{stem}.server")
+        self.assertTrue(bk.half_saved(self.saves, sig()))
+        self.assertFalse(bk.half_saved(self.saves, sig(), now + 61))  # a crash left it so: it is what there is
+        with self.assertRaises(bk.Stop):
+            bk.write_backup(self.cfg(), "manual", stem, bk.save_set(self.saves, stem), pause=lambda: False)
+        self.assertEqual(bk.entries(self.backups), [])
+
+        def done(_):  # while the backup waits, the game writes the .dsv
+            self.save(tick=2)
+        with mock.patch.object(bk.time, "sleep", done):
+            name, err = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", stem, pause=lambda: False)
+        self.assertEqual(json.loads((self.backups / name / "backup.json").read_text())["game_tick"], 2, err)
+        # The .dsv is through, a mod's file is not.
+        (self.saves / "_autosave_tmp.moddsv").write_bytes(b"new")
+        self.assertTrue(bk.half_saved(self.saves, sig()))
+        # The game is not running (no pause): what is there is backed up, never refused.
+        os.utime(self.saves / f"{stem}.server")
+        self.assertTrue(quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "update", stem)[0])
 
     def test_changed_while_read_leaves_nothing(self):
         stem = self.save("_lastexit_", size=200_000)
@@ -693,6 +1410,67 @@ class RoundTrip(Base):
         self.assertEqual(len(bk.entries(self.backups)), 2)
 
 
+class BeingRead(Base):
+    """A backup that is read (a restore, a check) is not deleted by another one that is written meanwhile."""
+
+    def oldest(self, step):
+        """The path of a new backup, and a newer save to back up."""
+        self.save(tick=1)
+        c = self.cfg(BACKUP_COMPRESSION=step)
+        path = bk.find(c, quiet(bk.backup_set, c, "hourly", "_autosave_0")[0])
+        self.save(tick=9)
+        return path
+
+    def test_stays_until_it_was_read(self):
+        for step in (0, 2) if HAVE_ZSTD else (0,):
+            path = self.oldest(step)
+            with bk.being_read(path):
+                # By another process, as the keeper's worker is.
+                p = subprocess.run([sys.executable, "-I", PATH, "now", "start"], env=dict(os.environ, BACKUP_KEEP="1"),
+                                   capture_output=True, text=True)
+                self.assertEqual((p.returncode, path.exists()), (0, True), p.stderr)
+                self.assertTrue(quiet(bk.unpack, self.cfg(), path, None)[0])
+                self.assertEqual(quiet(bk.prune, self.cfg(BACKUP_KEEP=1))[0], [])
+            self.assertEqual(quiet(bk.prune, self.cfg(BACKUP_KEEP=1))[0], [path.name.removesuffix(".tar.zst")])
+
+    def test_a_backup_during_a_restore(self):
+        real = bk.Throttled.read
+
+        def read(f, n=-1):
+            with mock.patch.object(bk.Throttled, "read", real):
+                quiet(bk.backup_set, self.cfg(BACKUP_KEEP=1), "hourly", "_autosave_0")
+            return real(f, n)
+        for step in (0, 2) if HAVE_ZSTD else (0,):
+            path = self.oldest(step)
+            with mock.patch.object(bk.Throttled, "read", read):
+                quiet(bk.restore, self.cfg(BACKUP_KEEP=1), path.name)
+            self.assertTrue(path.exists())
+
+    def test_deleted_just_before(self):
+        path = self.oldest(0)
+        real = bk.fcntl.flock
+
+        def flock(fd, how):  # the other one had the lock until now
+            if how == bk.fcntl.LOCK_SH:
+                shutil.rmtree(path)
+            return real(fd, how)
+        with mock.patch.object(bk.fcntl, "flock", flock), self.assertRaisesRegex(SystemExit, "was deleted meanwhile"):
+            bk.unpack(self.cfg(), path, None)
+        with self.assertRaisesRegex(SystemExit, "was deleted meanwhile"):
+            bk.unpack(self.cfg(), path, None)
+
+    def test_without_locks(self):
+        """A file system that has none, or a file only root may read: deleted as ever."""
+        path = self.oldest(0)
+        for where, name, err in ((bk.fcntl, "flock", OSError(bk.errno.ENOLCK, "no")), (bk.os, "open", PermissionError(13, "no"))):
+            with mock.patch.object(where, name, mock.Mock(side_effect=err)):
+                lock = bk.delete_lock(path)
+            self.assertIsNotNone(lock)
+            if lock >= 0:
+                os.close(lock)
+        self.assertIsNone(bk.delete_lock(self.backups / "gone"))
+
+
 @needs_zstd
 class Damaged(Base):
     def archive(self, members, meta=None):
@@ -723,10 +1501,20 @@ class Damaged(Base):
         good = {"stem": "x", "files": {"x.dsv": {"size": 3, "sha256": __import__("hashlib").sha256(b"abc").hexdigest()}}}
         self.refused(self.archive([self.file("../x.dsv")], good), "not a plain file")
         self.refused(self.archive([self.file("/etc/x.dsv")], good), "not a plain file")
+        for bad in ("", ".", "..", ".x.dsv", "a/x.dsv", "a\\x.dsv", "x\n.dsv", "x\x1b[31m.dsv", "x\x7f.dsv", "x\udcff.dsv",
+                    "x" * 201):
+            self.assertFalse(bk.safe_name(bad), bad)
         link = tarfile.TarInfo("x.dsv")
         link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
         self.refused(self.archive([(link, None)], good), "not a plain file")
         self.refused(self.archive([self.file("x.dsv", b"abd")], good), "does not match")
+        # In it twice, the wrong one first: the last one alone would match the list.
+        path = self.archive([self.file("x.dsv", b"zzz"), self.file("x.dsv")], good)
+        self.refused(path, "holds x.dsv twice")
+        with self.assertRaisesRegex(bk.Damaged, "holds x.dsv twice"):  # a check writes nothing
+            bk.unpack(bk.Config(), path, None)
+        # More in it than its list says: nobody can have put that into a packed one.
+        self.refused(self.archive([self.file("x.dsv"), self.file("Thumbs.db")], good), "does not match")
         self.refused(self.archive([self.file("x.dsv"), self.file("y.server")], dict(good, files=dict(
             good["files"], **{"y.server": {"size": 3, "sha256": good["files"]["x.dsv"]["sha256"]}}))), "not one save set")
         self.refused(self.archive([self.file("x.dsv")]), "no readable backup.json")
@@ -735,6 +1523,13 @@ class Damaged(Base):
         data[len(data) // 2] ^= 0xFF
         path.write_bytes(bytes(data))
         self.refused(path, "damaged")
+
+    def test_plain_backup_with_a_damaged_list(self):
+        path = self.backups / "2026-12-01_10-00-00_hourly_x"
+        path.mkdir()
+        for bad in (b"{", b"", b"\xff\xfe"):
+            (path / "backup.json").write_bytes(bad)
+            self.refused(path, "damaged")
 
 
 class Worker(Base):
@@ -832,6 +1627,344 @@ class Worker(Base):
             bk.time.sleep, bk.time.monotonic = real_sleep, real_monotonic
 
 
+class Threads(Base):
+    """Compression on several threads (backup_threads): how many, their priority, and that a pause, a file that
+    changes and a stop work as with one thread."""
+    BIG = 24 << 20
+    # dsp-backup in a process of its own, with room on the disk whatever the machine that runs the tests has.
+    LOAD = ("import importlib.machinery as m, importlib.util as u, os, json, subprocess\n"
+            f"l = m.SourceFileLoader('b', {PATH!r}); b = u.module_from_spec(u.spec_from_loader('b', l)); l.exec_module(b)\n"
+            "b.free_bytes = lambda path: 500 * b.GB\n")
+
+    def setUp(self):
+        super().setUp()
+        cg = Path(self.tmp.name) / "cgroup"
+        cg.mkdir()
+        (cg / "cpuset.cpus.effective").write_text("0-31\n")
+        os.environ["DSP_CGROUP_ROOT"] = str(cg)
+
+    def big(self, stem="_autosave_0", size=BIG):
+        """A save that does not compress to nothing, so the compressing takes some time."""
+        self.save(stem)
+        path = self.saves / f"{stem}.dsv"
+        head = bytearray(path.read_bytes()[:64])
+        head[6:14] = struct.pack("<q", size)
+        path.write_bytes(bytes(head) + os.urandom((size - len(head)) // 2).hex().encode())
+        os.utime(path, (time.time() - 60, time.time() - 60))
+        return stem
+
+    def test_cpu_rules_as_in_lib_sh(self):
+        """cpus_allowed, cpus_host and workers_auto give what bin/lib.sh gives."""
+        lib = str(Path(PATH).with_name("lib.sh"))
+        root = Path(self.tmp.name) / "rules"
+        online = Path(self.tmp.name) / "online"
+        for files, host in (({"cpuset.cpus.effective": "0-3"}, "0-31"),
+                            ({"cpuset.cpus.effective": "0-3,8,10-11\n", "cpu.max": "max 100000\n"}, "0-15"),
+                            ({"cpuset.cpus.effective": "0-7", "cpu.max": "250000 100000\n"}, "0-7"),
+                            ({"cpuset.cpus.effective": "5", "cpu.max": "800000 100000"}, "0-1"),
+                            ({"cpuset.cpus.effective": "0-1"}, "0-1"), ({"cpuset.cpus.effective": "0"}, "0"),
+                            ({"cpuset/cpuset.effective_cpus": "0-5", "cpu/cpu.cfs_quota_us": "-1",
+                              "cpu/cpu.cfs_period_us": "100000"}, "0-11"),
+                            ({"cpuset/cpuset.effective_cpus": "0-5", "cpu/cpu.cfs_quota_us": "300000",
+                              "cpu/cpu.cfs_period_us": "100000"}, "0-11"),
+                            ({"cpuset.cpus.effective": ""}, "0-63"), ({}, "0-63")):
+            with self.subTest(files=files):
+                shutil.rmtree(root, ignore_errors=True)
+                for n, text in files.items():
+                    (root / n).parent.mkdir(parents=True, exist_ok=True)
+                    (root / n).write_text(text)
+                online.write_text(host + "\n")
+                env = dict(os.environ, DSP_CGROUP_ROOT=str(root), DSP_CPU_ONLINE=str(online), WINEPREFIX="/nowhere")
+                out = subprocess.run(["bash", "-c", 'source "$1"; a="$(cpus_allowed)"; h="$(cpus_host)"; '
+                                      'echo "$a $h $(workers_pick auto "$a" "$h")"', "_", lib], env=env,
+                                     capture_output=True, text=True, check=True).stdout.split()
+                a, h = bk.cpus_allowed(env), bk.cpus_host(env)
+                self.assertEqual([str(a), str(h), str(bk.workers_auto(a, h))], out)
+                # A quota counts as the limit only when it is smaller than the cpu set.
+                self.assertEqual(bk.cpu_quota_limits(env), "250000 100000\n" in files.values() or "300000" in files.values())
+
+    def cpu_files(self, files):
+        """A pretend cgroup folder (DSP_CGROUP_ROOT) with these files, and the environment that names it."""
+        root = Path(self.tmp.name) / "rules"
+        shutil.rmtree(root, ignore_errors=True)
+        root.mkdir()
+        for n, text in files.items():
+            (root / n).parent.mkdir(parents=True, exist_ok=True)
+            (root / n).write_text(text)
+        return dict(os.environ, DSP_CGROUP_ROOT=str(root), WINEPREFIX="/nowhere")
+
+    def test_cpu_lists(self):
+        for text, cpus, short in (("0-3", [0, 1, 2, 3], "0-3"), ("5", [5], "5"), ("8-9,0-1", [0, 1, 8, 9], "0-1,8-9"),
+                                  (" 3 , 1-2\n", [1, 2, 3], "1-3"), ("1,1,0-2,2", [0, 1, 2], "0-2"), ("08,010", [8, 10], "8,10"),
+                                  ("0,2,4", [0, 2, 4], "0,2,4"), ("7-7", [7], "7"), ("0-9999", list(range(10000)), "0-9999")):
+            with self.subTest(text=text):
+                self.assertEqual(bk.cpu_list(text), cpus)
+                self.assertEqual(bk.cpu_list_text(cpus), short)
+                self.assertEqual(bk.cpu_list(short), cpus)
+        self.assertEqual(bk.cpu_list_text([]), "")
+        self.assertEqual(bk.cpu_list_text({17, 16, 0}), "0,16-17")
+        for text in ("", " ", ",", "1,", ",1", "1,,2", "3-1", "0-3,2-1", "-1", "1-", "a", "0x1", "1.5", "1;2", "0-10000", "10000",
+                     "0-99999999999999999999", "\u0661", "1-2-3", "0 1", "1 2-3"):
+            with self.subTest(text=text):
+                self.assertIsNone(bk.cpu_list(text))
+
+    def test_cpu_set(self):
+        own = sorted(os.sched_getaffinity(0))
+        for files, want in (({"cpuset.cpus.effective": "0-3,8\n"}, [0, 1, 2, 3, 8]),
+                            ({"cpuset/cpuset.effective_cpus": "4-5\n"}, [4, 5]),
+                            ({"cpuset.cpus.effective": "1\n", "cpuset/cpuset.effective_cpus": "4-5\n"}, [1]),
+                            ({"cpuset.cpus.effective": "\n"}, own), ({}, own)):
+            with self.subTest(files=files):
+                self.assertEqual(bk.cpu_set(self.cpu_files(files)), want)
+
+    def test_cpu_cores(self):
+        """[[CPU, hyperthread], ...] for the WebUI, of the CPU threads this container may use."""
+        sysfs = Path(self.tmp.name) / "cpu"
+
+        def cores(mine, siblings, v1=False):
+            shutil.rmtree(sysfs, ignore_errors=True)
+            for n in {n for pair in siblings for n in bk.cpu_list(pair)}:
+                (sysfs / f"cpu{n}" / "topology").mkdir(parents=True)
+                (sysfs / f"cpu{n}" / "topology" / "thread_siblings_list").write_text(
+                    next(p for p in siblings if n in bk.cpu_list(p)) + "\n")
+            env = self.cpu_files({"cpuset/cpuset.effective_cpus" if v1 else "cpuset.cpus.effective": mine})
+            return bk.cpu_cores(dict(env, DSP_CPU_SYS=str(sysfs)))
+
+        far = ["0,4", "1,5", "2,6", "3,7"]       # CPU 0 and its hyperthread 4
+        self.assertEqual(cores("0-7", far), [[0, 4], [1, 5], [2, 6], [3, 7]])
+        self.assertEqual(cores("0-7", ["0-1", "2-3", "4-5", "6-7"]), [[0, 1], [2, 3], [4, 5], [6, 7]])
+        self.assertEqual(cores("1-2,5-6", far, v1=True), [[1, 5], [2, 6]])
+        # A core of which the container may use one thread only, whichever.
+        self.assertEqual(cores("0-1,5-6", far), [[0], [1, 5], [6]])
+        # No hyperthreads, only on some cores, or nothing known about them.
+        self.assertEqual(cores("0-3", ["0", "1", "2", "3"]), [[0], [1], [2], [3]])
+        self.assertEqual(cores("0-3", ["0-1", "2", "3"]), [[0, 1], [2], [3]])
+        self.assertEqual(cores("0-2", []), [[0], [1], [2]])
+        self.assertEqual(cores("0-2", ["0,2"]), [[0, 2], [1]])
+        # Files that contradict each other or hold nothing: every CPU thread is there, and once.
+        (sysfs / "cpu1" / "topology").mkdir(parents=True)
+        for text in ("", "junk", "0,2", "5"):
+            (sysfs / "cpu1" / "topology" / "thread_siblings_list").write_text(text)
+            env = dict(self.cpu_files({"cpuset.cpus.effective": "0-2"}), DSP_CPU_SYS=str(sysfs))
+            self.assertEqual(bk.cpu_cores(env), [[0, 2], [1]], text)
+        # An empty cpu set file: this process's own CPUs.
+        env = dict(self.cpu_files({"cpuset.cpus.effective": ""}), DSP_CPU_SYS=str(sysfs / "none"))
+        self.assertEqual(bk.cpu_cores(env), [[n] for n in sorted(os.sched_getaffinity(0))])
+        # CPUs the host keeps isolated are not offered: told apart, and only those of this container.
+        for isolated, want, left_out in (("4-7", [[0], [1], [2], [3]], [4, 5, 6, 7]), ("2-3,6-7,30", [[0, 4], [1, 5]], [2, 3, 6, 7]), ("5", [[0, 4], [1], [2, 6], [3, 7]], [5]),
+                                         ("0-31", [], list(range(8))), ("8-9", [[0, 4], [1, 5], [2, 6], [3, 7]], []), ("", [[0, 4], [1, 5], [2, 6], [3, 7]], []),
+                                         ("(null)", [[0, 4], [1, 5], [2, 6], [3, 7]], [])):
+            with self.subTest(isolated=isolated):
+                cores("0-7", far)
+                (sysfs / "isolated").write_text(isolated + "\n")
+                env = dict(self.cpu_files({"cpuset.cpus.effective": "0-7"}), DSP_CPU_SYS=str(sysfs))
+                self.assertEqual((bk.cpu_cores(env), bk.cpu_isolated(env)), (want, left_out))
+                self.assertEqual(bk.cpus_allowed(env), 8)  # Auto counts them, as it did
+
+    def test_chosen_cores_as_in_lib_sh(self):
+        """cpus_pick in bin/lib.sh takes the lists that setting_check takes, and gives the same CPUs of them."""
+        lib = str(Path(PATH).with_name("lib.sh"))
+        lists = ["0-3", "0-1,16-17", "17,0-1,1", " 2 - 3 , 9", "08-011", "0-9999", "40-50", "", ",", "3-1", "0-2,3-1", "0-10000",
+                 "a", "1,", "-1", "1-2-3", "0", "0 1", "1 2-3"]
+        sets = ({"cpuset.cpus.effective": "0-31\n"}, {"cpuset.cpus.effective": "1-3,17"}, {"cpuset/cpuset.effective_cpus": "2-9\n"},
+                {"cpuset.cpus.effective": ""}, {})
+        sysfs = Path(self.tmp.name) / "cpu"
+        sysfs.mkdir()
+        for files, isolated in itertools.product(sets, ("", "2-3,16", "0-31", "junk")):
+            (sysfs / "isolated").write_text(isolated + "\n")
+            env = dict(self.cpu_files(files), DSP_CPU_SYS=str(sysfs))
+            out = subprocess.run(["bash", "-euc", 'source "$1"; shift; for x; do echo "[$(cpus_pick "cpus:$x")]"; done', "_", lib,
+                                  *lists], env=env, capture_output=True, text=True, check=True).stdout.splitlines()
+            mine = set(bk.cpu_set(env)) - set(bk.cpu_isolated(env))
+            for text, got in zip(lists, out, strict=True):
+                with self.subTest(files=files, isolated=isolated, list=text):
+                    ok, value = bk.setting_check("workers", f"cpus:{text}")
+                    want = [n for n in bk.cpu_list(value[5:]) if n in mine] if ok else []
+                    self.assertEqual(got, "[" + ",".join(map(str, want)) + "]")
+
+    def test_how_many(self):
+        auto = {1: 1, 2: 1, 4: 1, 7: 1, 8: 2, 12: 3, 16: 4, 24: 6, 32: 8, 128: 8}
+        self.assertEqual({n: bk.threads_for("auto", n) for n in auto}, auto)
+        self.assertEqual([bk.threads_for(s, 16) for s in ("1", "6", "64")], [1, 6, 16])
+        # The memory limits: 4 threads at the strongest level, 16 at the one below, none under that.
+        self.assertEqual([bk.threads_for(s, 32, 4) for s in ("auto", "2", "32")], [4, 2, 4])
+        self.assertEqual([bk.threads_for(s, 64, 3) for s in ("auto", "12", "64")], [8, 12, 16])
+        self.assertEqual(bk.threads_for("64", 64, 2), 64)
+
+    def test_one_thread_under_a_cpu_quota(self):
+        """Threads at idle priority still spend the container's quota, so auto uses one; a number stays as it is."""
+        self.assertEqual([bk.threads_for("auto", n, quota=True) for n in (1, 8, 32)], [1, 1, 1])
+        self.assertEqual(bk.threads_for("6", 8, quota=True), 6)
+        quota = Path(os.environ["DSP_CGROUP_ROOT"]) / "cpu.max"
+        for text, auto in (("1600000 100000\n", 1), ("max 100000\n", 8), ("3200000 100000\n", 8)):
+            quota.write_text(text)
+            with self.subTest(quota=text):
+                self.assertEqual(self.cfg(BACKUP_THREADS="auto").threads, auto)
+                cpus = bk.Settings(Path(self.tmp.name) / "data").show()["cpus"]
+                self.assertEqual((cpus["quota"], cpus["backup_threads_auto"]), (auto == 1, auto))
+
+    @needs_zstd
+    def test_read_limit_and_log_lines(self):
+        for setting, step, threads, rate in (("auto", 2, 8, 400), ("1", 2, 1, 100), ("3", 2, 3, 300), ("8", 0, 8, 100)):
+            cfg = self.cfg(BACKUP_THREADS=setting, BACKUP_COMPRESSION=step)
+            self.assertEqual((cfg.threads, cfg.rate), (threads, rate * 1e6))
+        self.assertNotIn("thread", bk.status_line(cfg))  # plain copies
+        self.assertIn("compression 2 (zstd 3), 1 thread", bk.status_line(self.cfg(BACKUP_THREADS=1, BACKUP_COMPRESSION=2)))
+        self.assertIn("compression 2 (zstd 3), 8 threads", bk.status_line(self.cfg(BACKUP_THREADS="auto")))
+        # The worker and "Back up save now" use that limit.
+        seen = []
+        with mock.patch.object(bk, "backup_set", lambda *a, **k: seen.append(k["rate"]) or "x"), \
+                mock.patch.object(bk, "lower_priority", lambda: None), mock.patch.object(bk.signal, "signal"):
+            self.save()
+            job = Path(self.tmp.name) / "job.json"
+            job.write_text(json.dumps({"reason": "hourly", "stem": "_autosave_0"}))
+            quiet(bk.worker, self.cfg(BACKUP_THREADS="2"), str(job))
+        with mock.patch.object(bk, "backup_set", lambda *a, **k: seen.append(k["rate"]) or "x"), \
+                mock.patch.object(bk, "lower_priority", lambda: None), mock.patch.object(bk.signal, "signal"), \
+                mock.patch.object(bk, "backup_lock", lambda cfg: -1):
+            quiet(bk.cmd_now, self.cfg(BACKUP_THREADS="3"), "manual")
+        self.assertEqual(seen, [200e6, 300e6])
+
+    @needs_zstd
+    def test_round_trip(self):
+        self.big()
+        for step in (1, 2, 3):
+            name, err = quiet(bk.backup_set, self.cfg(BACKUP_THREADS=3, BACKUP_COMPRESSION=step), "manual", "_autosave_0")
+            self.assertTrue(name, err)
+            out = Path(self.tmp.name) / f"out{step}"
+            out.mkdir()
+            bk.unpack(bk.Config(), self.backups / name, out)
+            self.assertEqual((out / "_autosave_0.dsv").read_bytes(), (self.saves / "_autosave_0.dsv").read_bytes())
+            (self.backups / name).unlink()
+
+    @needs_zstd
+    def test_every_thread_runs_at_idle_priority(self):
+        """A real worker process; while it reads the last piece, each of its threads is looked up in /proc: nice 19,
+        SCHED_IDLE, and the idle disk class."""
+        self.big()
+        job = Path(self.tmp.name) / "job.json"
+        job.write_text(json.dumps({"reason": "hourly", "stem": "_autosave_0"}))
+        code = (self.LOAD + "real, seen = b.Source.read, []\n"
+                "def read(self, n=-1):\n"
+                "    data = real(self, n)\n"
+                "    if self.done == self.size and not seen:\n"
+                "        for t in os.listdir('/proc/self/task'):\n"
+                "            f = open(f'/proc/self/task/{t}/stat').read().rsplit(')', 1)[1].split()\n"
+                "            io = subprocess.run(['ionice', '-p', t], capture_output=True, text=True).stdout.strip()\n"
+                "            seen.append([int(f[16]), int(f[38]), os.sched_getscheduler(int(t)), io])\n"
+                "    return data\n"
+                "b.Source.read = read\n"
+                f"rc = b.worker(b.Config(), {str(job)!r})\n"
+                "print(json.dumps([rc, seen]))\n")
+        out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=300,
+                             env=dict(os.environ, BACKUP_THREADS="3"))
+        rc, seen = json.loads(out.stdout)
+        self.assertEqual(rc, 0, out.stderr)
+        self.assertGreaterEqual(len(seen), 5, seen)  # reading, the one that calls zstd, zstd's three
+        io = "idle" if shutil.which("ionice") else ""
+        self.assertEqual([x for x in seen if x != [19, os.SCHED_IDLE, os.SCHED_IDLE, io]], [], seen)
+
+    @needs_zstd
+    def test_changed_while_read_leaves_nothing(self):
+        stem = self.big()
+        real, calls = bk.Source.read, []
+
+        def touch(self_, n=-1):
+            calls.append(1)
+            if len(calls) == 4:
+                os.utime(self_.f.name)
+            return real(self_, n)
+        with mock.patch.object(bk.Source, "read", touch), self.assertRaises(bk.Stop):
+            quiet(bk.backup_set, self.cfg(BACKUP_THREADS=3), "start", stem)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertTrue(bk.LEFT)
+        bk.LEFT.clear()
+
+    def run_worker(self, **env):
+        job = Path(self.tmp.name) / "job.json"
+        job.write_text(json.dumps({"reason": "hourly", "stem": "_autosave_0"}))
+        code = self.LOAD + f"b.finish(b.main(['worker', {str(job)!r}]))\n"
+        return subprocess.Popen([sys.executable, "-I", "-c", code], stderr=subprocess.PIPE, text=True,
+                                env=dict(os.environ, **env))
+
+    def wait_partial(self):
+        deadline = time.time() + 120
+        while time.time() < deadline and not list(self.backups.glob(".*.partial")):
+            time.sleep(0.05)
+        got = list(self.backups.glob(".*.partial"))
+        self.assertTrue(got, "the worker did not start writing")
+        return got[0]
+
+    @needs_zstd
+    def test_pauses_while_the_game_saves(self):
+        self.big()
+        tmp = self.saves / "_autosave_tmp.dsv"
+        tmp.write_bytes(b"the game is saving")
+        p = self.run_worker(BACKUP_THREADS="3")
+        partial = self.wait_partial()
+        size = partial.stat().st_size
+        time.sleep(1.5)
+        self.assertEqual(partial.stat().st_size, size)
+        self.assertIsNone(p.poll())
+        tmp.unlink()  # the game's save is done: the backup goes on
+        _, err = p.communicate(timeout=300)
+        self.assertEqual(p.returncode, 0, err)
+        name = [e[1] for e in bk.entries(self.backups)]
+        self.assertEqual(len(name), 1)
+        bk.unpack(bk.Config(), name[0], None)
+
+    @needs_zstd
+    def test_stop_at_the_strongest_level(self):
+        """Pieces of 32 MB at zstd 19 take a thread many seconds each; a stop does not wait for them, neither while
+        the save is still read (160 MB: more than the threads take in at once) nor at the end (48 MB: all of it is
+        read, the last pieces are compressed)."""
+        for size in (160 << 20, 48 << 20):
+            with self.subTest(size=size):
+                self.stop_at_19(size)
+
+    def stop_at_19(self, size):
+        self.big(size=size)
+        p = self.run_worker(BACKUP_THREADS="2", BACKUP_COMPRESSION="4")
+        self.wait_partial()
+        # Until the threads have work and the reading waits for them.
+        deadline = time.time() + 60
+        while time.time() < deadline and len(os.listdir(f"/proc/{p.pid}/task")) < 4:
+            time.sleep(0.05)
+        self.assertGreaterEqual(len(os.listdir(f"/proc/{p.pid}/task")), 4)
+        time.sleep(2)
+        self.assertIsNone(p.poll())
+        t0 = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        _, err = p.communicate(timeout=120)
+        self.assertEqual((p.returncode, list(self.backups.iterdir())), (1, []), err)
+        self.assertLess(time.monotonic() - t0, 20)  # 0.02 s here; about 40 s when it waits for the pieces
+
+    def test_a_killed_worker_leaves_nothing(self):
+        """The keeper kills a worker that does not end in time, and removes what it left."""
+        k = KeeperSteps.keeper(self)
+        (self.backups / ".x.tar.zst.partial").write_bytes(b"half")
+        calls = []
+
+        class Stuck:
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                calls.append("wait")
+                if timeout is None:
+                    raise AssertionError("waits without a limit")
+                else:
+                    raise subprocess.TimeoutExpired("x", timeout)
+
+            terminate = lambda self: calls.append("terminate")
+            kill = lambda self: calls.append("kill")
+        k.worker = Stuck()
+        k.stop_worker()  # it does not end after the kill either (a disk that hangs): not waited for
+        self.assertEqual((calls, list(self.backups.iterdir())), (["terminate", "wait", "kill", "wait"], []))
+        self.assertIsNone(k.worker)
+
+
 class FakeProc:
     def __init__(self):
         self.done = False
@@ -853,7 +1986,7 @@ class KeeperSteps(Base):
         def spawn(reason, stem, ident):
             self.spawned.append((reason, stem))
             k.worker = FakeProc()
-            k.last_at = self.now[0]
+            k.started_backup(reason)
         k.spawn = spawn
         self.log = log
         return k
@@ -882,6 +2015,18 @@ class KeeperSteps(Base):
         k.step_backup(), k.step_backup()
         self.assertEqual(len(self.spawned), 2)
 
+    def test_a_backup_that_does_not_end_is_told(self):
+        """No other one is made meanwhile, so the log says why: every two hours, by a clock that only goes on."""
+        k = self.keeper()
+        k.worker, t0 = FakeProc(), k.worker_began
+        told = []
+        for h in (1.9, 2.01, 3.9, 4.02, 5):
+            with mock.patch.object(bk.time, "monotonic", lambda: t0 + h * 3600):
+                busy, err = quiet(k.busy)
+            self.assertTrue(busy)
+            told.append(err.count("still not done"))
+        self.assertEqual(told, [0, 1, 0, 1, 0])
+
     def test_hourly_errored_autosave(self):
         self.save("mysave")
         k = self.keeper(DSP_LOADED_SAVE="mysave")
@@ -894,6 +2039,21 @@ class KeeperSteps(Base):
         self.now[0] += 3601
         k.step_backup(), k.step_backup()
         self.assertEqual(self.spawned[-1], ("hourly", "_autosave_errored"))
+
+    def test_says_when_the_save_is_loaded(self):
+        """One line once the game has loaded, also with backups off and for a new game."""
+        for env, world, name in (({"DSP_LOADED_SAVE": "_lastexit_"}, "golden-lantern", "golden-lantern"),
+                                 ({"BACKUP_KEEP": 0}, "cygnus-drift", "cygnus-drift"),  # a new game: no save yet
+                                 ({"DSP_LOADED_SAVE": "mysave", "BACKUP_KEEP": 0}, "", "mysave"),
+                                 ({"BACKUP_KEEP": 0}, "", "the new game")):
+            with self.subTest(name=name):
+                k = self.keeper(DSP_LOAD_STARTED=1_000_000 - 2, **env)
+                k.cfg.world = world
+                self.assertEqual(quiet(k.step_loaded)[1], "")
+                self.log.write_text("==== Game load completed ====\n")
+                self.now[0] += 44
+                self.assertIn(f"Saves: {name} is loaded (46 s); players can join", quiet(k.step_loaded)[1])
+                self.assertEqual(quiet(k.step_loaded)[1], "")
 
     def test_same_save_not_twice(self):
         self.save("mysave")
@@ -983,6 +2143,203 @@ class KeeperSteps(Base):
         self.assertEqual(bk.game_version(g.parent), "0.10.35.29659")
 
 
+class KeeperActivity(KeeperSteps):
+    """The extra backup after big changes (reason activity): only from the settled autosave's header and file sizes,
+    at most one per 15 minutes, off with backup_activity or with timed backups off."""
+    MB = 1 << 20
+
+    def started(self, size=4 * (1 << 20), tick=1000, **env):
+        self.save("mysave", size=size, tick=tick)
+        os.environ.update(env)
+        k = self.keeper(DSP_LOADED_SAVE="mysave", **env)
+        self.log.write_text("==== Game load completed ====\n")
+        k.step_backup()
+        self.assertEqual(self.spawned, [("start", "mysave")])
+        # What the worker's backup_set records.
+        bk.state_write(bk.Config(), last_identity=bk.identity(bk.read_header(self.saves / "mysave.dsv")))
+        k.worker.done = True
+        return k
+
+    def autosave(self, k, minutes, size, tick_minutes=None, base_tick=1000):
+        """The clock MINUTES after the start backup; an autosave TICK_MINUTES (default MINUTES) of play later."""
+        self.now[0] = 1_000_000.0 + minutes * 60
+        played = minutes if tick_minutes is None else tick_minutes
+        self.save(size=size, tick=base_tick + int(played * 3600))
+        out = []
+        for _ in range(2):  # settled: the same files over two polls
+            out.append(quiet(k.step_backup)[1])
+        return "".join(out)
+
+    def test_big_change_rules(self):
+        base = [638000000000000000, 1000, 100 * self.MB]
+        h = lambda minutes, size: {"tick": 1000 + minutes * 3600, "size": size}
+        self.assertIn("16 min played, the save grew 10%", bk.big_change(base, h(16, 110 * self.MB)))
+        self.assertIn("shrank 6%", bk.big_change(base, h(30, 94 * self.MB)))  # a lot torn down counts too
+        self.assertEqual(bk.big_change(base, h(14, 150 * self.MB)), "")  # not enough play
+        self.assertEqual(bk.big_change(base, h(60, 100 * self.MB + 1_040_000)), "")  # not changed enough: under 1 MB
+        # A grown save: 1 % (5 % of 130 MB was 8,000 to 14,000 buildings and belt pieces in an hour, so it never came).
+        grown = [638000000000000000, 1000, 130 * self.MB]
+        self.assertEqual(bk.big_change(grown, h(60, 131 * self.MB)), "")
+        self.assertIn("the save grew 2%", bk.big_change(grown, h(60, 132 * self.MB)))
+        # A large factory where nobody builds: its size moved by 0.13 of 580 MB in two minutes, then stayed.
+        self.assertEqual(bk.big_change([1, 1000, 580 * self.MB], h(60, 581 * self.MB)), "")
+        self.assertEqual(bk.big_change([1, 1000, 4 * self.MB], h(60, 4 * self.MB + 900_000)), "")  # under 1 MB
+        self.assertEqual(bk.big_change(base, {"tick": 10, "size": 200 * self.MB}), "")  # an older save loaded
+        for bad in (None, [], [1, 2], ["a", 1, 2], [1, 1000, 0]):
+            self.assertEqual(bk.big_change(bad, h(60, 200 * self.MB)), "")
+
+    def test_trigger(self):
+        k = self.started()
+        err = self.autosave(k, 20, 5 * self.MB)
+        self.assertEqual(self.spawned[-1], ("activity", "_autosave_0"))
+        self.assertIn("Backups: an extra backup after big changes (20 min played, the save grew 25% since the last "
+                      "backup)", err)
+
+    def test_no_trigger_small_change_or_little_play(self):
+        k = self.started()
+        self.autosave(k, 20, 4 * self.MB + 100_000)  # 2 % bigger
+        self.autosave(k, 25, 6 * self.MB, tick_minutes=10)  # much bigger, but only 10 minutes played (paused)
+        self.assertEqual(self.spawned, [("start", "mysave")])
+        # The hourly backup comes as before.
+        self.autosave(k, 61, 4 * self.MB + 200_000)
+        self.assertEqual(self.spawned[-1], ("hourly", "_autosave_0"))
+
+    def test_rate_limit(self):
+        k = self.started()
+        self.autosave(k, 14, 8 * self.MB, tick_minutes=30)  # under 15 minutes since the start backup
+        self.assertEqual(len(self.spawned), 1)
+        self.autosave(k, 16, 8 * self.MB, tick_minutes=32)
+        self.assertEqual(self.spawned[-1], ("activity", "_autosave_0"))
+        k.worker.done = True
+        bk.state_write(bk.Config(), last_identity=bk.identity(bk.read_header(self.saves / "_autosave_0.dsv")))
+        self.autosave(k, 25, 16 * self.MB, tick_minutes=60)  # big again, but 9 minutes after the extra one
+        self.assertEqual(len(self.spawned), 2)
+        self.autosave(k, 32, 8 * self.MB + 1, tick_minutes=70)  # 16 minutes after it, compared with it: a small change
+        self.assertEqual(len(self.spawned), 2)
+        self.autosave(k, 33, 24 * self.MB, tick_minutes=71)
+        self.assertEqual(self.spawned[-1], ("activity", "_autosave_0"))
+        self.assertEqual(len(self.spawned), 3)
+
+    def test_one_at_a_time_and_weighed_once(self):
+        k = self.started()
+        k.worker.done = False  # the start backup is still being written
+        self.autosave(k, 20, 6 * self.MB)
+        self.assertEqual(len(self.spawned), 1)
+        k.worker.done = True
+        calls = []
+        real = bk.big_change
+        bk.big_change = lambda base, header: calls.append(1) or ""
+        try:
+            self.autosave(k, 21, 4 * self.MB)
+            for _ in range(5):
+                k.step_backup()
+        finally:
+            bk.big_change = real
+        self.assertEqual(len(calls), 1)  # the same autosave is weighed once, not at every poll
+
+    def test_off(self):
+        for env in ({"BACKUP_ACTIVITY": "off"}, {"BACKUP_EVERY": "0"}):
+            with self.subTest(env=env):
+                os.environ.pop("BACKUP_ACTIVITY", None)
+                self.spawned = []
+                bk.state_write(bk.Config(), last_identity=None)
+                k = self.started(**env)
+                self.autosave(k, 30, 8 * self.MB)
+                self.assertEqual(self.spawned, [("start", "mysave")])
+
+    def test_activity_does_not_push_back_the_timed_backup(self):
+        """A long building session: an extra backup every 15-20 minutes, and the hourly one still comes on time."""
+        k = self.started()
+        size = 4 * self.MB
+        for minutes in (20, 40):
+            size *= 2
+            self.autosave(k, minutes, size)
+            self.assertEqual(self.spawned[-1], ("activity", "_autosave_0"))
+            k.worker.done = True
+            bk.state_write(bk.Config(), last_identity=bk.identity(bk.read_header(self.saves / "_autosave_0.dsv")))
+        self.autosave(k, 61, size + 1)  # 61 minutes after the start backup, 21 after the last extra one
+        self.assertEqual(self.spawned[-1], ("hourly", "_autosave_0"))
+        self.assertEqual(len(self.spawned), 4)
+
+    def test_held_after_a_skip(self):
+        """A backup skipped for lack of room: no extra backups (and no retry every 15 minutes) until one works."""
+        k = self.started()
+        bk.state_write(bk.Config(), activity_held=True)
+        self.autosave(k, 20, 8 * self.MB)
+        self.autosave(k, 40, 16 * self.MB, tick_minutes=40)
+        self.assertEqual(self.spawned, [("start", "mysave")])
+        self.autosave(k, 61, 16 * self.MB + 1, tick_minutes=61)
+        self.assertEqual(self.spawned[-1], ("hourly", "_autosave_0"))  # the timed one still tries
+        k.worker.done = True
+        bk.state_write(bk.Config(), activity_held=False,
+                       last_identity=bk.identity(bk.read_header(self.saves / "_autosave_0.dsv")))
+        self.autosave(k, 80, 32 * self.MB, tick_minutes=80)
+        self.assertEqual(self.spawned[-1], ("activity", "_autosave_0"))
+
+    def test_backup_set_holds_and_clears(self):
+        self.save("mysave", size=4 * self.MB)
+        cfg = bk.Config()
+        real = bk.room_for
+        bk.room_for = lambda *a, **kw: "no room"
+        try:
+            self.assertEqual(quiet(bk.backup_set, cfg, "activity", "mysave")[0], "")
+        finally:
+            bk.room_for = real
+        self.assertTrue(bk.state_read(cfg).get("activity_held"))
+        before = bk.state_read(cfg).get("last_timed_at")
+        name = quiet(bk.backup_set, cfg, "activity", "mysave")[0]
+        self.assertIn("_activity_mysave", name)
+        st = bk.state_read(cfg)
+        self.assertFalse(st.get("activity_held"))
+        self.assertEqual(st.get("last_timed_at"), before)  # an activity backup is not a timed one
+        self.assertIn("_hourly_mysave", quiet(bk.backup_set, cfg, "hourly", "mysave")[0])
+        self.assertTrue(bk.state_read(cfg).get("last_timed_at"))
+
+    def test_keeper_reads_timers_from_state(self):
+        bk.state_write(bk.Config(), last_at=1_000_000.0 - 60, last_timed_at=1_000_000.0 - 1800)
+        k = self.keeper()
+        self.assertEqual((k.last_at, k.last_timed_at), (1_000_000.0 - 60, 1_000_000.0 - 1800))
+        bk.state_write(bk.Config(), last_timed_at=None)
+        self.assertEqual(self.keeper().last_timed_at, 1_000_000.0 - 60)  # a state from before: last_at
+
+    def test_setting_applies_live(self):
+        k = self.started()
+        settings = bk.Settings(bk.Config().data)
+        quiet(settings.change, {"set": {"backup_activity": False}})
+        _, err = quiet(k.reload_settings)
+        self.assertIn("extra after big changes off", err)
+        self.autosave(k, 30, 8 * self.MB)
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_cost_headers_only(self):
+        """The check reads headers and file sizes only: with a 2 GB autosave (sparse), a round reads a few KB."""
+        k = self.started(size=1 << 30)
+        self.now[0] = 1_000_000.0 + 20 * 60
+        big = 2 << 30
+        head = self.saves / "head.dsv"
+        dsv(head, size=4096, tick=1000 + 20 * 3600)
+        data = bytearray(head.read_bytes()[:64])
+        head.unlink()
+        struct.pack_into("<q", data, 6, big)
+        p = self.saves / "_autosave_0.dsv"
+        with open(p, "wb") as f:
+            f.write(data)
+            f.truncate(big)
+        old = time.time() - 60
+        os.utime(p, (old, old))
+
+        def rchar():
+            return int(next(line for line in Path("/proc/self/io").read_text().splitlines()
+                            if line.startswith("rchar")).split()[1])
+        t0, r0 = time.perf_counter(), rchar()
+        for _ in range(3):
+            quiet(k.step_backup)
+        t, read = time.perf_counter() - t0, rchar() - r0
+        self.assertEqual(self.spawned[-1], ("activity", "_autosave_0"))
+        self.assertLess(read, 64 * 1024, f"{read} bytes read for a 2 GB save")
+        self.assertLess(t, 1.0)
+
+
 class Commands(Base):
     @needs_zstd
     def test_status_and_list(self):
@@ -1058,6 +2415,16 @@ class SaveDetails(Base):
         self.assertEqual((d["dark_fog"], d["header_version"]), (True, 8))
         old = bk.save_details(full_dsv(self.saves / "c.dsv", hv=5, dv=5, version=(0, 9, 27)))
         self.assertEqual((old["saved_with"], old["created_with"], old["dark_fog"]), ("0.9.27", "build 0", False))
+
+    def test_numbers_json_cannot_hold(self):
+        """A resource multiplier that is no number would make the whole answer of /api/import and /api/worlds unreadable."""
+        good = full_dsv(self.saves / "a.dsv").read_bytes()
+        self.assertEqual(good.count(struct.pack("<f", 1.5)), 1)
+        for bad in ("nan", "inf", "-inf"):
+            (self.saves / "a.dsv").write_bytes(good.replace(struct.pack("<f", 1.5), struct.pack("<f", float(bad))))
+            d = bk.save_details(self.saves / "a.dsv")
+            self.assertEqual((d["resource_multiplier"], d["dark_fog"], "error" in d), (None, True, False))
+            json.dumps(d, allow_nan=False)
 
     def test_bad_files(self):
         (self.saves / "x.dsv").write_bytes(b"PK\3\4 nothing like a save")
@@ -1237,6 +2604,19 @@ class Import(WBase):
             self.w_.import_set("again", wid="jason-s-run")
         self.assertEqual(f.exception.code, "exists")
 
+    def test_name_follows_an_id_the_user_chose(self):
+        """A save imported under an id of the user's own is shown under it; the suggested id keeps the in-game name,
+        and a display name that was given wins. The in-game name stays in the save's facts."""
+        for wid, display, name in (("personal-game-test1", None, "personal-game-test1"), ("multiplayer1", None,
+                                   "Multiplayer1"), (None, None, "Multiplayer1"), ("mine", "My game", "My game")):
+            with self.subTest(wid=wid, display=display):
+                self.set_of(self.imp, "_lastexit_", name="Multiplayer1")
+                r, _ = quiet(self.w_.import_set, "_lastexit_", wid=wid, display=display)
+                self.assertEqual((r["id"], r["name"], self.w_.info(r["id"])["name"]), (wid or "multiplayer1", name, name))
+                e = next(x for x in self.w_.list()["worlds"] if x["id"] == r["id"])
+                self.assertEqual((e["name"], e["save"]["game_name"]), (name, "Multiplayer1"))
+                shutil.rmtree(self.root / "worlds" / r["id"])
+
     def test_refused_sets_go_to_rejected(self):
         (self.imp / "junk.dsv").write_bytes(b"not a save, but long enough to look at" * 4)
         os.utime(self.imp / "junk.dsv", (time.time() - 300, time.time() - 300))
@@ -1269,6 +2649,34 @@ class Import(WBase):
         for bad in ("../x", ".hidden", "a/b", ""):
             with self.assertRaises(bk.Fail):
                 self.w_.import_set(bad)
+
+    def test_a_time_ahead_of_the_clock(self):
+        """A save from a PC whose clock is ahead is not "still being copied" until the server's clock gets there."""
+        self.set_of(self.imp, "ahead", age=-3 * 3600)
+        os.utime(self.imp / "ahead.server", (time.time() + 3 * 3600,) * 2)
+        status = lambda: self.w_.scan()["sets"][0]["status"]
+        self.assertEqual(status(), "ok")
+        os.utime(self.imp / "ahead.server")  # one of its files is being written
+        self.assertEqual(status(), "copying")
+
+    def test_load_refused_after_the_import(self):
+        """import --load: the import is done, so its answer stays, and says why the save was not loaded."""
+        for flags in (["--json"], []):
+            self.set_of(self.imp, "mine", name="Mine")
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(bk.Worlds, "players_now", lambda w: 2):
+                rc, _ = quiet(bk.main, ["world", "import", "mine", f"--id=mine-{len(flags)}", "--load", "--now", *flags])
+            self.assertEqual(rc, 0)
+            self.assertIn(f"mine-{len(flags)}", self.w_.ids())
+            why = "2 player(s) are connected; they are disconnected by a switch now"
+            if flags:
+                r = json.loads(out.getvalue())
+                self.assertEqual((r["ok"], r["id"], r["load_error"]),
+                                 (True, "mine-1", {"error": "players-connected", "message": why}))
+                self.assertNotIn("load", r)
+            else:
+                self.assertEqual(out.getvalue(), f"Imported as save mine-0. It was not loaded: {why}\n")
+        self.assertIsNone(self.w_.request())
 
     def test_old_named_save_in_save_folder(self):
         self.set_of(self.saves, "_lastexit_")
@@ -1372,6 +2780,35 @@ class Switch(WBase):
             self.assertTrue(r["applied"], n)
             self.check_done(w)
         self.assertGreater(n, 10)
+
+    def test_cut_short_between_two_exit_saves(self):
+        """The files go one by one, in the folder's order. What is left of two exit saves then looks like one that was being
+        kept (finish_exit): the next start must not join files of the two."""
+        for stem, tick in (("_lastexit_prev", 1), ("_lastexit_", 2)):
+            self.set_of(self.saves, stem, sidecars=(".server", ".moddsv"), tick=tick, age=60)
+            (self.saves / f"{stem}.moddsv").write_text(stem)
+            when = (self.saves / f"{stem}.dsv").stat().st_mtime
+            os.utime(self.saves / f"{stem}.moddsv", (when, when))
+        self.set_of(self.saves, "_autosave_0", age=10)  # the save that is filed
+        w, real = self.request(), bk.move_file
+        new = self.root / "worlds" / "main" / "previous.new"
+
+        class Killed(BaseException):
+            pass
+
+        def move_file(src, dst):
+            if Path(dst).parent != new:
+                return real(src, dst)
+            for name in ("_lastexit_.dsv", "_lastexit_prev.moddsv", "_lastexit_prev.server"):
+                real(self.saves / name, new / name)
+            raise Killed()
+        with mock.patch.object(bk, "move_file", move_file), self.assertRaises(Killed):
+            quiet(w.apply)
+        quiet(self.w().init)
+        r, _ = quiet(self.w().apply)
+        self.assertTrue(r["applied"])
+        for stem in ("_lastexit_prev", "_lastexit_"):
+            self.assertEqual((new.with_name("previous") / f"{stem}.moddsv").read_text(), stem)
 
     def test_stop_after_each_journal_step(self):
         """The container stopped right after each journal step was written: the next start goes on from it."""
@@ -1582,6 +3019,11 @@ class WorldBackups(WBase):
         self.assertEqual(r["id"], "copy")
         self.assertEqual(sorted(p.name for p in (self.root / "worlds" / "copy").iterdir()),
                          ["copy.dsv", "copy.server", "world.json"])
+        # Shown under the id the user chose; with a default one, or a display name of its own, under that.
+        self.assertEqual(self.w().info("copy")["name"], "copy")
+        for args, want in (((name,), r" \(restored "), ((name, "main-restored-20261221-1800"), r" \(restored "),
+                           ((name, "copy2", "Mine"), "^Mine$")):
+            self.assertRegex(self.w().info(quiet(self.w().restore_new, *args)[0]["id"])["name"], want)
         # over a world that is not running: done at once, its old save kept in previous/
         full_dsv(self.root / "worlds" / "copy" / "copy.dsv", tick=1)
         r, _ = quiet(self.w().restore_over, f"main/{name}")
@@ -1606,6 +3048,265 @@ class WorldBackups(WBase):
         folder = self.root / "worlds" / "main2"
         self.assertEqual(bk.read_header(folder / "main2.dsv")["tick"], 5 * 3600 * 60)
         self.assertEqual(bk.read_header(folder / "previous" / "main2.dsv")["tick"], 7)
+
+
+class CheckBackup(WBase):
+    """Check backup (world verify): a damaged one gives the error code damaged, whatever is wrong with it, and nothing is
+    ever restored from it. The backup itself is only read."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_of(self.saves, "_lastexit_")
+        quiet(self.w().init)
+        self.w().make_world("two", "Two", "t")
+        self.set_of(self.root / "worlds" / "two", "two", tick=7)
+
+    def make(self, step, stem="_lastexit_"):
+        """A good backup of the save that does not run ("two"): its name and path."""
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=step), "manual", stem)
+        path = self.backups / "two" / name
+        path.parent.mkdir(exist_ok=True)
+        os.rename(self.backups / "main" / name, path)
+        return name, path
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-I", PATH, *args], capture_output=True, text=True, env=dict(os.environ), timeout=60)
+
+    def is_damaged(self, name, why):
+        """Checked: damaged, with WHY in the message. Restored in every way there is: refused, and no save changed."""
+        before = self.layout()
+        with self.assertRaises(bk.Fail) as f:
+            quiet(self.w().verify, f"two/{name}")
+        self.assertEqual(f.exception.code, "damaged")
+        self.assertRegex(f.exception.message, f"^{re.escape(name)} .*{why}")
+        for restore in (lambda: self.w().restore_new(f"two/{name}", "copy"), lambda: self.w().restore_over(f"two/{name}"),
+                        lambda: bk.restore(bk.Config({**os.environ, "DSP_WORLD": "two"}), name)):
+            with self.assertRaises(SystemExit) as e:
+                quiet(restore)
+            self.assertRegex(str(e.exception), f"^Backups: {re.escape(name)} .*{why}")
+        self.assertEqual(self.layout(), before)
+        self.assertEqual([p.name for top in (self.saves, self.root / "worlds") for p in top.iterdir() if p.name.startswith(".restore")], [])
+
+    def folder(self):
+        name, path = self.make(0)
+        self.assertEqual(quiet(self.w().verify, f"two/{name}")[0]["files"], 2)
+        return name, path
+
+    def test_folder_backup(self):
+        def meta(path, change):
+            d = json.loads((path / "backup.json").read_text())
+            change(d)
+            (path / "backup.json").write_text(json.dumps(d))
+
+        def one_byte(path):  # the size stays
+            data = bytearray((path / "_lastexit_.dsv").read_bytes())
+            data[len(data) // 2] ^= 1
+            (path / "_lastexit_.dsv").write_bytes(data)
+
+        def link(path):
+            (path / "_lastexit_.server").unlink()
+            (path / "_lastexit_.server").symlink_to("/etc/hostname")
+        for what, harm, why in (
+                ("a changed byte", one_byte, "does not match its own list of files"),
+                ("a file that is cut short", lambda p: os.truncate(p / "_lastexit_.dsv", 100), "does not match"),
+                ("an empty file", lambda p: os.truncate(p / "_lastexit_.server", 0), "does not match"),
+                ("a file is gone", lambda p: (p / "_lastexit_.server").unlink(), "does not match"),
+                ("a file too many", lambda p: (p / "_lastexit_.more").write_bytes(b"x"), "does not match"),
+                ("a file missing from the list", lambda p: meta(p, lambda d: d["files"].pop("_lastexit_.server")), "does not match"),
+                ("no backup.json", lambda p: (p / "backup.json").unlink(), "no readable backup.json"),
+                ("half a backup.json", lambda p: os.truncate(p / "backup.json", 40), "is damaged"),
+                ("an empty backup.json", lambda p: os.truncate(p / "backup.json", 0), "is damaged"),
+                ("a backup.json without a list", lambda p: meta(p, lambda d: d.pop("files")), "no readable backup.json"),
+                ("a link in place of a file", link, "not a plain file"),
+                ("a folder in it", lambda p: (p / "sub").mkdir(), "not a plain file"),
+                ("nothing in it", lambda p: [x.unlink() for x in list(p.iterdir())], "no readable backup.json")):
+            with self.subTest(what):
+                name, path = self.folder()
+                harm(path)
+                self.is_damaged(name, why)
+                shutil.rmtree(path)
+
+    def test_a_folder_with_a_file_that_is_not_part_of_it(self):
+        """Windows and macOS leave such files in a shared folder. Refused, with the file's name; the backup itself is good."""
+        def refuses(words):
+            before = self.layout()
+            with self.assertRaises(SystemExit) as f:  # not bk.Fail
+                quiet(self.w().verify, f"two/{name}")
+            self.assertNotIsInstance(f.exception, bk.Damaged)
+            self.assertEqual(f.exception.code, f"Backups: {name} holds {words} and check again")
+            for restore in (lambda: self.w().restore_new(f"two/{name}", "copy"), lambda: self.w().restore_over(f"two/{name}"),
+                            lambda: bk.restore(bk.Config({**os.environ, "DSP_WORLD": "two"}), name)):
+                with self.assertRaises(SystemExit) as e:
+                    quiet(restore)
+                self.assertEqual((e.exception.code, type(e.exception)), (f.exception.code, SystemExit))
+            self.assertEqual(self.layout(), before)
+        name, path = self.folder()
+        for extra in ("Thumbs.db", ".DS_Store", "desktop.ini", "._x.dsv", "._" + "_lastexit_.dsv", "another.dsv"):
+            with self.subTest(extra=extra):
+                (path / extra).write_bytes(b"not a save")
+                refuses(f"a file that is not part of it: {extra}. Delete that file")
+                out = self.cli("world", "verify", f"two/{name}", "--json")
+                self.assertEqual((out.returncode, json.loads(out.stdout)["error"]), (2, "refused"))
+                (path / extra).unlink()
+                self.assertEqual(quiet(self.w().verify, f"two/{name}")[0]["files"], 2)
+        for extra in (".DS_Store", "Thumbs.db", "a\nb"):
+            (path / extra).write_bytes(b"x")
+        refuses("files that are not part of it: .DS_Store, 'a\\nb', Thumbs.db. Delete them")
+        # With real damage as well, or a file that is named like the save's own: damaged, and no word about deleting anything.
+        good = (path / "_lastexit_.dsv").read_bytes()
+        (path / "_lastexit_.dsv").write_bytes(good[:-1])
+        self.is_damaged(name, "does not match its own list of files")
+        (path / "_lastexit_.dsv").write_bytes(good)
+        for own in ("_lastexit_.more", "_lastexit_.a\nb"):
+            (path / own).write_bytes(b"x")
+            self.is_damaged(name, "does not match its own list of files")
+            (path / own).unlink()
+        (path / "Thumbs.db").unlink()
+        (path / "Thumbs.db").symlink_to("/etc/hostname")
+        self.is_damaged(name, "not a plain file")
+        (path / "Thumbs.db").unlink()
+        # A hidden file is never taken for one of the backup, whatever the list says.
+        meta = json.loads((path / "backup.json").read_text())
+        meta["files"][".DS_Store"] = {"size": 1, "sha256": hashlib.sha256(b"x").hexdigest()}
+        (path / "backup.json").write_text(json.dumps(meta))
+        self.is_damaged(name, "does not match its own list of files")
+
+    def test_deleted_as_the_check_begins(self):
+        """By the clean-up (Backups to keep), between the look for it and its lock: gone, which is not damaged."""
+        name, path = self.folder()
+        real = bk.fcntl.flock
+
+        def flock(fd, how):
+            if how == bk.fcntl.LOCK_SH and path.exists():
+                shutil.rmtree(path)
+            return real(fd, how)
+        with mock.patch.object(bk.fcntl, "flock", flock), self.assertRaises(SystemExit) as f:  # not bk.Fail
+            quiet(self.w().verify, f"two/{name}")
+        self.assertEqual((f.exception.code, type(f.exception)), (f"Backups: {name} was deleted meanwhile (Backups to keep)", SystemExit))
+
+    @unittest.skipIf(os.geteuid() == 0, "root may read everything")
+    def test_no_permission_is_not_damage(self):
+        name, path = self.folder()
+        for what in (path, path / "_lastexit_.dsv"):
+            mode = what.stat().st_mode
+            what.chmod(0o600 if what is path else 0)
+            try:
+                for args in (("verify", f"two/{name}"), ("restore", f"two/{name}", "--new"), ("restore", f"two/{name}", "--over")):
+                    out = self.cli("world", *args, "--json")
+                    r = json.loads(out.stdout)
+                    self.assertEqual((args, out.returncode, r["error"]), (args, 2, "io"))
+                    self.assertRegex(r["message"], "^Permission denied")
+            finally:
+                what.chmod(mode)
+        self.assertEqual(quiet(self.w().verify, f"two/{name}")[0]["files"], 2)
+
+    @needs_zstd
+    def test_packed_backup(self):
+        name, path = self.make(2)
+        good = path.read_bytes()
+        r, err = quiet(self.w().verify, f"two/{name}")
+        self.assertEqual((r["backup"], r["world"], r["files"]), (name.removesuffix(".tar.zst"), "two", 2))
+        self.assertIn(f"Backups: {r['backup']} is OK (2 files, ", err)
+        for data in (b"", good[:100], good[:len(good) // 2], good[:-20], b"x" * 500, good[:-20] + b"\0" * 20):
+            with self.subTest(size=len(data)):
+                path.write_bytes(data)
+                self.is_damaged(name, "is damaged")
+        # Without its backup.json, and with one that leaves a file out.
+        with bk.zstd.ZstdFile(io.BytesIO(good)) as z, tarfile.open(fileobj=z, mode="r|") as tar:
+            files = [(m, tar.extractfile(m).read()) for m in tar]
+        for leave_out, why in (("backup.json", "no readable backup.json"), ("_lastexit_.server", "does not match")):
+            with bk.zstd.ZstdFile(path, "w") as z, tarfile.open(fileobj=z, mode="w|") as tar:
+                for info, data in files:
+                    if info.name != leave_out:
+                        tar.addfile(info, io.BytesIO(data))
+            self.is_damaged(name, why)
+        # The whole one again: nothing was wrong with it.
+        path.write_bytes(good)
+        self.assertEqual(quiet(self.w().verify, f"two/{name}")[0]["files"], 2)
+        self.assertEqual(quiet(self.w().restore_new, f"two/{name}", "copy")[0]["id"], "copy")
+
+    @needs_zstd
+    def test_a_changed_byte_anywhere_in_a_packed_backup(self):
+        """Each is called damaged, but for the few that change nothing of what comes out."""
+        name, path = self.make(2)
+        good, w, missed = path.read_bytes(), self.w(), 0
+        for i in range(0, len(good), max(1, len(good) // 400)):
+            data = bytearray(good)
+            data[i] ^= 1 << i % 8
+            path.write_bytes(data)
+            try:
+                quiet(w.verify, f"two/{name}")
+            except bk.Fail as f:
+                self.assertEqual(f.code, "damaged", i)
+                continue
+            missed += 1
+            out = Path(tempfile.mkdtemp(dir=self.tmp.name))
+            bk.unpack(bk.Config(), path, out)
+            for p in ("_lastexit_.dsv", "_lastexit_.server"):
+                self.assertEqual((out / p).read_bytes(), (self.saves / p).read_bytes(), i)
+        self.assertLess(missed, 25)
+
+    def test_a_disk_that_cannot_read_it(self):
+        """The disk's own words for a part it cannot read are damaged too; anything else (no permission) is not the backup's fault."""
+        for step in (0, 2) if HAVE_ZSTD else (0,):
+            name, path = self.make(step)
+            for number, damaged in ((5, True), (117, True), (74, True), (13, False), (12, False)):
+                with self.subTest(step=step, errno=number), \
+                        mock.patch.object(bk.Throttled, "read", side_effect=OSError(number, os.strerror(number))):
+                    with self.assertRaises(bk.Fail if damaged else OSError) as f:
+                        quiet(self.w().verify, f"two/{name}")
+                    if damaged:
+                        self.assertEqual((f.exception.code, f.exception.message),
+                                         ("damaged", f"{name.removesuffix('.tar.zst')} cannot be read from the disk ({os.strerror(number)})"))
+                    for restore in (lambda: self.w().restore_new(f"two/{name}", "copy"), lambda: self.w().restore_over(f"two/{name}")):
+                        with self.assertRaises(OSError):
+                            quiet(restore)
+            self.assertEqual(quiet(self.w().verify, f"two/{name}")[0]["files"], 2)
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        self.assertEqual(sorted(p.name for p in (self.root / "worlds").iterdir()), ["main", "two"])
+
+    def test_what_the_commands_say(self):
+        name, path = self.folder()
+        out = self.cli("world", "verify", f"two/{name}", "--json")
+        self.assertEqual((out.returncode, json.loads(out.stdout)["ok"]), (0, True))
+        (path / "_lastexit_.server").write_bytes(b"other")
+        why = f"{name} does not match its own list of files (damaged)"
+        out = self.cli("world", "verify", f"two/{name}", "--json")
+        self.assertEqual((out.returncode, json.loads(out.stdout)), (2, {"ok": False, "error": "damaged", "message": why}))
+        out = self.cli("world", "verify", f"two/{name}")
+        self.assertEqual((out.returncode, out.stdout), (2, ""))
+        self.assertRegex(out.stderr, rf"^\[\d\d:\d\d:\d\d\] Saves: {re.escape(why)}\n$")
+        # A name there is no backup of is not a damaged one.
+        out = self.cli("world", "verify", "two/2026-01-01_00-00-00_manual_x", "--json")
+        self.assertEqual((out.returncode, json.loads(out.stdout)["error"]), (2, "refused"))
+        # A restore gives the same answer; in the log it says what it said before.
+        before = self.layout()
+        for how in ("--new", "--over"):
+            out = self.cli("world", "restore", f"two/{name}", how, "--json")
+            self.assertEqual((how, out.returncode, json.loads(out.stdout)), (how, 2, {"ok": False, "error": "damaged", "message": why}))
+            out = self.cli("world", "restore", f"two/{name}", how)
+            self.assertEqual((how, out.returncode, out.stdout), (how, 2, ""))
+            self.assertIn(f"] Backups: {why}\n", out.stderr)
+        out = self.cli("world", "restore", "two/2026-01-01_00-00-00_manual_x", "--new", "--json")
+        self.assertEqual((out.returncode, json.loads(out.stdout)["error"]), (2, "refused"))
+        self.assertEqual(self.layout(), before)
+        # The other commands that read a backup say and end as before.
+        os.environ["DSP_WORLD"] = "two"
+        for args in (("verify", name), ("extract", name, str(Path(self.tmp.name) / "x")), ("restore", name)):
+            out = self.cli(*args)
+            self.assertEqual((args[0], out.returncode, out.stdout, out.stderr.splitlines()[-1]), (args[0], 1, "", f"Backups: {why}"))
+
+    def test_a_roll_back_to_a_damaged_one_does_not_happen(self):
+        """Damaged between the request and the restart: the current save is loaded, and the page says why."""
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")
+        quiet(self.w().restore_over, f"main/{name}", now=True)
+        (self.backups / "main" / name / "backup.json").unlink()
+        was = (self.saves / "_lastexit_.dsv").read_bytes()
+        r, err = quiet(self.w().apply)
+        why = f"Backups: {name} has no readable backup.json"
+        self.assertEqual((r["applied"], r["error"], self.w().state()["switch_failed"]["error"]), (False, why, why))
+        self.assertIn(f"the restore did not happen: {why}", err)
+        self.assertEqual((bk.newest_save(self.saves), (self.saves / "_lastexit_.dsv").read_bytes()), ("_lastexit_", was))
 
 
 class WorldCommands(WBase):
@@ -1674,6 +3375,23 @@ class WorldCommands(WBase):
         self.assertEqual((rc, out["applied"], out["active"]), (0, True, "two"))
         self.assertNotIn("needs_attention", self.w().state())
 
+    def test_apply_stopped_by_a_full_disk(self):
+        """Nothing can be written any more, not even that the save needs attention: exit 3 all the same."""
+        w = self.w()
+        w.make_world("two", "Two", "t")
+        self.set_of(self.root / "worlds" / "two", "two")
+        quiet(w.load, "two")
+        full = OSError(28, "No space left on device")
+        out = io.StringIO()
+        with mock.patch.object(bk, "move_file", side_effect=full), mock.patch.object(bk.Worlds, "set_state", side_effect=full), \
+                redirect_stdout(out):
+            rc, err = quiet(bk.world_main, bk.Config(), ["apply", "--json"])
+        got = json.loads(out.getvalue())
+        self.assertEqual((rc, got["ok"], got["active"]), (3, False, "main"))
+        self.assertIn("No space left on device", got["error"])
+        self.assertIn("could not note that", err)
+        self.assertTrue(quiet(self.w().apply)[0]["applied"])
+
     def test_trash_purge(self):
         w = self.w()
         old = self.root / "trash" / "2020-01-01_00-00-00_gone"
@@ -1721,6 +3439,50 @@ class WorldCommands(WBase):
         self.pidfile.write_text(f"{os.getpid()}\n")  # a pid that is not server.sh is never signalled
         self.assertEqual(self.w().server_pid(), 0)
 
+    def test_idle_is_now_while_the_server_waits(self):
+        """Without a game nobody can be connected, and no keeper is there to carry out a request later."""
+        status = Path(self.tmp.name) / "status.json"
+        os.environ["DSP_STATUS_FILE"] = str(status)
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")
+        w = self.w()
+        w.make_world("two", "Two", "t")
+        mp = bk.Multiplayer(bk.Config())
+        hups = []
+        with mock.patch.object(bk.Worlds, "signal_server", lambda w: hups.append(1) or True), \
+                mock.patch.object(bk.Worlds, "server_pid", lambda w: 1):
+            for state, now in (("server-running", False), ("needs-attention", True), ("waiting-for-nebula", True)):
+                status.write_text(json.dumps({"state": state}))
+                for ask in (lambda: w.load("two"), lambda: w.restore_over(f"main/{name}"), lambda: mp.restart("idle")):
+                    hups.clear()
+                    r, err = quiet(ask)
+                    self.assertEqual((r["signalled"], len(hups)), (now, int(now)), state)
+                    self.assertIn("by console, now" if now else "once nobody has been connected for 5 minutes", err)
+            # A restart for the settings is one more go for a save that did not load, as Try again is.
+            self.assertNotIn("retry", w.state())
+            w.set_state(needs_attention={"world": "main", "error": "x", "at": 1})
+            quiet(mp.restart, "idle")
+            self.assertTrue(w.state()["retry"])
+
+    def test_stop_while_a_backup_is_checked(self):
+        folder = self.backups / "main" / "2026-12-01_10-00-00_manual_x"
+        folder.mkdir(parents=True)
+        with open(folder / "x.dsv", "wb") as f:
+            f.truncate(3 << 30)  # takes no room, and half a minute to read
+        p = subprocess.Popen([sys.executable, "-I", PATH, "world", "verify", f"main/{folder.name}", "--json"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=dict(os.environ))
+        try:
+            fds = Path(f"/proc/{p.pid}/fd")
+            for _ in range(400):
+                if any(os.path.realpath(x).endswith("x.dsv") for x in fds.iterdir()):
+                    break
+                time.sleep(0.05)
+            p.terminate()
+            out = p.communicate(timeout=20)[0]
+        finally:
+            p.kill()
+            p.wait()
+        self.assertEqual(json.loads(out), {"ok": False, "error": "refused", "message": "The check was stopped."})
+
 
 class KeeperWorlds(WBase):
     def setUp(self):
@@ -1760,7 +3522,76 @@ class KeeperWorlds(WBase):
             self.assertTrue(quiet(k.step_world)[0])
         finally:
             bk.players = real
-        self.assertIn("switch to two", self.hups[0])
+        self.assertIn("nobody has been connected for 5 minutes: saving and restarting for the switch to two", self.hups[0])
+
+    def test_the_time_before_the_request_counts(self):
+        """A load "once nobody has been connected for 5 minutes" waited five minutes from the click, also on a server where nobody
+        had ever been on (Matthew, 2026-12-24)."""
+        real, count, left = bk.players, [0], Path(self.tmp.name) / "last-left"
+        ports = []
+        bk.players = lambda port: ports.append(port) or count[0]
+        os.environ["DSP_LAST_LEFT_FILE"] = str(left)
+        def loaded():
+            k = self.keeper()
+            with open(self.glog, "a") as f:
+                f.write("==== Game load completed ====\n")
+            self.assertFalse(quiet(k.step_world)[0])  # nothing asked for: only loaded
+            return k
+        try:
+            left.write_text("5\n")  # from the run before
+            k = loaded()
+            self.assertFalse(left.exists())
+            quiet(self.w().load, "two")
+            ok, err = quiet(k.step_world)
+            self.assertTrue(ok)  # nobody has been on: at once, and no word of 5 minutes
+            self.assertEqual((self.hups, "5 minutes" in err), (["Saves: nobody is connected: saving and restarting for the switch to two"], False))
+            self.assertEqual(set(ports), {8470})
+            for before, wait in ((400, 0), (240, 60)):  # the last one left so long before the request
+                quiet(self.w().cancel)
+                k = loaded()
+                count[0] = 2
+                k.look()
+                self.now[0] += 50
+                count[0] = 0
+                k.look()
+                self.assertEqual(left.read_text(), f"{int(self.now[0])}\n")
+                self.now[0] += before
+                quiet(self.w().load, "two")
+                if wait:
+                    ok, err = quiet(k.step_world)
+                    self.assertEqual((ok, "happens once nobody has been connected for 5 minutes" in err), (False, True))
+                    self.now[0] += wait
+                self.assertTrue(quiet(k.step_world)[0])
+            # Not known who is on: as if somebody were. The clock set back: the wait starts over and does not last for hours.
+            quiet(self.w().cancel)
+            k = loaded()
+            quiet(self.w().load, "two")
+            count[0] = None
+            self.assertFalse(quiet(k.step_world)[0])
+            count[0] = 0
+            self.assertFalse(quiet(k.step_world)[0])
+            self.now[0] -= 7200
+            self.assertFalse(quiet(k.step_world)[0])
+            self.now[0] += 300
+            self.assertTrue(quiet(k.step_world)[0])
+        finally:
+            bk.players = real
+            os.environ["DSP_LAST_LEFT_FILE"] = self.env["DSP_LAST_LEFT_FILE"]
+
+    def test_the_port_is_kept_only_once_the_log_tells_it(self):
+        real, ports = bk.players, []
+        bk.players = lambda port: ports.append(port) or 0
+        try:
+            k = self.keeper()
+            self.glog.write_text("BepInEx\n")
+            k.look()
+            self.glog.write_text("BepInEx\nListening server on port 8470\n")
+            k.look()
+            self.glog.write_text("")  # not read again
+            k.look()
+        finally:
+            bk.players = real
+        self.assertEqual(ports, [8469, 8470, 8470])
 
     def test_now_and_load_confirm(self):
         w = self.w()
@@ -1938,9 +3769,409 @@ class SettingsStore(Base):
         self.assertTrue(changed)
         self.assertEqual((k.cfg.every, k.cfg.keep), (5, 3))
         self.assertIn("Backups: settings changed: keeping 3, every 5 min", err)
+        if HAVE_ZSTD:
+            # From one fixed number to another: Auto may be 1 already on a machine with few CPUs.
+            quiet(self.s().change, {"set": {"backup_threads": 1}})
+            quiet(k.reload_settings)
+            self.assertEqual(k.cfg.threads, 1)
+            with mock.patch.object(bk, "cpus_allowed", lambda *a, **k: 8):
+                quiet(self.s().change, {"set": {"backup_threads": 2}})
+                self.assertIn("compression 2, 2 threads, extra after big changes on", quiet(k.reload_settings)[1])
         quiet(self.s().change, {"set": {"backups_on": False}})
         quiet(k.reload_settings)
         self.assertFalse(k.cfg.on)
+
+
+class EnvWins(Base):
+    """ENV_WINS=on: a settings variable with a value overrules the WebUI (Settings.fixed, mp_fixed)."""
+    # Each settings variable: a value, what it gives, and another value the WebUI has stored.
+    VARS = {"BACKUP_EVERY": ("backup_every", "30", 30, 45), "BACKUP_COMPRESSION": ("backup_compression", "1", 1, 3),
+            "BACKUP_THREADS": ("backup_threads", "3", "3", "2"), "BACKUP_ACTIVITY": ("backup_activity", "off", False, True),
+            "MODS": ("mods", "A-B C-D-1.2.3", ["A-B", "C-D-1.2.3"], ["X-Y"]), "AUTO_UPDATE": ("auto_update", "off", False, True),
+            "UPDATE_CHECK_HOURS": ("update_check_hours", "0.5", 0.5, 12),
+            "NEBULA_VERSION": ("nebula_version", "0.9.20", "0.9.20", "0.9.21"), "WORKERS": ("workers", "8", "8", "game"),
+            "STEAM_OFFLINE": ("steam_offline", "0", False, True), "STOP_WAIT": ("stop_wait", "60", 60, 70),
+            "WORLD_LOAD_TIMEOUT_MIN": ("world_load_timeout_min", "45", 45, 50), "TRASH_DAYS": ("trash_days", "3", 3, 5),
+            "STEAM_WAIT": ("steam_wait", "200", 200, 100), "EXTRA_ARGS": ("extra_args", "-a -b", "-a -b", "-c"),
+            "UPDATE_NOTICES": ("update_notices", "off", False, True), "BACKUP_KEEP": ("backup_keep", "5", 5, 24)}
+
+    def setUp(self):
+        super().setUp()
+        self.data = Path(self.tmp.name) / "data"
+        self.path = self.data / "game" / "BepInEx" / "config" / "nebula.cfg"
+        self.path.parent.mkdir(parents=True)
+        self.env = {"DSP_DATA": str(self.data), "DSP_MODS_DIR": str(self.data / "nomods")}
+
+    def s(self, **env):
+        return bk.Settings(self.data, {**self.env, **env})
+
+    def mp(self, **env):
+        return bk.Multiplayer(bk.Config({**self.env, **env}))
+
+    def cfg_now(self):
+        found = bk.cfg_read(self.path.read_text())
+        return {k: bk.cfg_unescape(found.get((bk.NEBULA_SECTION, key), "")) for k, (key, _, _) in bk.MP_KEYS.items()}
+
+    def test_every_variable(self):
+        self.assertEqual({v[0] for v in self.VARS.values()} | {"backups_on"}, set(bk.SETTINGS_ENV))
+        for var, (key, raw, want, webui) in self.VARS.items():
+            with self.subTest(var):
+                (self.data / "settings.json").unlink(missing_ok=True)
+                quiet(self.s().change, {"set": {key: webui}})
+                for off in ({}, {"ENV_WINS": "off"}, {"ENV_WINS": ""}, {"ENV_WINS": "maybe"}):  # as before: the WebUI wins
+                    env = {var: raw, **off}
+                    _, err = quiet(self.s(**env).seed)
+                    self.assertIn(f"{var}={raw} in the template is ignored", err)
+                    self.assertEqual(self.s(**env).effective(key), (webui, "webui"))
+                    self.assertEqual(self.s(**env).show()["fixed"], {})
+                env = {var: raw, "ENV_WINS": "on"}
+                _, err = quiet(self.s(**env).seed)
+                self.assertIn(f"Settings: ENV_WINS=on; set by variables, over the WebUI: {var}\n", err)
+                self.assertNotIn("ignored", err)
+                self.assertEqual(self.s(**env).effective(key), (want, "env"))
+                show = self.s(**env).show()
+                self.assertEqual((show["values"][key], show["fixed"][key], show["env"][key]["differs"]), (want, var, False))
+                for payload in ({"set": {key: webui}}, {"reset": [key]}, {"set": {"join_port": 1234, key: webui}}):
+                    with self.assertRaises(bk.Fail) as cm:
+                        quiet(self.s(**env).change, payload)
+                    self.assertEqual((cm.exception.code, cm.exception.extra), ("fixed", {"key": key}))
+                quiet(self.s(**env).change, {"set": {"join_port": 8470}})  # the others go on as usual
+                # The variable is gone or empty: the WebUI's own value again.
+                for gone in ({"ENV_WINS": "on"}, {"ENV_WINS": "on", var: " "}):
+                    quiet(self.s(**gone).seed)
+                    self.assertEqual(self.s(**gone).effective(key), (webui, "webui"))
+
+    def test_not_stored_while_fixed_and_backups_off(self):
+        env = {"ENV_WINS": "on", "BACKUP_KEEP": "0", "WORKERS": "8"}
+        quiet(self.s(**env).seed)
+        self.assertEqual(json.loads((self.data / "settings.json").read_text())["values"], {})
+        cfg = bk.Config({**self.env, **env})
+        self.assertFalse(cfg.on)
+        self.assertIn("off (BACKUP_KEEP=0)", bk.status_line(cfg))
+        self.assertEqual(self.s(**env).show()["fixed"], {"backups_on": "BACKUP_KEEP", "workers": "WORKERS"})
+        self.assertEqual(self.s().effective("workers"), ("auto", "default"))
+
+    def test_not_valid_sets_nothing(self):
+        quiet(self.s().change, {"set": {"auto_update": False, "backup_keep": 24, "backup_compression": 3}})
+        env = {"ENV_WINS": "on", "AUTO_UPDATE": "banana", "BACKUP_KEEP": "many", "BACKUP_COMPRESSION": "9",
+               "MODS": "Bad Mod!", "STOP_WAIT": "9999"}
+        _, err = quiet(self.s(**env).seed)
+        for line in ("AUTO_UPDATE='banana' is not valid, so it sets nothing; using off",
+                     "BACKUP_KEEP='many' is not valid", "BACKUP_COMPRESSION='9' is not valid, so it sets nothing; using 3",
+                     "MODS='Bad Mod!' is not valid, so it sets nothing; using none",
+                     "STOP_WAIT=9999 is outside 5 to 3600; using 3600", "over the WebUI: STOP_WAIT\n"):
+            self.assertIn(line, err)
+        self.assertEqual({k: self.s(**env).effective(k)[0] for k in ("auto_update", "backup_keep", "backup_compression")},
+                         {"auto_update": False, "backup_keep": 24, "backup_compression": 3})
+        self.assertIn("DSP_CFG_MODS=", self.s(**env).shell())
+
+    def test_update_notices_with_a_file_that_cannot_be_read(self):
+        self.data.joinpath("settings.json").write_text("{")
+        for env, want in (({}, False), ({"UPDATE_NOTICES": "on"}, False), ({"ENV_WINS": "on"}, False),
+                          ({"ENV_WINS": "on", "UPDATE_NOTICES": "on"}, True), ({"ENV_WINS": "on", "UPDATE_NOTICES": "off"}, False),
+                          ({"ENV_WINS": "on", "UPDATE_NOTICES": "maybe"}, False)):
+            self.assertIs(quiet(self.s(**env).notices_on)[0], want, env)
+
+    def test_update_notices_with_an_unknown_word_is_off(self):
+        for wins, text in (({}, "in the template is not valid; using off"), ({"ENV_WINS": "on"}, "is not valid, so it sets nothing; using off")):
+            env = {"UPDATE_NOTICES": "disabled", **wins}
+            with self.subTest(env):
+                (self.data / "settings.json").unlink(missing_ok=True)
+                self.assertIn(f"UPDATE_NOTICES='disabled' {text}", quiet(self.s(**env).seed)[1])
+                self.assertNotIn("update_notices", json.loads((self.data / "settings.json").read_text())["values"])
+                self.assertIs(self.s(**env).notices_on(), False)
+                self.assertIs(self.s(**env).show()["values"]["update_notices"], False)
+                self.assertIs(self.s(**{**env, "UPDATE_NOTICES": " "}).notices_on(), True)
+                quiet(self.s(**env).change, {"set": {"update_notices": True}})  # the WebUI's value still counts
+                self.assertIs(self.s(**env).notices_on(), True)
+
+    def test_upgrade_from_1_0_changes_nothing(self):
+        # The nine variables of the 1.0 template, without ENV_WINS: seeded once, then the WebUI's.
+        env = {"AUTO_UPDATE": "on", "UPDATE_CHECK_HOURS": "6", "NEBULA_VERSION": "", "MODS": "A-B", "WORKERS": "auto",
+               "STEAM_OFFLINE": "1", "BACKUP_KEEP": "12", "BACKUP_EVERY": "60", "BACKUP_COMPRESSION": "2"}
+        _, err = quiet(self.s(**env).seed)
+        self.assertEqual(err, "")
+        quiet(self.s(**env).change, {"set": {"backup_keep": 30}})
+        self.assertEqual(self.s(**env).effective("backup_keep"), (30, "webui"))
+
+    def test_keeper_and_worker_take_the_variable(self):
+        os.environ.update(ENV_WINS="on", BACKUP_KEEP="5")
+        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("ENV_WINS", "BACKUP_KEEP")])
+        quiet(self.s().change, {"set": {"backup_keep": 24}})
+        self.assertEqual(bk.Config().keep, 5)
+        k = KeeperSteps.keeper(self)
+        quiet(self.s().change, {"set": {"backup_every": 7}})  # live, next to a fixed one
+        quiet(k.reload_settings)
+        self.assertEqual((k.cfg.keep, k.cfg.every), (5, 7))
+
+    def test_multiplayer_fixed_and_back(self):
+        self.path.write_text(NEBULA_CFG)
+        quiet(self.mp().change, {"set": {"invincible": True, "commands_on": True, "commands_password": "webui-cmd"}})
+        env = {"JOIN_PASSWORD": "env-join", "PLAYER_COMMANDS": "off", "COMMANDS_PASSWORD": 'e"n\\v', "AUTO_PAUSE": "off",
+               "INVINCIBLE": "off"}
+        quiet(self.mp(**env).apply)  # without ENV_WINS: not looked at
+        self.assertEqual(self.cfg_now(), {"join_password": "old-join", "commands_on": "true", "invincible": "true",
+                                          "commands_password": "webui-cmd", "auto_pause": "true"})
+        _, err = quiet(self.s(**env).seed)
+        self.assertIn("used only with ENV_WINS=on", err)
+        env["ENV_WINS"] = "on"
+        said = quiet(self.s(**env).seed)[1]
+        self.assertIn("JOIN_PASSWORD, PLAYER_COMMANDS, COMMANDS_PASSWORD, AUTO_PAUSE, INVINCIBLE\n", said)
+        for _ in range(2):  # a second start changes nothing, and keeps the WebUI's own values
+            said += quiet(self.mp(**env).apply)[1]
+            self.assertEqual(self.cfg_now(), {"join_password": "env-join", "commands_on": "false", "invincible": "false",
+                                              "commands_password": 'e"n\\v', "auto_pause": "false"})
+        own = self.data / ".multiplayer-webui.json"
+        self.assertEqual(json.loads(own.read_text())["values"], {"commands_on": True, "auto_pause": True, "invincible": True})
+        self.assertEqual(own.stat().st_mode & 0o777, 0o600)
+        r = self.mp(**env).show()
+        self.assertEqual(r["fixed"], bk.MP_ENV)
+        for k, v in (("join_password", ""), ("join_password", "x"), ("invincible", True)):
+            with self.assertRaises(bk.Fail) as cm:
+                quiet(self.mp(**env).change, {"set": {k: v}})
+            self.assertEqual((cm.exception.code, cm.exception.extra), ("fixed", {"field": k}))
+        for secret in ("env-join", 'e"n', "old-join", "webui-cmd"):
+            self.assertNotIn(secret, said + json.dumps(r) + str(cm.exception))
+        # The variables are gone: the WebUI's own switches come back, the last passwords stay (never an open server).
+        self.assertEqual(self.mp().show()["values"], {"commands_on": True, "auto_pause": True, "invincible": True})
+        quiet(self.mp().apply)
+        self.assertEqual(self.cfg_now(), {"join_password": "env-join", "commands_on": "true", "invincible": "true",
+                                          "commands_password": 'e"n\\v', "auto_pause": "true"})
+        self.assertFalse(own.exists())
+
+    def test_multiplayer_pending_change_is_kept_for_later(self):
+        # Saved in the WebUI before the first start; then the variables come. The WebUI's switch waits, off the file.
+        quiet(self.mp().change, {"set": {"invincible": True, "auto_pause": False}})
+        quiet(self.mp(ENV_WINS="on", INVINCIBLE="off").apply)
+        self.assertEqual((self.cfg_now()["invincible"], self.cfg_now()["auto_pause"]), ("false", "false"))
+        # A change between the start without the variable and its apply wins over the kept value.
+        quiet(self.mp().change, {"set": {"invincible": False}})
+        quiet(self.mp().apply)
+        self.assertEqual(self.cfg_now()["invincible"], "false")
+        self.assertFalse((self.data / ".multiplayer-webui.json").exists())
+
+    def test_apply_cut_short_loses_no_own_value(self):
+        self.path.write_text(NEBULA_CFG)
+        quiet(self.mp().change, {"set": {"invincible": True}})
+        quiet(self.mp().apply)
+        mp = self.mp(ENV_WINS="on", INVINCIBLE="off")
+        real = bk.os.replace
+
+        def after_cfg(src, dst):
+            real(src, dst)
+            if Path(dst) == self.path:
+                raise OSError(28, "No space left on device")
+        with mock.patch.object(bk.os, "replace", after_cfg), self.assertRaises(OSError):
+            quiet(mp.apply)
+        self.assertEqual(self.cfg_now()["invincible"], "false")
+        quiet(mp.apply)
+        quiet(self.mp().apply)
+        self.assertEqual(self.cfg_now()["invincible"], "true")
+
+    def test_commands_stay_off_without_a_password(self):
+        self.path.write_text(NEBULA_CFG)
+        env = {"ENV_WINS": "on", "PLAYER_COMMANDS": "on"}
+        _, err = quiet(self.mp(**env).apply)
+        self.assertIn("PLAYER_COMMANDS is on, but there is no password for them; they stay off", err)
+        self.assertEqual(self.cfg_now()["commands_on"], "false")
+        r = self.mp(**env).show()
+        self.assertEqual((r["values"]["commands_on"], r["commands_need_password"]), (False, True))
+        quiet(self.mp(**env).change, {"set": {"invincible": True}})  # another change is not refused for it
+        r, _ = quiet(self.mp(**env).change, {"set": {"commands_password": "typed"}})
+        self.assertEqual((r["values"]["commands_on"], r["commands_need_password"]), (True, False))
+        quiet(self.mp(**env).apply)
+        self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["commands_password"]), ("true", "typed"))
+        with self.assertRaises(bk.Fail) as cm:
+            quiet(self.mp(**env).change, {"set": {"commands_password": ""}})
+        self.assertIn("PLAYER_COMMANDS", cm.exception.message)
+        # On in the WebUI, off by the variable; the password is removed meanwhile: back without the variable, still off.
+        quiet(self.mp().apply)
+        quiet(self.mp().change, {"set": {"commands_on": True, "commands_password": "typed"}})
+        quiet(self.mp().apply)
+        off = {"ENV_WINS": "on", "PLAYER_COMMANDS": "off"}
+        quiet(self.mp(**off).apply)
+        quiet(self.mp(**off).change, {"set": {"commands_password": ""}})
+        quiet(self.mp(**off).apply)
+        _, err = quiet(self.mp().apply)
+        self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["commands_password"]), ("false", ""))
+        self.assertIn("player commands were turned on, but there is no password for them", err)
+
+    def test_variables_that_go_leave_no_warning(self):
+        """On by the variables only: without them the WebUI's own "off" is back, which is no problem to warn about."""
+        self.path.write_text(NEBULA_CFG)
+        env = {"ENV_WINS": "on", "PLAYER_COMMANDS": "on", "COMMANDS_PASSWORD": "from-env", "AUTO_PAUSE": "off"}
+        quiet(self.mp(**env).apply)
+        self.assertEqual(self.cfg_now()["commands_on"], "true")
+        _, err = quiet(self.mp().apply)
+        self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["auto_pause"]), ("false", "true"))
+        self.assertIn("Multiplayer: applied commands_on off", err)
+        self.assertNotIn("WARNING", err)
+
+    def test_commands_on_waits_for_apply_with_a_fixed_password(self):
+        self.path.write_text(NEBULA_CFG)
+        env = {"ENV_WINS": "on", "COMMANDS_PASSWORD": "from-env"}
+        quiet(self.mp(**env).change, {"set": {"commands_on": True}})
+        self.assertEqual(self.cfg_now()["commands_on"], "false")  # never on in the file without its password
+        quiet(self.mp(**env).apply)
+        self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["commands_password"]), ("true", "from-env"))
+
+    def test_commands_waiting_for_a_password_that_is_gone(self):
+        # Turned on in the WebUI while a variable gives the password, which is gone at the next start: never on without.
+        f = Path(self.tmp.name) / "cmd.txt"
+        for env in ({"COMMANDS_PASSWORD": "x"}, {"COMMANDS_PASSWORD_FILE": str(f)}):
+            for cfg in (None, NEBULA_CFG):
+                for later in ({}, {"ENV_WINS": "on"}, {"ENV_WINS": "on", "COMMANDS_PASSWORD_FILE": str(f)}):
+                    with self.subTest(env=env, cfg=bool(cfg), later=later):
+                        f.write_text("x")
+                        self.path.unlink(missing_ok=True)
+                        if cfg:
+                            self.path.write_text(cfg)
+                        quiet(self.mp(ENV_WINS="on", **env).change, {"set": {"commands_on": True}})
+                        f.unlink()
+                        self.assertFalse(self.mp(**later).show()["values"]["commands_on"])
+                        quiet(self.mp(**later).change, {"set": {"invincible": True}})  # not refused, and not on by it
+                        if cfg:
+                            self.assertEqual(self.cfg_now()["commands_on"], "false")
+                        _, err = quiet(self.mp(**later).apply)
+                        self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["commands_password"]), ("false", ""))
+                        self.assertIn("player commands were turned on, but there is no password for them", err)
+        # A file edited by hand that nothing here touches stays as it is.
+        self.path.write_text(NEBULA_CFG.replace("RemoteAccessEnabled = false", "RemoteAccessEnabled = true"))
+        quiet(self.mp(ENV_WINS="on", AUTO_PAUSE="off").apply)
+        self.assertEqual((self.cfg_now()["commands_on"], self.cfg_now()["auto_pause"]), ("true", "false"))
+
+    def apply_cli(self, **env):
+        """(exit code, log) of `dsp-backup multiplayer apply`, as server.sh runs it."""
+        return quiet(bk.multiplayer_main, bk.Config({**self.env, **env}), ["apply"], "multiplayer")
+
+    def test_no_start_without_the_join_password(self):
+        f = Path(self.tmp.name) / "join.txt"
+        f.write_text("good-one\n")
+        (Path(self.tmp.name) / "dir").mkdir()
+        for bad in ({"JOIN_PASSWORD_FILE": str(f) + "-not"}, {"JOIN_PASSWORD_FILE": str(f.parent / "dir")},
+                    {"JOIN_PASSWORD": "a" * 65}, {"JOIN_PASSWORD": " pw "}, {"JOIN_PASSWORD": "a\nb"},
+                    {"JOIN_PASSWORD": " pw ", "JOIN_PASSWORD_FILE": "nofile"}):
+            with self.subTest(bad):
+                self.path.unlink(missing_ok=True)
+                quiet(self.mp().change, {"set": {"invincible": True}})
+                rc, err = self.apply_cli(ENV_WINS="on", **bad)
+                self.assertEqual(rc, 3)
+                self.assertIn("ERROR: there is no join password", err)
+                self.assertFalse(self.path.exists())
+                self.assertEqual(self.mp().pending(), {"invincible": True})  # kept for the next start
+                self.assertEqual(self.apply_cli(**bad)[0], 0)  # without ENV_WINS nothing asks for one
+                # Another join password is there: it stays in use.
+                self.path.write_text(NEBULA_CFG)
+                self.assertEqual(self.apply_cli(ENV_WINS="on", **bad)[0], 0)
+                self.assertEqual(self.cfg_now()["join_password"], "old-join")
+        # The plain one cannot be used, the file can.
+        self.path.unlink()
+        env = {"ENV_WINS": "on", "JOIN_PASSWORD": " pw ", "JOIN_PASSWORD_FILE": str(f)}
+        self.assertIn("both set; using JOIN_PASSWORD_FILE", quiet(self.s(**env).seed)[1])
+        self.assertEqual(self.apply_cli(**env)[0], 0)
+        self.assertEqual(self.cfg_now()["join_password"], "good-one")
+        # Set but empty (an unset ${VAR} in Compose) asks for nothing: a warning, only while there is none.
+        self.path.unlink()
+        for name in ("JOIN_PASSWORD", "JOIN_PASSWORD_FILE"):
+            rc, err = self.apply_cli(ENV_WINS="on", **{name: ""})
+            self.assertEqual(rc, 0)
+            self.assertIn(f"WARNING: {name} is empty and no other join password is set", err)
+        self.assertEqual(self.apply_cli(ENV_WINS="on"), (0, ""))
+        self.path.write_text(NEBULA_CFG)
+        self.assertEqual(self.apply_cli(ENV_WINS="on", JOIN_PASSWORD=""), (0, ""))
+
+    def test_no_start_when_the_join_password_cannot_be_written(self):
+        full = OSError(28, "No space left on device")
+        for err in (full, KeyError("x")):
+            for cfg, env, want in ((None, {"JOIN_PASSWORD": "new"}, 3), (NEBULA_CFG, {"JOIN_PASSWORD": "new"}, 3),
+                                   (NEBULA_CFG, {"JOIN_PASSWORD": "old-join"}, None), (None, {}, None)):
+                with self.subTest(err=err, cfg=bool(cfg), env=env):
+                    self.path.unlink(missing_ok=True)
+                    if cfg:
+                        self.path.write_text(cfg)
+                    with mock.patch.object(bk.Multiplayer, "write_cfg", side_effect=err):
+                        run = lambda: self.apply_cli(ENV_WINS="on", INVINCIBLE="on", **env)
+                        if want is None and err is not full:
+                            self.assertRaises(KeyError, run)
+                        else:
+                            rc, said = run()
+                            self.assertEqual(rc, want or 2)
+                            self.assertNotIn("new", said)
+
+    def test_a_password_in_the_wrong_variable_is_not_logged(self):
+        self.path.write_text(NEBULA_CFG)
+        for name in ("JOIN_PASSWORD_FILE", "COMMANDS_PASSWORD_FILE", "PLAYER_COMMANDS", "AUTO_PAUSE", "INVINCIBLE"):
+            env = {"ENV_WINS": "on", name: "hunter2-secret"}
+            err = quiet(self.s(**env).seed)[1] + self.apply_cli(**env)[1]
+            self.assertIn(name, err)
+            self.assertNotIn("hunter2", err)
+            if name.endswith("_FILE"):
+                self.assertIn("must be the full path of a file", err)
+                self.assertIn("hunter2-secret", bk.mp_secrets(env))
+        self.assertIn("/no/such cannot be read", quiet(self.s(ENV_WINS="on", JOIN_PASSWORD_FILE="/no/such").seed)[1])
+
+    def test_overruled_values_are_named(self):
+        quiet(self.s().change, {"set": {"backup_keep": 60, "workers": "game", "stop_wait": 60}})
+
+        def said(**env):
+            return quiet(self.s(ENV_WINS="on", **env).seed)[1]
+        err = said(BACKUP_KEEP="12", WORKERS="8", STOP_WAIT="60")
+        self.assertIn("WARNING: BACKUP_KEEP=12 is used instead of the WebUI's 60; the next backup deletes the older", err)
+        self.assertIn("Settings: WORKERS=8 is used instead of the WebUI's game\n", err)
+        self.assertNotIn("STOP_WAIT=", err)
+        err = said(BACKUP_KEEP="90")
+        self.assertIn("Settings: BACKUP_KEEP=90 is used instead of the WebUI's 60\n", err)
+        self.assertNotIn("WARNING", err)
+        for raw in ("0", "-5"):
+            self.assertIn(f"WARNING: BACKUP_KEEP={raw} turns backups off, over the WebUI", said(BACKUP_KEEP=raw))
+        quiet(self.s().change, {"set": {"backups_on": False}})
+        self.assertNotIn("WARNING", said(BACKUP_KEEP="0"))
+        self.assertIn("BACKUP_KEEP=90 turns backups on; they are off in the WebUI", said(BACKUP_KEEP="90"))
+        (self.data / "settings.json").unlink()  # a new server: nothing to compare with
+        self.assertNotIn("instead of", said(BACKUP_KEEP="5"))
+        self.assertNotIn("WARNING", said(BACKUP_KEEP="0"))
+
+    def test_values_left_from_an_earlier_start_are_named(self):
+        # Seeded without ENV_WINS, then the variables are gone: still used (safe for backups and mods), and said.
+        quiet(self.s(MODS="A-B", EXTRA_ARGS="-x", BACKUP_KEEP="60", WORKERS="auto").seed)
+        _, err = quiet(self.s(ENV_WINS="on").seed)
+        for key, var, text in (("mods", "MODS", "A-B"), ("extra_args", "EXTRA_ARGS", "-x"), ("backup_keep", "BACKUP_KEEP", "60")):
+            self.assertIn(f"{var} is not set, so its value from an earlier start is still used: {text}. "
+                          f"`dsp-backup settings reset {key}`", err)
+        self.assertNotIn("WORKERS", err)
+        self.assertEqual(self.s(ENV_WINS="on").effective("backup_keep"), (60, "template"))
+        quiet(self.s(ENV_WINS="on").change, {"reset": ["mods"]})
+        self.assertNotIn("MODS", quiet(self.s(ENV_WINS="on").seed)[1])
+        self.assertEqual(self.s(ENV_WINS="on").effective("mods"), ([], "default"))
+        quiet(self.s().change, {"set": {"mods": ["X-Y"]}})  # the WebUI's own values are no surprise
+        self.assertNotIn("MODS", quiet(self.s(ENV_WINS="on").seed)[1])
+
+    def test_password_files(self):
+        f = Path(self.tmp.name) / "join.txt"
+        self.path.write_text("[Nebula - Settings]\nServerPassword = \n")
+        for raw in (b"s3cret pw\n", b"s3cret pw", b"\xef\xbb\xbfs3cret pw\r\n"):
+            f.write_bytes(raw)
+            self.assertEqual(bk.mp_fixed({"ENV_WINS": "on", "JOIN_PASSWORD_FILE": str(f)}),
+                             ({"join_password": "s3cret pw"}, {"join_password": "JOIN_PASSWORD_FILE"}, []))
+        env = {"ENV_WINS": "on", "JOIN_PASSWORD_FILE": str(f), "JOIN_PASSWORD": "plain"}
+        self.assertEqual(bk.mp_fixed(env)[0], {"join_password": "plain"})
+        # Not usable: named, never shown, nothing set, and no start (the exit code: test_no_start_without_the_join_password).
+        bad = [("missing", None), ("empty", b"\n"), ("long", b"q7" * 40), ("binary", b"\xff\xfe\x00q7q7"), ("spaces", b" q7q7 ")]
+        for name, raw in bad:
+            with self.subTest(name):
+                p = Path(self.tmp.name) / name
+                if raw is not None:
+                    p.write_bytes(raw)
+                env = {"ENV_WINS": "on", "JOIN_PASSWORD_FILE": str(p)}
+                self.assertEqual(bk.mp_fixed(env)[0], {})
+                err = quiet(self.s(**env).seed)[1] + self.apply_cli(**env)[1]
+                self.assertIn("JOIN_PASSWORD_FILE", err)
+                self.assertIn("anyone who can reach the game port could join", err)
+                self.assertNotIn("q7q7", err)
+        self.assertEqual(self.cfg_now()["join_password"], "")
+        _, _, problems = bk.mp_fixed({"ENV_WINS": "on", "JOIN_PASSWORD": "q7" * 40, "AUTO_PAUSE": "perhaps"})
+        self.assertEqual(len(problems), 2)
+        self.assertNotIn("q7q7", str(problems))
 
 
 class ServerSettings(Base):
@@ -1967,6 +4198,9 @@ class ServerSettings(Base):
         "trash_days": ("TRASH_DAYS", "3", 3, 30),
         "steam_wait": ("STEAM_WAIT", "300", 300, 200),
         "extra_args": ("EXTRA_ARGS", " -a   -b ", "-a -b", ""),
+        "backup_activity": ("BACKUP_ACTIVITY", "off", False, True),
+        "update_notices": ("UPDATE_NOTICES", "off", False, True),
+        "backup_threads": ("BACKUP_THREADS", "6", "6", "auto"),
     }
 
     def shell(self, *args, **env):
@@ -1976,9 +4210,10 @@ class ServerSettings(Base):
         return dict(line.split("=", 1) for line in p.stdout.splitlines())
 
     def test_every_key_is_in_the_tables(self):
-        self.assertEqual(set(self.CASES) | {"backups_on", "backup_keep", "backup_every", "backup_compression", "mods"},
-                         set(bk.SETTINGS_DEFAULTS))
-        self.assertEqual(set(bk.SETTINGS_ENV), set(bk.SETTINGS_DEFAULTS))
+        self.assertEqual(set(self.CASES) | {"backups_on", "backup_keep", "backup_every", "backup_compression", "mods",
+                                            "join_port"}, set(bk.SETTINGS_DEFAULTS))
+        # Every setting has a variable that seeds it, except the WebUI-only ones.
+        self.assertEqual(set(bk.SETTINGS_ENV) | {"join_port"}, set(bk.SETTINGS_DEFAULTS))
         for key, (var, *_rest) in self.CASES.items():
             self.assertEqual(bk.SETTINGS_ENV[key], var)
 
@@ -2018,8 +4253,10 @@ class ServerSettings(Base):
                "update_check_hours": [-1, 721, "6", True, float("nan")],
                "stop_wait": [4, 3601, 1.5, None],
                "world_load_timeout_min": [-1, 1441, 0.5], "trash_days": [-1, 100001, "14"],
-               "steam_wait": [9, 3601], "workers": ["1000", "-1", "lots", 2.5, True, None, ""],
+               "steam_wait": [9, 3601], "workers": ["1000", "-1", "lots", 2.5, True, None, "", "cpus:", "cpus:,", "cpus", "cpus:3-0", "cpus:0-3,a",
+                                                   "cpus:0-10000", "cpus:0-99999999999999", "cpus:-1", "cpus 0-3", "cpus:0 1", "0-3", ["cpus:0"]],
                "nebula_version": ["0.9", "v0.9.27", "0.9.27-beta", 927, None],
+               "backup_threads": ["0", 65, "-1", "game", 2.5, True, None, ""],
                "extra_args": ["a\nb", "x" * 1001, 5, None]}
         for key, values in bad.items():
             for v in values:
@@ -2028,16 +4265,71 @@ class ServerSettings(Base):
                 self.assertEqual((f.exception.code, f.exception.extra.get("key")), ("bad-request", key))
         self.assertFalse((self.data / "settings.json").exists())
         good = {"update_check_hours": (0.25, 0.25), "nebula_version": ("latest", ""),
-                "workers": (12, "12"), "extra_args": ("  -x   y ", "-x y"), "stop_wait": (90.0, 90)}
+                "workers": (12, "12"), "backup_threads": (64, "64"), "extra_args": ("  -x   y ", "-x y"), "stop_wait": (90.0, 90)}
         for key, (sent, want) in good.items():
             r, _ = quiet(self.s().change, {"set": {key: sent}})
             self.assertEqual(r["values"][key], want, key)
+        # The chosen CPU cores are kept in one form, whatever way they were written.
+        for sent, want in (("cpus:0-3,16-19", "cpus:0-3,16-19"), (" CPUS: 19,16-18 ,0-3,2 ", "cpus:0-3,16-19"),
+                           ("cpus:0,1,2,3", "cpus:0-3"), ("cpus:7", "cpus:7"), ("cpus:0-9999", "cpus:0-9999")):
+            r, _ = quiet(self.s().change, {"set": {"workers": sent}})
+            self.assertEqual((r["values"]["workers"], self.stored()["values"]["workers"]), (want, want), sent)
         # Ticks per second is gone (Nebula's -ups never holds on a dedicated server): not a setting any more.
         self.assertEqual(bk.setting_check("ups", 90), (False, "not a setting"))
         for payload in ({"set": {"ups": 90}}, {"set": {"ups": None}}, {"reset": ["ups"]}):
             with self.subTest(payload=payload), self.assertRaises(bk.Fail) as f:
                 self.s().change(payload)
             self.assertEqual(f.exception.code, "bad-request")
+
+    def test_cpus_in_the_answer(self):
+        cg = Path(self.tmp.name) / "cg"
+        cg.mkdir()
+        (cg / "cpuset.cpus.effective").write_text("0-15\n")
+        (Path(self.tmp.name) / "online").write_text("0-31\n")
+        sysfs = Path(self.tmp.name) / "cpu"
+        for n in range(8, 16):
+            (sysfs / f"cpu{n}" / "topology").mkdir(parents=True)
+            (sysfs / f"cpu{n}" / "topology" / "thread_siblings_list").write_text(f"{n},{n + 16}\n" if n > 9 else "8-9\n")
+        os.environ.update(DSP_CGROUP_ROOT=str(cg), DSP_CPU_ONLINE=str(Path(self.tmp.name) / "online"), DSP_CPU_SYS=str(sysfs))
+        self.assertEqual(self.s().show()["cpus"], {"allowed": 16, "host": 32, "quota": False, "workers_auto": 15, "backup_threads_auto": 4,
+                                                   "cores": [[n] for n in range(8)] + [[8, 9]] + [[n] for n in range(10, 16)], "isolated": []})
+        # Those the host keeps isolated: not to choose from, and named; Auto stays as it was.
+        (sysfs / "isolated").write_text("9-14\n")
+        self.assertEqual(self.s().show()["cpus"], {"allowed": 16, "host": 32, "quota": False, "workers_auto": 15, "backup_threads_auto": 4,
+                                                   "cores": [[n] for n in range(9)] + [[15]], "isolated": [9, 10, 11, 12, 13, 14]})
+        (sysfs / "isolated").write_text("\n")
+        # A CPU quota changes the numbers, not which cores there are to choose from.
+        (cg / "cpu.max").write_text("400000 100000\n")
+        cpus = self.s().show()["cpus"]
+        self.assertEqual((cpus["allowed"], cpus["workers_auto"], sum(map(len, cpus["cores"]))), (4, 3, 16))
+        self.assertNotIn("backup_threads", self.s().show()["ranges"])
+
+    def test_join_port_is_webui_only(self):
+        """The port players join on (the container cannot see Docker's mapping): WebUI only, 1 to 65535, default
+        8469; no variable seeds it, and it is not passed to server.sh."""
+        os.environ["JOIN_PORT"] = "9000"
+        try:
+            quiet(self.s().seed)
+            self.assertNotIn("join_port", self.stored()["values"])
+            show = self.s().show(mods_dir=str(Path(self.tmp.name) / "nomods"))
+            self.assertEqual((show["values"]["join_port"], show["origin"]["join_port"]["from"]), (8469, "default"))
+            self.assertEqual(show["env"]["join_port"], {"var": "", "raw": "", "valid": False, "value": None,
+                                                        "differs": False})
+            self.assertEqual(show["ranges"]["join_port"], [1, 65535])
+        finally:
+            del os.environ["JOIN_PORT"]
+        for v in (0, 65536, "8460", 84.5, True, None):
+            with self.subTest(value=v), self.assertRaises(bk.Fail) as f:
+                self.s().change({"set": {"join_port": v}})
+            self.assertEqual(f.exception.extra.get("key"), "join_port")
+        r, err = quiet(self.s().change, {"set": {"join_port": 8460}})
+        self.assertEqual((r["values"]["join_port"], r["origin"]["join_port"]["from"]), (8460, "webui"))
+        self.assertIn("join_port = 8460", err)
+        quiet(self.s().seed)  # a later start keeps it
+        self.assertEqual(self.s().effective("join_port")[0], 8460)
+        self.assertNotIn("DSP_CFG_JOIN_PORT", self.shell())
+        r, _ = quiet(self.s().change, {"reset": ["join_port"]})
+        self.assertEqual((r["values"]["join_port"], r["origin"]["join_port"]["from"]), (8469, "default"))
 
     def test_variable_values_as_the_scripts_took_them(self):
         f = bk.setting_from_env
@@ -2050,6 +4342,10 @@ class ServerSettings(Base):
         self.assertEqual(f("nebula_version", "0.9.x"), (False, None))
         self.assertEqual(f("workers", "AUTO"), (True, "auto"))
         self.assertEqual(f("workers", "07"), (True, "7"))
+        self.assertEqual([f("workers", v) for v in ("cpus:0-3,16-19", " Cpus:3, 0-2\n", "cpus:4,4", "cpus:0-9999")],
+                         [(True, "cpus:0-3,16-19"), (True, "cpus:0-3"), (True, "cpus:4"), (True, "cpus:0-9999")])
+        for v in ("cpus:", "cpus:3-0", "cpus:0-3,x", "cpus:0-10000", "cpus:0 1", "0-3"):
+            self.assertEqual(f("workers", v), (False, None), v)
         self.assertEqual(f("trash_days", "-4"), (True, 0))  # moved into range, as env_int did
         self.assertEqual(f("stop_wait", "100000"), (True, 3600))
         self.assertEqual(f("update_check_hours", "0.5"), (True, 0.5))
@@ -2125,6 +4421,35 @@ class ServerSettings(Base):
             p = subprocess.run([sys.executable, "-I", PATH, "settings", "get", key], capture_output=True, text=True,
                                env=dict(os.environ))
             self.assertEqual(p.stdout, want + "\n", key)
+
+    def test_chosen_cores_from_the_page_to_server_sh(self):
+        mods = str(Path(self.tmp.name) / "nomods")
+        self.shell("--started")
+        r, err = quiet(self.s().change, {"set": {"workers": "cpus:16-17,0-1"}})
+        self.assertEqual((r["values"]["workers"], r["origin"]["workers"]["from"]), ("cpus:0-1,16-17", "webui"))
+        self.assertIn("workers = cpus:0-1,16-17", err)
+        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["workers"])
+        self.assertEqual(self.shell("--started")["DSP_CFG_WORKERS"], "cpus:0-1,16-17")
+        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], [])
+        # The same cores written another way (by hand, in the file): no change that waits for a restart.
+        d = self.stored()
+        d["values"]["workers"] = "CPUS:17,16,1,0"
+        (self.data / "settings.json").write_text(json.dumps(d))
+        show = self.s().show(mods_dir=mods)
+        self.assertEqual((show["values"]["workers"], show["pending_restart"]), ("cpus:0-1,16-17", []))
+        self.assertEqual(self.shell()["DSP_CFG_WORKERS"], "cpus:0-1,16-17")
+        quiet(self.s().change, {"set": {"workers": "cpus:0-2"}})
+        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["workers"])
+        # Back to Auto; and the template's variable can name cores as well.
+        quiet(self.s().change, {"set": {"workers": "auto"}})
+        self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], ["workers"])
+        quiet(self.s().change, {"reset": ["workers"]})
+        self.assertEqual(self.shell(WORKERS="cpus:3,2")["DSP_CFG_WORKERS"], "cpus:2-3")
+        # A list that is damaged in the file is as if it was not there.
+        d["values"]["workers"] = "cpus:0-"
+        (self.data / "settings.json").write_text(json.dumps(d))
+        self.assertEqual(self.s().effective("workers"), ("auto", "default"))
+        self.assertEqual(self.shell()["DSP_CFG_WORKERS"], "")
 
     def test_shell_passes_an_unreadable_mods_on_and_works_with_a_broken_file(self):
         sh = self.shell(MODS="Bad Mod!")
@@ -2282,6 +4607,56 @@ class WorldExtras(WBase):
         self.assertEqual((r["world"], r["done"]), ("main", False))
         self.assertEqual(w.request()["by"], "web")
         del cfg
+
+    def roll_back(self):
+        """A roll back of the running save that waits; the backup's name and the save's bytes."""
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")
+        was = (self.saves / "_lastexit_.dsv").read_bytes()
+        quiet(self.w().restore_over, f"main/{name}", now=True)
+        return name, was
+
+    def test_a_roll_back_that_fails_loads_the_save_there_is(self):
+        """No room, or a backup that cannot be read: the current save is untouched, so the server goes on with it."""
+        for err, why in ((OSError(28, "No space left on device"), "No space left on device"), (SystemExit("damaged"), "damaged")):
+            _, was = self.roll_back()
+            with mock.patch.object(bk, "unpack", side_effect=err):
+                r, log = quiet(self.w().apply)
+            self.assertEqual((r["applied"], r["error"]), (False, why))
+            self.assertIn(f"the restore did not happen: {why}", log)
+            w = self.w()
+            self.assertEqual(w.state()["switch_failed"]["error"], why)
+            self.assertIsNone(w.request())
+            self.assertEqual(quiet(w.apply, True)[0], {"applied": False})  # it starts
+            self.assertEqual((bk.newest_save(self.saves), (self.saves / "_lastexit_.dsv").read_bytes()), ("_lastexit_", was))
+
+    def test_a_roll_back_cut_short_is_said_and_not_repeated(self):
+        self.roll_back()
+        # Killed while it unpacks (nothing of Python's own end runs then).
+        code = ("import importlib.machinery, importlib.util, os, sys\n"
+                "l = importlib.machinery.SourceFileLoader('b', sys.argv[1])\n"
+                "b = importlib.util.module_from_spec(importlib.util.spec_from_loader('b', l)); l.exec_module(b)\n"
+                "b.unpack_it = lambda *a: os.kill(os.getpid(), 9)\n"
+                "b.lower_priority = lambda: None\n"
+                "b.main(['world', 'apply', '--json'])\n")
+        p = subprocess.run([sys.executable, "-B", "-c", code, PATH], env=dict(os.environ, DSP_AT_START="1"),
+                           stderr=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, -9)
+        left = list(self.saves.glob(".restore-*"))
+        self.assertEqual((len(left), self.w().request()["begun"]), (1, True))
+        (self.saves / f".restore-{os.getppid()}").mkdir()  # one that is at work
+        quiet(self.w().init)
+        self.assertEqual([p.name for p in self.saves.glob(".restore-*")], [f".restore-{os.getppid()}"])
+        r, _ = quiet(self.w().apply)
+        self.assertEqual((r["applied"], self.w().request()), (False, None))
+        self.assertIn("cut short", self.w().state()["switch_failed"]["error"])
+        self.assertIn("ask for it again", self.w().state()["switch_failed"]["error"])
+        self.assertEqual(bk.newest_save(self.saves), "_lastexit_")
+        # Asked for again, it is done, and nothing is said about it at the next start.
+        self.roll_back()
+        r, _ = quiet(self.w().apply)
+        self.assertEqual((r["applied"], bk.newest_save(self.saves), self.w().request()), (True, r["restored"], None))
+        quiet(self.w().apply, True)
+        self.assertNotIn("switch_failed", self.w().state())
 
 
 
@@ -2459,6 +4834,13 @@ class SwitchSafety(Switch):
         self.assertEqual(quiet(self.w().failed, "still")[0], 3)  # fails again: waits, no loop
         r, _ = quiet(self.w().apply, True)
         self.assertIn("still", r["needs_attention"])
+        # A roll back meanwhile is one more go too, for what it restored; when that fails as well, it waits again.
+        name, _ = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", bk.newest_save(self.saves))
+        quiet(self.w().restore_over, f"main/{name}", now=True)
+        self.assertTrue(quiet(self.w().apply)[0]["applied"])
+        self.assertNotIn("needs_attention", quiet(self.w().apply, True)[0])
+        self.assertEqual(quiet(self.w().failed, "the old one too")[0], 3)
+        self.assertIn("the old one too", quiet(self.w().apply, True)[0]["needs_attention"])
         self.w().loaded()
         self.assertNotIn("needs_attention", self.w().state())
 
@@ -2517,6 +4899,97 @@ class RestoreOverCutShort(WBase):
         self.assertTrue(r["done"])
         self.assertEqual(bk.read_header(self.folder / "previous" / "two.dsv")["tick"], 7)
 
+    def test_stopped_at_every_rename_gives_one_save_or_the_other(self):
+        """The save has a mod's file, the backup another one: whatever was moved by then, never files of both."""
+        (self.saves / "_lastexit_.server").write_bytes(b"players of the backup")
+        (self.saves / "_lastexit_.moddsv").write_bytes(b"mod of the backup")
+        name = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")[0]
+        (self.backups / "two").mkdir()
+        shutil.move(str(self.backups / "main" / name), self.backups / "two" / name)
+        self.folder.joinpath("two.server").unlink()
+        self.folder.joinpath("two.oldmod").write_bytes(b"mod of the save")
+        files = lambda d: {p.name[len("two"):]: p.read_bytes() for p in bk.save_set(d, "two")}
+        old = files(self.folder)
+        new = {p.name[len("_lastexit_"):]: p.read_bytes() for p in bk.save_set(self.saves, "_lastexit_")}
+        real, seen = os.replace, []
+
+        class Killed(BaseException):
+            pass
+        for at in range(1, 7):
+            shutil.rmtree(self.folder)
+            self.w().make_world("two", "Two", "t")
+            for ext, data in old.items():
+                (self.folder / f"two{ext}").write_bytes(data)
+            (self.folder / "previous").mkdir()
+            (self.folder / "previous" / "two.dsv").write_bytes(b"older")
+            n = []
+
+            def replace(src, dst):
+                if Path(src).suffix != ".tmp":
+                    n.append(1)
+                    if len(n) == at:
+                        raise Killed
+                return real(src, dst)
+            with mock.patch.object(bk.os, "replace", replace):
+                try:
+                    quiet(self.w().restore_over, f"two/{name}")
+                except Killed:
+                    pass
+            quiet(self.w().init)
+            got = files(self.folder)
+            self.assertIn(got, (old, new), at)
+            self.assertFalse((self.folder / "previous.restore").exists())
+            self.assertEqual(files(self.folder / "previous"), {".dsv": b"older"} if got == old else old, at)
+            self.assertFalse((self.folder / "previous" / bk.HELD_ALL).exists())
+            seen.append(got == new)
+        self.assertEqual(seen, [False] * 5 + [True])
+
+    def test_killed_at_its_last_steps_it_is_finished(self):
+        """The save before had lost its .dsv, so only the mark tells that everything is in place."""
+        (self.saves / "_lastexit_.moddsv").write_bytes(b"mod of the backup")
+        name = quiet(bk.backup_set, self.cfg(BACKUP_COMPRESSION=0), "manual", "_lastexit_")[0]
+        (self.backups / "two").mkdir()
+        shutil.move(str(self.backups / "main" / name), self.backups / "two" / name)
+        files = lambda d: {p.name.split(".", 1)[1]: p.read_bytes() for p in Path(d).iterdir() if p.name != "world.json"
+                           and p.is_file()}
+        new = {p.name.split(".", 1)[1]: p.read_bytes() for p in bk.save_set(self.saves, "_lastexit_")}
+
+        class Killed(BaseException):
+            pass
+        real, ends = bk.Worlds.finish_restore, 0
+        for at in range(1, 7):
+            shutil.rmtree(self.folder)
+            self.w().make_world("two", "Two", "t")
+            (self.folder / "two.server").write_bytes(b"players of the old save")
+            (self.folder / "previous").mkdir()
+            (self.folder / "previous" / "two.dsv").write_bytes(b"older")
+            n = []
+
+            def step(do):
+                def run(*a, **k):
+                    n.append(1)
+                    if len(n) == at:
+                        raise Killed
+                    return do(*a, **k)
+                return run
+
+            def finish(w, folder):
+                with mock.patch.object(bk.os, "rename", step(os.rename)), \
+                        mock.patch.object(bk.shutil, "rmtree", step(shutil.rmtree)), \
+                        mock.patch.object(bk.Path, "unlink", step(Path.unlink)):
+                    real(w, folder)
+            with mock.patch.object(bk.Worlds, "finish_restore", finish):
+                try:
+                    quiet(self.w().restore_over, f"two/{name}")
+                    ends += 1
+                except Killed:
+                    pass
+            quiet(self.w().init)
+            self.assertEqual(files(self.folder), new, at)
+            self.assertEqual(files(self.folder / "previous"), {"server": b"players of the old save"}, at)
+            self.assertFalse((self.folder / "previous.restore").exists())
+        self.assertEqual(ends, 1)  # the last round was not killed
+
     def test_refused_while_a_switch_of_it_is_under_way(self):
         w = self.w()
         w.put_request({"action": "switch", "to": "two", "journal": {"from": "main", "step": "filed"}})
@@ -2536,6 +5009,7 @@ class RollbackBackups(WBase):
         folder.mkdir(parents=True, exist_ok=True)
         p = folder / f"{time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(when))}_{reason}__lastexit_.tar.zst"
         p.write_bytes(b"x")
+        os.utime(p, (when, when))
         return p.name[:-len(".tar.zst")]
 
     def test_newer_root_backups_are_unknown(self):
@@ -2558,6 +5032,19 @@ class RollbackBackups(WBase):
         self.assertEqual(f.exception.code, "refused")
         with self.assertRaises(SystemExit):
             bk.restore(bk.Config(), new)
+
+    def test_a_copy_made_after_the_migration_is_of_the_migrated_save(self):
+        """Old backups that the user copied into the new folder himself, with plain cp: they have the time of the copy."""
+        self.set_of(self.saves, "_lastexit_")
+        now = time.time()
+        quiet(self.w().init)
+        st = self.w().state()
+        bk.write_json(self.data / ".world-state.json", {**st, "migrated_at": now - 600})
+        old = [self.mk(self.backups, now - s) for s in (90000, 20000, 1800)]  # the last one: just before the update
+        for n in old:
+            os.utime(self.backups / f"{n}.tar.zst", None)
+        got = {b["name"]: b["world"] for b in self.w().backups()["backups"]}
+        self.assertEqual(got, dict.fromkeys(old, "main"))
 
     def test_fresh_install_keeps_old_backups_unknown(self):
         old = self.mk(self.backups, time.time() - 86400)
@@ -2897,6 +5384,16 @@ class MultiplayerCfg(Base):
             self.assertEqual(cm.exception.code, "players-connected")
             self.assertIs(bk.players, real)
             self.assertFalse((self.data / ".restart-request.json").exists())
+            # After Save and stop server.sh only waits: refused, as in the WebUI, and nothing stays behind.
+            status = base / "status.json"
+            os.environ["DSP_STATUS_FILE"] = str(status)
+            for state in ("stopping", "stopped"):
+                status.write_text(json.dumps({"state": state}))
+                for how in ([], ["--now"]):
+                    rc, out, _ = cli("restart", *how, "--json")
+                    self.assertEqual((rc, out["error"], out["message"]), (2, "refused", "The server is stopped; the settings apply when it starts."))
+            self.assertFalse((self.data / ".restart-request.json").exists() or mark.exists())
+            status.write_text(json.dumps({"state": "server-running"}))
             rc, out, _ = cli("restart", "--now", "--json")
             self.assertEqual((rc, out["signalled"]), (0, True))
             server.wait(10)
@@ -2972,6 +5469,743 @@ class KeeperReloadRestart(Base):
         self.assertIn("new settings", self.hups[-1])
         bk.write_json(mp.restart_path, {"when": "now", "created": 2})
         self.assertTrue(quiet(k.step_restart)[0])
+
+    def test_a_server_that_does_not_react_keeps_its_backups(self):
+        """The signal to restart is lost (1.1.0 on Unraid: a container that had started with SIGHUP ignored): the keeper goes on
+        with the backups, leaves one under way alone, and asks again after ten minutes. It ends with the server."""
+        k = self.keeper()
+        del k.hup  # the real one
+        mp = bk.Multiplayer(bk.Config())
+        mp.restart_path.parent.mkdir(parents=True, exist_ok=True)
+        bk.write_json(mp.restart_path, {"when": "now", "created": 2})
+        self.loaded(k)
+        k.worker, asked, backups, t = FakeProc(), [], [], [5000.0]
+
+        def kill(pid, sig):
+            if sig == 0 and t[0] > 5000 + 1500:
+                raise ProcessLookupError
+            if sig:
+                asked.append((pid, sig, t[0] - 5000))
+
+        def sleep(s):
+            t[0] += s
+        k.step_backup = lambda: backups.append(t[0] - 5000)
+        ended = []
+        k.stop_worker = lambda: ended.append(t[0] - 5000)
+        with mock.patch.object(bk.os, "kill", kill), mock.patch.object(bk.time, "sleep", sleep), \
+                mock.patch.object(bk.time, "monotonic", lambda: t[0]), mock.patch.object(bk.signal, "signal"):
+            code, err = self.run_to_the_end(k)
+        self.assertEqual(asked, [(424242, signal.SIGHUP, 0), (424242, signal.SIGHUP, 600), (424242, signal.SIGHUP, 1200)])
+        self.assertEqual(backups, list(range(0, 1501, 15)))  # every round, also right after it was asked
+        self.assertEqual(ended, [1515])  # the backup under way is ended with the server only
+        self.assertEqual((code, err.count("restarting for the new settings"), err.count("10 minutes ago and still runs")), (0, 3, 2), err)
+
+    def run_to_the_end(self, k):
+        """(exit code, log) of the keeper's loop."""
+        def go():
+            try:
+                k.run()
+            except SystemExit as e:
+                return e.code
+        return quiet(go)
+
+
+class MoveOld(WBase):
+    """`world move-backups`: the backups left in the old folder go to the one in use, and none is ever lost."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = Path(self.tmp.name) / "old"
+        self.old.mkdir()
+        bk.write_json(self.data / ".world-state.json", {"active": "main", "legacy_world": "main", "migrated_at": 2e9})
+        self.save()
+
+    def archive(self, rel, name, size=5000, root=None, meta=True):
+        """A made-up compressed backup (the move never looks inside)."""
+        p = (root or self.old) / rel / f"{name}.tar.zst"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes((name.encode() * (size // len(name) + 1))[:size])
+        os.utime(p, (1_700_000_000, 1_700_000_000))
+        if meta:
+            bk.write_json(bk.meta_path(p), {"reason": "hourly", "stem": "_autosave_0", "game_tick": size})
+        return p
+
+    def plain(self, rel, name, root=None):
+        """A made-up backup at compression 0: a folder with its backup.json."""
+        p = (root or self.old) / rel / name
+        p.mkdir(parents=True)
+        files = {"_autosave_0.dsv": b"dsv" + name.encode() * 50, "_autosave_0.server": b"players"}
+        for n, b in files.items():
+            (p / n).write_bytes(b)
+        (p / "backup.json").write_text(json.dumps({"stem": "_autosave_0", "files": {
+            n: {"size": len(b), "sha256": bk.hashlib.sha256(b).hexdigest()} for n, b in files.items()}}))
+        bk.write_json(bk.meta_path(p), {"reason": "manual", "stem": "_autosave_0"})
+        return p
+
+    def some(self):
+        self.archive("main", "2026-12-20_10-00-00_hourly__autosave_0")
+        self.plain("main", "2026-12-20_09-00-00_manual__autosave_0")
+        self.archive("", "2026-12-01_09-00-00_start_mysave")
+        self.archive("two", "2026-12-10_09-00-00_update__autosave_0", meta=False)
+        return self.whole(self.old)
+
+    @staticmethod
+    def whole(root):
+        """{save id/name: content} of every backup in ROOT."""
+        def content(p):
+            return {q.name: q.read_bytes() for q in p.iterdir()} if p.is_dir() else p.read_bytes()
+        return {f"{rel}/{e[1].name}": content(e[1]) for rel, f in bk.save_folders(root)[0] for e in bk.entries(f)}
+
+    def everything(self, root):
+        return sorted(str(p.relative_to(root)) for p in Path(root).rglob("*"))
+
+    def move(self, **env):
+        return quiet(bk.MoveBackups(self.cfg(**env)).run)
+
+    def tidy(self):
+        return quiet(bk.move_tidy, self.cfg())[1]
+
+    def assert_safe(self, want, msg=""):
+        """Every backup of WANT is whole in at least one of the two folders, and nothing under a backup's name is not."""
+        old, new = self.whole(self.old), self.whole(self.backups)
+        for k, v in want.items():
+            self.assertIn(v, (old.get(k), new.get(k)), f"{msg}: {k} is lost")
+            self.assertIn(new.get(k, v), (v,), f"{msg}: {k} is damaged in the new folder")
+
+    def test_moves_everything_and_nothing_else(self):
+        want = self.some()
+        (self.old / "notes.txt").write_text("mine")
+        (self.old / "main" / ".2026-12-20_11-00-00_hourly_x.tar.zst.partial").write_bytes(b"half")
+        self.archive("main", "2026-12-19_10-00-00_hourly__autosave_0", root=self.backups)
+        self.assertIsNone(bk.old_backups(self.cfg()))  # not looked at yet: nothing is offered
+        self.tidy()
+        got = bk.old_backups(self.cfg())
+        self.assertEqual((got["count"], got["over"], got["over_later"]), (4, 0, 0))
+        r, err = self.move()
+        self.assertEqual((r["moved"], r["left"], r["stopped"], r["cancelled"], r["bytes"]), (4, [], "", False, got["size"]))
+        new = self.whole(self.backups)
+        for k, v in want.items():
+            self.assertEqual(new[k], v)
+        p = self.backups / "main" / "2026-12-20_10-00-00_hourly__autosave_0.tar.zst"
+        self.assertEqual(p.stat().st_mtime, 1_700_000_000)
+        self.assertEqual(bk.read_json(bk.meta_path(p))["game_tick"], 5000)
+        # What is not a backup stays; a save's folder that is empty goes; the old folder itself stays.
+        self.assertEqual(self.everything(self.old), ["main", "main/.2026-12-20_11-00-00_hourly_x.tar.zst.partial", "notes.txt"])
+        self.assertFalse([p for p in self.everything(self.backups) if "moving" in p or "probe" in p])
+        self.assertEqual(len([x for x in err.splitlines() if "Backups:" in x]), 2, err)
+        self.assertIsNone(bk.old_backups(self.cfg()))
+        self.assertEqual(len(bk.own_entries(self.cfg())), 4)  # the 1.0 one counts as main's here too
+        self.assertEqual(self.move()[0]["moved"], 0)  # again: nothing to do
+
+    def test_command(self):
+        want = self.some()
+        env = dict(os.environ, DSP_BACKUP_AS_ROOT="1", DSP_JOB_PROGRESS=str(self.data / "progress.json"))
+        # The real disk's free room counts here: a small one would stop it.
+        p = subprocess.run([sys.executable, "-I", PATH, "world", "move-backups", "--json"], capture_output=True, text=True, env=env)
+        out = json.loads(p.stdout)
+        self.assertEqual((p.returncode, out["ok"], out["moved"], out["left"]), (0, True, 4, []), p.stderr)
+        self.assert_safe(want)
+        self.assertEqual(json.loads((self.data / "progress.json").read_text())["count"], 4)
+        env["DSP_OLD_BACKUPS"] = str(self.backups)
+        p = subprocess.run([sys.executable, "-I", PATH, "world", "move-backups", "--json"], capture_output=True, text=True, env=env)
+        self.assertEqual((p.returncode, json.loads(p.stdout)["error"]), (2, "refused"))
+
+    def test_killed_at_every_step(self):
+        """The process ends (as by kill -9) before the 1st, 2nd, 3rd... file operation. Each time every backup is whole
+        somewhere; the next start tidies up and offers the rest; the next move ends it."""
+        want = self.some()
+        keep = Path(self.tmp.name) / "keep"
+        shutil.copytree(self.old, keep)
+        steps, kills, offered = {}, 0, 0
+        for k in range(1, 2000):
+            shutil.rmtree(self.old)
+            shutil.rmtree(self.backups)
+            shutil.copytree(keep, self.old)
+            self.backups.mkdir()
+            self.tidy()
+            pid = os.fork()
+            if not pid:
+                left = [k]
+
+                def deadly(fn):
+                    def call(*a, **kw):
+                        left[0] -= 1
+                        if not left[0]:
+                            os._exit(9)
+                        return fn(*a, **kw)
+                    return call
+                try:
+                    os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
+                    for name in ("open", "mkdir", "rename", "replace", "unlink", "rmdir", "fsync", "fdatasync", "utime"):
+                        setattr(os, name, deadly(getattr(os, name)))
+                    bk.rename_new = deadly(bk.rename_new)
+                    bk.Sink.write = deadly(bk.Sink.write)
+                    bk.MoveBackups(bk.Config()).run()
+                    os._exit(0)
+                except BaseException:
+                    os._exit(1)
+            code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            self.assertIn(code, (0, 9), k)
+            self.assert_safe(want, f"step {k}")
+            if code == 0:
+                break
+            kills += 1
+            self.tidy()
+            self.assert_safe(want, f"step {k}, after the start")
+            self.assertFalse([p for r in (self.old, self.backups) for p in self.everything(r)
+                              if p.endswith((".moving", ".moved", ".deleting", ".probe"))], k)
+            # The offer is there as long as something is left in the old folder, an equal twin of a moved one too.
+            rest = len(self.whole(self.old))
+            offered += bool(rest)
+            self.assertEqual((bk.old_backups(self.cfg()) or {}).get("count", 0), rest, k)
+            r, _ = self.move()
+            self.assertEqual((r["left"], r["stopped"], self.whole(self.old)), ([], "", {}), k)
+            self.assertEqual(self.whole(self.backups), want, k)
+            self.assertEqual([p for p in self.everything(self.old)], [], k)
+        self.assertGreater(kills, 100)
+        self.assertGreater(offered, 90)
+
+    def linked(self, fn):
+        """FN with the new folder being the old one under another path, and stat not showing it."""
+        self.backups.rmdir()
+        self.backups.symlink_to(self.old)
+        with mock.patch.object(bk, "one_place", lambda cfg: False), \
+                mock.patch.object(bk.os.path, "realpath", os.path.abspath):
+            return fn()
+
+    def test_one_folder_by_two_paths_the_probe(self):
+        want, before = self.some(), self.everything(self.old)
+
+        def go():
+            self.tidy()
+            self.assertIs(bk.read_json(self.data / ".old-backups.json")["same"], True)
+            self.assertIsNone(bk.old_backups(self.cfg()))  # nothing is offered
+            with self.assertRaises(bk.Fail) as e:
+                self.move()
+            self.assertIn("same folder", e.exception.message)
+        self.linked(go)
+        self.assertEqual((self.whole(self.old), self.everything(self.old)), (want, before))
+
+    def test_one_folder_by_two_paths_the_second_guard_alone(self):
+        want, before = self.some(), self.everything(self.old)
+        with mock.patch.object(bk.MoveBackups, "shows_in", lambda *a: False):
+            r = self.linked(lambda: self.move()[0])
+        self.assertEqual(r["moved"], 0)
+        self.assertIn("put back", r["stopped"])
+        self.assertEqual((self.whole(self.old), self.everything(self.old)), (want, before))
+
+    def test_one_inside_the_other(self):
+        want = self.some()
+        for new in (self.old / "main", self.old / "new", self.old.parent):
+            new.mkdir(exist_ok=True)
+            with self.assertRaises(bk.Fail):
+                self.move(DSP_BACKUPS=new)
+            # Also when only the probe can tell.
+            with mock.patch.object(bk.os.path, "commonpath", lambda x: ""), self.assertRaises(bk.Fail):
+                bk.MoveBackups(self.cfg(DSP_BACKUPS=new)).check_apart()
+            self.assertEqual(self.whole(self.old), want)
+
+    def test_a_save_folder_that_is_the_same_one(self):
+        want = self.some()
+        (self.backups / "main").symlink_to(self.old / "main")
+        for probe in (True, False):
+            with mock.patch.object(bk.MoveBackups, "shows_in", bk.MoveBackups.shows_in if probe else lambda *a: False):
+                r, _ = self.move()
+            self.assertEqual({k: v for k, v in self.whole(self.old).items() if k.startswith("main/")},
+                             {k: v for k, v in want.items() if k.startswith("main/")})
+            self.assert_safe(want)
+            self.assertEqual(r["moved"], 2 if probe else 0)
+            if probe:
+                self.assertEqual({x["why"] for x in r["left"]}, {"this folder is the same one in both places"})
+
+    def test_links_and_odd_folders_stay(self):
+        self.some()
+        elsewhere = Path(self.tmp.name) / "elsewhere"
+        kept = self.archive("", "2026-12-18_10-00-00_hourly__autosave_0", root=elsewhere)
+        (self.old / "three").symlink_to(elsewhere)
+        (self.old / "main" / "2026-12-17_10-00-00_hourly__autosave_0.tar.zst").symlink_to(kept)
+        odd = self.plain("main", "2026-12-16_10-00-00_hourly__autosave_0")
+        (odd / "sub").mkdir()
+        self.tidy()
+        self.assertEqual(bk.old_backups(self.cfg())["count"], 5)
+        r, _ = self.move()
+        self.assertEqual((r["moved"], sorted(x["name"] for x in r["left"])), (4, [
+            "main/2026-12-16_10-00-00_hourly__autosave_0", "main/2026-12-17_10-00-00_hourly__autosave_0", "three/"]))
+        self.assertTrue(kept.exists() and (self.old / "three").is_symlink() and (odd / "_autosave_0.dsv").exists())
+
+    def test_a_backup_with_that_name_is_there(self):
+        n = "2026-12-20_10-00-00_hourly__autosave_0"
+        a = self.archive("main", n)
+        self.archive("main", n, root=self.backups, meta=False)
+        r, _ = self.move()  # an equal one: the old one goes, its record comes along
+        self.assertEqual((r["moved"], a.exists()), (1, False))
+        self.assertTrue(bk.meta_path(self.backups / "main" / a.name).exists())
+        for other in (lambda: self.archive("main", n, size=5000).write_bytes(b"x" * 5000),
+                      lambda: self.plain("main", n)):
+            shutil.rmtree(self.old / "main", ignore_errors=True)
+            other()
+            before = self.whole(self.old), self.whole(self.backups)
+            r, _ = self.move()
+            self.assertEqual((r["moved"], len(r["left"])), (0, 1))
+            self.assertIn("another backup with this name", r["left"][0]["why"])
+            self.assertEqual((self.whole(self.old), self.whole(self.backups)), before)
+
+    # -- what "newest" goes by (entry_order), on both sides of a move
+
+    def zone(self, tz):
+        self.addCleanup(time.tzset)
+        os.environ["TZ"] = tz
+        time.tzset()
+
+    def made(self, tick, at, root, **env):
+        """A real backup at compression 0, written at the time AT into ROOT; its entry's name."""
+        self.save(tick=tick)
+        c = self.cfg(**{"DSP_BACKUPS": root, "BACKUP_COMPRESSION": 0, "BACKUP_KEEP": 12, **env})
+        with mock.patch.object(bk.time, "time", lambda: at):
+            name = quiet(bk.backup_set, c, "hourly", "_autosave_0")[0]
+        os.environ["DSP_BACKUPS"] = str(self.backups)
+        self.assertTrue(name)
+        return name
+
+    def ticks(self):
+        """The backups in the new folder, newest first."""
+        return [bk.entry_meta(e)["game_tick"] for e in bk.own_entries(self.cfg())]
+
+    def test_moved_backups_keep_their_place(self):
+        """The names go back by the time zone. As 1.2 writes them, as 1.1.0 did (no order), and as 1.0 did (no record next
+        to an archive: its own time)."""
+        now = time.time()
+        for version in ("1.2", "1.1.0"):
+            self.zone("XXX-10")
+            self.made(1, now - 9000, self.old)
+            self.made(2, now - 8000, self.old)
+            self.zone("XXX+5")
+            self.made(3, now - 7000, self.old)
+            if version == "1.1.0":
+                for p in [*self.old.glob("*/.*.meta.json"), *self.old.glob("*/*/backup.json")]:
+                    d = json.loads(p.read_text())
+                    self.assertTrue(d.pop("order"))
+                    d["created"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 10000 + 1000 * d["game_tick"]))
+                    p.write_text(json.dumps(d))
+            self.tidy()
+            self.assertEqual(bk.old_backups(self.cfg(BACKUP_KEEP=2))["over"], 2)
+            order = []
+            real = bk.MoveBackups.move_one
+            with mock.patch.object(bk.MoveBackups, "move_one", lambda m, rel, e: (order.append(e[1]), real(m, rel, e))[1]):
+                r, _ = self.move(BACKUP_KEEP=2)
+            self.assertEqual((r["moved"], r["over"]), (3, 2))
+            self.assertEqual(self.ticks(), [3, 2, 1])  # and in this order they came: the newest first
+            self.assertEqual([p.name for p in order], [e[1].name for e in bk.own_entries(self.cfg())])
+            self.assertEqual([x["name"] for x in self.w().backups()["backups"]], [p.name for p in order])
+            self.made(4, now, self.backups, BACKUP_KEEP=2)
+            self.assertEqual(self.ticks(), [4, 3])
+            shutil.rmtree(self.backups)
+            self.backups.mkdir()
+        named = lambda t, h: time.strftime("%Y-%m-%d_%H-%M-%S", time.gmtime(t + h * 3600)) + "_hourly_x"
+        a, b, c = named(now - 9000, 10), named(now - 8000, -5), named(now - 7000, 0)
+        for n, t in ((a, now - 9000), (b, now - 8000), (c, now - 7000)):
+            os.utime(self.archive("", n, meta=False), (t, t))
+        self.assertEqual(self.move(BACKUP_KEEP=2)[0]["over"], 2)
+        self.assertEqual([e[0] for e in bk.own_entries(self.cfg())], [c, b, a])
+        self.assertEqual(sorted(quiet(bk.prune, self.cfg(BACKUP_KEEP=1))[0]), sorted([a, b]))
+
+    def test_how_many_are_over_the_number_to_keep(self):
+        """An old one with the later name (another time zone) is still older than the one made in the new folder."""
+        self.zone("XXX-10")
+        self.made(1, time.time() - 60, self.old)
+        self.zone("XXX+5")
+        self.made(2, time.time(), self.backups)
+        self.tidy()
+        self.assertEqual(bk.old_backups(self.cfg(BACKUP_KEEP=2))["over"], 1)
+        self.assertEqual(self.move(BACKUP_KEEP=2)[0]["over"], 1)
+        self.made(3, time.time(), self.backups, BACKUP_KEEP=2)
+        self.assertEqual(self.ticks(), [3, 2])
+
+    def test_new_backups_before_the_move(self):
+        """The first backups in the new folder, before the old ones are moved here: newer than those, also when a clock was
+        ahead for them and nothing else says so (1.1.0), and with names those do not have."""
+        now = time.time()
+        first = self.made(1, now, self.old)
+        self.made(2, now + 5 * 365 * 86400, self.old)
+        (Path(self.tmp.name) / "state.json").unlink()
+        again = self.made(3, now, self.backups)
+        self.assertNotEqual(again, first)
+        r, _ = self.move()
+        self.assertEqual((r["moved"], r["left"]), (2, []))
+        self.assertEqual(self.ticks(), [3, 2, 1])
+
+    def test_a_record_that_is_left_of_another_one(self):
+        for meta in (True, False):
+            n = f"2026-12-20_10-00-0{int(meta)}_hourly__autosave_0"
+            old = self.archive("main", n, meta=meta)
+            left = bk.meta_path(self.backups / "main" / old.name)
+            left.parent.mkdir(exist_ok=True)
+            bk.write_json(left, {"order": 9e9})
+            before = bk.entry_order(bk.entries(self.old / "main")[0])
+            self.assertEqual(self.move()[0]["moved"], 1)
+            e = [e for e in bk.entries(self.backups / "main") if e[0] == n][0]
+            self.assertEqual(bk.entry_order(e), before)
+            self.assertEqual(left.exists(), meta)
+
+    def test_the_same_one_is_there_without_its_time(self):
+        """Copied by hand, by something that does not keep the time of a file: an archive of 1.0 has only that."""
+        t = time.time() - 7200
+        n = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(t)) + "_hourly_x"
+        for root in (self.old, self.backups):
+            p = self.archive("", n, root=root, meta=False)
+        os.utime(p, None)
+        os.utime(self.old / p.name, (t, t))
+        self.assertEqual(self.move()[0]["moved"], 1)
+        self.assertEqual(round(bk.entry_order(bk.entries(self.backups)[0])), round(t))
+
+    def test_half_backups_in_the_old_folder(self):
+        """What a killed backup left there before Backups pointed elsewhere: gone a day later, with its small record."""
+        for n, age in (("a", 2), ("b", 0)):
+            p = self.old / "main" / f".{n}.partial"
+            p.mkdir(parents=True)
+            (p.parent / f".{n}.meta.json").write_text("{}")
+            os.utime(p, (time.time() - age * 86400,) * 2)
+        KeeperSteps.keeper(self).clear_partials()
+        self.assertEqual(self.everything(self.old), ["main", "main/.b.meta.json", "main/.b.partial"])
+
+    def test_room_while_a_restore_waits(self):
+        """The backup it was asked of is not deleted meanwhile, so one more has to fit."""
+        for h in (1, 2):
+            self.archive("main", f"2026-12-20_0{h}-00-00_hourly__autosave_0", size=100, root=self.backups)
+        m = bk.MoveBackups(self.cfg(BACKUP_KEEP=2, BACKUP_ACTIVITY="off"))
+        with mock.patch.object(bk, "same_disk", lambda a, b: False):
+            before = m.to_come(100, 50, "")
+            self.w().put_request({"action": "restore", "backup": "main/2026-12-20_01-00-00_hourly__autosave_0", "when": "idle"})
+            self.assertEqual(m.to_come(100, 50, ""), before + 100)
+
+    def test_a_folder_backup_that_loses_a_file_meanwhile(self):
+        """Somebody else removes files of the new copy after it got its name (a clean-up that began before): the old one
+        is not deleted."""
+        src = self.plain("main", "2026-12-20_09-00-00_manual__autosave_0")
+        want = self.whole(self.old)
+        real = bk.rename_new
+
+        def rename(a, b):
+            real(a, b)
+            if Path(b).name.endswith(".moved") or Path(a).name.endswith(".moving") and self.when == "early":
+                (self.backups / "main" / src.name / "_autosave_0.server").unlink(missing_ok=True)
+        for self.when in ("early", "late"):
+            with mock.patch.object(bk, "rename_new", rename):
+                r, _ = self.move()
+            self.assertEqual((r["moved"], self.whole(self.old)), (0, want))
+            self.assertTrue(r["stopped"])
+            shutil.rmtree(self.backups / "main")
+
+    def test_the_keeper_cleans_up_during_a_move(self):
+        want = self.some()
+        real = bk.MoveBackups.copy
+
+        def copy(m, src, tmp, have):
+            real(m, src, tmp, have)
+            (tmp.parent / ".x.partial").mkdir()
+            KeeperSteps.keeper(self).clear_partials()
+            self.assertTrue(tmp.exists())
+        with mock.patch.object(bk.MoveBackups, "copy", copy):
+            r, _ = self.move()
+        self.assertEqual((r["moved"], self.whole(self.backups)), (4, want))
+
+    def test_a_backup_without_the_lock_during_a_move(self):
+        """`now update` takes no lock and prunes: moved ones may go (the keep rule), nothing else."""
+        for h in range(4):
+            self.archive("main", f"2026-12-20_0{h}-00-00_hourly__autosave_0")
+        real = bk.MoveBackups.drop
+
+        def drop(m, *a):
+            quiet(bk.cmd_now, self.cfg(), "update")
+            real(m, *a)
+        with mock.patch.object(bk.MoveBackups, "drop", drop):
+            r, _ = self.move(BACKUP_KEEP=2)
+        names = {k for d in (self.old, self.backups) for k in self.whole(d) if "hourly" in k}
+        self.assertLessEqual({f"main/2026-12-20_0{h}-00-00_hourly__autosave_0.tar.zst" for h in (2, 3)}, names)
+        self.assertEqual(r["left"], [])
+
+    def test_copies_that_do_not_match(self):
+        want = self.some()
+        real = bk.Sink.write
+        with mock.patch.object(bk.Sink, "write", lambda s, b: real(s, b"X" + bytes(b)[1:])):
+            r, _ = self.move()
+        self.assertEqual((r["moved"], {x["why"] for x in r["left"]}), (0, {"its copy did not match, so the old one stays"}))
+        self.assertEqual((self.whole(self.old), self.whole(self.backups)), (want, {}))
+        self.assertEqual(self.everything(self.backups), ["main", "two"])
+
+    def test_disk_errors(self):
+        want = self.some()
+        for code, stops in ((bk.errno.ENOSPC, True), (bk.errno.EIO, False)):
+            with mock.patch.object(bk.Sink, "write", mock.Mock(side_effect=OSError(code, "no"))):
+                r, _ = self.move()
+            self.assertEqual((r["moved"], bool(r["stopped"]), bool(r["left"])), (0, stops, not stops))
+            self.assertEqual((self.whole(self.old), self.whole(self.backups)), (want, {}))
+
+    def small_disk(self, total, floor):
+        """The new folder on a disk of its own of TOTAL bytes that keeps FLOOR free; backups get a name each."""
+        n = iter(range(10 ** 6))
+        for name, fn in (("free_bytes", lambda p: total - sum(bk.size_of(e[1]) for _, f in bk.save_folders(self.backups)[0]
+                                                              for e in bk.entries(f))),
+                         ("disk_bytes", lambda p: total), ("backups_floor", lambda total: floor),
+                         ("same_disk", lambda a, b: False),
+                         ("backup_name", lambda reason, stem, when=None: "2026-12-21_{:02}-{:02}-00_{}_{}".format(
+                             *divmod(next(n), 60), reason, stem))):
+            p = mock.patch.object(bk, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_backups_go_on_after_a_move_that_ran_out_of_room(self):
+        """Not only the next one: only the running save's own backups are deleted for new ones, so all it keeps must fit."""
+        env = dict(BACKUP_COMPRESSION=0, BACKUP_ACTIVITY="off")
+        self.save(size=100_000)
+        size = bk.size_of(self.backups / "main" / quiet(bk.backup_set, self.cfg(**env), "hourly", "_autosave_0")[0])
+        self.small_disk(0, 0)
+        for whose, keep, moves in (("gone-save", 3, 3), ("gone-save", 6, 3), ("", 3, 3), ("main", 3, 6), ("main", 6, 8)):
+            shutil.rmtree(self.old)
+            shutil.rmtree(self.backups)
+            self.backups.mkdir()
+            for h in range(8):
+                self.archive(whose, f"2026-12-20_0{h}-00-00_hourly__autosave_0", size=size)
+            bk.write_json(self.data / ".world-state.json", {"active": "main"})  # those of 1.0 belong to no save
+            # What the running save fills (keep, an update backup, one before the oldest goes), and 3 backups and a half.
+            total = 1000 + int(size * (keep + 2 + 3.5))
+            with mock.patch.object(bk, "disk_bytes", lambda p: total), mock.patch.object(bk, "backups_floor", lambda x: 1000), \
+                    mock.patch.object(bk, "free_bytes", lambda p, free=bk.free_bytes: total + free(p)):
+                r, _ = self.move(BACKUP_KEEP=keep, **env)
+                self.assertEqual((r["moved"], bool(r["stopped"])), (moves, moves < 8), (whose, keep))
+                if r["stopped"]:
+                    self.assertIn(f"(Backups to keep: {keep})", r["stopped"])
+                for n in range(keep + 4):
+                    name, err = quiet(bk.backup_set, self.cfg(BACKUP_KEEP=keep, **env), "update" if n == 2 else "hourly",
+                                      "_autosave_0")
+                    self.assertTrue(name, (whose, keep, n, err))
+            self.assertEqual(len(self.whole(self.old)), 8 - moves)
+
+    def test_room_on_one_disk(self):
+        """Both folders on one disk: a move takes nothing, so room for the next backup is enough. Not when only the
+        device number says so: all shares of Unraid have the same one."""
+        m = bk.MoveBackups(self.cfg(BACKUP_KEEP=4, BACKUP_ACTIVITY="on"))
+        for major, same, want in ((8, True, 100), (0, True, 900), (8, False, 900)):
+            with mock.patch.object(bk.os, "major", lambda dev: major), mock.patch.object(bk, "same_disk", lambda a, b: same):
+                self.assertEqual(m.to_come(100, 50, ""), want)  # 4, 3 after big changes, an update, one more
+        self.archive("main", "2026-12-20_10-00-00_update__autosave_0", size=40, root=self.backups)
+        self.archive("main", "2026-12-20_09-00-00_update__autosave_0", size=40, root=self.backups)  # goes at the next one
+        with mock.patch.object(bk, "same_disk", lambda a, b: False):
+            self.assertEqual([m.to_come(100, 50, x) for x in ("", "hourly", "update")], [860, 810, 860])
+
+    def test_a_record_that_cannot_be_written(self):
+        """The old backup stays with its record; the next move ends it."""
+        p = self.archive("main", "2026-12-20_10-00-00_hourly__autosave_0")
+        want, real = self.whole(self.old), bk.rename_new
+
+        def rename(a, b):
+            if Path(b).name.endswith(".meta.json"):
+                raise OSError(self.code, "no")
+            real(a, b)
+        for self.code in (bk.errno.ENOSPC, bk.errno.EIO):
+            with mock.patch.object(bk, "rename_new", rename):
+                r, _ = self.move()
+            self.assertEqual((r["moved"], bool(r["stopped"]), len(r["left"])), (0, *((True, 0) if self.code == bk.errno.ENOSPC else (False, 1))))
+            self.assertEqual((self.whole(self.old), bk.meta_path(p).exists()), (want, True))
+            self.assertEqual(self.everything(self.backups), ["main", f"main/{p.name}"])
+        self.assertEqual(self.move()[0]["moved"], 1)
+        self.assertEqual(bk.read_json(bk.meta_path(self.backups / "main" / p.name))["game_tick"], 5000)
+        self.assertEqual(self.everything(self.old), [])
+
+    def test_a_record_that_cannot_be_read(self):
+        """The backup moves; the record, which is nowhere else, stays, also at the next move."""
+        p = self.archive("main", "2026-12-20_10-00-00_hourly__autosave_0")
+        real = bk.Path.read_bytes
+
+        def read(path):  # not chmod: root reads those too, and CI runs this file as root in the image
+            if path.name == bk.meta_path(p).name:
+                raise PermissionError(13, "no")
+            return real(path)
+        with mock.patch.object(bk.Path, "read_bytes", read):
+            self.assertEqual([self.move()[0]["moved"] for _ in range(2)], [1, 0])
+        self.assertEqual(self.everything(self.old), ["main", f"main/{bk.meta_path(p).name}"])
+        (self.backups / "main" / p.name).unlink()  # its backup is gone: so may the record
+        self.move()
+        self.assertEqual(self.everything(self.old), [])
+
+    def test_two_servers_with_one_backups_folder(self):
+        """A start or a move of the other server leaves this one's working copies alone; its own go at its next start."""
+        want = self.some()
+        other = Path(self.tmp.name) / "other"
+        for d in ("data", "old"):
+            (other / d).mkdir(parents=True)
+        real, seen = bk.MoveBackups.copy, []
+
+        def copy(m, src, tmp, have):
+            real(m, src, tmp, have)
+            if m.old == self.old:
+                shutil.copytree(self.old, other / "old", dirs_exist_ok=True)  # backups with the same names
+                env = dict(DSP_DATA=other / "data", DSP_OLD_BACKUPS=other / "old")
+                quiet(bk.move_tidy, self.cfg(**env))
+                seen.append(self.move(**env)[0])
+                self.cfg(DSP_DATA=self.data, DSP_OLD_BACKUPS=self.old)
+                self.assertTrue(m.there(tmp, have))
+        with mock.patch.object(bk.MoveBackups, "copy", copy):
+            r, _ = self.move()
+        self.assertEqual(len(seen), 1)  # the other one was first with all of them; the rest here were equal by then
+        self.assertEqual((seen[0]["moved"], r["moved"], [x["why"] for x in r["left"]]),
+                         (4, 3, ["the new folder has another backup with this name"]))
+        self.assertEqual(self.whole(self.backups), want)
+        self.assertIsNotNone(bk.old_backups(self.cfg()))  # an equal one: still offered, and the next move ends it
+        self.assertEqual((self.move()[0]["moved"], self.whole(self.old)), (1, {}))
+        mine, theirs = (self.backups / "main" / f".2026-12-20_10-00-00_hourly_x.{x * 8}.moving" for x in "ab")
+        for p in (mine, theirs):
+            p.mkdir()
+        bk.write_json(self.data / ".move.json", {"copies": [str(mine)]})
+        self.tidy()
+        self.assertEqual((mine.exists(), theirs.exists(), (self.data / ".move.json").exists()), (False, True, False))
+
+    def test_what_cannot_be_moved_is_not_offered_again(self):
+        name = "2026-12-20_10-00-00_hourly__autosave_0"
+        self.archive("main", name)
+        self.archive("main", name, root=self.backups).write_bytes(b"x" * 5000)
+        odd = self.plain("main", "2026-12-16_10-00-00_hourly__autosave_0")
+        (odd / "sub").mkdir()
+        self.archive("two", name)
+        self.tidy()
+        got = bk.old_backups(self.cfg())
+        self.assertEqual((got["count"], got["stay"]), (3, []))  # not tried yet
+        self.assertEqual(self.move()[0]["moved"], 1)
+        for _ in range(2):
+            got = bk.old_backups(self.cfg())
+            self.assertEqual((got["count"], got["size"], got["over"], got["stay"]), (0, 0, 0, [
+                {"name": f"main/{name}", "why": "the new folder has another backup with this name"},
+                {"name": f"main/{odd.name}", "why": "it holds something that is not a plain file"}]))
+            self.tidy()  # a start keeps that
+        self.archive("two", name.replace("_10-", "_11-"))  # a new one is offered, alone
+        got = bk.old_backups(self.cfg())
+        self.assertEqual((got["count"], got["size"], len(got["stay"])), (1, 5000, 2))
+        (self.backups / "main" / f"{name}.tar.zst").unlink()  # what was in the way is gone: offered again
+        (odd / "sub").rmdir()
+        self.assertEqual((bk.old_backups(self.cfg())["count"], bk.old_backups(self.cfg())["stay"]), (3, []))
+        self.assertEqual((self.move()[0]["moved"], bk.old_backups(self.cfg())), (3, None))
+
+    def test_over_the_keep_limit(self):
+        """The number told before and after is what the next backup really deletes."""
+        for h in range(8):
+            self.archive("main", f"2026-12-20_0{h}-00-00_{'activity' if h > 3 else 'hourly'}__autosave_0")
+        self.archive("", "2026-12-01_09-00-00_start_mysave")
+        for h in range(3):
+            self.archive("two", f"2026-12-10_0{h}-00-00_hourly__autosave_0")
+            self.archive("main", f"2026-12-21_0{h}-00-00_hourly__autosave_0", root=self.backups)
+            self.archive("main", f"2026-12-19_0{h}-00-00_update__autosave_0")
+        for keep in (0, 1, 2, 4, 6, 12):
+            c = self.cfg(BACKUP_KEEP=keep)
+            now, later = bk.over_keep(c, bk.old_items(self.old)[0])
+            with tempfile.TemporaryDirectory() as d:
+                shutil.copytree(self.old, d, dirs_exist_ok=True)
+                shutil.copytree(self.backups, d, dirs_exist_ok=True)
+                moved = {e[0] for r, e in bk.old_items(self.old)[0] if r != "two"}
+                c.backup_root, c.backups = Path(d), Path(d) / "main"
+                self.archive("main", "2026-12-22_00-00-00_hourly__autosave_0", root=Path(d))
+                self.assertEqual(now, len(moved & set(bk.prune(c))) if keep else 0, keep)
+            self.assertEqual(later, max(0, 3 - (keep - 1)) if keep else 0)
+        self.cfg(BACKUP_KEEP=4)
+        self.tidy()
+        told = bk.old_backups(self.cfg())
+        r, _ = self.move()
+        self.assertEqual((r["over"], r["over_later"]), (told["over"], told["over_later"]))
+        self.assertGreater(r["over"], 0)
+
+    def test_stop_keeps_everything(self):
+        want = self.some()
+        for at in range(1, 12):
+            m, n = bk.MoveBackups(self.cfg()), [0]
+            real = m.tell
+
+            def tell(*a, **k):
+                n[0] += 1
+                if n[0] == at:
+                    m.cancel()
+                real(*a, **k)
+            m.tell = tell
+            r, _ = quiet(m.run)
+            self.assert_safe(want, at)
+            self.assertTrue(r["cancelled"] or not self.whole(self.old), (at, r))
+            self.assertFalse([p for p in self.everything(self.backups) if "moving" in p])
+
+    def test_sigterm(self):
+        self.archive("main", "2026-12-20_10-00-00_hourly__autosave_0", size=40 << 20)
+        want = self.whole(self.old)
+        p = subprocess.Popen([sys.executable, "-I", PATH, "world", "move-backups", "--json"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=dict(os.environ))
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.stderr.close)
+        deadline = time.time() + 60
+        while time.time() < deadline and not list(self.backups.glob("main/.*.moving")):
+            time.sleep(0.01)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=60)
+        out = json.loads(out)
+        self.assertEqual((p.returncode, out["cancelled"], out["moved"]), (0, True, 0))
+        self.assertEqual((self.whole(self.old), self.everything(self.backups)), (want, ["main"]))
+
+    def test_one_at_a_time_and_no_data_folder(self):
+        want = self.some()
+        m = bk.MoveBackups(self.cfg())
+        m.lock()
+        with self.assertRaises(bk.Fail) as e:
+            self.move()
+        self.assertEqual(e.exception.code, "busy")
+        self.archive("main", "2026-12-20_10-00-00_hourly_x", root=self.backups).rename(
+            self.backups / "main" / ".2026-12-20_10-00-00_hourly_x.tar.zst.moving")
+        bk.write_json(self.data / ".move.json", {"copies": [str(p) for p in self.backups.glob("main/.*.moving")]})
+        self.tidy()  # a start while a move runs leaves its files alone
+        self.assertTrue(list(self.backups.glob("main/.*.moving")))
+        m.unlock()
+        with mock.patch.object(bk, "backup_lock", lambda cfg: -1), self.assertRaises(bk.Fail):
+            self.move()
+        self.assertEqual(self.whole(self.old), want)
+
+    def test_a_scheduled_backup_waits_for_a_move(self):
+        """The worker of the keeper: with the lock held it skips its backup, unless a move runs; then it waits, goes
+        first at the move's next backup, and takes the autosave there is by then."""
+        self.some()
+        m = bk.MoveBackups(self.cfg())
+        m.lock()
+        m.take()
+        old = bk.identity(bk.read_header(self.saves / "_autosave_0.dsv"))
+        job = Path(self.tmp.name) / "job.json"
+        job.write_text(json.dumps({"reason": "hourly", "stem": "_autosave_0", "identity": old}))
+        code = ("import importlib.machinery, importlib.util\n"
+                f"l = importlib.machinery.SourceFileLoader('b', {PATH!r})\n"
+                "b = importlib.util.module_from_spec(importlib.util.spec_from_loader('b', l)); l.exec_module(b)\n"
+                "b.POLL_S = 0.1; b.free_bytes = lambda p: 500 * b.GB; b.lower_priority = lambda: None\n"
+                f"b.finish(b.worker(b.Config(), {str(job)!r}))\n")
+        p = subprocess.Popen([sys.executable, "-c", code], env=dict(os.environ), stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 60
+        while time.time() < deadline and not bk.flock_held(self.data / ".backup.wait"):
+            time.sleep(0.02)
+        self.assertIsNone(p.poll())
+        self.save(tick=9000, utc=638000009000000000)  # the game wrote its next autosave meanwhile
+        m.release()
+        m.take()  # the move's next one: the waiting backup was first
+        _, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("waits for the one under way", err)
+        made = [e for e in bk.entries(self.backups / "main") if e[2] == "hourly"]
+        self.assertEqual(len(made), 1, err)
+        self.assertEqual(bk.read_json(bk.meta_path(made[0][1]))["game_tick"], 9000)
+        m.release()
+        m.unlock()
+        self.assertFalse(bk.wait_for_move(self.cfg(), {"stem": "_autosave_0"}))  # no move: skipped, as ever
+
+    def test_other_folders_in_the_new_place_do_not_matter(self):
+        """Backups may be a share with other files: a folder the server may not read does not stop the move."""
+        self.some()
+        for n in ("other", "Another App", "lost+found"):
+            (self.backups / n).mkdir(mode=0)
+        try:
+            r, _ = self.move()
+            self.assertEqual((r["moved"], r["left"]), (4, []))
+        finally:
+            for n in ("other", "Another App", "lost+found"):
+                (self.backups / n).chmod(0o700)
 
 
 if __name__ == "__main__":

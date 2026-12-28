@@ -7,14 +7,14 @@
                          setup or sign-in needs the page and nothing else serves it (WEBUI=off, other modes).
 
 Python standard library only. It holds no save logic: reads import bin/dsp-backup as a module (the same functions as
-its JSON commands), and everything that changes something runs a `dsp-backup` command (argv as a list, never a
-shell), so locking, logging and the console commands stay in one place. See docs/how-it-works.md, WebUI.
+its JSON commands), and everything that changes something runs a `dsp-backup` command (Save and stop: `dsp-stop`; argv
+as a list, never a shell), so locking, logging and the console commands stay in one place. See docs/how-it-works.md, WebUI.
 
 Cost: nothing runs while nobody asks. The server blocks in select() until a connection comes (no timers; the one
 watchdog thread blocks with no timeout while no request is being read), runs at nice 19 and the lowest best-effort
 disk priority, answers one request per connection, which must arrive whole within 10 s, at most 16 at once and 8
 from one address (then 503), and reads only small files the server writes anyway, each cached until the file
-changes. Long jobs (import, restore, back up now, verify) run one at a time as a dsp-backup process that lowers its
+changes. Long jobs (import, restore, back up save now, verify, moving old backups) run one at a time as a dsp-backup process that lowers its
 own priority further. An upload of a save (POST /api/upload) is the one request with a long body: only its headers
 have the 10 s, the body may pause up to 60 s at a time; it is written in 1 MiB pieces at the idle disk priority, one
 upload at a time.
@@ -31,7 +31,7 @@ with the client's address and with control characters escaped (never the PIN).
 
 Environment (tests change all of these): NOVNC_PORT (6080), DSP_WEB_BIND (0.0.0.0), DSP_WEB_ROOT (/opt/dsp-login),
 DSP_NOVNC_ROOT (/opt/novnc), DSP_STATUS_FILE (/tmp/dsp-login/status.json), DSP_VNC_WS (127.0.0.1:6081, websockify),
-DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
+DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_NOTICE_LIB (dsp-notice, too), DSP_STOP_CMD and DSP_STOP_LIB (dsp-stop), HOST_OS, DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
 DSP_WEB_PIDFILE (/tmp/dsp-web.pid), DSP_GAME_LOG, DSP_GAME_DIR, DSP_MODS_DIR, DSP_IMAGE_VERSION, DSP_LOG_FILE (the
 server log: data/logs/server.log), DSP_UPLOAD_MARGIN (free room an upload must leave; dsp-backup's 5 GB),
 DSP_UPLOAD_IDLE_S (60), DSP_UPLOAD_GRACE_S (120) and DSP_UPLOAD_MIN_RATE (64 kB/s), and
@@ -83,6 +83,9 @@ STATUS_FILE = Path(E.get("DSP_STATUS_FILE") or "/tmp/dsp-login/status.json")
 VNC_WS = E.get("DSP_VNC_WS") or "127.0.0.1:6081"
 BACKUP_CMD = E.get("DSP_BACKUP_CMD") or str(HERE / "dsp-backup")
 BACKUP_LIB = E.get("DSP_BACKUP_LIB") or str(HERE / "dsp-backup")
+NOTICE_LIB = E.get("DSP_NOTICE_LIB") or str(HERE / "dsp-notice")
+STOP_CMD = E.get("DSP_STOP_CMD") or str(HERE / "dsp-stop")
+STOP_LIB = E.get("DSP_STOP_LIB") or str(HERE / "dsp-stop")
 DATA = Path(E.get("DSP_DATA") or "/data")
 JOBS_DIR = Path(E.get("DSP_WEB_JOBS") or "/tmp/dsp-web")
 PIDFILE = Path(E.get("DSP_WEB_PIDFILE") or "/tmp/dsp-web.pid")
@@ -97,12 +100,13 @@ MAX_RELAYS = 4
 MAX_BODY = 4096
 QUICK_TIMEOUT = 30
 REQUEST_S = float(E.get("DSP_WEB_REQUEST_S") or 10)  # the whole request (line, headers, body) within this
-CANCELLABLE = {"backup", "verify"}  # jobs that stop cleanly on SIGTERM (nothing half-moved)
+CANCELLABLE = {"backup", "verify", "move"}  # jobs that stop cleanly on SIGTERM (nothing half-moved)
 SESSION_S = 30 * 86400
 UPLOAD_MAX = 64 << 30   # the largest save upload (a very late game is about 12 GB)
 UPLOAD_SIDE_MAX = 2 << 30  # a .server, .moddsv or .dsv.<mod> (they are small next to the .dsv)
 # Free room that must stay on the saves disk (the running game's autosaves need it): dsp-backup's SAVE_DISK_MIN.
 UPLOAD_KEEP = int(E["DSP_UPLOAD_MARGIN"]) if (E.get("DSP_UPLOAD_MARGIN") or "").isdigit() else None
+LAST_LEFT = Path(E.get("DSP_LAST_LEFT_FILE") or "/tmp/dsp-last-left")
 UPLOAD_IDLE_S = int(E.get("DSP_UPLOAD_IDLE_S") or 60)  # an upload that sends nothing this long is dropped
 # An upload slower than this on average, once past its grace time, is dropped (a sender that drips a byte now and
 # then would hold the one upload slot forever).
@@ -169,7 +173,7 @@ HOME_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "1
 # dsp-backup's error codes -> HTTP status. The page keys on the code, not on the status.
 ERR_STATUS = {"bad-request": 400, "not-found": 404, "exists": 409, "running": 409, "refused": 409,
               "needs-confirm": 409, "copying": 409, "busy": 409, "players-connected": 409, "job-running": 409,
-              "no-room": 507, "io": 500, "timeout": 504, "settings-unreadable": 503}
+              "no-room": 507, "io": 500, "timeout": 504, "settings-unreadable": 503, "fixed": 409}
 READONLY_TEXT = {
     "pin": "Enter the PIN first.",
     "host": "This address is read-only without a PIN. Open the page by the server's IP address (for example "
@@ -200,6 +204,57 @@ SPEED_SAMPLE_S = float(E.get("DSP_SPEED_SAMPLE_S") or 30)
 # The WebUI's own fonts (web/fonts/: woff2 files and their licences); the page loads nothing from the internet.
 FONT_PATH = re.compile(r"/fonts/[A-Za-z0-9-]+\.(woff2|txt)")
 NOVNC_PATH = re.compile(r"/(core|vendor)/[A-Za-z0-9_./-]+")
+
+
+def mount_of(path, mountinfo=None):
+    """(file system type, device, folder on it) of PATH, from mountinfo: the host's own folder behind a Docker path,
+    without the disk's mount point. None when it cannot be told."""
+    try:
+        text = Path(mountinfo or E.get("DSP_MOUNTINFO") or "/proc/self/mountinfo").read_text(errors="replace")
+        path = os.path.realpath(path)
+    except OSError:
+        return None
+    best = None
+    for line in text.splitlines():
+        head, _, tail = line.partition(" - ")
+        f, t = head.split(" "), tail.split(" ")
+        if len(f) < 6 or len(t) < 2:
+            continue
+        root, point = (re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), x) for x in f[3:5])
+        if path == point or path.startswith(point.rstrip("/") + "/"):
+            if best is None or len(point) >= len(best[0]):  # a later mount on the same point is the one in use
+                # ZFS: every dataset has a device number of its own; what they share is the pool, first in the source.
+                best = (point, t[0], t[1].split("/")[0] if t[0] == "zfs" else f[2], (root.rstrip("/") + path[len(point.rstrip("/")):]) or "/")
+    return best[1:] if best else None
+
+
+def backups_place(saves, backups, mountinfo=None):
+    """Where the backups are, for the page: {"folder", "share", "shared"}. folder: the folder on its disk or share;
+    share: the Unraid user share it is in (a path under /mnt/user), else None; shared: on the same storage as the
+    saves (True, False), or None when that cannot be told: two different shares may or may not use the same pool."""
+    a, b = mount_of(saves, mountinfo), mount_of(backups, mountinfo)
+    if not b or b[0] == "overlay":
+        return None
+    share = (b[2].strip("/").split("/")[0] or None) if b[0] == "fuse.shfs" else None
+    shared = None
+    if a:
+        mine = a[2].strip("/").split("/")[0] if a[0] == "fuse.shfs" else None
+        if share or mine:
+            shared = True if share == mine else None
+        else:
+            shared = a[1] == b[1]
+    return {"folder": b[2], "share": share, "shared": shared}
+
+
+def with_epoch(d):
+    """The backup list, each with `at`: its time in seconds since 1970 (its name has the container's local time), so
+    the page can show it in the clock of whoever looks. None when the name's time does not exist."""
+    for b in d.get("backups") or []:
+        try:
+            b["at"] = int(time.mktime(time.strptime(b["time"], "%Y-%m-%d_%H-%M-%S")))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            b["at"] = None
+    return d
 
 
 def log(msg):
@@ -301,10 +356,15 @@ def stat_key(path):
         return None
 
 
-def load_backup_module():
-    loader = importlib.machinery.SourceFileLoader("dsp_backup", BACKUP_LIB)
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_backup", loader))
+def load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
     loader.exec_module(mod)
+    return mod
+
+
+def load_backup_module():
+    mod = load_module("dsp_backup", BACKUP_LIB)
     seen = set()
 
     def once(msg):  # reads log the same warning at every request otherwise
@@ -652,13 +712,152 @@ class Limiter:
             return max(0, self.per_ip - len(self.fails.get(ip, ())))
 
 
+class PlayerLog:
+    """Who plays, from Nebula's lines in the game's log (BepInEx LogOutput.log, Info level):
+      Client connected ID: <hash>              a client connects and syncs ("joining", no name yet)
+      Client<N> - <name> joined                it plays ("playing"); one joining row goes (rows have no name, so
+                                               which one does not matter: connect order is not join order)
+      Client disconnected: <hash>, reason: ... a joining client is gone (also "...because of an error: <hash>")
+      Client<N> - <name> left                  a playing one is gone (Nebula logs it after "disconnected" for every
+                                               player that joined, Server.cs)
+    A playing entry is never removed by hash: the hash of a "joined" is not in the log. A client turned away while
+    another syncs (HostStillLoading) logs "connected" and no "disconnected"; App.players() shows at most
+    count - playing joining rows, so such a leftover does not show.
+    Names are chosen by the players: a label, not an identity (not unique, not checked). They are cut at NAME_MAX
+    characters with control characters removed, and the page escapes them.
+
+    poll() reads only the bytes added since the last read (at most READ_MAX per call, every MIN_GAP seconds). The
+    log is emptied in place at each game start (server.sh): a file that got shorter, another inode, or other bytes
+    where the last read ended start again from the top with nobody. The first read after dsp-web starts replays the
+    file from the top; those entries have no "since" (the log lines carry no time)."""
+    NAME_MAX = 32
+    CAP = 64
+    MIN_GAP = 3.0
+    READ_MAX = 8 << 20
+    LINE_MAX = 4096
+    TAIL = 64
+    PREFIX = re.compile(r"^\[Info\s*:\s*NebulaMultiplayerMod\] ")
+    CONNECTED = re.compile(r"Client connected ID: ([0-9A-Za-z-]{1,64})$")
+    DISCONNECTED = re.compile(r"Client disconnected(?: because of an error)?: ([0-9A-Za-z-]{1,64}), reason: ")
+    JOIN_LEFT = re.compile(r"Client(\d{1,9}) - (.*) (joined|left)$")
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.ino = None
+        self.last = None
+        self.catching_up = True  # the replay after dsp-web starts: no "since"
+        self.reset()
+
+    def reset(self):
+        self.joining = collections.OrderedDict()   # hash -> since
+        self.playing = collections.OrderedDict()   # N -> {name, since}
+        self.offset, self.tail, self.rest = 0, b"", b""
+
+    @classmethod
+    def clean_name(cls, raw):
+        s = "".join(c for c in raw if c.isprintable()).strip()
+        return s[:cls.NAME_MAX]
+
+    def line(self, raw, since):
+        m = self.PREFIX.match(raw)
+        if not m:
+            return
+        msg = raw[m.end():].rstrip()
+        if m := self.CONNECTED.match(msg):
+            self.joining.pop(m.group(1), None)
+            self.joining[m.group(1)] = since
+            while len(self.joining) > self.CAP:
+                self.joining.popitem(last=False)
+        elif m := self.DISCONNECTED.match(msg):
+            self.joining.pop(m.group(1), None)
+        elif m := self.JOIN_LEFT.match(msg):
+            n = int(m.group(1))
+            if m.group(3) == "left":
+                self.playing.pop(n, None)
+                return
+            if self.joining:
+                self.joining.popitem(last=False)
+            self.playing.pop(n, None)
+            self.playing[n] = {"name": self.clean_name(m.group(2)), "since": since}
+            while len(self.playing) > self.CAP:
+                self.playing.popitem(last=False)
+
+    def poll(self, force=False):
+        """Read what was added to the log since the last call (at most every MIN_GAP seconds unless FORCE)."""
+        with self.lock:
+            now = time.monotonic()
+            if not force and self.last is not None and now - self.last < self.MIN_GAP:
+                return
+            self.last = now
+            try:
+                f = open_regular(self.path)
+            except OSError:
+                self.ino, self.catching_up = None, False
+                self.reset()
+                return
+            with f:
+                st = os.fstat(f.fileno())
+                # The same file as before: same inode, not shorter, and the last bytes read still there.
+                if (st.st_ino != self.ino or st.st_size < self.offset
+                        or os.pread(f.fileno(), len(self.tail), self.offset - len(self.tail)) != self.tail):
+                    if self.ino is not None:
+                        self.catching_up = False  # a new log while dsp-web runs: its lines are new
+                    self.reset()
+                    self.ino = st.st_ino
+                if st.st_size <= self.offset:
+                    self.catching_up = False
+                    return
+                f.seek(self.offset)
+                data = f.read(self.READ_MAX)
+            self.offset += len(data)
+            self.tail = (self.tail + data)[-self.TAIL:]
+            since = None if self.catching_up else int(time.time())
+            if self.offset >= st.st_size:
+                self.catching_up = False
+            lines = (self.rest + data).split(b"\n")
+            self.rest = lines.pop()
+            if len(self.rest) > self.LINE_MAX:
+                self.rest = b""  # one huge line: dropped (its end then reads as a line of its own and matches nothing)
+            for b in lines:
+                if len(b) <= self.LINE_MAX:
+                    self.line(b.decode("utf-8", "replace").rstrip("\r"), since)
+
+    def players(self):
+        """[{name, status: "playing" | "joining", since}], playing ones first, each by when it came; at most CAP."""
+        with self.lock:
+            out = [{"name": p["name"], "status": "playing", "since": p["since"]} for p in self.playing.values()]
+            out += [{"name": "", "status": "joining", "since": s} for s in self.joining.values()]
+        return out[:self.CAP]
+
+    @staticmethod
+    def trim_joining(rows, count):
+        """ROWS with at most COUNT - playing joining rows (the newest): the connections say how many can still be
+        joining, and a client turned away during another's sync leaves a "connected" line and nothing after it."""
+        playing = [r for r in rows if r["status"] == "playing"]
+        joining = [r for r in rows if r["status"] != "playing"]
+        room = max(0, count - len(playing))
+        return playing + (joining[len(joining) - room:] if room else [])
+
+
 class App:
     def __init__(self, setup_only=False):
         self.mode = "setup-only" if setup_only else "on"
         self.bk = load_backup_module()
+        try:
+            self.notices = load_module("dsp_notice", NOTICE_LIB)
+        except Exception as err:  # the page works without the update notices
+            self.notices = None
+            log(f"no update notices: {err!r}")
+        try:
+            self.stops = load_module("dsp_stop", STOP_LIB)
+        except Exception as err:
+            self.stops = None
+            log(f"no Save and stop: {err!r}")
         self.cache, self.cache_lock = {}, threading.Lock()
         self.quick = threading.Lock()
         self.job, self.job_seq, self.job_lock, self.job_proc = None, 0, threading.Lock(), None
+        self.job_progress = None  # the file a job may write how far it is to (dsp-backup's move)
         self.relays = threading.BoundedSemaphore(MAX_RELAYS)
         self.limiter = Limiter()
         self.deadlines = Deadlines()
@@ -672,6 +871,8 @@ class App:
         self.refusals = Refusals()
         # The game speeds measured in this run of the game (one per autosave pair), for the Server tab's trend line.
         self.speed_lock, self.speed_run, self.speed_hist = threading.Lock(), None, []
+        # Who plays, from the game's log (names and joining/playing); none in the setup-only page.
+        self.player_log = None if setup_only else PlayerLog(GAME_LOG)
         if not setup_only:
             self.clean_uploads(0)
             threading.Thread(target=self.speed_sampler, name="speed", daemon=True).start()
@@ -748,6 +949,19 @@ class App:
         read: the caller fails closed."""
         return self.cached("pin", stat_key(self.settings_path), lambda: self.bk.Settings(self.data).pin())
 
+    def join_port(self, port):
+        """The port players join on (Settings > Game, Game port): the stored value, else the game's own port. The
+        container cannot see Docker's port mapping, so a different host port has to be set there."""
+        def read():
+            try:
+                s = self.bk.Settings(self.data)
+                d = s.read()
+                return s.stored(d, "join_port")
+            except Exception:  # noqa: BLE001 - the header falls back to the game's port
+                return False, None
+        ok, v = self.cached("join_port", stat_key(self.settings_path), read)
+        return v if ok and isinstance(v, int) else port
+
     def status(self):
         def read():
             try:
@@ -781,14 +995,44 @@ class App:
         return self.port_cache[0]
 
     def players(self, status):
-        """{count, source, list?}: the players contract (docs/how-it-works.md, Players and game speed). 1.1 knows only
-        the count, from the connections on the game's port (source "connections"); a stats plugin later adds the
-        list (source "plugin"). None while the game does not run or the count cannot be read."""
+        """{count, source, list?, log?}: the players contract (docs/how-it-works.md, Players and game speed). count is
+        the connections on the game's port. list: who the game's log shows (PlayerLog: names, playing or joining;
+        at most count - playing joining rows);
+        source is "log" when it gave at least one name, else "connections"; log: {playing, joining} from it, kept
+        apart from count (count stays the connections when the two differ). A stats plugin may later add values to
+        the rows (source "plugin"). None while the game does not run or the count cannot be read."""
         if not status or status.get("state") != "server-running":
             return None
         port = self.port()
         n = self.cached("players", port, lambda: self.bk.players(port), max_age=5)
-        return None if n is None else {"count": n, "source": "connections"}
+        if n is None:
+            return None
+        out = {"count": n, "source": "connections"}
+        if n == 0:  # when the last player left, from the keeper (dsp-backup, look): what waits for nobody to be on goes by it
+            try:
+                out["left_at"] = int(LAST_LEFT.read_text())
+            except (OSError, ValueError):
+                pass
+        if self.player_log:
+            try:
+                self.player_log.poll()
+            except OSError as e:
+                log(f"players from the game log: {e}")
+            rows = self.player_log.players()
+            if rows:
+                playing = sum(1 for r in rows if r["status"] == "playing")
+                out["log"] = {"playing": playing, "joining": len(rows) - playing}
+                shown = PlayerLog.trim_joining(rows, n)
+                if shown:
+                    out["list"] = shown
+                if playing:
+                    out["source"] = "log"
+        return out
+
+    def _last_timed(self, cfg):
+        """The last timed backup (an extra one after big changes does not move the next timed one)."""
+        st = self.bk.state_read(cfg)
+        return st.get("last_timed_at") or st.get("last_at")
 
     def backup_next(self, status):
         """When the next scheduled backup is due: {every (minutes), due (time) or None}. The keeper takes it at the
@@ -798,9 +1042,21 @@ class App:
         cfg = self.cfg()
         if not cfg.on or not cfg.every:
             return None
-        last = self.cached("backup-state", stat_key(cfg.state), lambda: self.bk.state_read(cfg).get("last_at"))
+        last = self.cached("backup-state", stat_key(cfg.state), lambda: self._last_timed(cfg))
         due = last + cfg.every * 60 if isinstance(last, (int, float)) and last > 0 else None
         return {"every": cfg.every, "due": int(due) if due else None}
+
+    def backup_skipped(self):
+        """{since, at, why}: backups were due but could not be made (no room, or the folder cannot be used): the first
+        one since the last backup that worked, the latest one, and its reason. None when the last one worked, and while
+        backups are off. dsp-backup keeps it ("skipped" in its state)."""
+        cfg = self.cfg()
+        if not cfg.on:
+            return None
+        s = self.cached("backup-skipped", stat_key(cfg.state), lambda: self.bk.state_read(cfg).get("skipped"))
+        if not isinstance(s, dict) or not all(isinstance(s.get(k), (int, float)) and 0 < s[k] < 1e12 for k in ("since", "at")):
+            return None
+        return {"since": int(s["since"]), "at": int(s["at"]), "why": str(s.get("why") or "")[:300]}
 
     def disk(self):
         cfg = self.cfg()
@@ -813,7 +1069,39 @@ class App:
                 out[name] = None
         if out.get("backups") is not None:
             out["backups"]["same_disk"] = self.bk.same_disk(cfg.worlds, cfg.backup_root)
+            # What the server keeps free there: a backup that would leave less is skipped (room_for).
+            try:
+                out["backups"]["reserve"] = self.cached("reserve", str(cfg.backup_root), lambda: self.bk.backup_reserve(
+                    cfg, out["backups"]["total"]), max_age=60)
+            except OSError:
+                pass
+            # Where they are and what they take, all saves together: the page warns when they fill the saves' storage.
+            try:
+                out["backups"]["used"] = self.cached("backups-used", (self.counter, stat_key(cfg.backups)), lambda: sum(
+                    self.bk.size_of(e[2][1]) for e in self.bk.all_entries(cfg)), max_age=60)
+                out["backups"]["place"] = self.cached("backups-place", str(cfg.backup_root), lambda: backups_place(
+                    cfg.worlds, cfg.backup_root), max_age=300)
+                out["backups"]["movable"] = self.cached("backups-movable", str(cfg.backup_root), lambda: self.movable(cfg),
+                                                        max_age=300)
+                out["backups"]["old"] = self.cached("backups-old", (self.counter, stat_key(self.data / ".old-backups.json")),
+                                                    lambda: self.old_backups(cfg), max_age=60)
+            except OSError:
+                pass
         return out
+
+    def movable(self, cfg):
+        """The backups in use are the folder a move takes them from (the default one, in Appdata): once Backups points
+        elsewhere, the page can move them. The host's folder is compared: /backups may be another path to it."""
+        old = self.bk.old_root(cfg)
+        a, b = backups_place(cfg.worlds, cfg.backup_root), backups_place(cfg.worlds, old)
+        return old.is_dir() and (os.path.realpath(old) == os.path.realpath(cfg.backup_root)
+                                 or bool(a and b and a["folder"] == b["folder"]))
+
+    def old_backups(self, cfg):
+        """Backups still in the old folder (Appdata) that can be moved: {count, size, over, over_later, stay, place}, or
+        None."""
+        old = self.bk.old_backups(cfg)
+        return old and {**old, "place": backups_place(cfg.worlds, self.bk.old_root(cfg))}
 
     def versions(self):
         vfile = Path(GAME_DIR) / "Updates" / "Versions.txt"
@@ -829,6 +1117,41 @@ class App:
         return {"image": E.get("DSP_IMAGE_VERSION", ""), "game": game,
                 "nebula": self.cached("nebula-version", stat_key(lock), nebula)}
 
+    def notice(self):
+        """The update notices for this release (bin/dsp-notice: applying), or None: nothing to say, the setting is off,
+        or it cannot be read."""
+        def read():
+            try:
+                if not self.bk.Settings(self.data).notices_on():
+                    return None
+                return self.notices.applying(self.notices.stored(path), E.get("DSP_IMAGE_VERSION"))
+            except Exception:  # noqa: BLE001 - a notice never takes the page down
+                return None
+        path = self.data / ".notice.json"
+        return self.cached("notice", (stat_key(path), stat_key(self.settings_path)), read)
+
+    def stop_info(self, status):
+        """What the page says about stops (bin/dsp-stop): {note (the last stop was cut off, or None), hint (a stop may
+        not get the time it needs, or None), ended (while stopped: how Save and stop ended), asked (it is about to
+        begin), timeout (the stop timeout to set), unraid}. None when it cannot be told."""
+        if not self.stops:
+            return None
+        state = (status or {}).get("state")
+        try:
+            cfg = self.cfg()
+            s = self.stops.Stops(self.bk, cfg)
+            st = self.cached("stop-state", stat_key(s.path), s.state)
+            # The saves' folder changes with every autosave; one written over in place is seen after a while.
+            hint = self.cached("stop-hint", (stat_key(s.path), stat_key(cfg.saves)), lambda: s.hint(st),
+                               max_age=120) if state == "server-running" else None
+            ended = self.cached("stop-ended", (stat_key(s.last), stat_key(cfg.saves)), s.result,
+                                max_age=30) if state == "stopped" else None
+            return {"note": st["note"], "hint": hint, "ended": ended, "asked": self.stops.STOP_REQUEST.exists(),
+                    "timeout": self.cached("stop-timeout", stat_key(self.settings_path), s.timeout), "unraid": s.unraid()}
+        except Exception as err:  # noqa: BLE001 - the page works without it
+            self.refusals.log("stop-info", f"what is known about stops cannot be read: {err!r}")
+            return None
+
     def rev(self):
         cfg = self.cfg()
         keys = [stat_key(self.data / n) for n in (".world-state.json", ".world-request.json", "settings.json",
@@ -841,13 +1164,16 @@ class App:
     def state(self, auth):
         status = self.status()
         st = {"v": 1, "now": int(time.time()), "webui": self.mode, "status": status, "auth": auth,
-              "vnc": bool(status and status.get("state") in SIGN_IN_STATES)}
+              "vnc": bool(status and status.get("state") in SIGN_IN_STATES), "notice": self.notice()}
         if self.mode == "setup-only":
             st["rev"] = self.counter
+            st["versions"] = {"image": E.get("DSP_IMAGE_VERSION", "")}  # a dev build looks different
             return st
-        st.update(world=self.world_status(), players=self.players(status), port=self.port(), disk=self.disk(),
-                  versions=self.versions(), job=self.job, rev=self.rev(), speed=self.speed(status),
-                  backup=self.backup_next(status))
+        port = self.port()
+        st.update(world=self.world_status(), players=self.players(status), port=port, join_port=self.join_port(port),
+                  disk=self.disk(),
+                  versions=self.versions(), job=self.job_now(), rev=self.rev(), speed=self.speed(status),
+                  backup=self.backup_next(status), backup_skipped=self.backup_skipped(), stop=self.stop_info(status))
         return st
 
     def speed(self, status):
@@ -877,11 +1203,15 @@ class App:
 
     def speed_sampler(self):
         """Every SPEED_SAMPLE_S seconds: the game speed of the newest autosaves into the trend line, so it fills while
-        no page is open (one status read, and a few stat() calls while the game runs; headers only when one changed)."""
+        no page is open (one status read, and a few stat() calls while the game runs; headers only when one changed),
+        and the new lines of the game's log for the players list."""
         while True:
             time.sleep(SPEED_SAMPLE_S)
             try:
-                self.speed(self.status())
+                status = self.status()
+                self.speed(status)
+                if self.player_log and status and status.get("state") == "server-running":
+                    self.player_log.poll()  # keeps the log read in small steps while no page is open
             except Exception as e:  # never ends the thread; the next round tries again
                 log(f"game speed: {e}")
 
@@ -910,7 +1240,8 @@ class App:
     def wine_version(self):
         def read():
             try:
-                p = subprocess.run(["wine", "--version"], capture_output=True, text=True, timeout=10, check=False)
+                env = {k: v for k, v in os.environ.items() if k not in ("JOIN_PASSWORD", "COMMANDS_PASSWORD")}
+                p = subprocess.run(["wine", "--version"], capture_output=True, text=True, timeout=10, check=False, env=env)
                 return p.stdout.strip() or p.stderr.strip()[:200] or f"(wine --version: exit {p.returncode})"
             except (OSError, subprocess.TimeoutExpired) as e:
                 return f"(not found: {e.__class__.__name__})"
@@ -1017,6 +1348,8 @@ class App:
         add("memory", memory)
         add("cpus", cpus)
         add("uptime", uptime)
+        if self.bk.env_wins(E):
+            add("set by variables (ENV_WINS=on)", lambda: ", ".join(self.bk.fixed_names(E)) or "none")
         return "\n".join(lines) + "\n"
 
     def bundle_settings(self):
@@ -1047,7 +1380,7 @@ class App:
         return None
 
     def secret_values(self):
-        """The secret values the settings and nebula.cfg hold (4 characters or more), as bytes, longest first: they
+        """The secret values the settings, nebula.cfg and the variables hold (4 characters or more), as bytes, longest first: they
         are cut out of every log in the bundle, should a line ever show one."""
         vals = set()
 
@@ -1073,6 +1406,7 @@ class App:
                 m = CFG_LINE.match(line)
                 if m and secret_name(m.group(2)):
                     vals.add(m.group(4).strip())
+        vals.update(self.bk.mp_secrets(E))
         return sorted({v.encode("utf-8", "replace") for v in vals if len(v.strip()) >= 4}, key=len, reverse=True)
 
     def bundle_logs(self):
@@ -1223,9 +1557,9 @@ class App:
 
     # -- jobs
 
-    def start_job(self, kind, label, argv, stdin=None):
-        """A long action as a dsp-backup process; its JSON answer lands in JOBS_DIR. Returns the job, or None when
-        one is running."""
+    def start_job(self, kind, label, argv, stdin=None, **more):
+        """A long action as a dsp-backup process; its JSON answer lands in JOBS_DIR. Returns the job (with MORE in
+        it), or None when one is running."""
         with self.job_lock:
             if self.job and self.job.get("running"):
                 return None
@@ -1234,8 +1568,9 @@ class App:
             JOBS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             out = JOBS_DIR / f"job-{jid}.json"
             with open(out, "w") as f:
+                self.job_progress = JOBS_DIR / f"progress-{jid}.json"
                 proc = subprocess.Popen([BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                                        stdout=f, stderr=None)
+                                        stdout=f, stderr=None, env={**os.environ, "DSP_JOB_PROGRESS": str(self.job_progress)})
             if stdin:
                 try:
                     proc.stdin.write(stdin.encode())
@@ -1243,7 +1578,7 @@ class App:
                 except OSError:
                     pass
             job = {"id": jid, "kind": kind, "label": label, "started": int(time.time()), "running": True,
-                   "cancellable": kind in CANCELLABLE}
+                   "cancellable": kind in CANCELLABLE, **more}
             self.job = job
             self.job_proc = proc
         threading.Thread(target=self.wait_job, args=(job, proc, out), daemon=True).start()
@@ -1259,16 +1594,34 @@ class App:
         except (OSError, ValueError):
             result = {"ok": False, "error": "io", "message": f"dsp-backup gave no answer (exit {rc}); the container "
                                                              "log says why"}
-        try:
-            out.unlink()
-        except OSError:
-            pass
+        for p in (out, *out.parent.glob(f"progress-{job['id']}.json*")):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        self.changed()  # before the end shows: a list read after it never comes from before it
         done = dict(job, running=False, finished=int(time.time()), exit=rc, result=result)
         with self.job_lock:
             if self.job is job:
                 self.job = done
         log(f"job {job['kind']} {job['label']} -> " + ("ok" if rc == 0 else str(result.get("error") or rc)))
         self.changed()
+
+    def job_now(self):
+        """The job for the page; a running one with how far it is (progress), when it tells."""
+        job = self.job
+        if job and job.get("running") and self.job_progress:
+            try:
+                return {**job, "progress": json.loads(self.job_progress.read_text())}
+            except (OSError, ValueError):
+                pass
+        return job
+
+    def end_move(self):
+        """dsp-web ends: a move of old backups stops too, at its next safe point (nobody could stop it from the page)."""
+        with self.job_lock:
+            if self.job and self.job.get("running") and self.job.get("kind") == "move":
+                self.job_proc.terminate()
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -1476,7 +1829,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/websockify":
             return self.relay()
         if path == "/api/state":
-            return self.send_json(200, self.app.state(self.auth()))
+            st = self.app.state(self.auth())
+            if st.get("players") and not self.readable():
+                st["players"].pop("list", None)  # names are for those who may read the lists; the count is not one
+            return self.send_json(200, st)
         if not setup_only and path.startswith("/api/"):
             self.need_readable()
             app = self.app
@@ -1488,7 +1844,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, **app.cached("worlds", app.counter, worlds, max_age=5)})
             if path == "/api/backups":
                 return self.send_json(200, {"ok": True, **app.cached("backups", app.counter,
-                                                                     lambda: app.worlds().backups(), max_age=15)})
+                                                                     lambda: with_epoch(app.worlds().backups()), max_age=15)})
             if path == "/api/import":
                 return self.send_json(200, {"ok": True, **app.cached("import", app.counter, lambda: app.worlds().scan(),
                                                                      max_age=5)})
@@ -1609,15 +1965,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise Refuse(401, "pin-required", READONLY_TEXT["pin"])
             raise Refuse(403, why, READONLY_TEXT[why])
 
-    def need_readable(self):
+    def readable(self):
         """The lists: for a home-network Host name (as changes without a PIN), or with a session. A web site that
         resolves its own name to this server (DNS rebinding) cannot read them."""
         if host_is_local(split_host(self.headers.get("Host"))[0]):
-            return
+            return True
         a = self.auth()
-        if a["pin_set"] and a["authed"]:
-            return
-        raise Refuse(403, "host", READONLY_TEXT["host"])
+        return a["pin_set"] and a["authed"]
+
+    def need_readable(self):
+        if not self.readable():
+            raise Refuse(403, "host", READONLY_TEXT["host"])
 
     def origin_ok(self):
         origin, host = self.headers.get("Origin"), self.headers.get("Host")
@@ -1670,10 +2028,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         "/api/backups/now": ("backup", set()),
         "/api/backups/restore": ("restore", {"backup", "mode", "id", "name", "when", "force"}),
         "/api/backups/verify": ("verify", {"backup"}),
+        "/api/backups/move": ("move", set()),
         "/api/settings": ("settings", {"set", "reset"}),
         "/api/pin": ("pin", {"current", "new", "remove"}),
         "/api/multiplayer": ("multiplayer", {"set"}),
         "/api/restart": ("restart", {"when"}),
+        "/api/stop": ("stop", set()),
+        "/api/start": ("start", set()),
+        "/api/stop/dismiss": ("stop-dismiss", set()),
+        "/api/stop/time-set": ("stop-time-set", set()),
         "/api/job/dismiss": ("job-dismiss", {"id"}),
         "/api/job/cancel": ("job-cancel", {"id"}),
     }
@@ -1912,17 +2275,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Refuse(400, "bad-request", "Not a backup name.", field="backup")
         return v
 
-    def run_quick(self, action, target, argv, stdin=None):
+    def run_quick(self, action, target, argv, stdin=None, cmd=None):
+        """ARGV with dsp-backup, or with CMD (dsp-stop)."""
+        name = "dsp-stop" if cmd else "dsp-backup"
         if not self.app.quick.acquire(blocking=False):
             raise Refuse(409, "busy", "Another change is under way; try again in a moment.")
         try:
             try:
-                p = run_backup(argv, stdin)
+                p = run_backup(argv, stdin, cmd)
             except subprocess.TimeoutExpired:
                 log(f"{self.ip} {action} {shown(target) or '-'} -> timeout")
                 raise Refuse(504, "timeout", "That took too long; the container log says what happened.")
             except OSError as err:
-                raise Refuse(500, "io", f"could not run dsp-backup: {err.strerror or err}")
+                raise Refuse(500, "io", f"could not run {name}: {err.strerror or err}")
         finally:
             self.app.quick.release()
             self.app.changed()
@@ -1931,25 +2296,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(result, dict):
                 raise ValueError
         except ValueError:
-            result = {"ok": False, "error": "io", "message": f"dsp-backup gave no answer (exit {p.returncode}); the "
+            result = {"ok": False, "error": "io", "message": f"{name} gave no answer (exit {p.returncode}); the "
                                                              "container log says why"}
         ok = p.returncode == 0 and result.get("ok") is True
         if not ok and result.get("ok") is not False:
-            result = {"ok": False, "error": "io", "message": f"dsp-backup failed (exit {p.returncode})"}
+            result = {"ok": False, "error": "io", "message": f"{name} failed (exit {p.returncode})"}
         status = 200 if ok else ERR_STATUS.get(result.get("error"), 500)
         log(f"{self.ip} {action} {shown(target) or '-'} -> " + ("ok" if ok else shown(result.get("error"))))
         self.send_json(status, result)
         return ok, result
 
-    def run_job(self, kind, label, argv, stdin=None):
-        job = self.app.start_job(kind, label, argv, stdin)
+    def run_job(self, kind, label, argv, stdin=None, **more):
+        job = self.app.start_job(kind, label, argv, stdin, **more)
         if job is None:
             log(f"{self.ip} {kind} {shown(label)} -> job-running")
             raise Refuse(409, "job-running", "Another long action is running; wait until it is done.")
         log(f"{self.ip} {kind} {shown(label)} -> started")
         self.send_json(202, {"ok": True, "job": job})
 
+    def not_while_stopping(self):
+        """A switch asked for while Save and stop still saves would start the server again right after it."""
+        if (self.app.status() or {}).get("state") == "stopping":
+            raise Refuse(409, "busy", "The server is stopping; wait until it has stopped.")
+
     def act_load(self, body):
+        self.not_while_stopping()
         wid = self.want_id(body)
         when = self.want_choice(body, "when", ("idle", "now"), "idle")
         force = self.want_flag(body, "force")
@@ -1999,6 +2370,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         display = self.want_text(body, "display")
         mismatch = self.want_flag(body, "allow_server_mismatch")
         load = self.want_choice(body, "load", ("no", "idle", "now"), "no")
+        if load != "no":
+            self.not_while_stopping()
         force = self.want_flag(body, "force")
         argv = ["world", "import", name, f"--source={source}"]
         argv += [f"--id={wid}"] if wid else []
@@ -2006,7 +2379,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         argv += ["--allow-server-mismatch"] if mismatch else []
         if load != "no":
             argv += ["--load"] + (["--now"] + (["--force"] if force else []) if load == "now" else [])
-        self.run_job("import", name, argv + ["--by", "web", "--json"])
+        # The page shows the import where the save's row was: which one, and under what id.
+        self.run_job("import", name, argv + ["--by", "web", "--json"], source=source, save=wid or "")
 
     def act_backup(self, body):
         self.run_job("backup", "now", ["now", "manual", "--json"])
@@ -2020,6 +2394,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             argv = ["world", "restore", backup, "--new"] + ([f"--id={wid}"] if wid else []) + (
                 [f"--name={name}"] if name else [])
         else:
+            self.not_while_stopping()
             when = self.want_choice(body, "when", ("idle", "now"), "idle")
             force = self.want_flag(body, "force")
             argv = ["world", "restore", backup, "--over", "--by", "web"]
@@ -2030,6 +2405,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def act_verify(self, body):
         backup = self.want_backup(body)
         self.run_job("verify", backup, ["world", "verify", backup, "--json"])
+
+    def act_move(self, body):
+        """The backups left in the old folder go to the one in use. dsp-backup checks everything itself."""
+        self.run_job("move", "now", ["world", "move-backups", "--json"])
 
     def act_settings(self, body):
         payload = {"set": body.get("set", {}), "reset": body.get("reset", [])}
@@ -2052,8 +2431,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def act_restart(self, body):
         when = self.want_choice(body, "when", ("idle", "now", "cancel"), "idle")
+        if when != "cancel" and (self.app.status() or {}).get("state") in ("stopping", "stopped"):
+            raise Refuse(409, "refused", "The server is stopped; the settings apply when it starts.")
         self.run_quick("restart", when, ["restart", "--by", "web"] + ({"now": ["--now"], "cancel": ["--cancel"]}
                                                                       .get(when, [])) + ["--json"])
+
+    def act_stop(self, body):
+        """Save and stop. dsp-stop checks that there is something to save and no other step under way; an import or a
+        restore is known only here: it may load a save when it is done, which would start the server again."""
+        job = self.app.job
+        if job and job.get("running") and job.get("kind") in ("import", "restore"):
+            raise Refuse(409, "job-running", "An import or a restore is running; wait until it is done.")
+        self.run_quick("stop", "", ["save", "--by", "web", "--json"], cmd=STOP_CMD)
+
+    def act_start(self, body):
+        self.run_quick("start", "", ["start", "--by", "web", "--json"], cmd=STOP_CMD)
+
+    def act_stop_dismiss(self, body):
+        self.run_quick("stop-dismiss", "", ["dismiss", "--json"], cmd=STOP_CMD)
+
+    def act_stop_time_set(self, body):
+        self.run_quick("stop-time-set", "", ["time-set", "--json"], cmd=STOP_CMD)
 
     def act_pin(self, body):
         try:
@@ -2093,8 +2491,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_json(200, result, (("Set-Cookie", cookie),))
 
     def act_job_cancel(self, body):
-        """Stops a backup or a verify (SIGTERM: the partial file is removed). Import and restore move files, so
-        they are never stopped halfway from here."""
+        """Stops a backup, a verify or a move of old backups (SIGTERM: the partial file is removed; a move ends with
+        every backup whole). Import and restore move files, so they are never stopped halfway from here."""
         jid = body.get("id")
         app = self.app
         with app.job_lock:
@@ -2102,7 +2500,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not job or job.get("id") != jid or not job.get("running"):
                 raise Refuse(404, "not-found", "No such running job.")
             if job.get("kind") not in CANCELLABLE:
-                raise Refuse(409, "refused", "Only a backup or a verify can be stopped.")
+                raise Refuse(409, "refused", "Only a backup, a check or a move of old backups can be stopped.")
             try:
                 proc.terminate()
             except OSError:
@@ -2169,9 +2567,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
 
-def run_backup(argv, stdin=None):
-    """A quick dsp-backup command. Past QUICK_TIMEOUT: SIGTERM, 5 s to end, then SIGKILL; TimeoutExpired."""
-    p = subprocess.Popen([BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+def run_backup(argv, stdin=None, cmd=None):
+    """A quick dsp-backup command (CMD: another program's). Past QUICK_TIMEOUT: SIGTERM, 5 s to end, then SIGKILL; TimeoutExpired."""
+    p = subprocess.Popen([cmd or BACKUP_CMD, *argv], stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=None, text=True)
     try:
         out, _ = p.communicate(stdin, timeout=QUICK_TIMEOUT)
@@ -2256,6 +2654,7 @@ def main(argv):
     except KeyboardInterrupt:
         pass
     finally:
+        app.end_move()
         server.server_close()
     return 0
 

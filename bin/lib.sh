@@ -195,7 +195,7 @@ status_step() {
     update-check|backup|waiting-for-nebula) echo update ;;
     game-download|game-move|game-update) echo game ;;
     mods) echo mods ;;
-    server-starting|server-loading|rolled-back|switching|needs-attention) echo server-start ;;
+    server-starting|server-loading|rolled-back|switching|needs-attention|stopping|stopped) echo server-start ;;
     server-running) echo server-running ;;
     *) return 1 ;;
   esac
@@ -337,7 +337,8 @@ steam_login_needed() {
   steam_shutdown
   hold_then_exit 78
 }
-# The first-run setup cannot go on. One message (also on the setup page), Steam closed, the same wait, exit 1.
+# The first-run setup cannot go on, or the start (the join password asked for cannot be used). One message (also on the
+# setup page), Steam closed, the same wait, exit 1.
 setup_failed() {
   log "ERROR: $*" >&2
   login_status failed "$*"
@@ -372,13 +373,56 @@ content_log_app() {
 # ("update started : download 0/D, ..., stage 0/S") and the space the download folder uses so far.
 # Empty until Steam has logged the totals.
 game_progress() {
-  local used_kb="${1:-0}" totals dl stage pct
-  totals="$(content_log_app | sed -n 's|.* update started : download [0-9]*/\([0-9]*\),.* stage [0-9]*/\([0-9]*\).*|\1 \2|p' | tail -n 1)"
-  [[ -n "$totals" ]] || return 0
-  read -r dl stage <<<"$totals"
-  ((stage > 0)) || return 0
+  local used_kb="${1:-0}" dl stage pct
+  read -r dl stage <<<"$(game_totals)"
+  ((${stage:-0} > 0)) || return 0
   pct=$((used_kb * 1024 * 100 / stage)); ((pct <= 99)) || pct=99
   echo "$pct% of $(bytes_gb "$dl") GB"
+}
+# game_totals: "D S" from that line: what Steam downloads (packed) and what it becomes on disk, in bytes.
+game_totals() {
+  content_log_app | sed -n 's|.* update started : download [0-9]*/\([0-9]*\),.* stage [0-9]*/\([0-9]*\).*|\1 \2|p' | tail -n 1
+}
+# game_speed USED_KB NOW_MS: how fast the game downloads. Steam logs no speed, so it is worked out from how the
+# download folder grew over the last 15 seconds, as the packed bytes that came over the line (D/S of what was
+# written). Sets SPEED_TEXT (" · 240 Mbps · about 40 s left"; empty until there are two readings). Keeps its readings
+# in SPEED_KB and SPEED_MS, so it is called without a subshell. game_speed with no argument forgets them.
+SPEED_KB=(); SPEED_MS=(); SPEED_TEXT=""
+game_speed() {
+  local used="${1:-}" now="${2:-0}" dl stage ms bps left n
+  SPEED_TEXT=""
+  n=${#SPEED_KB[@]}
+  if [[ -z "$used" ]] || ((n > 0 && used < SPEED_KB[n - 1])); then SPEED_KB=(); SPEED_MS=(); fi
+  [[ -n "$used" ]] || return 0
+  SPEED_KB+=("$used"); SPEED_MS+=("$now")
+  while ((${#SPEED_MS[@]} > 2 && now - SPEED_MS[1] >= 15000)); do SPEED_KB=("${SPEED_KB[@]:1}"); SPEED_MS=("${SPEED_MS[@]:1}"); done
+  ms=$((now - SPEED_MS[0]))
+  read -r dl stage <<<"$(game_totals)"
+  ((${stage:-0} > 0 && ms >= 1000)) || return 0
+  bps=$(((used - SPEED_KB[0]) * 1024 * 8 * 1000 / ms * (dl / 1000) / (stage / 1000 + 1)))
+  SPEED_TEXT=" · $(speed_text "$bps")"
+  ((bps > 0)) || return 0
+  left=$(((stage - used * 1024) * (dl / 1000) / (stage / 1000 + 1) * 8 / bps))
+  if ((left >= 5)); then SPEED_TEXT+=" · about $(left_text "$left") left"; fi
+}
+# speed_text BITS_PER_SECOND: "2.4 Gbps", "240 Mbps", "7.5 Mbps".
+speed_text() { awk -v b="$1" 'BEGIN { m = b / 1e6; if (m >= 999.5) printf "%.1f Gbps", m / 1000; else if (m >= 9.95 || m == 0) printf "%.0f Mbps", m; else printf "%.1f Mbps", m }'; }
+# left_text SECONDS: a rough time: "40 s" (in tens), "12 min", "1 h 20 min".
+left_text() {
+  local s="$1" m
+  if ((s < 95)); then s=$(((s + 5) / 10 * 10)); echo "$((s < 10 ? 10 : s)) s"; return; fi
+  m=$(((s + 30) / 60))
+  if ((m < 60)); then echo "$m min"; else echo "$((m / 60)) h $((m % 60)) min"; fi
+}
+# bytes_text BYTES: "1.2 GB", "130 MB" or "40 kB", as dsp-backup writes sizes.
+bytes_text() { awk -v b="$1" 'BEGIN { if (b >= 1e9) printf "%.1f GB", b / 1e9; else if (b >= 1e6) printf "%.0f MB", b / 1e6; else printf "%.0f kB", b / 1e3 }'; }
+# load_text SAVE FILE BYTES: the save that loads now, in words: "golden-lantern (_lastexit_, 130 MB)". FILE is left out
+# when it is empty or named like the save, the size when it is not known.
+load_text() {
+  local name="${1:-$2}" facts=""
+  if [[ -n "$2" && "$2" != "$name" ]]; then facts="$2"; fi
+  if [[ -n "${3:-}" ]]; then facts+="${facts:+, }$(bytes_text "$3")"; fi
+  printf '%s' "$name${facts:+ ($facts)}"
 }
 bytes_gb() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1e9 }'; }
 # What Steam is doing with the app right now, from the same log: Downloading, Verifying, Committing, ... or empty.
@@ -447,17 +491,32 @@ cpu_list_count() {
   IFS=, read -ra parts <<<"${1//[[:space:]]/}"
   for part in "${parts[@]}"; do
     [[ "$part" =~ ^([0-9]+)(-([0-9]+))?$ ]] || continue
-    lo="${BASH_REMATCH[1]}"; hi="${BASH_REMATCH[3]:-$lo}"
+    lo=$((10#${BASH_REMATCH[1]})); hi=$((10#${BASH_REMATCH[3]:-$lo}))
     ((hi >= lo)) && ((n += hi - lo + 1))
   done
   echo "$n"
 }
+# The container's cpu set as a list like "0-3,8-11": cgroup v2, then v1, else the cpus this script may run on.
+cpus_set() {
+  local root="${DSP_CGROUP_ROOT:-/sys/fs/cgroup}" f set=""
+  for f in "$root/cpuset.cpus.effective" "$root/cpuset/cpuset.effective_cpus"; do
+    if [[ -r "$f" ]]; then set="$(tr -d '[:space:]' <"$f")"; break; fi
+  done
+  # Not Cpus_allowed_list in /proc/self/status: it also names cpus that this machine does not have.
+  [[ -n "$set" ]] || set="$(python -IS -c 'import os; print(*sorted(os.sched_getaffinity(0)), sep=",")' 2>/dev/null)" || true
+  echo "$set"
+}
+# The cpus the host keeps isolated (isolcpus; Unraid: CPU Isolation), as such a list; usually none. Linux spreads no threads
+# over them: whatever is started on one stays there, with all its threads.
+cpus_isolated() {
+  local list=""
+  { list="$(tr -d '[:space:]' <"${DSP_CPU_SYS:-/sys/devices/system/cpu}/isolated")"; } 2>/dev/null || true
+  [[ ! "$list" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || echo "$list"
+}
 # Cpus this container may use: the smaller of its cpu set and its cpu quota (rounded up). Cgroup v2, then v1.
 cpus_allowed() {
-  local root="${DSP_CGROUP_ROOT:-/sys/fs/cgroup}" set=0 quota=0 q p f
-  for f in "$root/cpuset.cpus.effective" "$root/cpuset/cpuset.effective_cpus"; do
-    if [[ -r "$f" ]]; then set="$(cpu_list_count "$(<"$f")")"; break; fi
-  done
+  local root="${DSP_CGROUP_ROOT:-/sys/fs/cgroup}" set quota=0 q p
+  set="$(cpu_list_count "$(cpus_set)")"
   ((set > 0)) || set="$(nproc)"
   if [[ -r "$root/cpu.max" ]]; then read -r q p <"$root/cpu.max" || true
   elif [[ -r "$root/cpu/cpu.cfs_quota_us" ]]; then q="$(<"$root/cpu/cpu.cfs_quota_us")"; p="$(<"$root/cpu/cpu.cfs_period_us")"
@@ -472,17 +531,68 @@ cpus_host() {
   ((n > 0)) || n="$(nproc --all)"
   echo "$n"
 }
+# cpus_pick WORKERS: for the setting "cpus:LIST" (CPU cores: Manual) the cpus of LIST this container may use, as "0,1,8,9",
+# without those the host keeps isolated; cpus_pick WORKERS isolated: only those.
+# Nothing when none of them is left, or the list is not one (cpu_list in dsp-backup has the same rules).
+cpus_pick() {
+  local list="${1#*:}" kind="${2:-}" part i; local -A want=() kinds=(); local -a parts out=()
+  [[ ! "$list" =~ [0-9][[:space:]]+[0-9] ]] || return 0
+  list="${list//[[:space:]]/}"
+  [[ "$list" =~ ^[0-9]{1,4}(-[0-9]{1,4})?(,[0-9]{1,4}(-[0-9]{1,4})?)*$ ]] || return 0
+  IFS=, read -ra parts <<<"$list"
+  for part in "${parts[@]}"; do
+    ((10#${part%-*} <= 10#${part#*-})) || return 0
+    for ((i = 10#${part%-*}; i <= 10#${part#*-}; i++)); do want[$i]=1; done
+  done
+  IFS=, read -ra parts <<<"$(cpus_isolated)"
+  for part in "${parts[@]}"; do
+    for ((i = 10#${part%-*}; i <= 10#${part#*-}; i++)); do kinds[$i]=isolated; done
+  done
+  IFS=, read -ra parts <<<"$(cpus_set)"
+  for part in "${parts[@]}"; do
+    for ((i = 10#${part%-*}; i <= 10#${part#*-}; i++)); do
+      if [[ -n "${want[$i]:-}" && "${kinds[$i]:-}" == "$kind" ]]; then out+=("$i"); fi
+    done
+  done
+  (IFS=,; echo "${out[*]}")
+}
+# cpus_hold CPUS PID (in the background): keeps all Windows programs (their command line names an .exe: the game, Steam, Wine's
+# own) and the wineserver on CPUS while the game (PID) runs. The game asks for all cpus for each of its threads when they
+# start (SetThreadGroupAffinity), and Wine grants it whatever the process was started with; so do a few threads of Steam's
+# (Mesa's shader cache). Not `taskset -a`: it stops at the first thread that ends while it goes through them.
+cpus_hold() {
+  exec python -IS -c 'import os, re, sys, time
+cpus, every, game = {int(n) for n in sys.argv[1].split(",")}, float(sys.argv[2]), sys.argv[3]
+proc = sys.argv[4]
+windows = re.compile(rb"\.exe\b|^([^\0]*/)?wineserver", re.I)
+while os.path.exists(f"{proc}/{game}"):
+    for pid in filter(str.isdigit, os.listdir(proc)):
+        try:
+            with open(f"{proc}/{pid}/cmdline", "rb") as f:
+                if pid != game and not windows.search(f.read()):
+                    continue
+            threads = os.listdir(f"{proc}/{pid}/task")
+        except OSError:
+            continue  # it has just ended
+        for t in threads:
+            try:
+                os.sched_setaffinity(int(t), cpus)
+            except OSError:
+                pass  # so has this one
+    time.sleep(every)' "$1" "${DSP_CPUS_HOLD_EVERY:-2}" "$2" "${DSP_PROC:-/proc}"
+}
 # workers_pick WORKERS ALLOWED_CPUS HOST_CPUS: prints the value for the game's "parallel thread count" option
 # (0 = the game's own automatic count, 1 = no worker threads, N >= 2 = N workers), or "game" to change nothing.
 # Returns 1 for a value it does not know.
 #   auto: 3 or more cpus -> cpus minus 1 (the main thread needs one too); 2 cpus -> 2 (the game cannot run
 #         exactly one worker); 1 cpu -> 1 (no workers).
+#   cpus:LIST: the same rule, ALLOWED_CPUS being how many of LIST can be used (cpus_pick).
 #   Never more than host cpus minus 1: the game drops a higher value and goes back to its automatic count.
 workers_pick() {
   local want="${1,,}" cpus="$2" host="$3" n max
   case "$want" in
     game) echo game; return 0 ;;
-    auto) if ((cpus >= 3)); then n=$((cpus - 1)); elif ((cpus == 2)); then n=2; else n=1; fi ;;
+    auto | cpus:*) if ((cpus >= 3)); then n=$((cpus - 1)); elif ((cpus == 2)); then n=2; else n=1; fi ;;
     *) [[ "$want" =~ ^[0-9]{1,3}$ ]] || return 1; n=$((10#$want)) ;;
   esac
   max=$((host > 1 ? host - 1 : 0))

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline checks for bin/lib.sh and firstrun.sh: worker thread choice, cpu counting, options.xml edit, Steam
+# Offline checks for bin/lib.sh and firstrun.sh: the CPU cores and worker threads, options.xml edit, Steam
 # sign-in state (also across a log Steam has moved aside), the offline flags in loginusers.vdf, game version and
 # version pair, Steam's app record, download progress, moving the game, mod list, and the first-run failure paths
 # under set -euo pipefail (a fresh Steam folder, no Steam installer, Steam gone before a sign-in).
@@ -26,6 +26,7 @@ eq "list single" 1 "$(cpu_list_count 5)"
 eq "list newline" 16 "$(cpu_list_count $'8-15,24-31\n')"
 eq "list empty" 0 "$(cpu_list_count '')"
 eq "list junk" 0 "$(cpu_list_count 'abc')"
+eq "list with zeros in front" 3 "$(cpu_list_count '08-09,010')"
 
 # --- cpus the container may use
 cg="$tmp/cg"; mkdir -p "$cg"
@@ -44,8 +45,42 @@ echo 0-5 >"$cg/cpuset/cpuset.effective_cpus"; echo -1 >"$cg/cpu/cpu.cfs_quota_us
 eq "v1 no quota" 6 "$(cpus_allowed)"
 echo 300000 >"$cg/cpu/cpu.cfs_quota_us"
 eq "v1 quota" 3 "$(cpus_allowed)"
+eq "cpu set v1" 0-5 "$(cpus_set)"
+# The setting cpus:LIST: what of LIST the container may use, in order and each once; nothing for what is no list.
+eq "pick v1" 4,5 "$(cpus_pick cpus:4-7)"
 rm -r "$cg/cpuset" "$cg/cpu"
 eq "no cgroup files" "$(nproc)" "$(cpus_allowed)"
+own="$(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0)), sep=",")')"
+eq "cpu set without cgroup files: what this process may use" "$own" "$(cpus_set)"
+: >"$cg/cpuset.cpus.effective"
+eq "cpu set from an empty file: the same" "$own" "$(cpus_set)"
+# Cpus_allowed_list also names cpus that the machine does not have (here 1000 more).
+eq "cpu set without cgroup files: only cpus there are" "$own $(nproc)" "$(sed() { echo 0-1023; }; echo "$(cpus_set) $(cpus_allowed)")"
+echo 0-3,16-19 >"$cg/cpuset.cpus.effective"
+eq "cpu set v2" 0-3,16-19 "$(cpus_set)"
+eq "pick all" 0,1,16,17 "$(cpus_pick cpus:0-1,16-17)"
+eq "pick some" 2,3 "$(cpus_pick cpus:2-15)"
+eq "pick unsorted, twice, capitals, spaces" 0,1,2,17 "$(cpus_pick 'CPUS: 17, 1-2 ,0-2')"
+eq "pick zeros in front" 1,2,3 "$(cpus_pick cpus:01-08)"
+eq "pick a very large range" 0,1,2,3,16,17,18,19 "$(cpus_pick cpus:0-9999)"
+for bad in cpus:4-15 cpus:20 cpus: 'cpus:,' 'cpus:0,' cpus:3-0 cpus:0-3,2-1 cpus:0-10000 cpus:-1 cpus:a cpus:0x1 'cpus:0 1' 'cpus:$(id)' 'cpus:want[0]'; do
+  eq "pick nothing: $bad" "" "$(cpus_pick "$bad")"
+done
+# The cpus the host keeps isolated (Linux spreads no threads over them) are left out, and told apart from those not allowed.
+export DSP_CPU_SYS="$tmp/sys"; mkdir "$DSP_CPU_SYS"
+eq "isolated: no such file" "" "$(cpus_isolated 2>&1)"
+eq "pick with no such file" "2,3|" "$(cpus_pick cpus:2-15)|$(cpus_pick cpus:2-15 isolated)"
+for t in "" "(null)" "1-" "a"; do
+  echo "$t" >"$DSP_CPU_SYS/isolated"
+  eq "isolated: '$t' is none" "|2,3|" "$(cpus_isolated)|$(cpus_pick cpus:2-15)|$(cpus_pick cpus:2-15 isolated)"
+done
+echo 2-9,17 >"$DSP_CPU_SYS/isolated"
+eq "pick without the isolated ones" "0,1,16|2,3,17" "$(cpus_pick cpus:0-7,16-17)|$(cpus_pick cpus:0-7,16-17 isolated)"
+eq "pick: only isolated ones" "|2,3" "$(cpus_pick cpus:2-3)|$(cpus_pick cpus:2-3 isolated)"
+eq "pick: no list, nothing isolated of it" "|" "$(cpus_pick cpus:3-2)|$(cpus_pick cpus:3-2 isolated)"
+eq "isolated cpus count for Auto as before" 8 "$(cpus_allowed)"
+echo >"$DSP_CPU_SYS/isolated"
+rm "$cg/cpuset.cpus.effective"
 echo 0-31 >"$tmp/online"
 eq "host cpus" 32 "$(DSP_CPU_ONLINE="$tmp/online" cpus_host)"
 eq "host cpus fallback" "$(nproc --all)" "$(DSP_CPU_ONLINE="$tmp/none" cpus_host)"
@@ -60,6 +95,7 @@ eq "auto whole host" 31 "$(workers_pick auto 32 32)"
 eq "auto capital" 3 "$(workers_pick AUTO 4 32)"
 eq "auto host 2" 1 "$(workers_pick auto 2 2)"
 eq "auto host 1" 0 "$(workers_pick auto 1 1)"
+eq "chosen cores: as auto, of that many" "7 2 1 3" "$(workers_pick cpus:0-3,16-19 8 32) $(workers_pick cpus:0,16 2 32) $(workers_pick CPUS:5 1 32) $(workers_pick cpus:0-3 4 4)"
 eq "game" game "$(workers_pick game 4 32)"
 eq "number" 5 "$(workers_pick 5 4 32)"
 eq "number 0" 0 "$(workers_pick 0 4 32)"
@@ -108,6 +144,155 @@ echo '<Options><Gameplay>' >"$x"
 if options_set_workers "$x" 3 2>/dev/null; then eq "broken xml" refused accepted; else eq "broken xml" refused refused; fi
 eq "broken xml left alone" '<Options><Gameplay>' "$(<"$x")"
 if options_set_workers "$tmp/missing.xml" 3; then eq "missing file" refused accepted; else eq "missing file" refused refused; fi
+
+# --- CPU cores (Manual): server.sh's part with it, run as it is, with a taskset that only writes down what it is asked
+cores="$tmp/cores"; mkdir -p "$cores/bin" "$cores/cg" "$cores/docs"
+printf '#!/bin/sh\necho "taskset $*" >>"%s/calls"\nexit "${TASKSET_RC:-0}"\n' "$cores" >"$cores/bin/taskset"
+chmod +x "$cores/bin/taskset"
+cores_block="$(sed -n '/^workers="\${DSP_CFG_WORKERS-/,/^# From here on Steam may run/p' "$here/../bin/server.sh")"
+cores_run() {  # cores_run WORKERS [CPU SET] [QUOTA] [ISOLATED]: the log, what taskset was asked, then "PINNED|its mark for the next run|worker threads"
+  rm -f "$cores/calls" "$cores/cg/"*; echo '<Options />' >"$cores/docs/options.xml"; echo "${4:-}" >"$DSP_CPU_SYS/isolated"
+  echo "${2:-0-31}" >"$cores/cg/cpuset.cpus.effective"; echo "${3:-max} 100000" >"$cores/cg/cpu.max"; echo 0-31 >"$cores/online"
+  ( set -euo pipefail
+    export PATH="$cores/bin:$PATH" DSP_CGROUP_ROOT="$cores/cg" DSP_CPU_ONLINE="$cores/online"
+    docs="$cores/docs"; WORKERS_DEFAULT=auto; DSP_CFG_WORKERS="$1"
+    log() { echo "$*"; }; die() { echo "die: $*"; exit 1; }
+    eval "$cores_block"
+    if [[ -f "$cores/calls" ]]; then sed "s/ $$\$/ SELF/" "$cores/calls"; fi
+    echo "$pinned|$(env | sed -n 's/^DSP_CPUS_PINNED=//p')|$(count_in "$docs/options.xml")" ) 2>&1 | paste -sd'~'
+}
+eq "cores: Auto touches nothing" "Workers: 31 worker threads (worker threads: auto; this container may use 32 of 32 host cpus)~||1 31" "$(cores_run "")"
+eq "cores: the chosen ones" "CPU cores: the game and Steam run on the 8 CPU threads chosen in the settings (0,1,2,3,16,17,18,19)~Workers: 7 worker threads (worker threads: cpus:0-3,16-19; this container may use 32 of 32 host cpus)~taskset -cp 0,1,2,3,16,17,18,19 SELF~0,1,2,3,16,17,18,19|1|1 7" \
+  "$(cores_run cpus:0-3,16-19)"
+eq "cores: some of them allowed" "CPU cores: the game and Steam run on the 4 CPU threads chosen in the settings (2,3,18,19)~WARNING: CPU cores: this container may not use all of the chosen ones (0-3,16-19): its CPU pinning leaves some out, or this CPU does not have them~Workers: 3 worker threads (worker threads: cpus:0-3,16-19; this container may use 8 of 32 host cpus)~taskset -cp 2,3,18,19 SELF~2,3,18,19|1|1 3" \
+  "$(cores_run cpus:0-3,16-19 2-5,18-21)"
+none="WARNING: CPU cores: this container may use none of the chosen CPU threads (0-3), so Auto applies. Choose again: Settings > Game > CPU cores (without the WebUI: WORKERS)~Workers: 7 worker threads (worker threads: auto; this container may use 8 of 32 host cpus)~"
+eq "cores: none of them allowed, then Auto" "${none}||1 7" "$(cores_run cpus:0-3 8-15)"
+eq "cores: taskset fails, then Auto" "${none}taskset -cp 0,1,2,3 SELF~||1 7" "$(TASKSET_RC=1 cores_run cpus:0-3 0-7)"
+eq "cores: a cpu quota below them counts for the worker threads" "CPU cores: the game and Steam run on the 8 CPU threads chosen in the settings (0,1,2,3,4,5,6,7)~Workers: 2 worker threads (worker threads: cpus:0-7; this container may use 3 of 32 host cpus)~taskset -cp 0,1,2,3,4,5,6,7 SELF~0,1,2,3,4,5,6,7|1|1 2" \
+  "$(cores_run cpus:0-7 0-15 250000)"
+eq "cores: a quota above them does not" "1 3" "$(cores_run cpus:0-3 0-15 800000 | sed 's/.*|//')"
+eq "cores: one CPU thread, no workers" "CPU cores: the game and Steam run on the 1 CPU thread chosen in the settings (5)~Workers: no worker threads (main thread only) (worker threads: cpus:5; this container may use 32 of 32 host cpus)~taskset -cp 5 SELF~5|1|1 1" \
+  "$(cores_run cpus:5)"
+# Isolated ones: never moved onto one, or all of Steam and the game would stay on it, also in the next run with Auto (the mark).
+iso() { echo "WARNING: CPU cores: isolated on the host, so left out: $1 (Unraid: Settings > CPU Pinning > CPU Isolation)"; }
+eq "cores: half of them isolated" "CPU cores: the game and Steam run on the 2 CPU threads chosen in the settings (2,3)~$(iso 4,5)~Workers: 2 worker threads (worker threads: cpus:2-5; this container may use 8 of 32 host cpus)~taskset -cp 2,3 SELF~2,3|1|1 2" \
+  "$(cores_run cpus:2-5 0-7 "" 4-7)"
+eq "cores: some isolated, some not allowed" "CPU cores: the game and Steam run on the 2 CPU threads chosen in the settings (2,3)~WARNING: CPU cores: this container may not use all of the chosen ones (2-9): its CPU pinning leaves some out, or this CPU does not have them~$(iso 4,5,6,7)~2,3|1|1 2" \
+  "$(cores_run cpus:2-9 0-7 "" 4-31 | sed 's/~Workers:.*SELF~/~/')"
+eq "cores: all of them isolated, then Auto, and nothing was moved" "${none//(0-3)/(4-7)}||1 7" "$(cores_run cpus:4-7 0-7 "" 4-7 | sed "s|~$(iso 4,5,6,7)~|~|")"
+eq "cores: ... and the log says why" 1 "$(cores_run cpus:4-7 0-7 "" 4-7 | grep -cF "~$(iso 4,5,6,7)~Workers: ")"
+eq "cores: isolated ones that were not chosen: no word" "CPU cores: the game and Steam run on the 4 CPU threads chosen in the settings (0,1,2,3)~Workers: 3 worker threads (worker threads: cpus:0-3; this container may use 8 of 32 host cpus)~taskset -cp 0,1,2,3 SELF~0,1,2,3|1|1 3" \
+  "$(cores_run cpus:0-3 0-7 "" 4-7)"
+eq "cores: Auto with isolated ones, as before" "Workers: 7 worker threads (worker threads: auto; this container may use 8 of 32 host cpus)~||1 7" "$(cores_run auto 0-7 "" 4-7)"
+echo >"$DSP_CPU_SYS/isolated"
+eq "cores: junk (a mode without the settings) is Auto too" "||1 31" "$(cores_run cpus:lots 2>&1 | sed 's/.*~//')"
+eq "cores: 1.1's values stay" "Workers: 6 worker threads (worker threads: 6; this container may use 8 of 32 host cpus)~||1 6" "$(cores_run 6 0-7)"
+eq "cores: ... and game" "Workers: left to the game (worker threads: game; this container may use 8 of 32 host cpus)" "$(cores_run game 0-7 | sed 's/~.*//')"
+eq "cores: anything else is refused" "die: WORKERS must be auto or a list of CPU threads such as cpus:0-3,8-11 (or game, or a number from 0 to 999), not 'lots'" "$(cores_run lots)"
+# The next run of the script (exec keeps the cpus) takes all of them back first, for itself and a wineserver that is still there.
+again_block="$(sed -n '/^if \[\[ -n "\${DSP_CPUS_PINNED:-}" \]\]; then$/,/^fi$/p' "$here/../bin/server.sh")"
+again_run() { rm -f "$cores/calls"; (set -euo pipefail; PATH="$cores/bin:$PATH"; pgrep() { [[ "$*" == "-x wineserver" ]] && echo "${server:-}"; }
+  eval "$again_block"; echo "mark: ${DSP_CPUS_PINNED-none}"; sed "s/ $$\$/ SELF/" "$cores/calls" 2>/dev/null || true) 2>&1 | paste -sd'~'; }
+online="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo 0-1023)"
+eq "cores: the next run takes all CPUs" "mark: none~taskset -acp $online SELF" "$(DSP_CPUS_PINNED=1 again_run)"
+eq "cores: ... with a wineserver" "mark: none~taskset -acp $online SELF~taskset -acp $online 4321" "$(DSP_CPUS_PINNED=1 server=4321 again_run)"
+eq "cores: ... and goes on when taskset fails" "mark: none~taskset -acp $online SELF" "$(DSP_CPUS_PINNED=1 TASKSET_RC=1 again_run)"
+eq "cores: a run that was not on chosen ones touches nothing" "mark: none" "$(again_run)"
+eq "cores: before anything is started and any setting is read" yesyes "$(awk '/DSP_CPUS_PINNED:-/ { p = NR } /^mode=/ { m = NR } /source "\$hooks"/ { h = NR } END { print (p && p < m) ? "yes" : "no", (p < h) ? "yes" : "no" }' OFS= "$here/../bin/server.sh")"
+# The same with the real taskset: what is started after it is on the chosen CPU, and a run after an exec is on all again.
+read -r one two _ <<<"$(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0)))')"
+if command -v taskset >/dev/null && [[ -n "$two" ]]; then
+  cat >"$cores/real.sh" <<REAL
+set -euo pipefail
+source "$here/../bin/lib.sh"
+pgrep() { :; }  # never a wineserver of this computer
+log() { :; }; docs="$cores/docs"; WORKERS_DEFAULT=auto
+mine() { sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status; }
+if [[ -z "\${2:-}" ]]; then
+$cores_block
+echo "\$(mine)"; exec bash "\$0" "\$1" again
+fi
+$again_block
+mine
+REAL
+  eq "cores: for real, then all of them after the exec" "$two|$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "/proc/$$/status")" "$(DSP_CGROUP_ROOT="$cores/none" DSP_CFG_WORKERS="cpus:$two" bash "$cores/real.sh" x | paste -sd'|')"
+  # cpus_hold with a pretend game whose threads take all CPUs back again and again, with threads that come and go all the time.
+  cat >"$cores/hold.py" <<'HOLD'
+import os, signal, subprocess, sys, tempfile, threading, time
+lib, one, full = sys.argv[1], int(sys.argv[2]), os.sched_getaffinity(0)
+GAME = '''
+import os, sys, threading, time
+full = os.sched_getaffinity(0)
+def churn():
+    while True:
+        ts = [threading.Thread(target=time.sleep, args=(0.0005,)) for _ in range(10)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+keep = [threading.get_native_id()]
+def stay():
+    keep.append(threading.get_native_id())
+    time.sleep(600)
+def add(n):
+    for _ in range(n): threading.Thread(target=stay, daemon=True).start()
+add(4)
+threading.Thread(target=churn, daemon=True).start()
+time.sleep(0.3)
+for line in sys.stdin:  # "wide": every thread asks for all CPUs, as the game does when a thread starts; one more starts
+    add(1); time.sleep(0.2)
+    for t in keep: os.sched_setaffinity(t, full)
+    print(*keep, flush=True)
+time.sleep(600)
+'''
+def cpus(tid): return os.sched_getaffinity(tid)
+def within(s, what):
+    end = time.monotonic() + s
+    while not what():
+        if time.monotonic() > end: return False
+        time.sleep(0.02)
+    return True
+game = subprocess.Popen([sys.executable, "-c", GAME], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def named(*cmd): return subprocess.Popen([*cmd], executable=sys.executable)
+IDLE = "import time; time.sleep(600)"
+server = named("/usr/bin/wineserver", "-c", IDLE)
+steam = named("wine", "-c", IDLE, "C:\\Steam\\Steam.EXE", "-silent")
+others = [named("python", "-c", IDLE, x) for x in ("dsp-web", "steam.executable", "/usr/bin/wineserver")]
+# Only these: a real Windows program on the computer that runs this test is left alone.
+proc = tempfile.TemporaryDirectory()
+for p in (game, server, steam, *others): os.symlink(f"/proc/{p.pid}", f"{proc.name}/{p.pid}")
+HOLD_IT = 'set -euo pipefail; source "$1"; cpus_hold "$2" "$3" & echo $!; wait $!'
+def hold():
+    return subprocess.Popen(["bash", "-c", HOLD_IT, "_", lib, str(one), str(game.pid)], stdout=subprocess.PIPE,
+                            text=True, env=dict(os.environ, DSP_CPUS_HOLD_EVERY="0.3", DSP_PROC=proc.name))
+try:
+    said = []
+    h = hold()
+    pid = int(h.stdout.readline())
+    for n in range(3):
+        game.stdin.write("wide\n"); game.stdin.flush()
+        tids = [int(t) for t in game.stdout.readline().split()]
+        said.append(len(tids) == 6 + n and within(5, lambda: all(cpus(t) == {one} for t in tids)))
+    print("threads back:", *said)
+    print("wineserver, Steam:", within(5, lambda: cpus(server.pid) == cpus(steam.pid) == {one}))
+    time.sleep(0.7)
+    print("others left alone:", all(cpus(p.pid) == full for p in others))
+    print("one process, ended at once:", end="")
+    os.kill(pid, signal.SIGTERM); t = time.monotonic(); h.wait(10)
+    print("", time.monotonic() - t < 1 and not os.path.exists(f"/proc/{pid}"))
+    h = hold(); h.stdout.readline(); time.sleep(0.6)
+    print("runs with the game:", h.poll() is None)
+    game.kill(); game.wait()
+    print("ends with it:", within(5, lambda: h.poll() is not None), h.returncode)
+finally:
+    for p in (game, server, steam, *others, h):
+        p.kill(); p.wait()
+    proc.cleanup()
+HOLD
+  eq "cores: cpus_hold" "threads back: True True True|wineserver, Steam: True|others left alone: True|one process, ended at once: True|runs with the game: True|ends with it: True 0" \
+    "$(python3 "$cores/hold.py" "$here/../bin/lib.sh" "$one" 2>&1 | paste -sd'|')"
+else
+  echo "one CPU or no taskset here: the checks with real processes are left out"
+fi
+eq "cores: the game's pid is held, in the background" 1 "$(grep -cF 'if [[ -n "$pinned" ]]; then cpus_hold "$pinned" "$game_pid" & hold_pid=$!; fi' "$here/../bin/server.sh")"
 
 # --- Steam sign-in state, from a made-up log in Steam's format
 logdir="$STEAM_DIR/logs"; mkdir -p "$logdir"; slog="$logdir/steamui_login.txt"
@@ -278,7 +463,8 @@ field() { python -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.ar
 for pair in wine-prefix:wine steam-install:steam-install starting:steam-start waiting-for-sign-in:sign-in \
   saving:save-sign-in signed-in:save-sign-in update-check:update backup:update waiting-for-nebula:update \
   game-download:game game-move:game game-update:game mods:mods \
-  server-starting:server-start server-loading:server-start rolled-back:server-start server-running:server-running; do
+  server-starting:server-start server-loading:server-start rolled-back:server-start stopping:server-start stopped:server-start \
+  server-running:server-running; do
   eq "step of ${pair%%:*}" "${pair#*:}" "$(status_step "${pair%%:*}")"
 done
 for s in failed steam-stopped lost ""; do
@@ -286,7 +472,7 @@ for s in failed steam-stopped lost ""; do
 done
 # The page's own table (web/tracker.js, STEP_OF) says the same.
 page_map="$(sed -n "/^export const STEP_OF = {/,/^};/s/^ *'\([a-z-]*\)': '\([a-z-]*\)',\$/\1 \2/p" "$here/../web/tracker.js")"
-eq "page table: every state" 19 "$(wc -l <<<"$page_map")"
+eq "page table: every state" 21 "$(wc -l <<<"$page_map")"
 while read -r s step; do eq "page table: $s" "$(status_step "$s")" "$step"; done <<<"$page_map"
 rm -f "$LOGIN_STATUS_FILE"
 login_status wine-prefix
@@ -429,6 +615,17 @@ eq "progress: start" "0% of 1.9 GB" "$(game_progress 0)"
 eq "progress: part" "32% of 1.9 GB" "$(game_progress 1540000)"
 eq "progress: never 100" "99% of 1.9 GB" "$(game_progress 9000000)"
 eq "phase: downloading" Downloading "$(game_phase)"
+game_speed 0 1000; eq "speed: one reading is not enough" "" "$SPEED_TEXT"
+game_speed 231000 4000; eq "speed: a line of 240 Mbps" " · 246 Mbps · about 60 s left" "$SPEED_TEXT"
+game_speed 2310000 7000; eq "speed: a fast line" " · 1.2 Gbps · about 10 s left" "$SPEED_TEXT"
+game_speed 2310000 30000; game_speed 2310000 33000; eq "speed: nothing comes in" " · 0 Mbps" "$SPEED_TEXT"
+game_speed 2310500 36000; game_speed 2312000 48000; eq "speed: only the last 15 seconds count" " · 0.4 Mbps" "${SPEED_TEXT% · about*}"
+game_speed 5 50000; eq "speed: started over" "" "$SPEED_TEXT"
+game_speed; eq "speed: forgotten" "0" "${#SPEED_KB[@]}"
+eq "speed: words" "0 Mbps|0.5 Mbps|9.9 Mbps|10 Mbps|999 Mbps|1.0 Gbps|2.4 Gbps" \
+  "$(for b in 0 500000 9900000 9960000 999000000 999600000 2400000000; do speed_text $b; echo; done | paste -sd'|')"
+eq "time left: words" "10 s|40 s|90 s|2 min|12 min|1 h 0 min|1 h 20 min" \
+  "$(for t in 5 42 94 95 720 3580 4800; do left_text $t; done | paste -sd'|')"
 printf '%s\r\n' '[2026-01-02 10:01:00] AppID 1366540 App update changed : Running Update,' \
   '[2026-01-02 10:01:00] AppID 1366540 App update changed : Running Update,Verifying Staged,' >>"$clog"
 eq "phase: verifying" "Verifying Staged" "$(game_phase)"
@@ -621,7 +818,24 @@ eq "worlds: SAVE before the switch is applied" yes "$(before 'dsp-backup world s
 eq "worlds: applied before the setup (Steam)" yes "$(before '  world_apply' '  first_run')"
 eq "worlds: applied before RESTORE" yes "$(before '  world_apply' 'dsp-backup restore "$RESTORE"')"
 eq "worlds: applied before the save is picked" yes "$(before '  world_apply' 'loaded_stem="$(dsp-backup pick)"')"
-eq "worlds: a request while getting ready restarts before Steam" yes "$(before 'if [[ "$restart_for" == switch ]]; then' 'start_steam "${steam_args[@]}"')"
+eq "worlds: a request while getting ready restarts before Steam" yes "$(awk '/^switch_early$/ { e = NR } /^start_steam / { s = NR } END { print (e && s && e < s) ? "yes" : "no" }' "$srv")"
+# One that ended the wait for a Nebula release: right after it, before the backups, RESTORE and the mods.
+eq "worlds: a request while it waits for Nebula restarts at once" yes "$(awk '/^  update_on_start$/ { u = NR } /^  switch_early$/ { e = NR } /^init_prefix$/ { i = NR } END { print (u && u < e && e < i) ? "yes" : "no" }' "$srv")"
+early() {  # early RESTART_FOR SAVE_STEM [REQUEST] [RESTORED]
+  local d="$tmp/early"; rm -rf "$d"; mkdir -p "$d"; : >"$d/.save-applied"; : >"$d/.restart-request.json"
+  if [[ -n "${3:-}" ]]; then : >"$d/.world-request.json"; fi
+  bash -c 'set -euo pipefail; restart_for="$1"; save_stem="$2"; script_args=(); log() { :; }
+    restart_self() { echo "again $DSP_RESTART"; exit 0; }
+'"$(sed -n '/^switch_early() {$/,/^}$/p' "$srv" | sed "s#/data/#$d/#g")"'
+    if [[ -n "$3" ]]; then restored="$3"; fi
+    switch_early; echo on' _ "$1" "$2" "${4:-}"
+  (cd "$d" && find . -type f | LC_ALL=C sort | paste -sd' ')
+}
+eq "worlds: no request, the start goes on" "on ./.restart-request.json ./.save-applied" "$(early "" x | paste -sd' ')"
+eq "worlds: a restart then; SAVE's save, not loaded yet, is loaded by the next run" "again switch " "$(early switch x | paste -sd' ')"
+eq "worlds: a restart then, SAVE was applied before" "again switch ./.save-applied" "$(early switch "" | paste -sd' ')"
+eq "worlds: a switch then goes before SAVE" "again switch ./.save-applied ./.world-request.json" "$(early switch x req | paste -sd' ')"
+eq "worlds: a restart then, RESTORE goes before SAVE" "again switch ./.save-applied" "$(early switch x "" restored-1 | paste -sd' ')"
 eq "worlds: SAVE empty clears the marker" 1 "$(grep -c '^    rm -f /data/.save-applied$' "$srv")"
 eq "worlds: a SAVE that cannot load stops the start" 1 "$(grep -cF '((save_rc != 2)) || die' "$srv")"
 eq "worlds: SAVE once comes before the 1.0 SAVE" yes "$(before 'elif [[ -n "$save_stem" ]]; then' 'elif [[ -n "${SAVE:-}" && "$worlds" == off ]]; then')"
@@ -630,7 +844,62 @@ eq "worlds: the wait loop sees an early request" 1 "$(grep -c '^while \[\[ -z "\
 sw="$(sed -n '/^  switch)$/,/;;$/p' "$srv")"
 eq "worlds: switch branch ends the keeper, saves, then starts again" yes "$(awk '/keeper_end/ { k = NR } /save_and_stop/ { s = NR } /restart_self/ { e = NR } END { print (k && s && e && k < s && s < e) ? "yes" : "no" }' <<<"$sw")"
 eq "worlds: switch branch marks the status" 1 "$(grep -c 'login_status switching' <<<"$sw")"
-eq "worlds: restart_self ignores HUP, drops the pid file, gives HUP its default back" 1 "$(grep -cF "restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; exec env --default-signal=HUP /usr/local/bin/server.sh \"\$@\"; }" "$srv")"
+# The stop of a switch, a restart, an update and a rollback, run with stand-ins: a line in the log for every step, each
+# with the save's name where it matters, and the same steps in status.json for the page.
+eq "load_text" "golden-lantern (_lastexit_, 130 MB)|x (1.2 GB)|x (40 kB)|x (_autosave_0)|x" \
+  "$(load_text golden-lantern _lastexit_ 130200300)|$(load_text x x 1234567890)|$(load_text "" x 40000)|$(load_text x _autosave_0 "")|$(load_text x "" "")"
+stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the log lines and "STATUS state|detail"
+  # LOG: the game's log, by default one that says the save is loaded. KIND ended: the game ended by itself.
+  local d="$tmp/stop"; rm -rf "$d"; mkdir -p "$d/save" "$d/BepInEx"
+  printf '%s\n' "${3-==== Game load completed ====}" >"$d/BepInEx/LogOutput.log"
+  if [[ -n "${2:-}" ]]; then printf '%s\n' "$2" >"$d/.world-request.json"; fi
+  ( set -euo pipefail
+    LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" game="$d" worlds=on UPDATE_PENDING="$d/none" tail_pid="" save_stop_request="$d/none"
+    page_was_open=""; follow_pid=""; script_args=(); hold_pid=""
+    sleep 60 & game_pid=$!
+    if [[ "$1" == ended ]]; then kill "$game_pid"; wait "$game_pid" 2>/dev/null || true; rc=3; fi
+    log() { echo "$*"; }
+    eval "$(declare -f login_status | sed '1s/login_status/real_status/')"
+    login_status() { real_status "$@"; echo "STATUS $1|${2:-}"; }
+    keeper_end() { :; }; follow_end() { :; }; dsp-backup() { :; }; wineserver() { :; }
+    steam_up=1; steam_running() { ((steam_up)); }; steam_shutdown() { steam_up=0; }
+    restart_self() { exit 0; }; rollback_restart() { exit 0; }
+    eval "$({ sed -n '/^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^dsv_whole() {$/,/^}$/p; /^AUTOSAVE_QUIET_S=/p; /^autosave_now() {$/,/^}$/p; /^autosave_wait() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
+             if [[ "$1" == ended ]]; then sed -n '/^log "Game process ended/,$p' "$srv"; else
+               printf 'restart_for=%s\n' "$1"; sed -n '/^next_step="$restart_for"$/,/^esac$/p' "$srv"; fi; } | sed "s#/data/#$d/#g")" ) 2>&1
+}
+closing="Closing the game...|STATUS %s|Closing the game|Closing Steam...|STATUS %s|Closing Steam|"
+asking="Stop requested: asking the server to save and exit|"
+slow="${asking}Stop: Stop wait (5 s) ran out before the save was finished|"
+eq "stop: a switch says every step" "STATUS switching|Saving before the switch|Saves: saving golden-lantern before the switch to personal-game-test1...|${slow}${closing//%s/switching}Saves: the save before the switch did not complete; the newest complete save goes along|Restarting the server to switch saves" \
+  "$(stop_run switch '{"action": "switch", "to": "personal-game-test1"}' | paste -sd'|')"
+eq "stop: a restore" "STATUS switching|Saving before the restore|Saves: saving golden-lantern before the restore..." \
+  "$(stop_run switch '{"action": "restore", "backup": "x"}' | head -n 2 | paste -sd'|')"
+eq "stop: a restart" "STATUS server-starting|Saving before the restart|Saves: saving golden-lantern before the restart...|${slow}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server for the new settings" \
+  "$(stop_run switch | paste -sd'|')"
+eq "stop: an update" "STATUS server-starting|Saving before the update|Saves: saving golden-lantern before the update...|${slow}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server to apply the update" \
+  "$(stop_run update | paste -sd'|')"
+eq "stop: a rollback" "Nebula did not load with this game; ending the game|${closing//%s/server-starting}" "$(stop_run rollback | paste -sd'|')|"
+eq "stop: status.json has state, detail and since" "server-starting|Closing Steam|True" \
+  "$(python -c 'import json, sys, time; d = json.load(open(sys.argv[1])); print("%s|%s|%s" % (d["state"], d["detail"], abs(time.time() - d["since"]) < 60))' "$tmp/stop/status.json")"
+# The save had not loaded yet: nothing to save, and no word of a save that failed.
+early="Saves: golden-lantern had not finished loading; nothing to save|Stop requested: asking the server to exit|"
+eq "stop: a switch during the load" "STATUS switching|Stopping the load|${early}${closing//%s/switching}Restarting the server to switch saves" \
+  "$(stop_run switch '{"action": "switch", "to": "personal-game-test1"}' "Loading" | paste -sd'|')"
+eq "stop: a restart during the load" "STATUS server-starting|Stopping the load|${early}${closing//%s/server-starting}Restarting the server for the new settings" \
+  "$(stop_run switch "" "Loading" | paste -sd'|')"
+# The game ended by itself. Before its save had loaded, the page shows the steps to the save before.
+steam="Closing Steam...|STATUS server-starting|Closing Steam|"
+eq "ended during the load: the page shows the steps" "Game process ended (exit 3)|${steam}Saves: restarting to switch back" \
+  "$(stop_run ended "" "Loading" | paste -sd'|')"
+eq "ended while it ran: the status stays" "Game process ended (exit 3)|Closing Steam..." "$(stop_run ended | paste -sd'|')"
+eq "stop: the container's own stop names the save too" 1 "$(grep -cF 'log "Saves: saving ${DSP_WORLD:-the save} ${1:-before the stop}..."' "$srv")"
+# The start: Steam, then the save that loads, each in the log and in status.json, before the game runs.
+eq "start: the page shows Steam starting" yes "$(before 'login_status server-starting "Starting Steam"' 'start_steam "${steam_args[@]}"')"
+eq "start: the loading line comes before the game" yes "$(before 'log "Saves: loading $(load_text' 'wine DSPGAME.exe "${args[@]}"')"
+eq "start: a new game has its line too" yes "$(before 'log "Saves: creating the new game' 'wine DSPGAME.exe "${args[@]}"')"
+eq "start: the keeper knows when the load began" 1 "$(grep -cF 'DSP_LOAD_STARTED="$load_started"' "$srv")"
+eq "worlds: restart_self ignores HUP, drops the pid file, gives HUP its default back" 1 "$(grep -cF "restart_self() { trap '' HUP; rm -f /tmp/dsp-server.pid; export JOIN_PASSWORD COMMANDS_PASSWORD; exec env --default-signal=HUP /usr/local/bin/server.sh \"\$@\"; }" "$srv")"
 eq "worlds: no other exec of server.sh" 1 "$(grep -c 'exec .*/usr/local/bin/server.sh' "$srv")"
 # The real mechanism: a run started by restart_self can trap HUP again (a second switch in one container run).
 rs_dir="$(mktemp -d)"
@@ -640,6 +909,17 @@ kill -HUP $$
 sleep 2; echo missed
 NEXT
 eq "worlds: after restart_self a HUP reaches the new trap" caught "$(bash -c "$(grep '^restart_self()' "$srv" | sed "s#/usr/local/bin/server.sh#bash $rs_dir/next.sh#")"'; restart_self' 2>&1)"
+# A container that starts with HUP ignored (Docker on Unraid, at some starts): bash cannot trap it then, so the script starts
+# once more with HUP's default. The top of server.sh itself, up to there; `env` that does not help: it goes on, no loop.
+{ sed -n '/^set -euo pipefail$/,/^unset DSP_HUP_RESET$/p' "$srv" | sed "s#/usr/local/bin/server.sh#bash $rs_dir/top.sh#; s#/tmp/dsp-server.pid#$rs_dir/pid#"
+  printf '%s\n' "echo start >>$rs_dir/starts" 'kill -HUP $$; echo "asked: [$restart_for] args: [$*] left: [${DSP_HUP_RESET:-}] pids: [$SETUP_PAGE_PID $SETUP_WEB_PID]"'; } >"$rs_dir/top.sh"
+top() { rm -f "$rs_dir/starts"; SETUP_PAGE_PID=7 SETUP_WEB_PID=8 bash -c "$1 exec bash $rs_dir/top.sh one 'two three'" 2>&1; echo "starts: $(grep -c . "$rs_dir/starts")"; }
+eq "worlds: a container that starts with HUP ignored takes requests" "asked: [switch] args: [one two three] left: [] pids: [7 8]|starts: 1" "$(top "trap '' HUP;" | paste -sd'|')"
+eq "worlds: the usual start is not done twice" "asked: [switch] args: [one two three] left: [] pids: [7 8]|starts: 1" "$(top "" | paste -sd'|')"
+cp "$rs_dir/top.sh" "$rs_dir/keep.sh"; sed -i 's/ --default-signal=HUP//' "$rs_dir/top.sh"; echo 'echo run >>'"$rs_dir/runs" | cat - "$rs_dir/top.sh" >"$rs_dir/t" && mv "$rs_dir/t" "$rs_dir/top.sh"
+eq "worlds: ... when that does not help it goes on, no loop" "asked: [] args: [one two three] left: [] pids: [7 8]|starts: 1|runs: 2" "$({ top "trap '' HUP;"; echo "runs: $(grep -c . "$rs_dir/runs")"; } | paste -sd'|')"
+mv "$rs_dir/keep.sh" "$rs_dir/top.sh"
+eq "worlds: ... and without that the request is lost" "asked: [] args: [one two three]" "$(sed -i 's/^if \[\[ "$(trap -p HUP)".*/if false; then/' "$rs_dir/top.sh"; top "trap '' HUP;" | head -1 | cut -d' ' -f1-6)"
 rm -rf "$rs_dir"
 eq "worlds: a failed load after a switch goes back or waits" 1 "$(grep -c 'dsp-backup world failed' "$srv")"
 eq "worlds: the keeper runs with worlds on" 1 "$(grep -cF '|| "$worlds" != off ]]; then' "$srv")"
@@ -649,19 +929,43 @@ na="$(sed -n '/^needs_attention() {$/,/^}$/p' "$srv")"
 fake_bin="$tmp/na-bin"; mkdir -p "$fake_bin"
 out="$( (
   LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=()
+  mkdir -p "$tmp/na"; echo '{"state":"server-loading","step":"server-start","step_since":1000}' >"$LOGIN_STATUS_FILE"
   eval "$na"; restart_self() { exec "$fake_bin/again" "$@"; }
   printf '#!/bin/bash\necho "again attention=[$DSP_NEEDS_ATTENTION] restart=$DSP_RESTART"\n' >"$fake_bin/again"; chmod +x "$fake_bin/again"
-  me=$BASHPID; ( sleep 0.5; kill -HUP "$me" ) &
+  me=$BASHPID; ( sleep 0.5; cp "$LOGIN_STATUS_FILE" "$tmp/na/waiting.json"; kill -HUP "$me" ) &
   needs_attention "world x did not load"
 ) 2>&1)"
 eq "needs attention: HUP starts again" "again attention=[] restart=switch" "$(tail -n 1 <<<"$out")"
-eq "needs attention: on the page" "needs-attention|world x did not load|world x did not load" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"] + "|" + d["needs_attention"])' "$tmp/na/status.json")"
+eq "needs attention: on the page" "needs-attention|world x did not load|world x did not load" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"] + "|" + d["needs_attention"])' "$tmp/na/waiting.json")"
+eq "needs attention: the start after it counts its time from now, not from before the wait" "server-starting||yes" \
+  "$(python -c 'import json, sys, time; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["needs_attention"] + "|" + ("yes" if time.time() - d["step_since"] < 60 else "no"))' "$tmp/na/status.json")"
 rc=0; ( LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=(); eval "$na"; me=$BASHPID; ( sleep 0.5; kill -TERM "$me" ) & needs_attention "x" ) >/dev/null 2>&1 || rc=$?
 eq "needs attention: a stop ends it" 0 "$rc"
+# Two signals close together: the sleep is gone when the second one ends it (this kill says so every time), and that
+# must not end the script (set -e).
+na_twice() {
+  ( set -euo pipefail
+    LOGIN_STATUS_FILE="$tmp/na/status.json"; script_args=(); eval "$na"; restart_self() { echo again; exit 0; }
+    me=$BASHPID; ( sleep 0.5; command kill "-$1" "$me" ) &
+    kill() { command kill "$@"; return 1; }
+    needs_attention "x" ) 2>/dev/null
+}
+rc=0; out="$(na_twice HUP)" || rc=$?
+eq "needs attention: a second HUP does not end it" "0 again" "$rc $(tail -n 1 <<<"$out")"
+rc=0; na_twice TERM >/dev/null || rc=$?
+eq "needs attention: a stop right after a HUP ends it with 0" 0 "$rc"
+# A save picked while it was still getting there (here: as the page is told) is not lost. (The TERM is for when it is.)
+rc=0; out="$( ( set -euo pipefail
+  script_args=(); restart_for=""; trap 'restart_for=switch' HUP
+  eval "$na"; me=$BASHPID
+  login_status() { kill -HUP "$me"; }; ( trap - HUP; sleep 20; kill -TERM "$me" ) >/dev/null 2>&1 & late=$!
+  restart_self() { kill "$late"; echo again; exit 0; }
+  needs_attention "x" ) 2>/dev/null)" || rc=$?
+eq "needs attention: a HUP before it waits is not lost" "0 again" "$rc $(tail -n 1 <<<"$out")"
 # status.json carries the world fields, as valid JSON whatever the text
 ( DSP_WORLD=main DSP_SWITCHING=two DSP_SWITCH_FAILED=$'b did not load: "x"\\y\nz' DSP_NEEDS_ATTENTION="" login_status switching "Saving" )
 eq "status: world fields" 'switching|server-start|main|two|b did not load: xy z|' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print("|".join(str(d[k]) for k in ("state", "step", "world", "switching", "switch_failed", "needs_attention")))' "$LOGIN_STATUS_FILE")"
-for s in switching needs-attention; do
+for s in switching needs-attention stopping stopped; do
   eq "health check: $s" 1 "$(grep -cE "^ *[a-z|-]*\b$s\b[a-z|-]*\)" "$here/../bin/entrypoint.sh")"
 done
 
@@ -690,6 +994,16 @@ eq "webui: on" "started DSP_WEBUI=on args=" "$(webui_case server on)"
 eq "webui: off" none "$(webui_case server off)"
 eq "webui: OFF" none "$(webui_case server OFF)"
 eq "webui: not in other modes" none "$(webui_case steam-login on)"
+# --- update notices (bin/dsp-notice): one loop per container in mode server, whatever WEBUI says, started like the
+# WebUI (after the drop to PUID, before server.sh takes over the process, so its restarts keep it)
+nblk="$(sed -n "/^  ( trap '' HUP; unset .*; exec nice .*dsp-notice/p" "$ep")"
+eq "notices: one loop, in mode server only" 1 "$(grep -c "^  ( trap '' HUP; unset JOIN_PASSWORD COMMANDS_PASSWORD; exec nice -n 19 .*dsp-notice}\" loop ) &\$" "$ep")"
+eq "notices: behind the mode check alone" 'if [[ "$mode" == server ]]; then' "$(grep -B1 "exec nice .*dsp-notice" "$ep" | head -n 1)"
+eq "notices: started after setpriv and before the modes" yes "$(awk '/exec setpriv/ { s = NR } /exec nice .*dsp-notice/ { l = NR } /^case "\$mode" in$/ { c = NR } END { print (s && l && c && s < l && l < c) ? "yes" : "no" }' "$ep")"
+eq "notices: server.sh never starts a loop, it only logs" "dsp-notice log" "$(grep -v '^#' "$here/../bin/server.sh" | grep -o 'dsp-notice [a-z]*')"
+printf '#!/bin/bash\necho "$* ${JOIN_PASSWORD-none} ${COMMANDS_PASSWORD-none}" >"%s"\n' "$tmp/notice-out" >"$tmp/noticestub"; chmod +x "$tmp/noticestub"
+( export JOIN_PASSWORD=x COMMANDS_PASSWORD=y; DSP_NOTICE_CMD="$tmp/noticestub"; eval "$nblk"; wait "$!" )
+eq "notices: runs dsp-notice loop, without the multiplayer passwords" "loop none none" "$(cat "$tmp/notice-out")"
 # setup_page_start/stop: websockify on 127.0.0.1:6081 always; dsp-web --setup-only only when the WebUI is not running.
 sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone after setup_page_stop
   ( mkdir -p "$tmp/sp-bin"; : >"$tmp/sp-calls"
@@ -710,7 +1024,7 @@ sp_case() {  # sp_case DSP_WEBUI: what was started, then whether both are gone a
 eq "setup page: WebUI on" "websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case on | paste -sd'|')"
 eq "setup page: WebUI off" "dsp-web --setup-only|websockify 127.0.0.1:6081 localhost:5900|pids= alive=none" "$(sp_case "" | paste -sd'|')"
 rs_calls="$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$here/../bin/server.sh" | grep -E '\brestart_self "' )"
-eq "setup page: every restart passes both pids on" "8 8" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
+eq "setup page: every restart passes both pids on" "10 10" "$(grep -c . <<<"$rs_calls") $(grep -cE 'SETUP_PAGE_PID="\$\{SETUP_PAGE_PID:-\}" +SETUP_WEB_PID="\$\{SETUP_WEB_PID:-\}" +restart_self "' <<<"$rs_calls")"
 # The WebUI's loop is a child of server.sh (the same process as entrypoint.sh): a bare wait would wait for it forever.
 bare="$(python3 - "$here/../bin/server.sh" "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" <<'PY'
 import re, sys
@@ -738,7 +1052,8 @@ eq "ups: a set UPS is named as ignored in the log" "Settings: UPS=90 is ignored:
   "$(UPS=90 bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
 eq "ups: no line when UPS is not set" "" "$(UPS='' bash -c 'log() { printf "%s\n" "$*"; }; '"$ups_note")"
 eq "ups: the line comes in mode server too, before the setup" yes "$(before 'if [[ -n "${UPS:-}" ]]; then' '  first_run')"
-eq "settings: the stop wait is read at the stop" 1 "$(grep -cF 'for _ in $(seq "$(stop_wait_now)"); do' "$srv")"
+eq "settings: the stop wait is read at the stop" 1 "$(grep -cF 'stop_wait="$(stop_wait_now)"; stop_wait=$((10#$stop_wait)); left=$stop_wait' "$srv")"
+eq "settings: and the exit save gets what the wait for an autosave has left of it" yes "$(before 'left=$((stop_wait - autosave_waited))' 'for _ in $(seq "$left"); do')"
 # settings_load against the real dsp-backup, in a data folder of its own: the variable seeds the first value, a
 # change in the WebUI wins, "Use template value" takes the variable again; the environment is never written.
 sl="$tmp/sl"; mkdir -p "$sl/bin" "$sl/data"
@@ -758,6 +1073,8 @@ eq "settings_load: the WebUI wins over the variables" "game|1||off||nebula-Nebul
   "$(UPS=40 WORKERS=4 STEAM_OFFLINE=0 EXTRA_ARGS=-x NEBULA_VERSION=0.9.20 MODS=A-B sl_run 'dsp-backup settings seed; settings_load; echo "$DSP_CFG_WORKERS|$(steam_offline_want)|$DSP_CFG_EXTRA_ARGS|$DSP_CFG_AUTO_UPDATE|$DSP_CFG_NEBULA_VERSION|$(mods_spec)|$(updates_on && echo 1 || echo 0)|$UPS|$NEBULA_VERSION"')"
 eq "settings_load: not exported (the next start reads the variables as they came in)" "" \
   "$(UPS=40 sl_run 'settings_load; env | grep "^DSP_CFG_" || true')"
+web_set '{"set": {"workers": " CPUS:19,16-18, 0-3,2 "}}'
+eq "settings_load: the chosen CPU cores" "cpus:0-3,16-19" "$(WORKERS=4 sl_run 'dsp-backup settings seed; settings_load; echo "$DSP_CFG_WORKERS"')"
 web_set '{"reset": ["workers"]}'
 eq "settings_load: Use template value takes the variable again" "4" "$(UPS=40 WORKERS=4 sl_run 'settings_load; echo "$DSP_CFG_WORKERS"')"
 # A settings.json from a 1.1 test build with a stored ups: the seed drops it, nothing reads it, nothing fails.
@@ -781,18 +1098,56 @@ eq "stop wait: other modes, the variable" 120 "$(STOP_WAIT=120 sl_run "$swn"'; m
 eq "stop wait: junk, then 90" 90 "$(STOP_WAIT=soon sl_run "$swn"'; mode=other; stop_wait_now')"
 eq "settings: the keeper gets no BACKUP_KEEP of its own" 0 "$(grep -c 'BACKUP_KEEP=' "$srv")"
 eq "settings: backups off for a mode becomes DSP_BACKUPS_OFF" 1 "$(grep -cF 'if [[ "$backups" == off ]]; then export DSP_BACKUPS_OFF=1' "$srv")"
-eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply --final$/ { w = NR } /^  login_status server-starting$/ { if (w && NR == w + 2) print "yes" }' "$srv")"
+eq "status: server-starting right after world_apply" yes "$(awk '/^  world_apply --final$/ { w = NR } /^  login_status server-starting "Getting ready to start"$/ { if (w && NR == w + 2) print "yes" }' "$srv")"
 # Review fixes (1.1.0): a pending switch is finished before SAVE is read, the last apply holds "needs attention"
 # across restarts, the PIN leaves the environment, every restart keeps the setup page's pids, and the health check
 # counts needs-attention as healthy (an autoheal restart would land there again).
 eq "worlds: a pending request is applied before SAVE" yes "$(before '  if [[ -f /data/.world-request.json ]]; then world_apply; fi' 'dsp-backup world save-var "$SAVE"')"
 eq "worlds: the final apply comes after SAVE" yes "$(before 'dsp-backup world save-var "$SAVE"' '  world_apply --final')"
 eq "worlds: world_apply passes its flag on" 1 "$(grep -cF 'out="$(dsp-backup world apply --json "$@")"' "$srv")"
+# A switch that failed in any way: the server waits, it never goes on to a new game (exit 3 is what dsp-backup gives, anything else is a crash).
+apply_ends() (  # apply_ends CODE REQUEST: what world_apply does when `world apply` ends with CODE; REQUEST yes: it is still to be done
+  d="$(mktemp -d)"; trap 'rm -rf "$d"' EXIT
+  [[ "$2" == yes ]] && echo '{"to": "b"}' >"$d/.world-request.json"
+  login_status() { :; }; needs_attention() { echo "waits: $1"; exit; }; json_get() { [[ "$1" == error ]] && echo "disk full"; return 0; }
+  dsp-backup() { return "$code"; }; code="$1"
+  eval "$(sed -n '/^world_apply() {$/,/^}$/p' "$srv" | sed "s#/data/#$d/#g")"
+  world_apply; echo "goes on"
+)
+eq "worlds: apply went well" "goes on" "$(apply_ends 0 no)"
+eq "worlds: apply stopped halfway: waits" "waits: disk full" "$(apply_ends 3 yes)"
+eq "worlds: apply crashed with the switch still to be done: waits" "waits: the switch did not finish (exit 1); the log says why" "$(apply_ends 1 yes)"
+eq "worlds: apply failed with nothing to be done: goes on" "goes on" "$(apply_ends 2 no)"
 eq "settings: WEBUI_PIN is only warned about and unset (the PIN is set in the WebUI only)" 3 "$(cat "$here"/../bin/*.sh "$here"/../bin/dsp-backup "$here"/../bin/dsp-web | grep -c WEBUI_PIN)"
 eq "settings: WEBUI_PIN leaves the environment before the game starts" yes "$(before 'unset WEBUI_PIN' '  first_run')"
 eq "settings: a set WEBUI_PIN is named in the log" 1 "$(grep -cF 'log "WebUI: WEBUI_PIN in the template is no longer used' "$srv")"
 eq "every restart keeps the setup page's pids" "$(grep -c 'DSP_RESTART=' "$srv")" "$(grep -A1 'DSP_RESTART=' "$srv" | grep -c 'SETUP_WEB_PID=')"
 eq "health check: needs-attention is healthy" 1 "$(grep -cE '^ *needs-attention\).*exit 0 ;;$' "$here/../bin/entrypoint.sh")"
+
+# ENV_WINS=on: the variables win at every start, and the multiplayer passwords stay away from Steam, Wine and the game.
+eq "env wins: over the WebUI's stored value, at each start" "9|game|9" \
+  "$(web_set '{"set": {"workers": "game"}}'; a="$(WORKERS=9 ENV_WINS=on sl_run 'dsp-backup settings seed; settings_load --started; echo "$DSP_CFG_WORKERS"')"
+     b="$(WORKERS=9 sl_run 'dsp-backup settings seed; settings_load; echo "$DSP_CFG_WORKERS"')"
+     echo "$a|$b|$(WORKERS=9 ENV_WINS=on sl_run 'settings_load; echo "$DSP_CFG_WORKERS"')")"
+pw_code="$(grep -E '^(export -n JOIN_PASSWORD|with_passwords\(\) )' "$srv")"
+eq "passwords: taken out of the environment before the hooks and anything started" yesyes "$(before 'export -n JOIN_PASSWORD COMMANDS_PASSWORD' 'source /usr/local/bin/lib.sh')$(before 'export -n JOIN_PASSWORD COMMANDS_PASSWORD' 'if [[ -f "$hooks" ]]; then source "$hooks"; fi')"
+eq "passwords: both dsp-backup commands that need them get them" 2 "$(grep -cE '^ *with_passwords dsp-backup (settings seed|multiplayer apply) ' "$srv")"
+printf 'echo "next:${JOIN_PASSWORD-unset}:${COMMANDS_PASSWORD-unset}"\n' >"$tmp/pw-next.sh"
+pw_run() { bash -c 'set -euo pipefail; trap "restart_for=switch" HUP
+'"$pw_code"'
+'"$(grep '^restart_self()' "$srv" | sed "s#/usr/local/bin/server.sh#bash $tmp/pw-next.sh#")"'
+env | grep -c PASSWORD || true; with_passwords sh -c "echo with:\${JOIN_PASSWORD-unset}:\${COMMANDS_PASSWORD-unset}"
+env | grep -c PASSWORD || true; with_passwords false || echo "status kept"; restart_self' 2>&1 | paste -sd' '; }
+eq "passwords: only for those commands and this script's next run" "0 with:j w:unset 0 status kept next:j w:unset" "$(env -u COMMANDS_PASSWORD JOIN_PASSWORD='j w' bash -c "$(declare -f pw_run); pw_code=\$1; srv=\$2; tmp=\$3; pw_run" _ "$pw_code" "$srv" "$tmp")"
+# The join password asked for cannot be used (exit code 3): the server stops there. Anything else: a warning, as before.
+mp_code="$(sed -n '/^mp_rc=0$/,/^fi$/p' "$srv")"
+mp_case() { bash -c 'set -euo pipefail; with_passwords() { return '"$1"'; }
+  log() { echo "log $*"; }; setup_failed() { echo "stop $*"; exit 1; }
+'"$mp_code"'
+echo started' | cut -c1-38 | paste -sd'|'; }
+eq "join password: exit code 3 stops the start, others do not" "started / stop Not starting: the join password f / log WARNING: Multiplayer: could not ap|started" "$(mp_case 0) / $(mp_case 3) / $(mp_case 2)"
+eq "join password: checked before Steam and the game start" yesyes "$(before 'if ((mp_rc == 3)); then' 'start_steam "${steam_args[@]}"')$(before 'if ((mp_rc == 3)); then' 'wine DSPGAME.exe "${args[@]}"')"
+eq "passwords: not for the steam-login mode either" 1 "$(grep -cE '^  steam-login\) unset JOIN_PASSWORD COMMANDS_PASSWORD; exec' "$ep")"
 
 # --- the record of tried pairs
 UPDATE_RECORD="$tmp/updates.json"
@@ -884,6 +1239,14 @@ eq "update: backups off, none before the update" 0 "$(grep -c 'dsp-backup' <<<"$
 out="$(update_case "$(plan_json wait "The game was updated to 1.0.0.1, and Nebula does not support it yet." 1.0.0.0 0.9.27 0.9.27 false)" "DSP_WAIT_ONCE=1; rc=0; update_on_start || rc=\$?; echo rc=\$rc")"
 eq "update: wait" "PAGE|The game was updated to 1.0.0.1, and Nebula does not support it yet.|rc=2|CALL dsp-mods check" "$(paste -sd'|' <<<"$out")"
 eq "update: wait: the page" "waiting-for-nebula update" "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"], d["step"])' "$U/status.json")"
+# A request (SIGHUP) ends the wait, also one from just before it: nothing is built or written, and no sleep is left.
+wait_plan="$(plan_json wait "x" 1.0.0.0 0.9.27 0.9.27 false)"
+hup='unset -f sleep; UPDATE_WAIT_S=20; restart_for=""; trap "restart_for=switch" HUP; me=$BASHPID; t0=$SECONDS
+  ( sleep 15; kill "$me" ) >/dev/null 2>&1 &'
+out="$(update_case "$wait_plan" "$hup"' ( sleep 0.7; kill -HUP "$me" ) & update_on_start; echo "$restart_for $((SECONDS - t0 < 10)) $(pgrep -P "$me" -x sleep || echo none)"')"
+eq "update: wait: a request ends it" "PAGE|x|switch 1 none|CALL dsp-mods check|no" "$(paste -sd'|' <<<"$out")|$([[ -e "$U/pending" ]] && echo yes || echo no)"
+out="$(update_case "$wait_plan" "$hup"' login_status() { kill -HUP "$me"; }; update_on_start; echo "$restart_for $((SECONDS - t0 < 10))"')"
+eq "update: wait: a request before it" "switch 1" "$(grep '^switch' <<<"$out")"
 out="$(update_case 'ERR:Mods: URLError: no network')"
 eq "update: dsp-mods failed" "Updates: could not check (Mods: URLError: no network); starting with what is installed." "$(head -n 1 <<<"$out")"
 out="$(update_case "$(plan_json none x 1.0.0.1 0.9.27 0.9.27 false)" 'rm "$DSP_MODS_DIR/managed.txt"; update_on_start')"
@@ -900,6 +1263,71 @@ out="$(update_case "$(plan_json none "x" 1.0.0.0 0.9.27 0.9.27 true)" 'update_on
 eq "rollback: nothing changed, so it waits" "Nebula 0.9.27 did not load with game 1.0.0.1. The server waits for a Nebula release that supports it." "$(grep -v '^CALL' <<<"$out")"
 out="$(update_case "$(plan_json mods "x" 1.0.0.1 0.9.28 0.9.27 true)" 'update_on_start >/dev/null; update_loaded; [[ -e "$DSP_UPDATE_PENDING" ]] || echo gone')"
 eq "loaded: remembered as good" "Update done: game 1.0.0.1, Nebula 0.9.28|gone|1.0.0.1/0.9.28" "$(grep -v '^CALL' <<<"$out" | paste -sd'|')|$(python -c 'import json, sys; d = json.load(open(sys.argv[1]))["good"][0]; print(d["game"] + "/" + d["nebula"])' "$U/record.json")"
+# A mod the user added ends the game while it loads. first_run builds the mods with it, that first load is watched, the
+# rollback puts the old mods back, and the next starts run with those until the list changes. The real plan().
+am="$tmp/addmod"
+add_case() {  # add_case MODS NEEDS CODE: CODE after first_run and update_on_start; prints the log and the calls
+  mkdir -p "$am/bin" "$am/steam/config" "$am/game"; mkgame "$am/game" 1.0.0.2; : >"$am/steam/config/loginusers.vdf"
+  cat >"$am/bin/dsp-mods" <<'SH'
+#!/usr/bin/env bash
+m="$am/mods"
+echo "CALL $1" >&2
+case "$1" in
+  build) shift 2; rm -rf "$m/.previous"; mkdir "$m/.previous"; mv "$m/managed.txt" "$m/profile.lock" "$m/.previous/"
+    echo "$*" >"$m/managed.txt"; for x in "$@"; do echo "$x-1.0.0"; done >"$m/profile.lock" ;;
+  rollback) mv "$m/.previous/"* "$m/"; rmdir "$m/.previous" ;;
+esac
+[[ "$1" == check ]] || exit 0
+python - "$real" "$@" <<'PY' | tail -n 1 >"$am/plan"
+import importlib.machinery, importlib.util, json, sys
+sys.dont_write_bytecode = True
+path, _, root, game, record, nebula, *extra = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader("dsp_mods", path)
+mods = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_mods", loader))
+loader.exec_module(mods)
+have, needs = mods.lock_versions(root + "/profile.lock"), open(root + "/needs").read().strip()
+others = [f"{x} {have.get(x, 'none')} -> 1.0.0" for x in extra if x not in have]
+print(json.dumps(mods.plan(game, "1.0.0", needs, have[mods.NEBULA], needs, others, mods.read_json(record))))
+PY
+echo "PLAN $(cat "$am/plan")" >&2; exec cat "$am/plan"
+SH
+  chmod +x "$am/bin/dsp-mods"; echo "$2" >"$am/mods/needs"
+  am="$am" real="$(cd "$here/.." && pwd)/bin/dsp-mods" PATH="$am/bin:$PATH" DSP_CFG_MODS="$1" DSP_MODS_DIR="$am/mods" DSP_GAME_DIR="$am/game" \
+    DSP_UPDATE_RECORD="$am/record.json" DSP_UPDATE_PENDING="$am/pending" bash -c '
+    set -euo pipefail; source "$1"; source "$3"; source <(sed "s#/mods\\b#$am/mods#g" "$2")
+    LOGIN_STATUS_FILE="$am/status.json"; STEAM_DIR="$am/steam"; SIGN_IN_MARK="$am/none"; backups=off; DSP_WAIT_ONCE=1
+    steam_exe() { echo steam.exe; }; game_present() { return 0; }; setup_page_start() { :; }
+    first_run; update_on_start; eval "$4"' _ "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" "${3:-}" 2>&1 \
+    | sed 's/^\[[0-9:]*\] //' | grep -v '^PLAN' || true
+}
+for needs in 1.0.0.2 1.0.0.1; do  # Nebula made for this game, and for the one before it
+  rm -rf "$am"; mkdir -p "$am/mods/BepInEx/core"
+  echo nebula-NebulaMultiplayerMod >"$am/mods/managed.txt"; echo nebula-NebulaMultiplayerMod-1.0.0 >"$am/mods/profile.lock"
+  out="$(add_case a-B "$needs" 'update_rollback crash')"
+  eq "a mod added that crashes ($needs): built, and gone after the rollback" "1 1 The server did not load with the changed mods (game 1.0.0.2, Nebula 1.0.0); went back to the mods from before. nebula-NebulaMultiplayerMod-1.0.0" \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c '^CALL rollback' <<<"$out") $(tail -n 1 <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
+  out="$(add_case a-B "$needs" 'update_loaded; echo starts')"
+  eq "a mod added that crashes ($needs): the next start has the old mods and says what is held back" "0 1 1 starts nebula-NebulaMultiplayerMod-1.0.0" \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c '^Mods: the server did not load with the mods set now.* Extra mods, or Settings > Updates > Nebula version' <<<"$out") $(grep -c 'Held back: a-B none -> 1.0.0$' <<<"$out") $(tail -n 1 <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
+  # That start loaded, which says nothing about the mod: still held, at the next start and for the keeper's check.
+  out="$(add_case a-B "$needs" 'echo starts')"
+  eq "a mod added that crashes ($needs): still held after a good load with the old mods" "0 1 keep" \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c 'Held back: a-B none -> 1.0.0$' <<<"$out") $(json_get action <"$am/plan")"
+  out="$(add_case "" "$needs" 'echo starts; update_loaded')"
+  eq "a mod added that crashes ($needs): taken out again, as before" "0 0 starts" \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c 'Held back\|did not load' <<<"$out") $(tail -n 1 <<<"$out")"
+  out="$(add_case "c-D" "$needs" 'echo starts; cat "$UPDATE_PENDING"')"
+  eq "a mod added that crashes ($needs): another one in its place is built, and watched" '1 "mods_changed":true nebula-NebulaMultiplayerMod-1.0.0 c-D-1.0.0' \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -o '"mods_changed":true' <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
+done
+# A crash may have been a one-off: held for a day. Nebula's own words: until the list changes.
+held() { DSP_CFG_MODS="$1" UPDATE_RECORD="$am/held.json" mods_held && echo held || echo no; }
+printf '{"bad": [{"game": "1.0.0.2", "nebula": "1", "why": "crash", "at": %s, "mods": "nebula-NebulaMultiplayerMod a-B"}]}' "$(($(date +%s) - 3600))" >"$am/held.json"
+eq "mods held: that list, not another" "held no" "$(held a-B) $(held "a-B c-D")"
+sed -i 's/"at": [0-9]*/"at": 1000/' "$am/held.json"
+eq "mods held: a day after a crash" no "$(held a-B)"
+sed -i 's/"why": "crash", //' "$am/held.json"
+eq "mods held: Nebula's own words" held "$(held a-B)"
 # The watch: Nebula's words for a failed patch send SIGUSR2 to the server script.
 wl="$tmp/watch.log"; : >"$wl"
 sleep 30 & gpid=$!
