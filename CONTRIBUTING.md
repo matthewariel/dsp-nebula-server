@@ -19,10 +19,11 @@ request.
 
 A release is a merge of dev into main, then a tag `vMAJOR.MINOR.PATCH` on main:
 
-- **patch** (1.0.0 → 1.0.1): fixes only; users have nothing to do.
-- **minor** (1.0.1 → 1.1.0): new features; users have nothing to change.
-- **major** (1.1.0 → 2.0.0): users may need to act (a setting, a path, a behaviour that changed); the release notes
-  say what.
+- **patch** (1.0.0 → 1.0.1) for fixes,
+- **minor** (1.0.1 → 1.1.0) for new features,
+- **major** (1.1.0 → 2.0.0) when an update needs users to change something (a setting, a path).
+
+The release notes say what an update asks of users, if anything.
 
 The tag starts the release job in `.github/workflows/build.yml`. It refuses a tag that is not on main or a version
 that is already released (a rerun of the same tag on the same commit is let through: it pushes nothing new as

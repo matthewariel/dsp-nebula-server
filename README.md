@@ -4,12 +4,16 @@
 
 It's the real WebUI with a pretend server behind it. Click anything you like, there is nothing to install.
 
+This Docker image runs a Dyson Sphere Program server for you and your friends, on Unraid or another Linux Docker host.
+**Install it:** [Unraid](#quick-start-on-unraid) · [Docker Compose](#docker-compose) · [docker run](#docker-run)
+
 [![The WebUI's Server tab: the join address, the game speed, the running save, two players and the server log](docs/screenshots/server.png)](https://matthewariel.github.io/dsp-nebula-server/demo/)
 
 Run [Dyson Sphere Program](https://store.steampowered.com/app/1366540/) on a server instead of your gaming PC. The
 server takes over the heavy factory simulation, so your PC mostly just handles the graphics and the factories around
 you. **That's worth it even if you play solo**, and with the [Nebula multiplayer mod](https://github.com/NebulaModTeam/nebula)
-your friends can join a galaxy that's always up.
+your friends can join a galaxy that's always up. It needs no screen: the Windows game runs under Wine, next to a real Steam
+client.
 
 - **Everything in a built-in [WebUI](#webui):** saves, backups, settings, updates, who's playing and a live log.
 - **Bring your own saves.** Drop them on the page, keep several and switch between them. See [Saves](#saves).
@@ -17,10 +21,9 @@ your friends can join a galaxy that's always up.
 - **Hourly backups**, with one button to go back to one. See [Backups](#backups).
 - **The real game with a real Steam login.** You need a Steam account that owns it.
 
-**Get started:** [Unraid](#quick-start-on-unraid) (search for `Dyson Sphere Program` in *Apps*), [Docker Compose](#docker-compose) or
-[docker run](#docker-run). Look at [how much memory it needs](#memory-ram) first. The image is
-`ghcr.io/matthewariel/dsp-nebula-server:latest` (other tags: [Releases](#releases)). Made and tested on Unraid; the same image should run on
-other x86-64 Linux Docker hosts (see [Other Docker hosts](#other-docker-hosts)).
+Look at [how much memory it needs](#memory-ram) before you install it. The image is
+`ghcr.io/matthewariel/dsp-nebula-server:latest` (other tags: [Releases](#releases)). Made and tested on Unraid; the same image
+should run on other x86-64 Linux Docker hosts (see [Other Docker hosts](#other-docker-hosts)).
 
 <details>
 <summary>More pictures: setup, saves, backups, settings</summary>
@@ -43,24 +46,23 @@ Settings: change them here instead of in the container's template.
 
 </details>
 
-It is a headless server: the Windows game runs under Wine, next to a real Steam client.
-
 This is an unofficial community project. It is not made or supported by Youthcat Studio, Gamera Games,
 Valve or the Nebula team. **Questions and problems go to the
-[issue tracker of this project](https://github.com/matthewariel/dsp-nebula-server/issues), not to the
-Nebula team.**
+[support thread on the Unraid forum](https://forums.unraid.net/topic/201684-support-dsp-nebula-server-dyson-sphere-program-dedicated-multiplayer-server/)
+or the [issue tracker of this project](https://github.com/matthewariel/dsp-nebula-server/issues), not to the Nebula team.**
 
 ## What you need
 
 - A Steam account that owns Dyson Sphere Program. The game is not in the image; your account downloads it.
   The server uses a real Steam login, the same Steam client you use at home: no Steam emulator, no cracked or
-  patched files. The game has no separate dedicated-server download, so this is the honest way to run it.
+  patched files. The game has no separate dedicated-server download.
 - Memory: plan for 12 GB for a new or small game, about 18 GB for a large save (a save file up to about 2 GB),
   40-45 GB for a late-game save of 8-10 GB and 50-60 GB for a save of 12 GB or more. See [Memory](#memory-ram).
 - About 17 GB of disk space (the game, the previous game kept for a rollback, Steam and the mods), plus the
   backups: see [Backups](#backups).
-- Every player needs the game and the same Nebula version as the server. Their mod manager and Steam keep both
-  up to date, and so does the server.
+- On every PC that plays, also if you play alone: the game and the Nebula mod, in the same version as the server. Install
+  [NebulaMultiplayerMod](https://thunderstore.io/c/dyson-sphere-program/p/nebula/NebulaMultiplayerMod/) with a mod manager such as
+  [r2modman](https://github.com/ebkr/r2modmanPlus), and update it there when the server has a newer one.
 
 ## Quick start on Unraid
 
@@ -69,8 +71,9 @@ Nebula team.**
 
    *Appdata* defaults to `/mnt/user/appdata/dsp-nebula` (and *Backups* to its `backups` folder), which works on
    every server. Two changes are worth making before you click *Apply*:
-   - *Appdata*: for a much faster first start (about 1 minute instead of 23), the pool path,
-     `/mnt/cache/appdata/dsp-nebula` with your pool's name in place of `cache`. See [Storage on Unraid](#storage-on-unraid).
+   - *Appdata*: for a much faster first start, the pool path, `/mnt/cache/appdata/dsp-nebula` with your pool's name in place
+     of `cache`. Only when your appdata share is kept on that pool only, or the mover can move the files away.
+     See [Storage on Unraid](#storage-on-unraid).
    - *Backups*: a share on the array, such as `/mnt/user/backups/dsp-nebula`, so that backups of big late-game saves
      do not fill your SSD pool. See [Backups](#backups).
 
@@ -116,6 +119,10 @@ curl -O https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/do
 docker compose up -d
 docker compose logs -f      # open http://localhost:8479/ when the log asks for the sign-in
 ```
+
+If Docker runs on another machine than your browser, that address does not open yet: run
+`ssh -L 8479:localhost:8479 yourserver` on your PC first, or see [What is different from Unraid](#what-is-different-from-unraid).
+The files belong to user 1000; if yours is another (`id -u`), change `PUID` and `PGID` in the file before the first start.
 
 Everything is kept in `./dsp-nebula/`. The compose file sets only what Docker needs; the settings are in the
 WebUI, and the compose file lists the variables that can give them a first value as comments (see
@@ -201,7 +208,7 @@ home network. *Download logs* saves one file to attach when you ask for help: th
 the versions, a short summary (save, players, disk, memory) and the settings, with every password, PIN and
 token removed. It still holds player names and IP addresses: share it only with people you trust.
 
-During the first start, a Steam sign-in or a game download, the setup view takes the whole page as before: the
+During the first start, a Steam sign-in or a game download, the setup view takes the whole page: the
 list of steps and the Steam window.
 
 Banners above the tabs say when something needs you: a save that could not be loaded (*Try again*), a stop that was
@@ -253,9 +260,8 @@ WebUI is on your network already, so a short PIN is enough.
 ### WEBUI=off
 
 Set *WebUI* (`WEBUI`, under *Show more settings* in the template) to `off` to run without it. Port 8479 then answers only while a
-setup step or a Steam sign-in needs the page, as in 1.0, and only for that. Saves, backups and settings are then
-done in the container's console (`dsp-backup world ...`, `dsp-backup settings ...`), and `SAVE` and `RESTORE`
-work as in 1.0 (see [Environment variables](#environment-variables-compose--docker-run)). *WebUI* is
+setup step or a Steam sign-in needs the page, and only for that. Saves, backups and settings are then
+done in the container's console (`dsp-backup world ...`, `dsp-backup settings ...`), or with `SAVE` and `RESTORE` (see [Environment variables](#environment-variables-compose--docker-run)). *WebUI* is
 read at a start only: changing it in the template restarts the server (it saves first), also to turn the WebUI back on.
 
 Settings then come from your variables (*[Without the WebUI](#without-the-webui)*, the easier way) or from the
@@ -335,14 +341,8 @@ Compose; mounted at `/appdata`):
 The template's default is `/mnt/user/appdata/dsp-nebula`, the usual Unraid path: it works on every server, with or
 without a pool. It is only slower on the first start. Everything under `/mnt/user` goes through Unraid's share layer (a FUSE file system called shfs), and the first
 start writes tens of thousands of small files (Wine and the Steam client; the `steam` folder ends up at about
-2.6 GB). That is much slower there. Measured:
-
-- One Unraid server, `/mnt/user/...` path, appdata on the cache pool: about 23 minutes before the
-  Steam window appeared.
-- Our test server, writing to the pool directly (`/mnt/cache/...`): the whole first start takes about 1 minute.
-  Different hardware, so not a strict comparison.
-- The first server after switching to `/mnt/cache/...`: a restart took 47 s from container start to
-  `Game load completed`. The game and Steam were already in place then, so that is not like-for-like either.
+2.6 GB). That is much slower there: about 23 minutes before the
+Steam window appeared, instead of about 1 minute on another server with the pool path ([measurements](docs/measurements.md#first-start-on-unraid)).
 
 For the fast path, set *Appdata* to `/mnt/cache/appdata/dsp-nebula`, your pool's name in place of
 `cache`, when the appdata share is kept on that pool only (*Shares > appdata*: *Secondary storage* is *None*; on
@@ -382,8 +382,7 @@ the server (it only matters then) and needs no restart of its own. The others ap
 The values are kept in `data/settings.json`.
 
 The Unraid template only has what Docker itself needs: the game port, the WebUI port, *Appdata* and *Backups*,
-and under *Show more settings* *WebUI* (on or off), `PUID` and `PGID`. An older template's variables (from 1.0 or a
-1.1 test build) stay in your container until you remove them (*Edit*, then *Remove* next to each); they do no harm,
+and under *Show more settings* *WebUI* (on or off), `PUID` and `PGID`. Variables from the 1.0 template stay in your container until you remove them (*Edit*, then *Remove* next to each); they do no harm,
 since they only seed a first value (as long as `ENV_WINS` is not `on`).
 
 ### Environment variables (Compose / docker run)
@@ -472,8 +471,7 @@ Multiplayer*):
     included). The backups are not touched, so a backup brings it back.
   - There is no stop or restart from the chat.
   - Our advice: Nebula has no per-player admins, so anyone with the commands password gets `/server save`,
-    `load`, `list` and `info`. Keep player commands off and use the WebUI as the admin panel. Per-player admins
-    are planned.
+    `load`, `list` and `info`. Keep player commands off and use the WebUI as the admin panel.
 - **Pause when nobody is on** (on by default) and **Players can't be hurt** (off by default).
 
 With `ENV_WINS=on` variables can set all five (`JOIN_PASSWORD`, `PLAYER_COMMANDS`, `COMMANDS_PASSWORD`, `AUTO_PAUSE`,
@@ -484,7 +482,7 @@ nobody is on* (once nobody has been connected for 5 minutes; right away when nob
 Passwords are never shown again or written to the log; the card says *set* or *not set*. They are kept in
 plain text in `data/game/BepInEx/config/nebula.cfg` (readable only by the server's user), and `nebula.cfg.bak`
 next to it keeps the ones from before the last change. Before the first start the card keeps your values and
-they apply at that start. Per-player admins are planned with a later plugin.
+they apply at that start.
 
 **Game speed buttons (BulletTime).** BulletTime, a mod Nebula needs, adds speed buttons to the game. Any connected
 player can use them to speed up the server (in steps of 60 ticks per second, up to 600) or pause it for everyone.
@@ -700,72 +698,27 @@ are kept, plus the newest one made before an update. *Backup settings* on the We
   game no longer writes, and runs at the lowest priority, with its disk reads limited and paused while the game
   saves. An idle server does not autosave, so it makes no new backups either. After the game has shown an error it
   names its autosaves `_autosave_errored`; those are backed up too.
-- **Extra backup after big changes.** On by default (*Backups > Backup settings*). Between the timed backups,
-  the server takes one more right after an autosave when, since the last backup, the game has run for 15 minutes
-  or more and the save grew or shrank by 1 % or more (at least 1 MB): a lot of building, or tearing down. One more
-  building or belt piece is about 0.45-0.85 KB in the save, so 1 MB is roughly 1,200 to 2,300 of them, and 1 % of a 500 MB
-  save 6,000 to 11,000. While nobody builds, even the size of a large save hardly moves. The backup is
-  named `activity` and shown as *after big changes*. The newest 3 of these are kept on top of *Backups to keep*, so
-  a long building session never pushes out the timed backups or the one from the start, and it never delays the
-  next timed backup. If a backup was skipped because the disk is full, no extra ones are tried until a backup works
-  again. At most one every 15 minutes, and none while timed backups are off (`0`). It costs nothing you would
-  notice: the check only reads the first 64 bytes of the autosave the game just wrote (its play time) and its
-  size, once per autosave; it never watches the game itself. A paused or empty server does not count as play.
-- **Compression threads.** *Auto* uses a quarter of the CPU threads the container may use (CPU pinning counts), at
-  least 1 and at most 8: 2 of 8, 4 of 16, 8 of 32. All of them run at the lowest priority, so the game goes first. That
-  does not hold with a CPU limit (`--cpus`, `cpus:` in Compose): the game and the backup share the limit, and once it is
-  used up both wait. So *Auto* uses 1 thread there; pin the container to CPUs instead if you can. More threads finish a
-  big save sooner. A fixed number works too, up to the threads the container has. Each thread needs a lot of memory at
-  the strong levels, so at most 16 run at compression `3` and 4 at `4`. A backup reads at most 100 MB/s per
-  thread, 400 MB/s in all (plain copies, compression `0`: 100 MB/s). A change applies from the next backup.
-- **What it costs the game.** Measured with a 760 MB save and one compression thread: with 16 threads the game kept
-  its 60 ticks per second while a backup ran, at `2` and at `4` (each tick took about 1 ms longer while compressing).
-  With only 4 cores, which the game already kept busy, it ran about 6 % slower while a backup compressed at `2` (34.2
-  to 32.0 ticks per second; 0.7 % over the whole run). At `4` each backup took about 15 times as long as
-  at `2`, where most of the time is the limited reading of the save; the CPU work alone is more than 50 times as much.
-  With several threads, measured on a 2 GB save that keeps the server busy all the time (median of 3 runs, nobody connected):
+- **Extra backup after big changes.** On by default (*Backups > Backup settings*). After an autosave the server makes one more
+  backup when the game has run for 15 minutes since the last one and the save grew or shrank by 1 % or more (at least 1 MB,
+  roughly 1,200 to 2,300 buildings or belt pieces). It is named `activity` and shown as *after big changes*. The newest 3 are
+  kept on top of *Backups to keep*, so they never push out the timed ones. None while timed backups are off (`0`).
+- **Compression threads.** *Auto* uses a quarter of the CPU threads the container may use, 1 to 8, at the lowest priority. With
+  a CPU limit (`--cpus`, `cpus:` in Compose) it uses 1, because the game and the backup share the limit: pin the container to CPUs
+  instead if you can. A fixed number works too; at most 16 run at compression `3` and 4 at `4`, which need a lot of memory.
+- **What it costs the game.** With CPU to spare the game kept its full speed in our test with one compression thread. A server that is busy all the time ran
+  6-11 % slower for about 12 seconds per backup of a 2 GB save ([measurements](docs/measurements.md#backups)).
+- **Size:** how much smaller a backup is depends far more on the save than on the setting. Big late-game saves shrink least.
 
-  | CPU threads for the container | Compression, threads | Game slower during a backup | For | Game time lost per backup |
-  |---|---|---|---|---|
-  | 16 | `2`, 1 thread | 3.6 % | 31 s | 1.1 s |
-  | 16 | `2`, *Auto* (4) | 11 % | 11 s | 1.2 s |
-  | 32 | `2`, *Auto* (8) | 5.7 % | 12 s | 0.6 s |
-  | 16 | `3`, *Auto* (4) | 20 % | 20 s | 4.0 s |
+  | `BACKUP_COMPRESSION` | Smaller than the save | CPU time per GB of save |
+  |---|---|---|
+  | `0` off | not at all (a plain folder you can copy out) | none |
+  | `1` fast | 35-75 % | about 2 s |
+  | `2` balanced (default) | 40-80 % | about 5 s |
+  | `3` strong | files 2-4 % smaller than at `2` | about 15 s |
+  | `4` max | 45-82 % (files 9-16 % smaller than at `2`) | 3-8 minutes |
 
-  So *Auto* costs about the same in all as one thread, only shorter and a little stronger, and `3` costs the game three times as
-  much for a file about 2 % smaller. A server with time to spare (60 ticks per second and idle cores) was not part of this.
-- **Size:** how much smaller a backup is depends far more on the save than on the setting. Measured on five
-  saves of 0.3-0.86 GB, one core of a recent desktop CPU (older or low-power CPUs take 2-3 times longer):
-
-  | `BACKUP_COMPRESSION` | Smaller than the save | CPU time per GB of save | Memory |
-  |---|---|---|---|
-  | `0` off | not at all (a plain folder you can copy out) | none | - |
-  | `1` fast | 35-75 % | about 2 s | about 30 MB |
-  | `2` balanced (default) | 40-80 % | about 5 s | 30-60 MB |
-  | `3` strong | files 2-4 % smaller than at `2` | about 15 s | up to 160 MB |
-  | `4` max | 45-82 % (files 9-16 % smaller than at `2`) | 3-8 minutes | about 250 MB (one thread) |
-
-  Big late-game saves shrink least: an 860 MB save became about 530 MB at `2`, so 12 backups of it take about
-  6.5 GB. Next to a running game, a 760 MB save took about 30 s at `2` (434 MB, 51 % smaller) and about 8 minutes
-  at `4` (374 MB, 58 % smaller).
-
-  More compression threads, measured on five saves of 0.3-0.86 GB on a desktop CPU with 6 cores (12 threads), with no
-  game running, so a busy server takes longer. Seconds per GB of save, and the most memory a backup used (`4` with 1
-  and 2 threads on the 0.31 GB save only, which compresses well; with 4 threads also on a 0.86 GB one, the higher figures):
-
-  | `BACKUP_COMPRESSION` | 1 thread | 2 threads | 4 threads | 8 threads |
-  |---|---|---|---|---|
-  | `1` | 10 s, 50 MB | 5.1 s, 90 MB | 2.7 s, 90 MB | 2.8 s, 130 MB |
-  | `2` | 10 s, 50 MB | 5.2 s, 120 MB | 3.2 s, 160 MB | 3.1 s, 230 MB |
-  | `3` | 21 s, 60 MB | 12 s, 230 MB | 9.6 s, 310 MB | 9.1 s, 560 MB |
-  | `4` | 148 s, 140 MB | 100 s, 410 MB | 76-113 s, 710-870 MB | (4 threads) |
-
-  Several threads make a backup about as small as one does (within 1-2 %).
-
-  Keep `2` unless the saves are small or the server has cores to spare. `4` saves another 9-16 % of disk, but
-  on a large save one backup can take longer than the hour between backups. Not measured on a 12.5 GB save; from
-  the ratios above, an estimate: about 6-8 GB per backup at `2` (12 backups: about 75-95 GB), and at `4` about
-  5 GB but more than 2 hours of CPU time per backup, shared by the compression threads.
+  Keep `2` unless the saves are small or the server has cores to spare: at `4` one backup of a large save can take longer than
+  the hour between backups. An 860 MB save became about 530 MB at `2`, so 12 backups of it take about 6.5 GB.
 
   The log says at every start how many backups there are, and warns (also on the WebUI) when the kept ones
   would not fit on the disk. A backup is skipped rather than fill the disk the game saves to.
@@ -786,9 +739,10 @@ the clock):
   `<id>-restored-<time>`; nothing running changes. Good for looking at an old state, or for taking back one mistake
   without losing newer play. Load it from *Saves* when you like.
 - *Roll back to this backup*: puts that save back to that moment. What came after is replaced. For the running save the newest
-  progress is backed up first (unless backups are off), and the server restarts for it, when nobody is connected or now,
-  as you choose (*Now* asks again when players would be disconnected). For another save a copy of what it had goes to its
-  `previous/` folder. The backup you go back to is not deleted for the new one, so there can be one more than *Backups to keep* until the next backup.
+  progress is backed up first (not when backups are off or the disk is too full for one), and the server restarts for it, when nobody is connected or now,
+  as you choose (*Now* asks again when players would be disconnected). For another save what it had goes to its
+  `previous/` folder, which keeps only the last one: a second roll back, or a switch away from that save later, replaces it. To
+  try several backups, use *Make a new save from it*. The backup you go back to is not deleted for the new one, so there can be one more than *Backups to keep* until the next backup.
 - *Check backup* finds out if a backup is still good: it reads all of it, compares it with what was written when it was made, and
   changes nothing. *Good* means everything in it is exactly as it was then; *damaged* means it cannot be used. The disk your
   backups are on may then be failing: look at it, and check the other backups too. Both restores above do the same check before they
@@ -833,27 +787,13 @@ speed, 30 means the game runs at half speed.
 | Very late game | 12.5 GB | 45.6 GB | 47.4 GB | 50-60 GB | about 7 |
 
 - About 2.8 GB of this is the Steam client, whatever the save.
-- The size of the save file is only a rough guide: the 2.1 GB save used less than the 860 MB one, and of two
-  saves of one game the 8.7 GB one used more than the 9.8 GB one. Look at your own server once it has loaded
-  your save.
-- A large save fills memory fast while it loads (about 0.8 GB a second for the 12.5 GB save). That save was
-  listening after 45 s, ran after about 2 minutes, and saved in 52 s when the server stopped. With a 36 GB
-  limit it was ended while it loaded.
-- Game speed depends on the CPU and the factory, not on memory. With fewer cores it drops: on 4 cores a 760 MB
-  save that holds 60 with 16 threads ran at about 34.
-- On the small saves the highest point was a short peak about 2 minutes after the start, when Steam checks for
-  a client update. Steam repeats that check every few hours, and a short peak came back then too (0.2-0.35 GB,
-  for a second or two). The large saves still grew slowly for several minutes after loading (about 1.5 GB in
-  5 minutes for the 12.5 GB save, then flat).
-- It grows while the server runs, in steps: on an idle new game about 0.4 GB in the first 2-3 hours, then
-  almost flat (under 0.03 GB over the next 5 hours). One test server with an 8 GB limit and an idle new
-  game was ended after about 2 days.
-- One player joining a new game added very little (about 0.02 GB). Joins on big saves were not measured.
-- Your Docker tab may show more than this table: file cache that the system can free. With the 8-12 GB saves
-  that was 10-16 GB more.
-- The small saves were measured over up to 7 hours, the saves of 2 GB and more over 10 minutes each. If the
-  server runs for weeks with a limit, check its memory now and then, or restart it now and then (it saves when
-  it stops).
+- The size of the save file is only a rough guide. Look at your own server once it has loaded your save.
+- Large saves still grow for several minutes after loading, and memory grows slowly while the server runs. One test server with
+  an 8 GB limit and an idle new game was ended after about 2 days.
+- Game speed depends on the CPU and the factory, not on memory.
+- Your Docker tab may show more than this table: file cache that the system can free.
+
+More numbers: [measurements](docs/measurements.md#memory).
 
 **The template sets no memory limit, and that is the safest choice for the game.** When a container reaches
 its limit, the system ends the game at once, without saving: everything since the last save is lost. Without
@@ -873,10 +813,8 @@ column above. Check again as your factory grows.
   VM. The game, Steam and the regular backups then run on the ticked ones only. Not limited: the web page, what you start
   from it (such as *Back up save now*), and the first setup and game updates at a start.
 
-Too few cores make a big factory slow, so keep at least 4 if you can. In our tests on a 16-core Ryzen 9 5900XT, a very
-large save ran half as fast on 2 cores as on 8, and a fifth slower on 4 than on 8. A medium one lost about 30% on 2 cores
-and 8% on 4. More than 6 to 8 cores helped little: all 16 instead of 8 made the very large save 3% faster and the medium
-one 3% slower, for 50-80% more CPU use.
+Too few cores make a big factory slow, so keep at least 4 if you can. More than 6 to 8 helped little in our tests
+([measurements](docs/measurements.md#cpu-cores)).
 
 On a server that also runs other things (VMs, other containers), keep the game off their cores:
 
@@ -884,9 +822,6 @@ On a server that also runs other things (VMs, other containers), keep the game o
 - **pin the container** to cores that are free (Unraid: *Edit* the container > *CPU Pinning*, or *Settings > CPU
   Pinning*; Compose: `cpuset: "8-15"`; `docker run --cpuset-cpus=8-15`). *Auto* then uses those cores, and *Manual*
   shows only those.
-
-More cores do not help when other things use them: on a second PC, the medium save ran 8% slower on all 16 cores, some of
-them also used by other servers, than on 8 cores of its own.
 
 If you use *CPU Isolation* in Unraid (*Settings > CPU Pinning*): do not pin this container to isolated cores. Linux does not
 spread a program over them, so the whole game would run on one. *Manual* does not offer them.
@@ -921,11 +856,12 @@ game or Nebula is updated.
   hours: that can be a one-off). The next Nebula release is tried by itself. The same goes for a mod you added or
   its new version: the server starts with the mods from before, and the log says which change is held back.
 - **Pinning:** *Settings > Updates > Nebula version*: *Pinned* and a version to stay on it; the game then stays on
-  the version that Nebula is made for. *Automatic updates* off turns all of this off (the server then never looks,
-  as in older releases).
-- **The image itself** (the server's own scripts): on Unraid use the Docker tab and *apply update*. With Compose:
+  the version that Nebula is made for. *Automatic updates* off turns all of this off (the server then never looks).
+- **The image itself** (the server's own scripts): on Unraid use the Docker tab and *apply update*. That stops the
+  server, so set the [stop time-out](#stopping-and-unraids-time-outs) first, or press *Save and stop* in the WebUI before it. With Compose:
   `docker compose pull && docker compose up -d` (with `docker-compose.headless.yml`: see
-  [Without the WebUI](#without-the-webui)).
+  [Without the WebUI](#without-the-webui)). With `docker run`: `docker pull` the image, `docker stop dsp-nebula` (it saves;
+  `docker rm -f` would not), `docker rm dsp-nebula`, then the same `docker run` command again.
 
 The log says at every start which versions run:
 
@@ -1002,18 +938,12 @@ Please do not ask the Nebula team about this container.
 
 ## Releases
 
-Releases have version numbers like `v1.0.0` (MAJOR.MINOR.PATCH). The game, Nebula and the mods update at run time,
-so a version number is about the image itself, and the number tells you what a release means for you:
+The version is about the image itself: the game, Nebula and the mods update at run time. What a release changes, and whether
+you have to do anything, is in its notes.
 
-| Release | Example | What it means for you |
-|---|---|---|
-| Patch | 1.0.0 → 1.0.1 | Fixes only. Nothing to do. |
-| Minor | 1.0.1 → 1.1.0 | New features. Your settings and saves keep working as they are; nothing to change. |
-| Major | 1.1.0 → 2.0.0 | You may need to act, for example change a setting or a path. The release notes say what. |
-
-Each release is pushed as `1.0.1`, and also moves `1.0`, `1` and `latest` when it is the newest release of
-that line. `latest` (the default, and what the Unraid template uses) follows the newest release. To stay on one line,
-set the image tag to `1` (every 1.x release, never 2.0) or `1.0` (fixes only). `1.0.1` never changes.
+`latest` (the default, also in the Unraid template) follows the newest release. To stay on one version, set the image tag to
+it, such as `1.2.0`. `1.2` and `1` follow the newest release whose number starts that way. A tag older than what you run is a
+step back: read *Going back to 1.0.0* under [Saves](#saves) first.
 
 The notes of each release on [GitHub](https://github.com/matthewariel/dsp-nebula-server/releases) start with the
 Dyson Sphere Program and Nebula versions it was tested with (the container keeps both up to date by itself), then

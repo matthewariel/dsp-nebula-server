@@ -375,10 +375,14 @@ for f in templates/*.xml; do
   done
 done
 for f in README.md docs/how-it-works.md; do
-  for what in "$pool_path" "23 min" "1 min" "47 s" "not like-for-like" "## Storage on Unraid"; do
+  for what in "$pool_path" "23 min" "1 min" "## Storage on Unraid"; do
     check "$f names '$what'" 'grep -qF -- "$what" "$f"'
   done
 done
+for what in "47 s" "not like-for-like"; do check "docs name '$what'" 'grep -qF -- "$what" docs/how-it-works.md'; done
+# Links between the documents: the file is there, and the heading a link names too.
+check "README and docs: every link inside the repo leads somewhere" 'python3 tests/check_links.py'
+check "README: the demo comes first" '[[ "$(sed -n 3p README.md)" == *"(https://matthewariel.github.io/dsp-nebula-server/demo/)"* ]]'
 # Unraid's stop time-outs: recommended (not required), with the real mechanism, everywhere it is explained: the
 # README and the WebUI's Stop wait help (the template no longer has a Stop wait field).
 for what in "Strongly recommended" "Docker stop timeout" "Shutdown time-out" "*Stop* button" "last"; do
@@ -441,11 +445,11 @@ check "compose memory comment matches the README plan" 'grep -q "40-45 GB for a 
 check "compose has WEBUI, and no WEBUI_PIN" 'grep -qE "^      WEBUI: \"on\" " docker-compose.yml && ! grep -q WEBUI_PIN docker-compose.yml'
 check "template: ExtraParams keeps --stop-timeout=150" 'grep -qF "<ExtraParams>--init --stop-timeout=150</ExtraParams>" "$tpl"'
 check "template: Requires does not list the time-outs" 'python3 -c "import sys, xml.etree.ElementTree as E; sys.exit(\"timeout\" in E.parse(sys.argv[1]).getroot().findtext(\"Requires\").lower())" "$tpl"'
-for what in "## Stopping and Unraid's time-outs" "Strongly recommended" "Docker stop timeout" "Shutdown time-out" "52 s" "_lastexit_" "## Releases" "v1.0.0" "set the image tag to \`1\`" "\`dev\` is built from" "not for a live server" "0.9.27-r1" "CONTRIBUTING.md"; do
+for what in "## Stopping and Unraid's time-outs" "Strongly recommended" "Docker stop timeout" "Shutdown time-out" "52 s" "_lastexit_" "## Releases" "To stay on one version, set the image tag to" "\`dev\` is built from" "not for a live server" "0.9.27-r1" "CONTRIBUTING.md"; do
   check "README names '$what'" 'grep -qF -- "$what" README.md'
 done
 changes="$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().findtext("Changes"))' "$tpl")"
-for what in "1.0.0" "Patch" "Minor" "Major" "you may need to act" "dev tag is for testers" "game and Nebula versions"; do
+for what in "dsp-nebula-server/releases" "dev tag is for testers" "game and Nebula versions"; do
   check "template: Changes names '$what'" '[[ "$changes" == *"$what"* ]]'
 done
 for what in "main** holds released code only" "Community Applications reads the Unraid template from main" "Pull requests target **dev**" "Feature branches** start from dev" "merge of dev into main, then a tag \`vMAJOR.MINOR.PATCH\`"; do
@@ -507,7 +511,7 @@ check "page: the drop area has a .dsv and a .server tile, before the path help" 
 check "page and docs: Back up save now, Game port, Roll back to this backup, Make a new save from it" '! grep -nE "Back up now|Join port|Restore as (a )?(new save|copy)|Restore over|Tell me about important" web/app.js web/views.js web/index.html README.md docs/how-it-works.md'
 check "page: an import is told above the rows of the import card" 'grep -A1 -F "importNowEl()," web/app.js | grep -qF "rows.map(importRow)" && grep -qF "class: '"'"'row-error'"'"'" web/app.js'
 check "no old names of the page in bin/" '! grep -rnE "Back up[[:space:]]now|Join port" bin'
-check "README: compression threads under a CPU limit, no word of one core for every backup" 'grep -qF "So *Auto* uses 1 thread there" README.md && ! grep -qE "runs on one CPU" README.md'
+check "README: compression threads under a CPU limit, no word of one core for every backup" 'grep -qF "it uses 1, because the game and the backup share the limit" README.md && ! grep -qE "runs on one CPU" README.md'
 check "README: player.key and who you are in an imported save" 'grep -qF "\`player.key\`" README.md && grep -qF "Never share" README.md'
 check "page: the Thunderstore link is on a line of its own" 'grep -qE "^ *h\(.p., \{\}, h\(.a., \{ class: .touch., href: THUNDERSTORE" web/app.js'
 check "page: the save finder chooses a folder, without the HTTPS-only picker" 'grep -qF "webkitdirectory: true" web/app.js && ! grep -q "showDirectoryPicker(" web/app.js'
