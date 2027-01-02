@@ -336,11 +336,11 @@ for from `/mods/state.json`.
    | B newer than A | `game` | `Updating the game A → B and Nebula P → N` |
    | B newer than A, but Steam had another build in the last 24 h | `keep` | `Nebula N needs game B, but Steam offered L. Staying on game A with Nebula P; checking again later.` |
    | B newer than A, but the last game update failed in the last 24 h (no room, sign-in, no download, the move) | `keep` | `Nebula N needs game B; the last try to update the game did not work (...). ...` |
-   | B older than A, P made for A (N pinned) | `keep` | `Nebula N is made for game B, older than this server's game A. Staying on Nebula P.` |
+   | B older than A, P made for A (N pinned), or N did not load with A and P is known to | `keep` | `Nebula N is made for game B, older than this server's game A. Staying on Nebula P.` |
    | B older than A, nothing better (a new install after a game patch) | `mods`/`none`, watched | `Nebula N is made for game B; this server has game A. Trying it.` |
    | the same, after N did not load with A | `wait` | `The game was updated to A, and Nebula does not support it yet (newest: N, made for B). ...` |
    | B unknown | `mods`, watched | `Could not tell which game build Nebula N needs; trying it.` |
-   | a pair that did not load before | `keep` | `Nebula N did not load with game A before; staying on Nebula P ...` |
+   | a pair that did not load before (after a crash or a hang only for a while, and the line says until when) | `keep` | `Nebula N did not load with game A before; staying on Nebula P ...` |
    | the same with N = P: another mod is newer or was added, and with it the server did not load | `keep` | `The last change of the mods did not load; staying with the ones installed. Held back: ...` |
    | Thunderstore not reachable | `offline` | `Updates: could not reach Thunderstore (...); starting with what is installed.` |
 
@@ -365,7 +365,7 @@ for from `/mods/state.json`.
    ====`, roll back (`dsp-mods rollback`, the game from `/game/.previous` when it changed), record the pair as `bad`,
    and run `server.sh` once more (`DSP_ROLLED_BACK=1`; a second failure ends as usual). A load that completes records
    the pair as `good`. A game that ended before the load without Nebula's words is recorded with `why: crash` and
-   counts as bad for 24 h only (it may have been memory or another one-off). When the mods had changed, the record also has
+   counts as bad for 24 h only (it may have been memory or another one-off; after a hang longer, see below). When the mods had changed, the record also has
    the list of them (`mods`). A list changed in the settings is built earlier, by `first_run`; that build is watched and
    rolled back the same way, and `first_run` leaves the old mods in place while the list is still the one that did not load
    (`mods_held`). A load of the old mods does not take that list off the record, a load of changed ones does.
@@ -377,7 +377,8 @@ for from `/mods/state.json`.
    save (`/data/.last-load`) and longer than *Save load time-out*. Without an earlier load of that save, a hang while it
    is read is not recognized, because a huge save takes many minutes. A hang is marked with the field `hung`, and when the container
    ends before the rollback, the next start rolls back before it looks at the mods (`update_unfinished`). Stopped earlier, it is
-   only watched again. A hang counts as `crash` (24 h). The rollback writes the field `undo` first, so one that was cut
+   only watched again. A hang counts as `crash`, and as each try costs the players up to half an hour, a pair that hangs again
+   waits longer: 24 h, 3 days, then 7 days each time (`retry_h` in the record, `update_retry_h`). The rollback writes the field `undo` first, so one that was cut
    short is finished by the next start, also with `SETUP=off`.
 
 While the server runs, the keeper (`dsp-backup keeper`) runs the same check every `UPDATE_CHECK_HOURS` (the first one

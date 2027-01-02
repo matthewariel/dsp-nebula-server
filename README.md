@@ -913,7 +913,8 @@ game or Nebula is updated.
 - **When an update does not load:** the previous game and mods come back by themselves (`game/.previous`,
   `mods/.previous`), the log says `Nebula ... did not load with game ...; went back to ...`, and that pair is not
   tried again (when the game just stopped or hung while loading, without Nebula's own error, it is tried again
-  after 24 hours: that can be a one-off). The next Nebula release is tried by itself. The same goes for a mod you added or
+  after 24 hours: that can be a one-off. When it hangs again, the next tries come after 3 days and then every 7 days; the log
+  says when). The next Nebula release is tried by itself. The same goes for a mod you added or
   its new version: the server starts with the mods from before, and the log says which change is held back.
 - **Pinning:** *Settings > Updates > Nebula version*: *Pinned* and a version to stay on it; the game then stays on
   the version that Nebula is made for. *Automatic updates* off turns all of this off (the server then never looks).

@@ -12,7 +12,7 @@
 #        offline     Thunderstore could not be reached: start what is installed
 #   3. When the pair that starts is new or not known to load, its first load is watched (update_watch). When Nebula
 #      says it is incompatible, or the game ends before it has loaded, the old game and mods come back by themselves
-#      (update_rollback), the pair is remembered as bad (not tried again), and server.sh starts once more.
+#      (update_rollback), the pair is remembered as bad (not tried again, or later: update_rollback), and server.sh starts once more.
 #      Until that pair has loaded, UPDATE_PENDING stays, also when the container is restarted in between. A first load
 #      that hangs (update_hung) is rolled back too: at once while it is watched, else at the next start (update_unfinished).
 # While the server runs, dsp-backup's keeper checks every UPDATE_CHECK_HOURS and restarts the server for an update
@@ -43,10 +43,11 @@ updates_on() {
 }
 
 # update_record EVENT ...: adds to /data/.updates.json.
-#   bad GAME NEBULA [crash] [MODS]
+#   bad GAME NEBULA [crash] [MODS] [RETRY_H]
 #                            this pair did not load: never tried again when Nebula said so; "crash" (the game ended
 #                            before it had loaded, which can also be a one-off) is tried again after 24 hours.
 #                            MODS: the list of mods it did not load with, when that had changed (mods_held)
+#                            RETRY_H: after a hang, the hours until the next try (update_retry_h)
 #   good GAME NEBULA ["" MODS] this pair loaded. MODS: the list of mods in the settings, when they had not changed: the
 #                            list it did not load with stays noted then (it was held back, and did not load now either)
 #   steam WANTED HAD [WHY]   the game update to WANTED did not happen: Steam delivered build HAD, or WHY (no room,
@@ -55,8 +56,8 @@ updates_on() {
 update_record() {
   python - "$UPDATE_RECORD" "$@" <<'PY'
 import json, os, sys, time
-args = sys.argv[1:] + ["", "", "", ""]
-path, event, a, b, why, mods = args[:6]
+args = sys.argv[1:] + ["", "", "", "", ""]
+path, event, a, b, why, mods, retry_h = args[:7]
 try:
     data = json.load(open(path))
     if not isinstance(data, dict):
@@ -70,6 +71,8 @@ if event in ("bad", "good"):
         entry["why"] = why
     if mods and event == "bad":
         entry["mods"] = mods
+    if retry_h and event == "bad":
+        entry["retry_h"] = int(retry_h)
     data[event] = (pairs + [entry])[-20:]
     other = "good" if event == "bad" else "bad"
     data[other] = [p for p in data.get(other) or [] if isinstance(p, dict) and ((p.get("game"), p.get("nebula")) != (a, b)
@@ -174,7 +177,26 @@ except Exception:
 sys.exit(0 if any(isinstance(p, dict) and (p.get("game"), p.get("nebula")) == (sys.argv[2], sys.argv[3]) for p in bad) else 1)
 PY
 }
-# mods_held: the list of mods in the settings is one that did not load (for 24 hours after a crash, as in dsp-mods plan()).
+# update_retry_h GAME NEBULA MODS HUNG: prints the hours until a pair that hung is tried again. One hang can be a slow moment of
+# the disk. But each try ends the running server for the 10 to 30 minutes until the hang is noticed, so a pair that hangs again
+# waits 3 days, then 7 each time. HUNG not true (the game ended by itself): what the last hang set stays, else nothing is printed.
+update_retry_h() {
+  python - "$UPDATE_RECORD" "$@" <<'PY'
+import json, sys
+path, game, nebula, mods, hung = sys.argv[1:]
+try:
+    bad = json.load(open(path)).get("bad") or []
+except Exception:
+    bad = []
+last = next((p.get("retry_h") or 0 for p in bad if isinstance(p, dict)
+             and (p.get("game"), p.get("nebula"), p.get("mods") or "") == (game, nebula, mods)), 0)
+if hung == "true":
+    last = {0: 24, 24: 72}.get(last, 168)
+print(last or "")
+PY
+}
+# mods_held: the list of mods in the settings is one that did not load (after a crash or a hang only for a while, as in
+# dsp-mods plan()).
 # first_run then leaves the profile the rollback put back, or the server would never start again; plan() says when that
 # list is tried once more, such as with a newer Nebula.
 mods_held() {
@@ -185,7 +207,7 @@ try:
 except Exception:
     bad = []
 sys.exit(0 if any(isinstance(p, dict) and p.get("mods") == sys.argv[2]
-                  and not (p.get("why") == "crash" and time.time() - p.get("at", 0) >= 24 * 3600) for p in bad) else 1)
+                  and not (p.get("why") == "crash" and time.time() - p.get("at", 0) >= (p.get("retry_h") or 24) * 3600) for p in bad) else 1)
 PY
 }
 # version_newer A B: build A is newer than build B.
@@ -426,30 +448,40 @@ update_loaded() {
 
 # update_rollback [crash]: the watched pair did not load. It is remembered as bad ("crash": the game ended before
 # it had loaded, without Nebula's own words; tried again after 24 hours); what changed goes back to the previous
-# game and mods. Prints the message (also for the page). A load that hung counts as a crash: it may have been the disk.
-# The field undo is written first and says that the rollback has begun: cut short anywhere, the next start finishes it.
+# game and mods. Prints the message (also for the page). A load that hung counts as a crash: it may have been the disk. Only
+# the wait until the next try grows then (update_retry_h).
+# The field undo is written first and says that the rollback has begun: cut short anywhere, the next start finishes it. The
+# wait is noted before that, or a rollback that is carried out twice would count the same hang twice.
 update_rollback() {
   [[ -f "$UPDATE_PENDING" ]] || return 1
-  local p game nebula why mods=""; p="$(<"$UPDATE_PENDING")"
+  local p game nebula why mods="" retry_h again=""; p="$(<"$UPDATE_PENDING")"
   game="$(json_get game <<<"$p")"; nebula="$(json_get nebula <<<"$p")"
+  if [[ "$(json_get mods_changed <<<"$p")" == true ]]; then mods="$(json_get mods <<<"$p")"; mods="${mods:-$(mods_spec)}"; fi
   why="$(json_get undo <<<"$p")"
   if [[ -z "$why" ]]; then
     why="${1:-words}"
     if [[ "$(json_get hung <<<"$p")" == true ]]; then why=crash; fi
+    if [[ "$why" == crash ]]; then
+      retry_h="$(update_retry_h "$game" "$nebula" "$mods" "$(json_get hung <<<"$p")")" || retry_h=""
+      update_mark retry_h "$retry_h" || true
+    fi
     update_mark undo "$why" || true
-  fi
-  if [[ "$(json_get mods_changed <<<"$p")" == true ]]; then mods="$(json_get mods <<<"$p")"; mods="${mods:-$(mods_spec)}"; fi
+  else retry_h="$(json_get retry_h <<<"$p")"; fi
   if [[ "$why" == words ]]; then why=""; fi
-  update_record bad "$game" "$nebula" "$why" "$mods"
+  update_record bad "$game" "$nebula" "$why" "$mods" "${retry_h:-}"
+  if [[ -n "$why" ]]; then
+    case "${retry_h:-}" in 72) again="3 days" ;; 168) again="7 days" ;; *) again="24 hours" ;; esac
+    again=" This may have been a one-off, so it is tried again after $again ($(date -d "+${retry_h:-24} hours" '+%Y-%m-%d %H:%M'))."
+  fi
   if [[ -n "$mods" ]]; then dsp-mods rollback "$MODS_DIR" >&2 || true; fi
   if [[ "$(json_get game_changed <<<"$p")" == true ]]; then game_swap_back "$GAME_DIR" >&2 || true; fi
   rm -f "$UPDATE_PENDING"
   if [[ -n "$mods" && "$(json_get game_changed <<<"$p")" != true \
         && "$(nebula_version "$MODS_DIR/profile.lock")" == "$nebula" ]]; then
-    echo "The server did not load with the changed mods (game $game, Nebula $nebula); went back to the mods from before."
+    echo "The server did not load with the changed mods (game $game, Nebula $nebula); went back to the mods from before.$again"
   elif [[ -n "$mods" || "$(json_get game_changed <<<"$p")" == true ]]; then
-    echo "Nebula $nebula did not load with game $game; went back to game $(game_version "$GAME_DIR") with Nebula $(nebula_version "$MODS_DIR/profile.lock"). The next Nebula release is tried by itself."
+    echo "Nebula $nebula did not load with game $game; went back to game $(game_version "$GAME_DIR") with Nebula $(nebula_version "$MODS_DIR/profile.lock"). The next Nebula release is tried by itself.$again"
   else
-    echo "Nebula $nebula did not load with game $game. The server waits for a Nebula release that supports it."
+    echo "Nebula $nebula did not load with game $game. The server waits for a Nebula release that supports it.$again"
   fi
 }

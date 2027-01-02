@@ -8,6 +8,7 @@ import json
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from contextlib import redirect_stdout
@@ -542,14 +543,34 @@ class Plan(unittest.TestCase):
         rec = {"bad": [{"game": B, "nebula": "0.9.28", "at": 1e9 - 3600}]}
         self.assertEqual(self.p(nebula="0.9.28", needs=B, record=rec, now=1e9 + 30 * 24 * 3600)["action"], "keep")
 
+    def test_a_pair_that_hung_waits_longer_each_time(self):
+        """Each try that hangs ends the running server for up to half an hour. bin/update.sh notes how long to wait."""
+        day = 24 * 3600
+        for hours, held, tried in ((24, 0.9, 1), (72, 2.9, 3), (168, 6.9, 7)):
+            rec = {"bad": [{"game": B, "nebula": "0.9.28", "why": "crash", "at": 1e9, "retry_h": hours}]}
+            r = self.p(nebula="0.9.28", needs=B, record=rec, now=1e9 + held * day)
+            then = time.strftime("%Y-%m-%d %H:%M", time.localtime(1e9 + tried * day))
+            self.assertEqual((r["action"], r["text"].split(" until ")[1]), ("keep", f"a newer Nebula is out. It is tried again after {then}."))
+            self.assertEqual(self.p(nebula="0.9.28", needs=B, record=rec, now=1e9 + tried * day)["action"], "game")
+
+    def test_a_newer_nebula_that_hung_where_the_old_one_runs(self):
+        """Both are made for an older game. The old one is known to run with this one, so the server does not stand still."""
+        behind = dict(game=B, nebula="0.9.28", needs=A, cur="0.9.27", cur_needs=A)
+        rec = {"bad": [{"game": B, "nebula": "0.9.28", "why": "crash", "at": 1e9 - 3600, "retry_h": 168}]}
+        self.assertEqual(self.p(**behind, record=rec)["action"], "wait")
+        r = self.p(**behind, record={**rec, "good": [{"game": B, "nebula": "0.9.27"}]})
+        self.assertEqual((r["action"], r["watch"]), ("keep", False))
+
     def test_a_change_of_the_other_mods_that_did_not_load(self):
         """The rollback put the old mods back: the server runs with them (never "wait": Nebula does support the game), and
         starts as usual once the change is taken back."""
         for why in ({"why": "crash", "at": 1e9 - 3600}, {}):
             rec = {"bad": [{"game": A, "nebula": "0.9.27", **why}]}
             r = self.p(others=["X-Y none \u2192 1.0.0"], record=rec)
-            self.assertEqual((r["action"], r["text"]), ("keep", "The last change of the mods did not load; staying with the "
-                                                       "ones installed. Held back: X-Y none \u2192 1.0.0"))
+            text, _, then = r["text"].partition(". It is tried again after ")
+            self.assertEqual((r["action"], text), ("keep", "The last change of the mods did not load; staying with the "
+                                                   "ones installed. Held back: X-Y none \u2192 1.0.0"))
+            self.assertEqual(bool(then), bool(why), "only a one-off is tried again")
             self.assertEqual(self.p(record=rec)["action"], "none")
         rec["bad"][0].update(why="crash", at=1e9 - 25 * 3600)
         self.assertEqual(self.p(others=["X-Y none \u2192 1.0.0"], record=rec)["action"], "mods")

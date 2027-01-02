@@ -428,14 +428,20 @@ def vkey(v):
 
 def pair_in(pairs, game, nebula, now=None):
     """GAME/NEBULA is in PAIRS. With NOW: a pair marked "crash" (the game ended before it had loaded, without
-    Nebula's own words; that can be a one-off) only counts for RETRY_HOURS."""
+    Nebula's own words; that can be a one-off) only counts for RETRY_HOURS, or for its own "retry_h" when it hung
+    (update_retry_h in bin/update.sh)."""
     for p in pairs or []:
         if not isinstance(p, dict) or p.get("game") != game or p.get("nebula") != nebula:
             continue
-        if now is not None and p.get("why") == "crash" and now - float(p.get("at") or 0) >= RETRY_HOURS * 3600:
+        if now is not None and p.get("why") == "crash" and now >= retry_at(p):
             continue
         return True
     return False
+
+
+def retry_at(pair):
+    """When a pair marked "crash" may be tried again, in seconds as time.time() counts them."""
+    return float(pair.get("at") or 0) + float(pair.get("retry_h") or RETRY_HOURS) * 3600
 
 
 RETRY_HOURS = 24
@@ -463,6 +469,12 @@ def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
     # The installed Nebula did not load with this game after a change of the other mods (update_rollback notes them): the
     # pair itself may be fine, and without that change it is tried.
     others_failed = nebula == cur and any(isinstance(p, dict) and p.get("mods") and pair_in([p], game, cur) for p in bad)
+
+    def again(g, n):
+        """What the line about a pair that did not load says at its end, when that pair is tried again by itself."""
+        at = [retry_at(p) for p in bad if pair_in([p], g, n) and p.get("why") == "crash"]
+        return f" It is tried again after {time.strftime('%Y-%m-%d %H:%M', time.localtime(at[0]))}." if at else ""
+
     change = nebula != cur or bool(others)
     what = []
     if nebula != cur:
@@ -470,6 +482,8 @@ def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
     what += others
     what = ", ".join(what)
     held = f"The last change of the mods did not load; staying with the ones installed. Held back: {what}"
+    if again(game, nebula):
+        held += "." + again(game, nebula)
 
     def out(action, text, watch=None):
         if watch is None:
@@ -489,14 +503,14 @@ def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
             return out("none", f"Updates: nothing new (Nebula {cur}; which game build it is made for is unknown)")
         if is_bad(game, nebula):
             return out("keep", held if nebula == cur else
-                       f"Nebula {nebula} did not load with game {game} before; staying on Nebula {cur}.")
+                       f"Nebula {nebula} did not load with game {game} before; staying on Nebula {cur}." + again(game, nebula))
         return out("mods", f"Could not tell which game build Nebula {nebula} needs; trying it. Updating the mods: {what}")
     c = (vkey(needs) > vkey(game)) - (vkey(needs) < vkey(game))
     if c == 0:
         if is_bad(game, nebula):
             if nebula != cur:
                 return out("keep", f"Nebula {nebula} did not load with game {game} before; staying on Nebula {cur} "
-                                   f"until a newer Nebula is out.")
+                                   f"until a newer Nebula is out." + again(game, nebula))
             if change:
                 return out("keep", held)
         if not change:
@@ -506,7 +520,7 @@ def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
         steam = record.get("steam") or {}
         if is_bad(needs, nebula):
             return out("keep", f"Nebula {nebula} did not load with game {needs} before; staying on game {game} with "
-                               f"Nebula {cur} until a newer Nebula is out.")
+                               f"Nebula {cur} until a newer Nebula is out." + again(needs, nebula))
         if steam.get("wanted") == needs and now - float(steam.get("at") or 0) < RETRY_HOURS * 3600:
             if steam.get("why") and not steam.get("had"):
                 return out("keep", f"Nebula {nebula} needs game {needs}; the last try to update the game did not work "
@@ -517,7 +531,8 @@ def plan(game, nebula, needs, cur, cur_needs, others, record, now=None):
         return out("game", f"Updating the game {game} \u2192 {needs}" + (f" and {what}" if change else ""))
     # Nebula N is made for an older game build than the one installed.
     if is_bad(game, nebula):
-        if nebula != cur and cur and cur_needs == game and not is_bad(game, cur):
+        # Also an older Nebula that is known to run with this game: without it the server would stand still until the next try.
+        if nebula != cur and cur and (cur_needs == game or pair_in(good, game, cur)) and not is_bad(game, cur):
             return out("keep", f"Nebula {nebula} is made for game {needs}, older than this server's game {game}. "
                                f"Staying on Nebula {cur}.")
         if not others_failed:

@@ -1413,7 +1413,11 @@ out="$(update_case "$(plan_json mods "x" 1.0.0.1 0.9.28 0.9.27 true)" 'update_on
 eq "loaded: remembered as good" "Update done: game 1.0.0.1, Nebula 0.9.28|gone|1.0.0.1/0.9.28" "$(grep -v '^CALL' <<<"$out" | paste -sd'|')|$(python -c 'import json, sys; d = json.load(open(sys.argv[1]))["good"][0]; print(d["game"] + "/" + d["nebula"])' "$U/record.json")"
 # --- an update is watched until it has loaded, over every restart, and a first load that hung is rolled back once
 field() { json_get "$1" <"$U/pending"; }
-last_bad() { python -c 'import json, sys; d = json.load(open(sys.argv[1]))["bad"]; print(len(d), d[-1]["game"] + "/" + d[-1]["nebula"], d[-1].get("why", "for good"), d[-1].get("mods", "-"))' "$U/record.json"; }
+last_bad() { python -c 'import json, sys; d = json.load(open(sys.argv[1]))["bad"]; print(len(d), d[-1]["game"] + "/" + d[-1]["nebula"], d[-1].get("why", "for good"), d[-1].get("mods", "-"), d[-1].get("retry_h", "-"))' "$U/record.json"; }
+# The end of a rollback's message, with the day and the minute checked and taken out.
+tried_again() { local at h; at="$(sed -n 's/.*tried again after .* (\(.*\))\.$/\1/p' <<<"$1" | tail -n 1)"
+  case "$1" in *"after 24 hours ("*) h=24 ;; *"after 3 days ("*) h=72 ;; *"after 7 days ("*) h=168 ;; *) echo never; return ;; esac
+  h=$(($(date -d "$at" +%s) - $(date +%s) - h * 3600)); ((h > -180 && h < 180)) && sed -n 's/.*tried again after \(.*\) (.*/\1/p' <<<"$1" | tail -n 1; }
 update_case "$(plan_json mods "x" 1.0.0.1 0.9.28 0.9.27 true)" 'update_on_start' >/dev/null
 again="$(plan_json none "x" 1.0.0.1 0.9.28 0.9.28 false)"
 # again_case CODE: the next start of the same container; what the one before left is still there.
@@ -1432,17 +1436,34 @@ again_case 'update_mark hung true' >/dev/null  # as update_watch does, and then 
 eq "a load that hung is noted with its mods" "true|nebula-NebulaMultiplayerMod" "$(field hung)|$(field mods)"
 cp "$U/pending" "$U/hung"
 out="$(again_case 'update_unfinished; echo "rolled back: ${DSP_ROLLED_BACK:-no}"; update_unfinished')"
-eq "the next start goes back, once" "Nebula 0.9.28 did not load with game 1.0.0.1; went back to game 1.0.0.1 with Nebula 0.9.27. The next Nebula release is tried by itself.|rolled back: 1|CALL dsp-mods rollback|no" \
-  "$(paste -sd'|' <<<"$out")|$([[ -e "$U/pending" ]] && echo yes || echo no)"
-eq "... and the pair may try once more after a day" "1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod" "$(last_bad)"
-cp "$U/hung" "$U/pending"; echo nebula-NebulaMultiplayerMod-0.9.28 >"$U/mods/profile.lock"
-again_case 'update_unfinished' >/dev/null
-eq "hung a second time: may try once more after a day, too" "1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod" "$(last_bad)"
+eq "the next start goes back, once" "Nebula 0.9.28 did not load with game 1.0.0.1; went back to game 1.0.0.1 with Nebula 0.9.27. The next Nebula release is tried by itself. This may have been a one-off, so it is tried again after 24 hours (then).|rolled back: 1|CALL dsp-mods rollback|no" \
+  "$(sed 's/ ([0-9: -]*)\.$/ (then)./' <<<"$out" | paste -sd'|')|$([[ -e "$U/pending" ]] && echo yes || echo no)"
+eq "... and the pair may try once more after a day" "24 hours, 1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod 24" "$(tried_again "$out"), $(last_bad)"
+# Each try that hangs costs the players up to half an hour, so the next one comes later and later.
+hang_again() { cp "${1:-$U/hung}" "$U/pending"; echo nebula-NebulaMultiplayerMod-0.9.28 >"$U/mods/profile.lock"
+  out="$(again_case "${2:-update_unfinished}")"; echo "$(tried_again "$(grep -v '^CALL' <<<"$out")"), $(last_bad)"; }
+eq "hung a second time: three days" "3 days, 1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod 72" "$(hang_again)"
+# Killed after the record was written, and before the rollback was done: the same hang counts once.
+sed 's/"hung": "true"/"hung": "true", "retry_h": "72", "undo": "crash"/' "$U/hung" >"$U/undo"
+eq "... that rollback carried out twice" "3 days, 1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod 72" "$(hang_again "$U/undo")"
+hang_again "$U/hung" 'update_record() { exit 1; }; update_unfinished' >/dev/null
+eq "... the wait is noted before the record" "168 crash 72" "$(field retry_h) $(field undo) $(last_bad | grep -o '[0-9]*$')"
+eq "hung a third time: a week" "7 days, 1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod 168" "$(hang_again)"
+eq "hung a fourth time: a week, too" "7 days, 1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod 168" "$(hang_again)"
+sed 's/"hung": "true"/"x": "y"/' "$U/hung" >"$U/ended"
+eq "ended by itself after that: still a week" "7 days, 1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod 168" "$(hang_again "$U/ended" 'update_rollback crash')"
+eq "Nebula's own words after that: never again" "never, 1 1.0.0.1/0.9.28 for good nebula-NebulaMultiplayerMod -" "$(hang_again "$U/ended" 'update_rollback')"
+rm -f "$U/record.json"
+eq "ended by itself the first time: a day" "24 hours, 1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod -" "$(hang_again "$U/ended" 'update_rollback crash')"
+eq "the first hang after that: a day" "24 hours, 1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod 24" "$(hang_again)"
+sed 's/"mods": "nebula-NebulaMultiplayerMod"/"mods": "nebula-NebulaMultiplayerMod a-B"/' "$U/hung" >"$U/other"
+eq "the first hang with other mods: a day" "24 hours, 1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod a-B 24" "$(hang_again "$U/other")"
+echo nebula-NebulaMultiplayerMod-0.9.27 >"$U/mods/profile.lock"
 cp "$U/hung" "$U/pending"  # the mods are the old ones by now
 eq "hung, but other mods are there now: nothing to roll back" "|no" "$(again_case 'update_unfinished; update_pending_fits || rm -f "$UPDATE_PENDING"')|$([[ -e "$U/pending" ]] && echo yes || echo no)"
 # A kill in the middle of a rollback: the mark is there, the record and the mods may be done or not.
 rm -f "$U/record.json"; sed 's/"hung": "true"/"undo": "crash"/' "$U/hung" >"$U/pending"
-eq "a rollback cut short is finished" "CALL dsp-mods rollback|1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod|no" "$(again_case 'update_unfinished' | grep CALL)|$(last_bad)|$([[ -e "$U/pending" ]] && echo yes || echo no)"
+eq "a rollback cut short is finished" "CALL dsp-mods rollback|1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod -|no" "$(again_case 'update_unfinished' | grep CALL)|$(last_bad)|$([[ -e "$U/pending" ]] && echo yes || echo no)"
 # What counts as hung: PENDING SECONDS LOG LAST_GOOD_LOAD [TIME-OUT] [SINCE THE LAST LINE] [THE SAME IN player.log]
 hung() {
   printf '#!/usr/bin/env bash\necho "%s"\n' "${5:-30}" >"$ubin/dsp-backup"
@@ -1513,15 +1534,15 @@ for needs in 1.0.0.2 1.0.0.1; do  # Nebula made for this game, and for the one b
   rm -rf "$am"; mkdir -p "$am/mods/BepInEx/core"
   echo nebula-NebulaMultiplayerMod >"$am/mods/managed.txt"; echo nebula-NebulaMultiplayerMod-1.0.0 >"$am/mods/profile.lock"
   out="$(add_case a-B "$needs" 'update_rollback crash')"
-  eq "a mod added that crashes ($needs): built, and gone after the rollback" "1 1 The server did not load with the changed mods (game 1.0.0.2, Nebula 1.0.0); went back to the mods from before. nebula-NebulaMultiplayerMod-1.0.0" \
-    "$(grep -c '^CALL build' <<<"$out") $(grep -c '^CALL rollback' <<<"$out") $(tail -n 1 <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
+  eq "a mod added that crashes ($needs): built, and gone after the rollback" "1 1 The server did not load with the changed mods (game 1.0.0.2, Nebula 1.0.0); went back to the mods from before. This may have been a one-off, so it is tried again after 24 hours (then). nebula-NebulaMultiplayerMod-1.0.0" \
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c '^CALL rollback' <<<"$out") $(tail -n 1 <<<"$out" | sed 's/ ([0-9: -]*)\.$/ (then)./') $(paste -sd' ' "$am/mods/profile.lock")"
   out="$(add_case a-B "$needs" 'update_loaded; echo starts')"
   eq "a mod added that crashes ($needs): the next start has the old mods and says what is held back" "0 1 1 starts nebula-NebulaMultiplayerMod-1.0.0" \
-    "$(grep -c '^CALL build' <<<"$out") $(grep -c '^Mods: the server did not load with the mods set now.* Extra mods, or Settings > Updates > Nebula version' <<<"$out") $(grep -c 'Held back: a-B none -> 1.0.0$' <<<"$out") $(tail -n 1 <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c '^Mods: the server did not load with the mods set now.* Extra mods, or Settings > Updates > Nebula version' <<<"$out") $(grep -c 'Held back: a-B none -> 1.0.0\. It is tried again after [0-9: -]*\.$' <<<"$out") $(tail -n 1 <<<"$out") $(paste -sd' ' "$am/mods/profile.lock")"
   # That start loaded, which says nothing about the mod: still held, at the next start and for the keeper's check.
   out="$(add_case a-B "$needs" 'echo starts')"
   eq "a mod added that crashes ($needs): still held after a good load with the old mods" "0 1 keep" \
-    "$(grep -c '^CALL build' <<<"$out") $(grep -c 'Held back: a-B none -> 1.0.0$' <<<"$out") $(json_get action <"$am/plan")"
+    "$(grep -c '^CALL build' <<<"$out") $(grep -c 'Held back: a-B none -> 1.0.0\. It is tried again after [0-9: -]*\.$' <<<"$out") $(json_get action <"$am/plan")"
   out="$(add_case "" "$needs" 'echo starts; update_loaded')"
   eq "a mod added that crashes ($needs): taken out again, as before" "0 0 starts" \
     "$(grep -c '^CALL build' <<<"$out") $(grep -c 'Held back\|did not load' <<<"$out") $(tail -n 1 <<<"$out")"
@@ -1535,6 +1556,8 @@ printf '{"bad": [{"game": "1.0.0.2", "nebula": "1", "why": "crash", "at": %s, "m
 eq "mods held: that list, not another" "held no" "$(held a-B) $(held "a-B c-D")"
 sed -i 's/"at": [0-9]*/"at": 1000/' "$am/held.json"
 eq "mods held: a day after a crash" no "$(held a-B)"
+printf '{"bad": [{"game": "1.0.0.2", "nebula": "1", "why": "crash", "at": %s, "retry_h": 72, "mods": "nebula-NebulaMultiplayerMod a-B"}]}' "$(($(date +%s) - 48 * 3600))" >"$am/held.json"
+eq "mods held: two days after a second hang" held "$(held a-B)"
 sed -i 's/"why": "crash", //' "$am/held.json"
 eq "mods held: Nebula's own words" held "$(held a-B)"
 # The watch: Nebula's words for a failed patch send SIGUSR2 to the server script.
