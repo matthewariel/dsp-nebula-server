@@ -510,14 +510,15 @@ steam_wait_ready() {
   local waited=0 asking=0 updating=0
   while ((waited < $1)); do
     if steam_ready; then return 0; fi
+    if steam_account_asked; then steam_account_restart; fi   # another Steam account, asked for on the page
     if steam_needs_login; then ((++asking < 5)) || return 1; else asking=0; fi
-    if ((updating < 900)) && steam_updating; then updating=$((updating + 2)); else waited=$((waited + 2)); fi
+    if ((updating < 900)) && steam_downloading_itself; then updating=$((updating + 2)); else waited=$((waited + 2)); fi
     sleep 2
   done
   steam_ready
 }
-# steam_updating: Steam is downloading an update of its own client at this moment (it logs the progress several times a second).
-steam_updating() {
+# steam_downloading_itself: Steam is downloading an update of its own client at this moment (it logs the progress several times a second).
+steam_downloading_itself() {
   local file="${STEAM_WINE_LOG:-/data/logs/steam-wine.log}"
   (($(date +%s) - $(stat -c %Y "$file" 2>/dev/null || echo 0) < 15)) && grep -q 'Downloading update (' <<<"$(tail -n 5 "$file" 2>/dev/null)"
 }
@@ -531,6 +532,41 @@ steam_again() {
   start_steam "$@"
 }
 
+# --- Another Steam account (bin/dsp-steam, which also explains what is moved where) ---
+# The WebUI or `dsp-steam switch` leaves a request in this file and signals server.sh. Whoever waits for Steam looks for it
+# (steam_account_asked), closes Steam and starts server.sh again (steam_account_restart); the new run moves the sign-in
+# before anything else starts (steam_account_apply), and then the first-run setup shows the sign-in page.
+STEAM_REQUEST=/tmp/dsp-steam-request
+# Only in server.sh: the steam-login mode has no script to start again, and is told by its arguments instead.
+steam_account_asked() { [[ -f "$STEAM_REQUEST" ]] && declare -F restart_self >/dev/null; }
+# As a start by hand (DSP_UNATTENDED and DSP_SIGNED_IN_AGAIN empty): somebody is at the page to sign in.
+steam_account_restart() {
+  steam_shutdown
+  log "Steam account: starting again to change it"
+  DSP_UNATTENDED="" DSP_SIGNED_IN_AGAIN="" DSP_RESTART=steam SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
+    SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "${script_args[@]}"
+}
+# How far a change is ("waiting": somebody has to sign in), or nothing. See the top of bin/dsp-steam.
+steam_account_phase() { [[ ! -d "$WINEPREFIX/.dsp-old-sign-in" ]] || dsp-steam phase; }
+# steam_account_apply [switch|keep-old]: at every start, with Steam closed: finishes a change that a stop cut short, and carries
+# out the request (or the one named). Wine writes its registry when it ends, so it has to be gone first, or it would
+# put the old account's name back.
+steam_account_apply() {
+  local phase
+  [[ -n "${1:-}" || -f "$STEAM_REQUEST" || -d "$WINEPREFIX/.dsp-old-sign-in" ]] || return 0
+  [[ -d "$WINEPREFIX" ]] || return 0
+  wineserver -k 2>/dev/null || true
+  timeout 30 wineserver -w 2>/dev/null || true
+  if ! dsp-steam apply "$@"; then
+    rm -f "$STEAM_REQUEST"
+    # Nothing has moved yet, or everything has: then Steam finds one whole sign-in, or none. Halfway it must not start.
+    if ! phase="$(steam_account_phase)" || [[ -n "$phase" && "$phase" != waiting && "$phase" != signed ]]; then
+      setup_failed "The change of the Steam account could not be finished. The log says why; often the disk is full. Make room, then start the container again. Nothing is lost."
+    fi
+    log "WARNING: Steam account: it was not changed (see the line above)"
+  fi
+}
+
 # hold_then_exit CODE: waits STEAM_FAIL_HOLD seconds (default 300, 0 = none), then exits with CODE, so a restart
 # policy does not loop fast. A stop request during the wait ends it at once.
 hold_then_exit() {
@@ -541,7 +577,13 @@ hold_then_exit() {
     local pid=$!
     # shellcheck disable=SC2064  # the pid and the code are meant to be filled in now
     trap "kill $pid 2>/dev/null; exit $code" TERM INT
+    # Another Steam account may be the way out of this: server.sh then starts again instead of ending. The signal ends the sleep,
+    # so one that comes just before the wait below is not missed.
+    # shellcheck disable=SC2064
+    if declare -F restart_self >/dev/null; then trap "kill $pid 2>/dev/null || true" HUP; fi
+    if steam_account_asked; then kill "$pid" 2>/dev/null || true; fi
     wait "$pid" || true
+    if steam_account_asked; then steam_account_restart; fi
   fi
   exit "$code"
 }
@@ -586,6 +628,10 @@ content_log_app() {
   log_since "$STEAM_DIR/logs/content_log.txt" "${CONTENT_MARK:-0:0}" | tr -d '\r' \
     | grep -F "AppID $DSP_APP_ID_DEFAULT " || true
 }
+# Steam says in that log that the account does not own the game. Nobody has seen the line with this game yet, so the words are
+# a guess from what Steam says elsewhere ("No subscription", "No License"). When it says something else, the download
+# just does not begin, and GAME_STALL ends the wait.
+steam_not_owned() { content_log_app | grep -qiE 'no licen[sc]e|no subscription|not owned'; }
 # game_progress USED_KB: one short text from the totals Steam logged when the download started
 # ("update started : download 0/D, ..., stage 0/S") and the space the download folder uses so far.
 # Empty until Steam has logged the totals.

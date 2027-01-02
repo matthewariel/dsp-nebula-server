@@ -357,6 +357,9 @@ eq "message" "ERROR: sign in again" "${out#* }"
 start=$SECONDS
 ( steam_running() { return 1; }; STEAM_FAIL_HOLD=2 steam_login_needed "x" ) >/dev/null 2>&1 && rc=0 || rc=$?
 eq "hold: exit code" 78 "$rc"
+# What Steam may write about an account without the game, and what it writes about a full disk.
+owned() { ( line="$1"; content_log_app() { echo "AppID 1366540 update canceled : $line"; }; steam_not_owned && echo no || echo yes ); }
+eq "owned: the words" "no no yes yes" "$(owned 'Failed (No License)') $(owned 'No subscription') $(owned 'Not enough disk space') $(owned 'Suspended')"
 eq "hold: waited" yes "$( ((SECONDS - start >= 2)) && echo yes || echo no)"
 start=$SECONDS
 ( steam_running() { return 1; }; STEAM_FAIL_HOLD=60 steam_login_needed "x" ) >/dev/null 2>&1 &
@@ -775,6 +778,21 @@ isolated() {  # isolated CODE: lib.sh and firstrun.sh as server.sh has them, the
 page_state() { python -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$LOGIN_STATUS_FILE"; }
 # A fresh Steam folder: no steamapps/downloading (Steam makes it once a download begins), no sign-in log yet.
 export FRESH="$tmp/fresh/Steam"; mkdir -p "$FRESH"
+# Another Steam account was asked for while the container waits before its exit: it starts again instead. Without the
+# request, and in the steam-login mode (no restart_self), it ends as before.
+hold_asked() { isolated 'STEAM_REQUEST="$FRESH/steam-request"; '"$1"'
+  steam_account_restart() { echo again; exit 0; }
+  STEAM_FAIL_HOLD=1 hold_then_exit 78' 2>/dev/null; echo "rc=$?"; }
+eq "hold: another Steam account was asked for" "again rc=0" "$(hold_asked 'restart_self() { :; }; echo {} >"$STEAM_REQUEST"' | paste -sd' ')"
+eq "hold: no request" "rc=78" "$(hold_asked 'restart_self() { :; }; rm -f "$STEAM_REQUEST"' | paste -sd' ')"
+eq "hold: the steam-login mode has nothing to start again" "rc=78" "$(hold_asked 'echo {} >"$STEAM_REQUEST"' | paste -sd' ')"
+# The first download with an account that does not own the game: said in plain words at once, not after the long wait.
+rc=0; out="$(isolated '
+  STEAM_DIR="$FRESH/notowned"; mkdir -p "$STEAM_DIR/logs"
+  start_steam() { STEAM_LOG_MARK=0:0; echo "[2027-01-01 10:00:00] AppID 1366540 update canceled : Failed (No License)" >"$STEAM_DIR/logs/content_log.txt"; }
+  steam_set_offline() { :; }; steam_running() { return 1; }; sleep() { :; }
+  GAME_STALL=100000 STEAM_FAIL_HOLD=0 game_install' 2>&1)" || rc=$?
+eq "first download, not owned: ended, and said so" "1 yes" "$rc $(grep -q 'ERROR: .*does not own' <<<"$out" && echo yes)"
 rc=0; out="$(isolated '
   STEAM_DIR="$FRESH"
   start_steam() { STEAM_LOG_MARK=0:0; rm -rf "$STEAM_DIR/steamapps/downloading"; log "Starting Steam (stand-in)"; }
@@ -956,7 +974,7 @@ stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the lo
     dsp-backup() { if [[ "$*" == *--refused ]]; then echo "CALL $*"; return 3; fi; }; needs_attention() { echo "ATTENTION $1"; exit 0; }
     steam_up=1; steam_running() { ((steam_up)); }; steam_shutdown() { steam_up=0; }
     restart_self() { exit 0; }; rollback_restart() { exit 0; }
-    eval "$({ sed -n '/^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^dsv_whole() {$/,/^}$/p; /^AUTOSAVE_QUIET_S=/p; /^autosave_now() {$/,/^}$/p; /^autosave_wait() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
+    eval "$({ sed -n '/^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^dsv_whole() {$/,/^}$/p; /^AUTOSAVE_QUIET_S=/p; /^autosave_now() {$/,/^}$/p; /^autosave_wait() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^steam_refused() {$/,/^}$/p; /^stop_saving() /p' "$srv"
              if [[ "$1" == ended ]]; then sed -n '/^log "Game process ended/,$p' "$srv"; else
                printf 'restart_for=%s\n' "$1"; sed -n '/^next_step="$restart_for"$/,/^esac$/p' "$srv"; fi; } | sed "s#/data/#$d/#g")" ) 2>&1
 }
@@ -1511,6 +1529,17 @@ rc=0; out="$(isolated '
   steam_needs_login() { return 0; }; steam_sign_in() { echo SIGN-IN-PAGE; }
   r=0; game_download update || r=$?; echo "rc=$r notices=$DSP_NOTICES"' 2>&1)" || rc=$?
 eq "unattended sign-in: update dropped" "yes no rc=1 notices=steam-sign-in" "$(grep -q 'Steam needs a new sign-in before the game can be updated' <<<"$out" && echo yes) $(grep -q SIGN-IN-PAGE <<<"$out" && echo yes || echo no) $(tail -n 1 <<<"$out")"
+rc=0; out="$(isolated '
+  STEAM_DIR="$FRESH/upd2"; mkdir -p "$STEAM_DIR"
+  start_steam() { STEAM_LOG_MARK=0:0; }; steam_set_offline() { :; }; steam_running() { return 1; }; sleep() { :; }
+  r=0; GAME_STALL=30 game_download update || r=$?; echo "rc=$r"' 2>&1)" || rc=$?
+# Steam says that the account does not own the game: a game that is installed goes on without the update.
+rc=0; out="$(isolated '
+  STEAM_DIR="$FRESH/upd3"; mkdir -p "$STEAM_DIR/logs"
+  start_steam() { STEAM_LOG_MARK=0:0; echo "[2027-01-01 10:00:00] AppID 1366540 update canceled : Failed (No License)" >"$STEAM_DIR/logs/content_log.txt"; }
+  steam_set_offline() { :; }; steam_running() { return 1; }; sleep() { :; }
+  r=0; game_download update || r=$?; echo "rc=$r"' 2>&1)" || true
+eq "update download, not owned: dropped, and said so" "yes rc=1" "$(grep -q 'Updates: Steam says that the account that is signed in does not own' <<<"$out" && echo yes) $(tail -n 1 <<<"$out")"
 rc=0; out="$(isolated '
   STEAM_DIR="$FRESH/upd2"; mkdir -p "$STEAM_DIR"
   start_steam() { STEAM_LOG_MARK=0:0; }; steam_set_offline() { :; }; steam_running() { return 1; }; sleep() { :; }

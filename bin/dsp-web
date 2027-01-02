@@ -7,7 +7,8 @@
                          setup or sign-in needs the page and nothing else serves it (WEBUI=off, other modes).
 
 Python standard library only. It holds no save logic: reads import bin/dsp-backup as a module (the same functions as
-its JSON commands), and everything that changes something runs a `dsp-backup` command (Save and stop: `dsp-stop`; argv
+its JSON commands), and everything that changes something runs a `dsp-backup` command (Save and stop: `dsp-stop`; another
+Steam account: `dsp-steam`; argv
 as a list, never a shell), so locking, logging and the console commands stay in one place. See docs/how-it-works.md, WebUI.
 
 Cost: nothing runs while nobody asks. The server blocks in select() until a connection comes (no timers; the one
@@ -31,7 +32,7 @@ with the client's address and with control characters escaped (never the PIN).
 
 Environment (tests change all of these): NOVNC_PORT (6080), DSP_WEB_BIND (0.0.0.0), DSP_WEB_ROOT (/opt/dsp-login),
 DSP_NOVNC_ROOT (/opt/novnc), DSP_STATUS_FILE (/tmp/dsp-login/status.json), DSP_VNC_WS (127.0.0.1:6081, websockify),
-DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_NOTICE_LIB (dsp-notice, too), DSP_STOP_CMD and DSP_STOP_LIB (dsp-stop), HOST_OS, DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
+DSP_BACKUP_CMD and DSP_BACKUP_LIB (dsp-backup next to this file), DSP_NOTICE_LIB (dsp-notice, too), DSP_STOP_CMD and DSP_STOP_LIB (dsp-stop), DSP_STEAM_CMD and DSP_STEAM_LIB (dsp-steam), HOST_OS, DSP_DATA (/data), DSP_WEB_JOBS (/tmp/dsp-web), DSP_WEB_REQUEST_S (10),
 DSP_WEB_PIDFILE (/tmp/dsp-web.pid), DSP_GAME_LOG, DSP_GAME_DIR, DSP_MODS_DIR, DSP_IMAGE_VERSION, DSP_LOG_FILE (the
 server log: data/logs/server.log), DSP_UPLOAD_MARGIN (free room an upload must leave; dsp-backup's 5 GB),
 DSP_UPLOAD_IDLE_S (60), DSP_UPLOAD_GRACE_S (120) and DSP_UPLOAD_MIN_RATE (64 kB/s), and
@@ -86,6 +87,8 @@ BACKUP_LIB = E.get("DSP_BACKUP_LIB") or str(HERE / "dsp-backup")
 NOTICE_LIB = E.get("DSP_NOTICE_LIB") or str(HERE / "dsp-notice")
 STOP_CMD = E.get("DSP_STOP_CMD") or str(HERE / "dsp-stop")
 STOP_LIB = E.get("DSP_STOP_LIB") or str(HERE / "dsp-stop")
+STEAM_CMD = E.get("DSP_STEAM_CMD") or str(HERE / "dsp-steam")
+STEAM_LIB = E.get("DSP_STEAM_LIB") or str(HERE / "dsp-steam")
 DATA = Path(E.get("DSP_DATA") or "/data")
 JOBS_DIR = Path(E.get("DSP_WEB_JOBS") or "/tmp/dsp-web")
 PIDFILE = Path(E.get("DSP_WEB_PIDFILE") or "/tmp/dsp-web.pid")
@@ -854,6 +857,11 @@ class App:
         except Exception as err:
             self.stops = None
             log(f"no Save and stop: {err!r}")
+        try:
+            self.steam = load_module("dsp_steam", STEAM_LIB).Account(self.bk)
+        except Exception as err:
+            self.steam = None
+            log(f"no Steam account settings: {err!r}")
         self.cache, self.cache_lock = {}, threading.Lock()
         self.quick = threading.Lock()
         self.job, self.job_seq, self.job_lock, self.job_proc = None, 0, threading.Lock(), None
@@ -1158,6 +1166,8 @@ class App:
                                                    ".multiplayer-pending.json", ".multiplayer-restart",
                                                    ".restart-request.json")]
         keys.append(stat_key(self.bk.Multiplayer(cfg).path))
+        if self.steam:
+            keys.append(stat_key(self.steam.users))     # another account: the name in Settings is read again
         keys += [stat_key(cfg.backup_root), stat_key(cfg.backups), stat_key(cfg.worlds / "worlds")]
         return zlib.crc32(repr((self.counter, keys)).encode()) & 0x7FFFFFFF
 
@@ -1175,7 +1185,8 @@ class App:
         st.update(world=self.world_status(), players=self.players(status), port=port, join_port=self.join_port(port),
                   disk=self.disk(),
                   versions=self.versions(), job=self.job_now(), rev=self.rev(), speed=self.speed(status),
-                  backup=self.backup_next(status), backup_skipped=self.backup_skipped(), stop=self.stop_info(status))
+                  backup=self.backup_next(status), backup_skipped=self.backup_skipped(), stop=self.stop_info(status),
+                  steam=self.steam.buttons() if self.steam else None)
         return st
 
     def speed(self, status):
@@ -1870,6 +1881,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         out["multiplayer"] = app.bk.Multiplayer(app.cfg()).show()
                     except OSError as err:
                         out["multiplayer"] = {"error": f"nebula.cfg cannot be read ({err.strerror or err})"}
+                    # Who is signed in to Steam, by the display name only. Here and not in /api/state, which anybody may read.
+                    out["steam"] = app.steam.show() if app.steam else None
                     return self.send_json(200, out)
                 except app.bk.SettingsUnreadable:
                     raise Refuse(503, "settings-unreadable", READONLY_TEXT["settings"])
@@ -2037,6 +2050,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         "/api/restart": ("restart", {"when"}),
         "/api/stop": ("stop", set()),
         "/api/start": ("start", set()),
+        "/api/steam/switch": ("steam-switch", {"force"}),
+        "/api/steam/keep-old": ("steam-keep-old", {"force"}),
         "/api/stop/dismiss": ("stop-dismiss", set()),
         "/api/stop/time-set": ("stop-time-set", set()),
         "/api/job/dismiss": ("job-dismiss", {"id"}),
@@ -2278,8 +2293,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return v
 
     def run_quick(self, action, target, argv, stdin=None, cmd=None):
-        """ARGV with dsp-backup, or with CMD (dsp-stop)."""
-        name = "dsp-stop" if cmd else "dsp-backup"
+        """ARGV with dsp-backup, or with CMD (dsp-stop, dsp-steam)."""
+        name = os.path.basename(cmd) if cmd else "dsp-backup"
         if not self.app.quick.acquire(blocking=False):
             raise Refuse(409, "busy", "Another change is under way; try again in a moment.")
         try:
@@ -2445,6 +2460,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if job and job.get("running") and job.get("kind") in ("import", "restore"):
             raise Refuse(409, "job-running", "An import or a restore is running; wait until it is done.")
         self.run_quick("stop", "", ["save", "--by", "web", "--json"], cmd=STOP_CMD)
+
+    def steam_account(self, action, body):
+        """Another Steam account, or the old one again. Both restart the server; an import or a restore that runs is known only here,
+        and the restart would come in between."""
+        job = self.app.job
+        if job and job.get("running") and job.get("kind") in ("import", "restore"):
+            raise Refuse(409, "job-running", "An import or a restore is running; wait until it is done.")
+        self.run_quick(f"steam-{action}", "", [action, "--by", "web", "--json"] + (["--force"] if self.want_flag(body, "force") else []), cmd=STEAM_CMD)
+
+    def act_steam_switch(self, body):
+        self.steam_account("switch", body)
+
+    def act_steam_keep_old(self, body):
+        self.steam_account("keep-old", body)
 
     def act_start(self, body):
         self.run_quick("start", "", ["start", "--by", "web", "--json"], cmd=STOP_CMD)

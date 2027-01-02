@@ -292,6 +292,8 @@ The user in `PUID` must be able to read `join_password.txt`. If you made it as r
 
 - **The Steam sign-in needs a browser once,** at the first start, and again if Steam asks for a new sign-in. The log
   says when, with the address. The page closes by itself afterwards.
+- **Another Steam account:** `docker exec NAME dsp-steam switch`, then sign in on the page; `dsp-steam keep-old` goes
+  back. With the `steam-login` mode: `steam-login --another` or `steam-login --keep-old`, while the server is stopped.
 - **`ENV_WINS=on`:** every settings variable with a value wins over the WebUI, at every start. To change a setting,
   edit the file and run `up -d` again: the server saves, stops and starts with the new value. A variable that is empty
   or left out leaves its setting alone. `WEBUI=off` does not turn this on by itself.

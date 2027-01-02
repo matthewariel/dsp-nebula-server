@@ -114,7 +114,7 @@ export function pollDelay(state, hidden) {
   const calm = ['server-running', 'needs-attention', 'waiting-for-nebula', 'stopped'];
   const job = state.job && state.job.running;
   const req = state.world && state.world.request;
-  if (job || busySwitch(state) || (state.stop && state.stop.asked) || (req && (req.when === 'now' || st(state) === 'server-running')) || !calm.includes(st(state))) return 2000;
+  if (job || busySwitch(state) || (state.stop && state.stop.asked) || steamOf(state).asked || (req && (req.when === 'now' || st(state) === 'server-running')) || !calm.includes(st(state))) return 2000;
   return 10000;
 }
 
@@ -258,6 +258,42 @@ export function stopDialog(state) {
       n ? `${n} player${n === 1 ? ' is' : 's are'} connected and will be disconnected.` : ''].filter(Boolean) };
 }
 
+// ---- the Steam account (bin/dsp-steam)
+const steamOf = (state) => (state && state.steam) || {};
+// The ways out next to the setup's steps, or null when there are none: { text, buttons: [{ id: 'switch'|'keep-old', label }] }.
+// An account that was signed in by mistake is seen here first: the download does not begin, or the server does not start.
+export function steamWays(state) {
+  const x = steamOf(state);
+  if (!state || !state.auth || !state.auth.writable) return null;
+  if (x.asked) return { text: 'The Steam account is being changed.', buttons: [] };
+  const buttons = [...(x.another ? [{ id: 'switch', label: 'Use another Steam account' }] : []),
+    ...(x.old ? [{ id: 'keep-old', label: 'Keep the old account' }] : [])];
+  if (!buttons.length) return null;
+  const old = 'The old sign-in is kept until the server has run with the new account.';
+  return { text: [x.another ? 'Signed in with the wrong account? Use another one.' : '', x.old ? old : ''].filter(Boolean).join(' '), buttons };
+}
+// What the dialogs of the two buttons say. ID: as in steamWays.
+export function steamDialog(id, state) {
+  const n = playerCount(state) || 0;
+  const stop = st(state) === 'server-running' ? ['The server saves and stops.'] : [];
+  if (n) stop.push(`${n} player${n === 1 ? ' is' : 's are'} connected and will be disconnected.`);
+  if (id === 'keep-old') {
+    return { title: 'Keep the old account', ok: 'Keep the old account',
+      text: [[...stop, steamOf(state).another ? 'The new sign-in is deleted, and the server starts with the old account.'
+        : 'The server starts with the old account.'].join(' ')] };
+  }
+  return { title: 'Use another Steam account', ok: 'Go to the sign-in',
+    text: [[...stop, 'Steam\'s sign-in window then opens on this page.'].join(' '), 'The account has to own Dyson Sphere Program. Saves, backups, the game and the mods stay as they are.',
+      steamOf(state).old ? 'The account signed in now is forgotten. The one from before is still kept.'
+        : 'Until the server has run with the new account, you can go back to the old one. After that the old sign-in is deleted.'] };
+}
+// The Settings card: who is signed in, by the name others see on Steam.
+export function steamCard(settings) {
+  const x = settings && settings.steam;
+  if (!x) return null;
+  return { text: !x.signed_in ? 'No account is signed in.' : x.name ? 'Signed in as ' : 'An account is signed in.', name: x.signed_in ? x.name : '' };
+}
+
 // The notes above the tabs: [{ id, tone: bad|warn|info|busy, title, text, actions: [{ id, label }] }]; an update notice
 // also has how (lines) and link. HIDDEN, NOWMS: see noticeBanners.
 export function banners(state, hidden, nowMs) {
@@ -275,6 +311,13 @@ export function banners(state, hidden, nowMs) {
       actions: [{ id: 'retry', label: 'Try again' }, ...(half ? [] : [{ id: 'worlds', label: 'Saves' }])] });
   }
   out.push(...noticeBanners(state, hidden, nowMs));
+  // The server did not start with the account that is signed in (server.sh says so in the status).
+  if (s === 'failed') {
+    const ways = steamWays(state);
+    if (ways && (steamOf(state).old || /\bdoes not own\b/.test(state.status.detail || ''))) {
+      out.push({ id: 'steam-account', tone: 'warn', title: 'Steam account', text: ways.text, actions: ways.buttons.map((x) => ({ id: 'steam', way: x.id, label: x.label })) });
+    }
+  }
   const cut = stopBanner(state, state.now);
   if (cut) out.push(cut);
   const skip = state.backup_skipped;
@@ -856,6 +899,14 @@ export function can(state, action, world) {
   if (st(state) === 'stopping' && ['load', 'restore'].includes(action)) return no('The server is stopping; wait until it has stopped.');
   if (busySwitch(state) && ['load', 'delete', 'restore', 'import', 'cancel', 'move'].includes(action)) {
     return no('A switch is under way.');
+  }
+  // Another Steam account: dsp-steam's reasons.
+  if (action === 'steam-switch') {
+    if (job && ['import', 'restore'].includes(state.job.kind)) return no('An import or a restore is running; wait until it is done.');
+    if (st(state) === 'stopping') return no('The server is stopping; wait until it has stopped.');
+    if (steamOf(state).asked) return no('The Steam account is being changed.');
+    if (!steamOf(state).another) return no('Not with SETUP off, or while nobody is signed in.');
+    return { ok: true, why: '' };
   }
   // Save and stop: the same reasons as dsp-stop's and dsp-web's.
   if (action === 'save-stop') {

@@ -55,14 +55,14 @@ function show(raw) {
   const now = raw.state.now, ms = now * 1000;
   V.mode(state); V.pollDelay(state, false); V.banners(state, {}, ms); V.noticeLines(state, {}, ms, true);
   V.serverView(state, now, worlds); V.headerView(state, now, '192.0.2.10', false); V.joinView(state, '192.0.2.10');
-  V.stopView(state, now, 'x'); V.stopHint(state); V.stopDialog(state); V.liveLine(state, now); V.logView(log, 'server'); V.logView(log, 'game');
+  V.stopView(state, now, 'x'); V.stopHint(state); V.stopDialog(state); V.steamWays(state); V.steamDialog('switch', state); V.steamCard(settings); V.liveLine(state, now); V.logView(log, 'server'); V.logView(log, 'game');
   V.worldCards(worlds, state).forEach((c) => V.loadDialog(c, state));
   V.importRows(scan, state.job); V.importNow(state.job, scan); V.jobView(state.job);
   const rows = V.backupGroups(backups, worlds, 'all', now).rows;
   V.backupsPlace(state.disk); V.oldBackups(state, 12);
   V.keepEstimate({ list: backups.backups, world: raw.worlds.active, active: raw.worlds.active, name: 'x', keep: 12, extras: true, compressed: true, free: 1e12, reserve: 1e10 });
   V.settingsView(settings); V.serverSettingsView(settings, state); V.multiplayerView(settings, state);
-  for (const action of ['load', 'delete', 'backup', 'import', 'cancel', 'move', 'settings', 'upload', 'logs', 'save-stop', 'start-server']) V.can(state, action, worlds.worlds[0]);
+  for (const action of ['load', 'delete', 'backup', 'import', 'cancel', 'move', 'settings', 'upload', 'logs', 'save-stop', 'start-server', 'steam-switch']) V.can(state, action, worlds.worlds[0]);
   return rows.length;
 }
 const LISTS = { worlds: '/api/worlds', backups: '/api/backups', scan: '/api/import', settings: '/api/settings', log: '/api/log' };
@@ -104,6 +104,33 @@ for (const moment of Object.keys(D.MOMENTS)) {
   await ask({ wait: 36, path: '/api/state' });
   const [newest] = (await ask({ wait: 9, path: '/api/backups' })).json.backups;
   eq('evening: a timed backup within 45 s', ['hourly', true], [newest.reason, newest.at > state.now]);
+}
+{ // another Steam account: asked again with players on, the sign-in page, back to the old one, then one that stays
+  const { ask } = demoAt(D, 'evening'), who = async () => (await ask({ path: '/api/settings' })).json.steam;
+  await read(ask);
+  const first = await who();
+  eq('steam: a name to show', [true, true], [first.signed_in, first.name.length > 3]);
+  eq('steam: nothing to go back to', 409, (await post(ask, 'steam/keep-old')).status);
+  eq('steam: players are on', ['players-connected', true], (({ error, players }) => [error, players > 0])((await post(ask, 'steam/switch')).json));
+  eq('steam: with force', 200, (await post(ask, 'steam/switch', { force: true })).status);
+  const waits = (x) => x.status.state === 'waiting-for-sign-in';
+  eq('steam: the way back', { another: false, old: true, asked: false }, (await until('steam: the sign-in page', ask, waits)).steam);
+  eq('steam: nobody is signed in there', { signed_in: false, name: '' }, await who());
+  await post(ask, 'steam/keep-old');
+  await until('steam: runs with the old one', ask, running);
+  eq('steam: the old one is back', first, await who());
+  await post(ask, 'steam/switch', { force: true });
+  await until('steam: the sign-in page again', ask, waits);
+  eq('steam: done, nothing to go back to', { another: true, old: false, asked: false }, (await until('steam: runs with the new one', ask, running)).steam);
+  yes('steam: another name', (await who()).name !== first.name);
+}
+{ // during the first download: the same way out, and then the download goes on
+  const { ask } = demoAt(D, 'first-start');
+  await until('first start: download', ask, (x) => x.status.state === 'game-download');
+  await post(ask, 'steam/switch');
+  await until('first start: sign-in page', ask, (x) => x.status.state === 'waiting-for-sign-in' && x.steam.old);
+  await until('first start: download again', ask, (x) => x.status.state === 'game-download');
+  await until('first start: runs', ask, running);
 }
 {
   const { ask } = demoAt(D, 'evening');

@@ -104,6 +104,8 @@ if [[ -f "$save_stop_request" && -n "${DSP_RESTART:-}" ]]; then
   log "Stop: Save and stop was not carried out: the server was restarting already. Ask again once it runs."
 fi
 rm -f "$save_stop_request" "$start_request"
+# The same for another Steam account (STEAM_REQUEST, bin/dsp-steam): carried out only by the restart it asked for.
+[[ -n "${DSP_RESTART:-}${DSP_SIGNED_IN_AGAIN:-}" ]] || rm -f "$STEAM_REQUEST"
 
 # needs_attention TEXT: no world can be loaded until somebody picks another one. Waits without using the cpu for a
 # new request (SIGHUP: this script starts again and carries it out) or a stop; the WebUI shows TEXT meanwhile.
@@ -176,6 +178,10 @@ if [[ -n "${UPS:-}" ]]; then
   log "Settings: UPS=$UPS is ignored: Nebula's -ups does not hold on a dedicated server (the game always runs at 60 ticks per second)."
 fi
 unset WEBUI_PIN
+# Another Steam account, or the old one again: with Steam closed and before anything starts it. Somebody is at the page then, so
+# what follows is a start by hand, whatever restart carried the request here.
+if [[ -f "$STEAM_REQUEST" ]]; then DSP_UNATTENDED=""; DSP_SIGNED_IN_AGAIN=""; fi
+steam_account_apply
 # A release that matters is out (bin/dsp-notice): said at every start.
 if [[ "$mode" == server ]]; then dsp-notice log || true; fi
 # What the last stop left behind, before any save moves: whether it was cut off, and how long its exit save took.
@@ -664,6 +670,11 @@ save_and_stop() {
 }
 # game_loaded: the game of this start has loaded its save (its log is emptied before it starts).
 game_loaded() { grep -q '==== Game load completed ====' "$game/BepInEx/LogOutput.log" 2>/dev/null; }
+# steam_refused: the game of this start wrote that Steam's check failed (its own words, in the log Unity keeps for it).
+steam_refused() {
+  local file=/data/logs/player.log
+  (($(stat -c %Y "$file" 2>/dev/null || echo 0) >= ${load_started:-0})) && grep -qsF 'SteamAPI_Init() failed' "$file"
+}
 # stop_saving WHY: the page's text for the save of a stop.
 stop_saving() { if game_loaded; then echo "Saving $1"; else echo "Stopping the load"; fi; }
 # stop_wait_now: seconds to wait for the exit save. Read at the stop, so a change in the WebUI (Settings > Advanced)
@@ -694,6 +705,12 @@ end_game() {
   if [[ -n "$hold_pid" ]]; then kill "$hold_pid" 2>/dev/null || true; fi
 }
 
+# The game has loaded with a new Steam account: the old sign-in is not needed anymore and is deleted. Not before: an account
+# that does not own the game signs in just as well, and then "Keep the old account" is the way back.
+if [[ "$(steam_account_phase)" == signed ]]; then
+  ( until game_loaded; do kill -0 "$game_pid" 2>/dev/null || exit 0; sleep 2; done; dsp-steam loaded ) &
+fi
+
 if declare -F hook_run >/dev/null; then hook_run; fi
 
 # The container's stop. While a save is under way already (a second stop, or one that comes during Save and stop, a
@@ -716,7 +733,7 @@ stop_end() { trap 'log "Stop requested: not starting again"; exit 0' TERM INT; i
 trap stop TERM INT
 
 # stopped TEXT: the end of Save and stop. The game and Steam are closed; the container stays, without using the cpu,
-# until Start server or a save loaded "now" (then this script starts again), or a stop of the container (it ends at
+# until Start server, a save loaded "now" or another Steam account (then this script starts again), or a stop of the container (it ends at
 # once, exit code 0; also when that came during the save: stop_end). Any other signal changes nothing. Nothing of it is
 # kept: a restarted container starts the server.
 stopped() {
@@ -733,7 +750,7 @@ stopped() {
     trap "kill $pid 2>/dev/null || true; log 'Stop requested: the server had stopped already'; exit 0" TERM INT
     # shellcheck disable=SC2064
     trap "kill $pid 2>/dev/null || true" HUP USR1 USR2
-    if [[ -f "$start_request" ]] || { [[ -f /data/.world-request.json ]] && [[ "$(json_get when </data/.world-request.json)" == now ]]; }; then
+    if [[ -f "$start_request" ]] || { [[ -f /data/.world-request.json ]] && [[ "$(json_get when </data/.world-request.json)" == now ]]; } || steam_account_asked; then
       kill "$pid" 2>/dev/null || true
       return 0
     fi
@@ -764,7 +781,10 @@ done
 # Save and stop wins over an update or a switch that is waiting: both are carried out at the next start. Kept in its own
 # variable: a HUP that comes right now sets restart_for again, and Save and stop would become a restart.
 next_step="$restart_for"
-if [[ -n "$next_step" && "$next_step" != rollback && -f "$save_stop_request" ]]; then next_step=save-stop; fi
+if [[ -n "$next_step" && "$next_step" != rollback && -f "$save_stop_request" ]]; then
+  next_step=save-stop
+  rm -f "$STEAM_REQUEST"     # pressed in the same moment: it would start the server right after the stop
+elif [[ -n "$next_step" && "$next_step" != rollback ]] && steam_account_asked; then next_step=steam-account; fi
 case "$next_step" in
   save-stop)
     stop_begin webui
@@ -779,6 +799,15 @@ case "$next_step" in
     rm -f "$LOGIN_STATUS_FILE"; login_status server-starting "Getting ready to start"
     DSP_UNATTENDED="" DSP_SIGNED_IN_AGAIN="" DSP_RESTART=start DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@" ;;
+  steam-account)
+    # Another Steam account (or the old one again): the usual stop with its exit save, then this script again, which moves
+    # the sign-in and shows the sign-in page. A switch or an update that waits is carried out by that start too.
+    stop_begin restart
+    keeper_end
+    stop_state=server-starting; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the Steam account changes")"
+    save_and_stop "before the Steam account changes" || log "WARNING: the save before the restart did not complete"
+    stop_end
+    DSP_ROLLED_BACK="" steam_account_restart ;;
   update)
     stop_begin update
     keeper_end
@@ -826,6 +855,12 @@ log "Game process ended (exit $rc)"
 # Before its save had loaded, the server goes on (a rollback, or back to the save before): the page follows that.
 if ! game_loaded; then stop_state=server-starting; fi
 end_game
+# The game asks Steam first and ends when Steam refuses. Steam is signed in at this point, so most likely the account does not
+# own the game. Neither an update nor the save is to blame, so nothing is rolled back.
+if ! game_loaded && steam_refused; then
+  if [[ -n "$page_was_open" ]] && declare -F setup_page_start >/dev/null; then setup_page_start; fi
+  setup_failed "Steam did not let the game start. Most likely the Steam account that is signed in does not own Dyson Sphere Program. Use the account that owns it: \"Use another Steam account\" in the WebUI, or dsp-steam switch in the container's console."
+fi
 # Ended before it had loaded, on the first start after an update: roll back. Without Nebula's own words this may
 # also be a one-off (memory), so the pair is tried again after 24 hours.
 if [[ -f "$UPDATE_PENDING" ]]; then rollback_why=crash rollback_restart "$@"; fi

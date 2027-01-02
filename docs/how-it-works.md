@@ -1083,6 +1083,7 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 | `POST /api/backups/verify` (job) | `{backup}` | `world verify` |
 | `POST /api/backups/move` (job) | `{}` | `world move-backups` |
 | `POST /api/stop`, `/api/start` | `{}` | `dsp-stop save` / `start`; `already: true` when it was asked for before |
+| `POST /api/steam/switch`, `/api/steam/keep-old` | `{force?}` | `dsp-steam switch` / `keep-old`; `players-connected` (with `players`) without `force`. See [Another Steam account](#another-steam-account) |
 | `POST /api/stop/dismiss`, `/api/stop/time-set` | `{}` | `dsp-stop dismiss` / `time-set` |
 | `POST /api/settings` | `{set?, reset?}` | `settings set` (stdin) |
 | `POST /api/pin` | `{current?, new}` or `{current, remove: true}` | `settings pin` (stdin); `current` is checked in dsp-web |
@@ -1267,13 +1268,49 @@ once per start; a second failure ends with exit code 78. With `SETUP=off` the fi
 Steam sometimes never gets to `Success` and asks for nothing either, for example after an update of its own client. When
 `STEAM_WAIT` is over, `server.sh` closes it, ends what is left in Wine and starts it once more (`steam_again`). The log says so.
 After a second wait it gives up with exit code 78. While Steam downloads an update of itself the time stands still, for 15 min at
-most (`steam_updating`). A Steam that asks for a sign-in is not started again (see above).
+most (`steam_downloading_itself`). A Steam that asks for a sign-in is not started again (see above).
 
 When a program crashes in native code, Wine starts `winedbg --auto`, and its crash window would hold the dead program until somebody
 closes it. So `start_steam` sets `HKCU\Software\Wine\WineDbg` `ShowCrashDialog` to 0 in the prefix, once
 (`wine_crash_quiet`). The report still goes to `data/logs/game-wine.log` or `steam-wine.log`, the program ends, and the container with
 it, so its restart policy acts. Tried in this image with a small program that writes to address 0: without the value it was still
 there when the test ended it after 25 s, with it the program ended after 1.7 s with exit code 5.
+
+## Another Steam account
+
+*Settings > Steam account*, the setup page, or `dsp-steam switch` and `dsp-steam keep-old` in the console. The request goes
+into `/tmp/dsp-steam-request`, then SIGHUP to `server.sh`: it saves and stops as for a restart, closes Steam, starts
+itself again and runs `dsp-steam apply` before anything else, with Steam and Wine closed. The waits of the setup, for Steam and before
+an exit after a failure look for the request too, so the way out is there when the download never begins.
+
+Steam has no command that signs out for good, and Valve does not document where a sign-in is kept. These are moved out of its reach:
+
+| What | Holds |
+|---|---|
+| `Steam/config` | `loginusers.vdf`: the accounts, the last one marked ([1]); `config.vdf`: tokens of older versions ([2]) |
+| `AppData/Local/Steam` | `local.vdf`: the token that signs in without a password, encrypted ([3], [4]); `htmlcache`: cookies |
+| `Steam/userdata`, `Steam/ssfn*` | Settings of each account; Steam Guard files of older versions |
+| `user.reg`, `Software\Valve\Steam` | `AutoLoginUser`, `RememberPassword` ([1]) |
+
+They wait in `/steam/prefix/.dsp-old-sign-in` (mode 0700). Its `state.json` is written before the first file moves and says how
+far the change is: `out`, `waiting` (the sign-in page is open, also after a restart of the container), `signed`, `clear`, `back`, `done`.
+Each move is a rename on the same disk and can be done twice, so the next start finishes what a kill cut short.
+
+- **The old sign-in is deleted** (`dsp-steam loaded`) once a save has loaded with the new account. Until then *Keep the
+  old account* brings it back: also when the new account turns out not to own the game.
+- **The new account does not own the game.** Without the game's files: the download ends at a line in Steam's
+  `content_log.txt` that says so, or after the usual wait without progress. With them: the game ends at its start and its log has
+  `SteamAPI_Init() failed`, which Valve gives for an account without a license ([5]), among other reasons; so the page says "most likely".
+  The exact words in `content_log.txt` are a guess (*No License*, *No subscription*): nobody has seen them here yet.
+- **The name** on the card is Steam's public display name (`PersonaName`), only in `GET /api/settings`. It is left out when it
+  equals the login name. `/api/state` has `steam: {another, old, asked}`: which buttons there are. Nothing here writes a
+  name or an ID to the log, `status.json` or the support bundle.
+
+[1]: https://github.com/TCNOco/TcNo-Acc-Switcher/wiki/Platform:-Steam
+[2]: https://github.com/jobucaldas/xboxnative/issues/179
+[3]: https://github.com/Belagum/SteamDock
+[4]: https://github.com/RequiDev/SteamAccountManager/
+[5]: https://partner.steamgames.com/doc/api/steam_api
 
 ## Health check
 
