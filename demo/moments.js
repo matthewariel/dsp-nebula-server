@@ -121,6 +121,14 @@ export const MOMENTS = {
       s.log('Setup: open the WebUI of this container (port 6080 inside the container) and sign in to Steam (QR code or password).');
       s.log('Creating Wine prefix at /data/wine');
       s.say('wine-prefix');
+      s.steam.name = '';
+      s.afterSignIn = () => s.play([
+        [0, () => { s.log('Game: downloading with Steam (about 2 GB, 5 GB on disk)'); s.say('game-download', 'Starting Steam'); }],
+        ...download,
+        [2, () => { s.log('Game: download complete'); s.say('game-move', 'Moving the game into place'); }],
+        [2, () => { s.log(`Game: version ${s.versions.game} is in /game`); s.say('mods'); }],
+        [4, () => { s.log('Setup: done'); s.social = true; s.boot(); }],
+      ]);
       s.play([
         [4, () => { s.log('Installing the Steam client into the prefix'); s.say('steam-install'); }],
         [4, () => { s.log('Starting Steam'); s.say('starting'); }],
@@ -128,11 +136,7 @@ export const MOMENTS = {
         [20, () => {
           s.play([
             [0, () => { s.log('Steam is signed in. Saving the session, about a minute.'); s.say('saving'); }],
-            [4, () => { s.log('Game: downloading with Steam (about 2 GB, 5 GB on disk)'); s.say('game-download', 'Starting Steam'); }],
-            ...download,
-            [2, () => { s.log('Game: download complete'); s.say('game-move', 'Moving the game into place'); }],
-            [2, () => { s.log(`Game: version ${s.versions.game} is in /game`); s.say('mods'); }],
-            [4, () => { s.log('Setup: done'); s.social = true; s.boot(); }],
+            [4, () => { s.steam.name = 'GuiltySparky'; s.afterSignIn(); }],
           ]);
         }],
       ]);

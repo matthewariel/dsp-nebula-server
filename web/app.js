@@ -8,7 +8,7 @@ import {
   headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
   liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, setClock, stopDialog,
-  rollBackText, lostBanner, deleteText, goingView, backupWays, ROLL_BACK, NEW_FROM, CHECK, coresModes, coresHelp, coresLine, coresNote, jobBackup
+  steamWays, steamDialog, steamCard, rollBackText, lostBanner, deleteText, goingView, backupWays, ROLL_BACK, NEW_FROM, CHECK, coresModes, coresHelp, coresLine, coresNote, jobBackup
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -142,6 +142,7 @@ function renderSetup(m) {
       storage: last && last.storage, notices: last && last.notices };
   }
   drawSteps(status);
+  drawWays(m === 'lost' ? null : steamWays(state));
   const pinNeeded = m === 'pin';
   $('pin-pane').hidden = !pinNeeded;
   $('screen').hidden = pinNeeded;
@@ -152,6 +153,34 @@ function renderSetup(m) {
     const why = state && state.vnc && !pinNeeded && state.auth && state.auth.why_readonly;
     if (why && READONLY[why]) $('vnc-state').textContent = READONLY[why];
   }
+}
+
+// Under the steps: another Steam account, and the way back to the old one (views.steamWays). What went wrong with a press is said there
+// too, because the line for it is part of the tabs.
+let waysDrawn = '', waysError = '';
+function drawWays(ways) {
+  const key = JSON.stringify([ways, waysError]);
+  if (key === waysDrawn) return;
+  waysDrawn = key;
+  $('steam-ways').replaceChildren(...(ways ? [h('p', {}, ways.text),
+    ways.buttons.length ? h('div', { class: 'actions' }, ways.buttons.map((x) => h('button', { type: 'button', onclick: () => steamAccount(x.id) }, x.label))) : null,
+    waysError ? h('p', { class: 'warn-text', role: 'alert' }, waysError) : null].filter(Boolean) : []));
+  $('steam-ways').hidden = !ways;
+}
+// The two buttons (ID: switch or keep-old), here, in Settings and in the note above the tabs. Asked once more when players have
+// joined since: the dialog then says how many.
+async function steamAccount(id) {
+  const d = steamDialog(id, state), told = playerCount(state) || 0;
+  if (!(await dialog(d))) return;
+  const path = id === 'switch' ? '/api/steam/switch' : '/api/steam/keep-old';
+  let r = await post(path, told ? { force: true } : {});
+  if (!r.ok && r.error === 'players-connected') {
+    const n = r.players || 0;
+    if (!(await dialog({ title: 'Players are connected', text: `${n} player${n === 1 ? ' is' : 's are'} connected and will be disconnected. Go on anyway?`, ok: 'Go on' }))) return;
+    r = await post(path, { force: true });
+  }
+  waysError = r.ok ? '' : errorText(r.error, r.message);
+  run(async () => r, 'The Steam account is being changed.');
 }
 
 function drawSteps(status) {
@@ -368,6 +397,7 @@ function drawBanner(b) {
     backups: () => showTab('backups'),
     login: askPin,
     'hide-notice': (x) => hideUpdate(x.notice),
+    steam: (x) => steamAccount(x.way),
     'dismiss-stop': () => run(() => post('/api/stop/dismiss', {})),
   };
   return h('div', { class: `banner ${b.tone}`, role: b.tone === 'bad' ? 'alert' : null },
@@ -1508,6 +1538,7 @@ function drawSettings() {
     multiplayerCard(c),
     card('updates'),
     card('advanced'),
+    steamAccountCard(),
     h('section', { class: 'card' }, h('h2', {}, 'Access'),
       h('p', {}, v.pin.set ? 'A PIN protects every change on this page.'
         : 'No PIN: anyone on your home network can make changes here.'),
@@ -1528,6 +1559,15 @@ function drawSettings() {
       noticeEls(true),
       h('p', {}, h('a', { class: 'touch', href: 'https://github.com/matthewariel/dsp-nebula-server#readme', target: '_blank', rel: 'noopener noreferrer' }, 'README and help'))),
   ];
+}
+
+function steamAccountCard() {
+  const v = steamCard(lists.settings);
+  if (!v) return null;
+  return h('section', { class: 'card', id: 'steam-account' }, h('h2', {}, 'Steam account'),
+    h('p', {}, v.text, v.name ? [h('b', {}, v.name), '.'] : null),
+    h('p', { class: 'muted' }, 'The server runs the full game, so this account has to own Dyson Sphere Program. Use another one when you bought a copy for the server, or signed in with the wrong account.'),
+    h('div', { class: 'actions' }, disabledBtn('Use another Steam account', can(state, 'steam-switch'), () => steamAccount('switch'))));
 }
 
 // Extra mods: grayed examples in the empty box (not saved), and where to find more.

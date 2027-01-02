@@ -36,6 +36,8 @@ export const POSTS = {
   '/api/restart': ['restart', ['when']],
   '/api/stop': ['saveStop', []],
   '/api/start': ['startServer', []],
+  '/api/steam/switch': ['steamSwitch', ['force']],
+  '/api/steam/keep-old': ['steamKeepOld', ['force']],
   '/api/stop/dismiss': ['stopDismiss', []],
   '/api/stop/time-set': ['stopTimeSet', []],
   '/api/job/dismiss': ['jobDismiss', ['id']],
@@ -97,6 +99,8 @@ export class Demo {
     this.stopAsked = false;    // Save and stop was pressed; it begins in a moment
     this.stopNote = null;      // the last stop was cut off (note in bin/dsp-stop)
     this.ended = null;         // while stopped: how Save and stop ended
+    this.steam = { name: 'GuiltySparky', old: null, asked: false };    // name: '' while nobody is signed in; old: the one to go back to
+    this.afterSignIn = null;   // what follows a sign-in, when that is not the start of the server (the first start's download)
     this.job = null;
     this.jobs = 0;
     this.run = null;           // while the game runs: { since, tick, at, speeds, saves }
@@ -232,7 +236,8 @@ export class Demo {
       disk: this.disk(), versions: this.versions, job: this.jobNow(), rev: this.rev, speed: run ? this.speed() : null,
       backup_skipped: null,
       backup: run && this.settings.get('backups_on') && this.every ? { every: this.every,
-        due: this.lastTimed ? Math.floor(this.lastTimed + this.every * 60) : null } : null, stop: this.stopInfo() };
+        due: this.lastTimed ? Math.floor(this.lastTimed + this.every * 60) : null } : null, stop: this.stopInfo(),
+      steam: { another: !!this.steam.name && this.status.state !== 'waiting-for-sign-in', old: !!this.steam.old, asked: this.steam.asked } };
   }
   // stop_info in bin/dsp-web. No hint about slow saves here: the demo's own save takes a few seconds.
   stopInfo() {
@@ -700,7 +705,8 @@ export class Demo {
     return { allowed, host: 24, quota: false, workers_auto: allowed - 1, backup_threads_auto: Math.max(1, Math.min(allowed / 4, 8, { 3: 16, 4: 4 }[step] || 64)),
       cores: Array.from({ length: allowed / 2 }, (_, i) => [i, i + 12]), isolated: [] };       // 8 of the host's 12 cores
   }
-  settingsShow() { return { ...this.settings.show(this.cpus()), multiplayer: this.mp.show(this.settings.restart) }; }
+  settingsShow() { return { ...this.settings.show(this.cpus()), multiplayer: this.mp.show(this.settings.restart),
+    steam: { signed_in: !!this.steam.name, name: this.steam.name } }; }
   settingsSet({ set = {}, reset = [] }) {
     if (!set || typeof set !== 'object' || Array.isArray(set) || !Array.isArray(reset)) fail(400, 'bad-request', 'set is an object, reset a list');
     for (const line of this.settings.change(set, reset, this.seconds)) this.log(line);
@@ -885,6 +891,41 @@ export class Demo {
     this.play([[1, () => (this.request ? this.goSwitch(true) : this.goAgain())]]);
   }
 
+  // Another Steam account, and back (bin/dsp-steam). Nobody signs in to anything here: the other account is a made-up name too.
+  steamSwitch(body) {
+    if (this.steam.old && !this.steam.name) return this.done('steam-switch', '', { already: true });
+    if (!this.steam.name) fail(409, 'refused', 'No Steam account is signed in yet. The sign-in page opens by itself.');
+    return this.steamAsk('steam-switch', body, 'another account', () => {
+      const s = this.steam;
+      s.old = s.old || s.name;
+      s.name = '';
+      this.log('Steam account: the sign-in is set aside. Sign in with another account, or keep the old one');
+      this.say('waiting-for-sign-in', 'The demo has no Steam window. It goes on by itself in a moment.');
+      this.play([[20, () => {
+        this.log('Steam is signed in. Saving the session, about a minute.');
+        this.say('saving');
+        this.play([[4, () => { s.name = 'NotTheFlood'; this.changed(); (this.afterSignIn || (() => this.boot()))(); }]]);
+      }]]);
+    });
+  }
+  steamKeepOld(body) {
+    if (!this.steam.old) fail(409, 'refused', 'There is no old account to go back to.');
+    return this.steamAsk('steam-keep-old', body, 'the old account', () => {
+      Object.assign(this.steam, { name: this.steam.old, old: null });
+      this.log('Steam account: the old account is back');
+      (this.afterSignIn || (() => this.boot()))();
+    });
+  }
+  steamAsk(action, body, what, then) {
+    const n = this.people.length;
+    if (this.job && this.job.running && ['import', 'restore'].includes(this.job.kind)) fail(409, 'job-running', 'An import or a restore is running; wait until it is done.');
+    if (n && body.force !== true) fail(409, 'players-connected', `${n} player(s) are connected and would be disconnected.`, { players: n });
+    this.steam.asked = true;
+    this.log(`Steam account: ${what} was asked for by web`);
+    this.play([...(this.run ? this.stopping('server-starting', 'Steam account changes') : []), [1, () => { this.steam.asked = false; then(); }]]);
+    return this.done(action, '', { already: false });
+  }
+
   // The steps of a stop: before a start (a switch, a restart), or for Save and stop. STATE: what the page shows it as; WHY: "before the ...".
   stopping(state, why, more = '') {
     const s = this.save, playing = !!this.run;
@@ -1038,6 +1079,8 @@ export class Demo {
     this.log(`Saves: ${s.id} is loaded (${Math.round(seconds)} s); players can join`);
     this.pending = null;
     this.attention = null;
+    if (this.steam.old) this.log('Steam account: the server runs with the new account; the old sign-in is deleted');
+    this.steam.old = this.afterSignIn = null;
     s.played = this.seconds;
     this.run = { since: this.seconds, tick: s.tick, at: this.now, from: null, saves: [], speeds: [], seed: s.seed === null ? Math.floor(this.random() * 1e8) : s.seed };
     if (s.seed === null) Object.assign(s, { seed: this.run.seed, stars: 64 });

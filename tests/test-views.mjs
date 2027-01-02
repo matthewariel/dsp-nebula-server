@@ -56,6 +56,7 @@ eq('poll: a finished job is slow', 10000, V.pollDelay(S('server-running', { job:
 eq('poll: a switch now is fast', 2000, V.pollDelay(S('server-running', { world: { active: 'a', request: { to: 'b', when: 'now' } } }), false));
 eq('poll: a switch that waits is fast: the page says how far it is', 2000, V.pollDelay(S('server-running', { world: { active: 'a', request: { to: 'b', when: 'idle' } } }), false));
 eq('poll: a switch under way is fast', 2000, V.pollDelay(S('server-running', { world: { active: 'a', request: { to: 'b', journal: { step: 'picked' } } } }), false));
+eq('poll: another Steam account is on its way: fast', 2000, V.pollDelay(S('server-running', { steam: { another: true, old: false, asked: true } }), false));
 eq('poll: no answer yet', 3000, V.pollDelay(null, false));
 
 // --- banners
@@ -63,6 +64,26 @@ const ids = (b) => b.map((x) => x.id);
 eq('banners: none when all is well', [], V.banners(S('server-running')));
 const na = V.banners(S('needs-attention', { world: { active: 'b', needs_attention: { world: 'b', error: 'b did not load: x' } } }));
 eq('banners: needs attention first, red, try again and worlds', ['needs-attention', 'bad', ['retry', 'worlds']], [na[0].id, na[0].tone, na[0].actions.map((a) => a.id)]);
+// ---- another Steam account
+const acc = (another, old, asked = false) => ({ steam: { another, old, asked } });
+const wayIds = (s) => (V.steamWays(s) || { buttons: [] }).buttons.map((b) => b.id);
+eq('steam: no buttons before anybody has signed in', null, V.steamWays(S('waiting-for-sign-in', acc(false, false))));
+eq('steam: the wrong account during the download', ['switch'], wayIds(S('game-download', acc(true, false))));
+eq('steam: the sign-in page with an old account', ['keep-old'], wayIds(S('waiting-for-sign-in', acc(false, true))));
+eq('steam: the new one does not work', ['switch', 'keep-old'], wayIds(S('failed', acc(true, true))));
+eq('steam: pressed', [], wayIds(S('server-running', acc(true, true, true))));
+eq('steam: read-only has no buttons', null, V.steamWays(S('game-download', { ...acc(true, true), auth: auth({ writable: false, why_readonly: 'pin' }) })));
+eq('steam: the setup page alone has none', null, V.steamWays(S('game-download', { webui: 'setup-only' })));
+const refused = (detail, steam) => V.banners(S('failed', { ...steam, status: { state: 'failed', step: 'server-start', detail } })).filter((b) => b.id === 'steam-account').map((b) => b.actions.map((a) => a.way));
+eq('steam: a start that Steam refused offers it above the tabs', [['switch']], refused('Most likely the Steam account that is signed in does not own Dyson Sphere Program.', acc(true, false)));
+eq('steam: another failed start does not blame the account', [], refused('The server stopped while it was starting.', acc(true, false)));
+eq('steam: while the old one waits, every failed start offers it', [['switch', 'keep-old']], refused('The server stopped while it was starting.', acc(true, true)));
+eq('steam: the dialog counts the players', true, V.steamDialog('switch', S('server-running', { ...acc(true, false), players: { count: 2 } })).text[0].includes('2 players are connected'));
+eq('steam: nothing to save during the setup', false, V.steamDialog('switch', S('game-download', acc(true, false))).text.join(' ').includes('saves and stops'));
+eq('steam: the card', [{ text: 'Signed in as ', name: 'X' }, { text: 'An account is signed in.', name: '' }, { text: 'No account is signed in.', name: '' }, null],
+  [{ signed_in: true, name: 'X' }, { signed_in: true, name: '' }, { signed_in: false, name: '' }, null].map((steam) => V.steamCard({ steam })));
+eq('steam: can', [true, false, false, false], [S('server-running', acc(true, false)), S('server-running', acc(false, false)), S('stopping', acc(true, false)),
+  S('server-running', { ...acc(true, false), job: { id: 1, kind: 'import', running: true } })].map((s) => V.can(s, 'steam-switch').ok));
 eq('banners: needs attention names the error', true, na[0].text.startsWith('b did not load: x'));
 // Update notices (state.notice, bin/dsp-notice)
 {
