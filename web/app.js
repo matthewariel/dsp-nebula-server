@@ -1139,7 +1139,7 @@ function dropZone() {
     h('p', { class: 'drop-title' }, phone ? 'Choose a save' : 'Drop a save here'),
     h('div', { class: 'tiles' },
       tile('.dsv', 'The game', 'Required. Galaxy, factories, research, Dyson spheres.'),
-      tile('.server', 'The players', 'From multiplayer saves. Mechas, inventory, positions. Without it, players start with fresh mechas.')),
+      tile('.server', 'The players', 'From multiplayer saves. Mechas, inventory, positions. Without it, only your own mecha can come along.')),
     h('p', { class: 'muted small' }, 'Mod files (.moddsv, .dsv.<mod>) go along too. '
       + `${phone ? '' : 'You can also drop the whole save folder. '}Unpack .zip files first.`),
     h('div', { class: 'actions' },

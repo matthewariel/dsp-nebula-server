@@ -372,6 +372,14 @@ eq('import: nothing', [], V.importRows({ sets: [] }));
     V.importNow(unloaded('busy', 'a switch is under way'), scan).text);
   eq('import now: imported, not loaded: on every tab, and no row says it failed', [['warn', 'warn'], ['', '', '', '', '']],
     [['server', 'saves'].map((t) => V.jobView(players, t).tone), V.importRows(scan, players).map((r) => r.error)]);
+  // What became of the mecha in the save comes last, in every state; one that did not come along is amber.
+  const typed = { way: 'command', type: '/playerdata load mecha', text: 'After joining, type /playerdata load mecha.' };
+  const withMecha = (mecha, x = {}) => J({ result: { ok: true, id: 'my-mm', mecha, ...x } });
+  eq('import now: the mecha in it', [
+    ['ok', 'Imported as save my-mm. After joining, type /playerdata load mecha.'], ['warn', 'Imported as save my-mm. It did not come along.'],
+    ['ok', 'Imported as save my-mm.'], ['ok', 'Imported as save my-mm. It is loaded: players can join. After joining, type /playerdata load mecha.']],
+  [V.importNow(withMecha(typed), scan), V.importNow(withMecha({ way: 'left', text: 'It did not come along.' }), scan), V.importNow(withMecha({ way: 'server', text: '' }), scan),
+    V.importNow(withMecha(typed, { load: { signalled: false } }), scan, { now, status: { state: 'server-running' }, world: { active: 'my-mm' }, players: { count: 0 } })].map((x) => [x.tone, x.text]));
   const bad = J({ exit: 2, result: { ok: false, error: 'exists', message: 'there is a save my-mm already' } });
   eq('import now: failed: told on its row, which comes first', [null, ['mm', 'mysave', 'big', 'new', 'old'], 'Not imported: there is a save my-mm already.', ''],
     [V.importNow(bad, scan), names(bad), ...V.importRows(scan, bad).slice(0, 2).map((r) => r.error)]);
