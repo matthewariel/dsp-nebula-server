@@ -57,6 +57,8 @@ KEEP = {"cache", "user", ".build", ".previous"}
 PREVIOUS = ".previous"
 SUMS = "SHA256SUMS"
 INCOMPLETE = "incomplete\n"
+# In the kept previous profile while it is being moved back: a rollback cut short goes on from there.
+GOING_BACK = ".going-back"
 # Thunderstore package versions never change once published. These are the files of the tested set (the image's
 # Nebula pin and its dependencies), as downloaded on 2026-12-13; any other version is taken as it comes.
 SHA256 = {
@@ -278,6 +280,8 @@ def build(root, specs):
     keep_old = complete(root)
     old_managed = (root / "managed.txt").read_text() if keep_old else ""
     prev = root / PREVIOUS
+    if (prev / GOING_BACK).exists():  # half moved back already: no profile to go back to anymore
+        shutil.rmtree(prev, ignore_errors=True)
     if keep_old:
         put_away(root, [prev] if prev.exists() else [])
         prev.mkdir()
@@ -332,18 +336,23 @@ def put_away(root, entries):
 
 
 def rollback(root):
-    """Puts the profile the last build replaced back in place. The current one is removed."""
+    """Puts the profile the last build replaced back in place. The current one is removed. Cut short at any point, the next
+    call finishes it."""
     root = Path(root)
     prev = root / PREVIOUS
-    if not complete(prev):
-        raise Problem("there is no previous mod profile to go back to")
-    (root / "managed.txt").write_text(INCOMPLETE)
-    put_away(root, [entry for entry in root.iterdir() if entry.name not in KEEP and entry.name != "managed.txt"])
+    begun = (prev / GOING_BACK).exists() and (prev / "managed.txt").is_file()
+    if not begun:
+        if not complete(prev):
+            raise Problem("there is no previous mod profile to go back to")
+        (root / "managed.txt").write_text(INCOMPLETE)
+        put_away(root, [entry for entry in root.iterdir() if entry.name not in KEEP and entry.name != "managed.txt"])
+        (prev / GOING_BACK).touch()  # from here on, what is in the folder belongs to the profile that comes back
     managed = (prev / "managed.txt").read_text()
-    for entry in prev.iterdir():
-        if entry.name != "managed.txt":
+    for entry in list(prev.iterdir()):
+        if entry.name not in ("managed.txt", GOING_BACK):
             entry.rename(root / entry.name)
     (root / "managed.txt").write_text(managed)
+    (prev / "managed.txt").unlink()  # done: a folder that cannot be removed yet is not moved back a second time
     shutil.rmtree(prev, ignore_errors=True)
     print(f"Mods: went back to Nebula {lock_versions(root / 'profile.lock').get(NEBULA, 'none')}", flush=True)
 
