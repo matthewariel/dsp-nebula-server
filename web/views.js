@@ -279,7 +279,8 @@ export function steamDialog(id, state) {
   if (n) stop.push(`${n} player${n === 1 ? ' is' : 's are'} connected and will be disconnected.`);
   if (id === 'keep-old') {
     return { title: 'Keep the old account', ok: 'Keep the old account',
-      text: [[...stop, 'The new sign-in is deleted, and the server starts with the old account.'].join(' ')] };
+      text: [[...stop, steamOf(state).another ? 'The new sign-in is deleted, and the server starts with the old account.'
+        : 'The server starts with the old account.'].join(' ')] };
   }
   return { title: 'Use another Steam account', ok: 'Go to the sign-in',
     text: [[...stop, 'Steam\'s sign-in window then opens on this page.'].join(' '), 'The account has to own Dyson Sphere Program. Saves, backups, the game and the mods stay as they are.',

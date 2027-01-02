@@ -80,6 +80,7 @@ eq('steam: another failed start does not blame the account', [], refused('The se
 eq('steam: while the old one waits, every failed start offers it', [['switch', 'keep-old']], refused('The server stopped while it was starting.', acc(true, true)));
 eq('steam: the dialog counts the players', true, V.steamDialog('switch', S('server-running', { ...acc(true, false), players: { count: 2 } })).text[0].includes('2 players are connected'));
 eq('steam: nothing to save during the setup', false, V.steamDialog('switch', S('game-download', acc(true, false))).text.join(' ').includes('saves and stops'));
+eq('steam: nobody has signed in yet, so nothing is deleted', [false, true], [false, true].map((another) => V.steamDialog('keep-old', S('waiting-for-sign-in', acc(another, true))).text[0].includes('deleted')));
 eq('steam: the card', [{ text: 'Signed in as ', name: 'X' }, { text: 'An account is signed in.', name: '' }, { text: 'No account is signed in.', name: '' }, null],
   [{ signed_in: true, name: 'X' }, { signed_in: true, name: '' }, { signed_in: false, name: '' }, null].map((steam) => V.steamCard({ steam })));
 eq('steam: can', [true, false, false, false], [S('server-running', acc(true, false)), S('server-running', acc(false, false)), S('stopping', acc(true, false)),
