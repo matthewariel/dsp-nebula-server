@@ -898,6 +898,108 @@ class Clock(Base):
 
 
 class Disk(Base):
+    def filled(self, room, *reasons, size=1000):
+        """Backups of SIZE bytes each, oldest first, on a backups disk of its own with ROOM bytes more than it always keeps
+        free; what is deleted comes back. Returns their names."""
+        names = []
+        for n, reason in enumerate(reasons):
+            names.append(f"2026-12-01_10-{n:02d}-00_{reason}_x")
+            (self.backups / f"{names[-1]}.tar.zst").write_bytes(b"x" * size)
+        used = lambda: sum(p.stat().st_size for p in self.backups.glob("*.tar.zst"))
+        all_of_it = used() + bk.GB + room
+        bk.disk_bytes = lambda path: 10 * bk.GB
+        bk.free_bytes = lambda path: all_of_it - used() if Path(path) == self.backups else 500 * bk.GB
+        p = mock.patch.object(bk, "same_disk", lambda a, b: False)
+        p.start()
+        self.addCleanup(p.stop)
+        return names
+
+    def names(self):
+        return sorted(e[0] for e in bk.entries(self.backups))
+
+    def test_extra_backups_make_room_for_one_that_is_due(self):
+        """The oldest ones, and no more than it takes."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(500, "activity", "hourly", "activity", "activity", "hourly")
+        made, err = quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertTrue(made)
+        self.assertEqual(self.names(), sorted([*names[1:], made]))
+        self.assertIn("removed 1 extra (after big changes) to make room, as the backups disk has only", err)
+
+    def test_extra_backups_stay_when_they_cannot_make_room(self):
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(-500, "hourly", "activity", "activity")  # with the newest backup of all it would be enough
+        made, err = quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertEqual((made, self.names()), ("", names))
+        self.assertIn("skipped a backup", err)
+
+    def test_extra_backups_do_not_push_each_other_out(self):
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(500, "activity", "activity", "hourly")
+        self.assertEqual((quiet(bk.backup_set, cfg, "activity", stem)[0], self.names()), ("", names))
+
+    def test_an_extra_backup_in_use_does_not_make_room(self):
+        """One that is being read, the one a restore is about to read, and the one a waiting restore was asked of."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(500, "activity", "activity", "activity", "hourly")
+        path = [self.backups / f"{n}.tar.zst" for n in names]
+        with mock.patch.object(bk, "asked_for", lambda cfg: names[0]), bk.being_read(path[1]):
+            self.assertEqual(quiet(bk.backup_set, cfg, "hourly", stem, spare=path[2])[0], "")
+            self.assertEqual(self.names(), names)
+            made = quiet(bk.backup_set, cfg, "hourly", stem)[0]
+        self.assertEqual(self.names(), sorted([names[0], names[1], names[3], made]))
+
+    def test_extra_backups_whose_room_does_not_come_back(self):
+        """A snapshot of the disk still holds them: only one goes for nothing, not all of them."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(-1500, "activity", "activity", "activity", "hourly")
+        free = bk.free_bytes(self.backups)
+        bk.free_bytes = lambda path: free
+        with mock.patch.object(bk, "ROOM_BACK_S", 0):
+            self.assertEqual(quiet(bk.backup_set, cfg, "hourly", stem)[0], "")
+        self.assertEqual(self.names(), names[1:])
+
+    def test_extra_backups_on_another_disk_with_the_same_number(self):
+        """Two shares of Unraid that look like one disk: extra backups go for the backups disk, never for the game's."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(-500, "activity", "activity", "hourly")
+        real, game = bk.free_bytes, [4 * bk.GB]
+        bk.free_bytes = lambda path: real(path) if Path(path) == self.backups else game[0]
+        with mock.patch.object(bk, "same_disk", lambda a, b: True):
+            bk.free_bytes, full = (lambda path: 50 * bk.GB if Path(path) == self.backups else game[0]), bk.free_bytes
+            self.assertEqual(quiet(bk.backup_set, cfg, "hourly", stem)[0], "")  # the game's disk is full
+            self.assertEqual(self.names(), names)
+            bk.free_bytes, game[0] = full, 50 * bk.GB
+            made = quiet(bk.backup_set, cfg, "hourly", stem)[0]  # the backups disk is
+        self.assertEqual(self.names(), sorted([names[2], made]))
+
+    def test_two_disks_with_one_device_number(self):
+        """Two shares of Unraid below /mnt/user look like one disk. Each one's room is its own, and the reason names the right one."""
+        cfg = self.cfg()
+        room = {self.backups: 4 * bk.GB, self.saves: 200 * bk.GB}
+        size = {self.backups: 20 * bk.GB, self.saves: 1000 * bk.GB}
+        bk.free_bytes, bk.disk_bytes = (lambda p: room[Path(p)]), (lambda p: size[Path(p)])
+        self.assertEqual(bk.room_for(cfg, 1000, 1), "")
+        self.assertEqual(bk.backup_reserve(cfg, 20 * bk.GB), 2 * bk.GB)
+        room[self.saves] = 4 * bk.GB
+        self.assertIn("on the disk the game saves to", bk.room_for(cfg, 1000, 1))
+        room[self.saves], room[self.backups] = 200 * bk.GB, 1.5 * bk.GB
+        self.assertEqual(bk.room_for(cfg, 1000, 1), "the backups disk has only 1.5 GB free")
+
+    @needs_zstd
+    def test_warning_when_backups_would_be_skipped(self):
+        """The warning never stays silent while a backup does not fit: the room the server keeps free, plus one backup."""
+        for together in (True, False):
+            with mock.patch.object(bk, "same_disk", lambda a, b: together):
+                for total in (20 * bk.GB, 200 * bk.GB):
+                    bk.disk_bytes = lambda path: total
+                    for free in range(0, 20):
+                        bk.free_bytes = lambda path: free * bk.GB
+                        cfg = self.cfg(BACKUP_KEEP=1, BACKUP_ACTIVITY="off")
+                        one = bk.estimate_one(cfg, 860_000_000)
+                        if bk.room_for(cfg, one, 860_000_000):
+                            self.assertIn("always leaves", bk.space_warning(cfg, 860_000_000), (together, total, free))
+
     @needs_zstd
     def test_warning(self):
         cfg = self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="off")
@@ -905,22 +1007,25 @@ class Disk(Base):
         # With extra backups after big changes on, their own few slots count too.
         on = self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="on")
         self.assertEqual(bk.space_warning(on, 860_000_000, free=12 * bk.GB),
-                         "Backups: 12 backups (and 3 after big changes) of about 559 MB need about 8.4 GB; the backups "
-                         "disk has 12.0 GB free. Keep fewer, or point Backups at a bigger disk.")
+                         "Backups: 12 backups (and 3 after big changes, 1 before an update) of about 559 MB need about 8.9 GB; "
+                         "the backups disk has 12.0 GB free, and the server always leaves 10.0 GB of it free. Keep fewer, or "
+                         "point Backups at a bigger disk.")
         w = bk.space_warning(cfg, 860_000_000, free=12 * bk.GB)
-        self.assertEqual(w, "Backups: 12 backups of about 559 MB need about 6.7 GB; the backups disk has 12.0 GB "
-                            "free. Keep fewer, or point Backups at a bigger disk.")
-        # Matthew's 12.5 GB save with 12 kept: about 98 GB before the first backup tells better.
-        self.assertIn("need about 97.9 GB", bk.space_warning(cfg, 12_553_308_761, free=60 * bk.GB))
+        self.assertEqual(w, "Backups: 12 backups (and 1 before an update) of about 559 MB need about 7.3 GB; the backups disk has "
+                            "12.0 GB free, and the server always leaves 10.0 GB of it free. Keep fewer, or point Backups at a "
+                            "bigger disk.")
+        # A 12.5 GB save with 12 kept: about 106 GB before the first backup tells better.
+        self.assertIn("need about 106.1 GB", bk.space_warning(cfg, 12_553_308_761, free=60 * bk.GB))
         # Plain copies (0) count the whole save.
         self.assertIn("about 860 MB", bk.space_warning(self.cfg(BACKUP_COMPRESSION=0), 860_000_000, free=1 * bk.GB))
         self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=0), 860_000_000, free=0), "")
         # A small disk with small saves: no warning just because the disk has less than 10 GB.
+        bk.disk_bytes = lambda path: 20 * bk.GB
         self.assertEqual(bk.space_warning(cfg, 200_000, free=6.9 * bk.GB), "")
         # Once a backup exists, its size is the estimate, and what our backups use counts as free.
         (self.backups / "2026-12-01_10-00-00_hourly_x.tar.zst").write_bytes(b"x" * 1000)
         self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="off"), 860_000_000,
-                                          free=10 * bk.GB + 12000), "")
+                                          free=10 * bk.GB + 13000), "")
 
     def test_hard_stop(self):
         cfg = self.cfg()

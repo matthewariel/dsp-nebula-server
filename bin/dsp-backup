@@ -1630,21 +1630,80 @@ def prune(cfg, spare=()):
         if lock is None:
             continue
         try:
-            if path.is_dir():  # renamed first: a delete that is cut short leaves no half backup that looks like a whole one
-                half = path.with_name(f".{path.name}.partial")
-                shutil.rmtree(half, ignore_errors=True)
-                os.replace(path, half)
-                rmtree_open(half)
-            else:
-                path.unlink()
-        except FileNotFoundError:
-            pass  # another process that deletes too was faster (it had the lock until just before)
+            delete_backup(path)
         finally:
             if lock >= 0:
                 os.close(lock)
-        meta_path(path).unlink(missing_ok=True)
         gone.append(name)
     return gone
+
+
+def delete_backup(path):
+    """Deletes the backup PATH, then its record. Whoever calls it has its lock (delete_lock)."""
+    try:
+        if path.is_dir():  # renamed first: a delete that is cut short leaves no half backup that looks like a whole one
+            half = path.with_name(f".{path.name}.partial")
+            shutil.rmtree(half, ignore_errors=True)
+            os.replace(path, half)
+            rmtree_open(half)
+        else:
+            path.unlink()
+    except FileNotFoundError:
+        pass  # another process that deletes too was faster (it had the lock until just before)
+    meta_path(path).unlink(missing_ok=True)
+
+
+def room_of(path):
+    """The room that comes back when the backup PATH is deleted: what it takes on the disk (a disk that compresses by itself
+    holds a plain copy in less than its size), and nothing for a file that has a second name somewhere (a hard link)."""
+    files = [p.lstat() for p in (path.iterdir() if path.is_dir() else [path])]
+    return sum(min(st.st_size, st.st_blocks * 512) for st in files if st.st_nlink == 1)
+
+
+def drop_extras(cfg, size, dsv_size, spare=()):
+    """There is no room for a backup of SIZE bytes that is due: deletes the oldest extra ones (activity) of this save, as many
+    as it takes, or none when all of them would not be enough. The newest backup of all stays, also when it is an extra one,
+    and so do SPARE, one that is being read and the one a waiting restore was asked of (as in prune). Returns the names."""
+    if same_disk(cfg.backups, cfg.saves) and free_bytes(cfg.saves) - size < saves_floor(dsv_size) \
+            and (disk_bytes(cfg.backups) != disk_bytes(cfg.saves)
+                 or abs(free_bytes(cfg.backups) - free_bytes(cfg.saves)) > 64_000_000):  # more than is written between two looks
+        return []  # two disks after all (see room_for), and the full one is the game's: deleting backups does not help there
+    asked, chosen, locks, gone = asked_for(cfg), [], set(), []
+    try:
+        back = 0
+        for name, path, reason, _ in reversed(own_entries(cfg)[1:]):
+            if reason != "activity" or path in spare or name == asked:
+                continue
+            lock = delete_lock(path)
+            if lock is None:
+                continue
+            locks.add(lock)  # kept until it is deleted: what is counted on can be deleted, too
+            chosen.append((name, path, lock))
+            back += room_of(path)
+            if not room_for(cfg, size - back, dsv_size):
+                break
+        else:
+            return []
+        for name, path, lock in chosen:
+            want = free_bytes(cfg.backups) + room_of(path) // 2
+            delete_backup(path)
+            gone.append(name)
+            if lock >= 0:  # not later: on a user share (FUSE) our own open file would hold the room
+                os.close(lock)
+            locks.discard(lock)
+            until = time.monotonic() + ROOM_BACK_S
+            while (why := room_for(cfg, size, dsv_size)) and time.monotonic() < until \
+                    and free_bytes(cfg.backups) < want:
+                time.sleep(0.2)
+            # Enough; or its room does not come back (a snapshot of the disk still holds it): then the next ones would go
+            # for nothing.
+            if not why or free_bytes(cfg.backups) < want:
+                break
+        return gone
+    finally:
+        for lock in locks:
+            if lock >= 0:
+                os.close(lock)
 
 
 ROOM_BACK_S = 10  # an Unraid user share (FUSE) gives the room of a deleted backup back a moment later
@@ -1686,9 +1745,12 @@ def estimate_one(cfg, dsv_size):
 
 
 def space_warning(cfg, dsv_size, free=None):
-    """A warning line when BACKUP_KEEP backups would leave less than 10 GB free on the backups disk (on a small disk:
-    less than half of what is free there now, counting our own backups as free); else "". Summed over the worlds:
-    the running world's BACKUP_KEEP backups, plus what the other worlds' backups take now (they get no new ones)."""
+    """A warning line when all the backups to keep would leave too little on the backups disk; else "". Too little: less than
+    what the server keeps free there plus one more backup (a new one is written before the oldest goes, and is skipped
+    otherwise: room_for), or less than 10 GB (on a small disk: than half of what is free there now, counting our own
+    backups as free). The page's estimate has the same limit (keepEstimate in web/views.js). Summed over the worlds: the
+    running world's BACKUP_KEEP backups, the extra ones and the one before an update, plus what the other worlds' backups
+    take now (they get no new ones)."""
     if not cfg.on or not dsv_size:
         return ""
     one = estimate_one(cfg, dsv_size)
@@ -1696,15 +1758,16 @@ def space_warning(cfg, dsv_size, free=None):
     every = [e[2][1] for e in all_entries(cfg)]
     others = sum(size_of(p) for p in every if p not in mine)
     extra = ACTIVITY_KEEP if getattr(cfg, "activity", False) and cfg.every else 0
-    total = (cfg.keep + extra) * one + others
+    total = (cfg.keep + extra + 1) * one + others
     ours = sum(size_of(p) for p in every)
     free = free_bytes(cfg.backups) if free is None else free
-    if free + ours - total >= min(WARN_FREE, (free + ours) / 2):
+    reserve = reserve_for(cfg, cfg.backups, disk_bytes(cfg.backups), dsv_size)
+    if free + ours - total >= max(reserve + one, min(WARN_FREE, (free + ours) / 2)):
         return ""
-    return (f"Backups: {cfg.keep} backups" + (f" (and {extra} after big changes)" if extra else "") + f" of about {human(one)}"
-            + (f" plus {human(others)} of other saves" if others else "")
-            + f" need about {human(total)}; the backups disk has "
-            f"{human(free)} free. Keep fewer, or point Backups at a bigger disk.")
+    return (f"Backups: {cfg.keep} backups (and {f'{extra} after big changes, ' if extra else ''}1 before an update) of about "
+            f"{human(one)}" + (f" plus {human(others)} of other saves" if others else "")
+            + f" need about {human(total)}; the backups disk has {human(free)} free, and the server always leaves "
+            f"{human(reserve)} of it free. Keep fewer, or point Backups at a bigger disk.")
 
 
 def backups_floor(total):
@@ -1719,11 +1782,19 @@ def saves_floor(dsv_size):
 
 def backup_reserve(cfg, total):
     """What room_for keeps free on the backups disk (TOTAL bytes) for the running save, for the WebUI's estimate."""
-    if not same_disk(cfg.backup_root, cfg.saves):
-        return int(backups_floor(total))
     stem = newest_save(cfg.saves)
     header = read_header(cfg.saves / f"{stem}.dsv") if stem else None
-    return int(max(backups_floor(total), saves_floor(header["size"] if header else 0)))
+    return int(reserve_for(cfg, cfg.backup_root, total, header["size"] if header else 0))
+
+
+def reserve_for(cfg, folder, total, dsv_size):
+    """What room_for keeps free on the disk (TOTAL bytes) of FOLDER, for backups of a save of DSV_SIZE bytes: the limit of the
+    disk the game saves to counts when it is the same one, and then only if that one is reached first (it always is on one
+    disk; two shares of Unraid can look like one disk, see room_for)."""
+    mine, game = backups_floor(total), saves_floor(dsv_size)
+    if not same_disk(folder, cfg.saves) or free_bytes(cfg.saves) - game > free_bytes(folder) - mine:
+        return mine
+    return max(mine, game)
 
 
 def room_for(cfg, size, dsv_size, free_saves=None, free_backups=None, disk_backups=None):
@@ -1737,7 +1808,9 @@ def room_for(cfg, size, dsv_size, free_saves=None, free_backups=None, disk_backu
     if free_b - size < backups_floor(disk_backups):
         return f"the backups disk has only {human(free_b)} free"
     if free_saves is not None or same_disk(cfg.backups, cfg.saves):
-        free_s = free_b if free_saves is None else free_saves
+        # The Save folder's own number: on Unraid two shares below /mnt/user have one device number, also when they are on
+        # different disks, and the room on the backups disk says nothing about the other one then.
+        free_s = free_bytes(cfg.saves) if free_saves is None else free_saves
         need = saves_floor(dsv_size)
         if free_s - size < need:
             return f"it would leave less than {human(need)} free on the disk the game saves to"
@@ -2089,6 +2162,11 @@ def backup_set(cfg, reason, stem, rate=0, pause=None, expect=None, stage=False, 
             until = time.monotonic() + ROOM_BACK_S
             while (why := room_for(cfg, estimate_one(cfg, dsv_size) + extra_room, dsv_size)) and time.monotonic() < until:
                 time.sleep(0.2)
+        # A backup that is due goes before the extra ones after big changes. One of those never pushes out another.
+        if why and cfg.on and reason != "activity" \
+                and (gone := drop_extras(cfg, estimate_one(cfg, dsv_size) + extra_room, dsv_size, (spare,))):
+            log(f"Backups: removed {len(gone)} extra (after big changes) to make room, as {why}")
+            why = room_for(cfg, estimate_one(cfg, dsv_size) + extra_room, dsv_size)
     except OSError as err:
         log(f"Backups: cannot use the backups folder {cfg.backups} ({err.strerror or err}); no backup of {stem}.")
         note_skip(cfg, reason, f"cannot use the backups folder ({err.strerror or err})")
@@ -4994,7 +5072,7 @@ class MoveBackups:
         if c.level is not None and (c.saves / f"{IN_PLACE[0]}.dsv").exists():
             following += sum(p.stat().st_size for p in save_set(c.saves, IN_PLACE[0]))  # copied there first (stage_copy)
         free, total = free_bytes(folder), disk_bytes(folder)
-        if room_for(c, size + following, dsv_size, free if same_disk(folder, c.saves) else None, free, total):
+        if room_for(c, size + following, dsv_size, free_bytes(c.saves) if same_disk(folder, c.saves) else None, free, total):
             raise Halt(f"there is no room for more: the next one takes {human(size)} and {human(free)} is free. The server "
                        f"keeps {human(backup_reserve(c, total))} free, and {human(following)} for the next backups of the "
                        f"running save (Backups to keep: {c.keep})")

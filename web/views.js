@@ -1238,7 +1238,8 @@ export function keepEstimate({ list, world, active, name, keep, extras, compress
   const total = (keep + extra + 1) * one + (growth * more * (more + 1)) / 2;
   const others = now - sum(mine);
   // As the server decides: a new backup is written before the oldest one goes, and must leave RESERVE free
-  // (room_for); it warns when all of them would leave less than 10 GB, on a small disk half of the room (space_warning).
+  // (room_for); it warns when all of them would leave less than that and one more backup, or less than 10 GB, on a small disk
+  // half of the room (space_warning).
   const full = finite(free) && free - one < kept;
   const low = full || (finite(free)
     && free + now - total - others < Math.max(kept + one, Math.min(10e9, (free + now) / 2)));

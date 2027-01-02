@@ -1132,12 +1132,18 @@ place (`with_players`): at a start, when a switch files the save away, and for b
   process: `restore`, `world restore`, `verify` and `extract` hold a shared `flock` on it (`being_read`), and only what
   can be locked exclusively is deleted (`delete_lock`; a file system without locks goes without). A plain backup is renamed to
   `.<name>.partial` before its files are deleted; what a kill leaves of it is removed at the keeper's start, in the
-  folders of other saves and in the old folder once it is a day old (another server may use the same folder). At start the log has one line about the folder and, when `BACKUP_KEEP` times
-  the newest backup (before the first one: the save times 0.65) would leave less than 10 GB free (on a small disk: less than half of what is free), a warning (and the
-  page note `backup-space`). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
+  folders of other saves and in the old folder once it is a day old (another server may use the same folder). So is the small
+  record of a backup that is not there, once it is a day old (`clear_records`). At start the log has one line about the folder and a
+  warning (and the page note `backup-space`) when all the backups to keep, each like the newest one (before the first one: the
+  save times 0.65), would leave less than what the server keeps free and room for one more, or less than 10 GB (on a small disk:
+  less than half of what is free). A backup is skipped when it would leave less than max(5 GB, twice the save) on the
   disk the game saves to, or less than a tenth of the backups disk's size (at least 1 GB, at most 10 GB) free there:
   on Unraid that disk is often a pool other containers write to as well. Before it is skipped, what is over
-  `BACKUP_KEEP` (it was lowered) is deleted, by the rules above, and the room is looked at once more. A Backups folder that does not exist yet is
+  `BACKUP_KEEP` (it was lowered) is deleted, by the rules above, and the room is looked at once more. Then the extra backups
+  after big changes make room for a backup that is due (`drop_extras`): the oldest first, as many as it takes, or none when all of
+  them would not be enough. The newest backup of all stays, and so does one that is being read or that a restore waits for; an
+  extra backup never makes another extra one go. Two shares below `/mnt/user` have one device number also when they are on
+  different disks, so the free room is asked of each folder. A Backups folder that does not exist yet is
   made; one that cannot be written gives one log line, not a traceback.
 - **Moving old backups** (`MoveBackups`, `world move-backups`). From `/appdata/backups` (`DSP_OLD_BACKUPS` in tests) to the
   folder in use: backups and their `.meta.json`, from the top folder (1.0) and the saves' folders, to the same place,
