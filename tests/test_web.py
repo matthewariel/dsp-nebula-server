@@ -2446,6 +2446,8 @@ class WholeServer(Web):
                 pass
         if self.server:
             self.server.wait(5)
+            # A function called before server.sh has come to its definition, or a name that was never set: bash says so and goes on.
+            self.assertEqual([x for x in self.output().splitlines() if "command not found" in x or "unbound variable" in x], [])
         super().tearDown()
 
     def game(self, load=0.2, before=0.0, save=0.4, die=False, steam=0, autosave=None, late=None):
@@ -2520,6 +2522,8 @@ class StopCutOff(WholeServer):
         self.start()
         self.game(save=1.5)
         self.boot()
+        self.until(lambda: (self.data / ".last-load").exists())  # load_watch has seen that the save is loaded
+        self.assertLess(json.loads((self.data / ".last-load").read_text())["seconds"], 30)
         self.term()
         self.assertEqual(self.ends()[0], 0)
         last = self.last()

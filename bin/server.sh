@@ -468,6 +468,9 @@ if [[ -f "$UPDATE_PENDING" ]]; then
   update_watch "$game_pid" "$game/BepInEx/LogOutput.log" "$$" &
   watch_pid=$!
 fi
+# game_loaded: the game of this start has loaded its save (its log is emptied before it starts).
+# Up here, because load_watch runs in the background and knows only what is defined when it begins.
+game_loaded() { grep -q '==== Game load completed ====' "$game/BepInEx/LogOutput.log" 2>/dev/null; }
 # load_watch: runs beside the game until the save has loaded. Notes how long that took (update_hung compares with it). A save the
 # game refused (load_refused, seen the same for 30 seconds) ends the game: it would stay up without a world, and this
 # script goes on below as with every game that ended before it had loaded.
@@ -668,8 +671,6 @@ save_and_stop() {
   fi
   [[ -z "$loaded" ]] || exit_save_whole "$marker"
 }
-# game_loaded: the game of this start has loaded its save (its log is emptied before it starts).
-game_loaded() { grep -q '==== Game load completed ====' "$game/BepInEx/LogOutput.log" 2>/dev/null; }
 # steam_refused: the game of this start wrote that Steam's check failed (its own words, in the log Unity keeps for it).
 steam_refused() {
   local file=/data/logs/player.log
