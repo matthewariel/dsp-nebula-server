@@ -778,7 +778,8 @@ are kept, plus the newest one made before an update. *Backup settings* on the We
   the hour between backups. An 860 MB save became about 530 MB at `2`, so 12 backups of it take about 6.5 GB.
 
   The log says at every start how many backups there are, and warns (also on the WebUI) when the kept ones
-  would not fit on the disk. A backup is skipped rather than fill the disk the game saves to.
+  would not fit on the disk. A backup is skipped rather than fill the disk the game saves to. Before that, the oldest extra
+  backups after big changes go, when that makes enough room.
 - **How many fit:** under *Backups to keep* the page shows what the shown save's backups take now and about what the
   number you type would take, at the size of the newest ones (and their growth, once four timed backups of different
   sizes exist), with the 3 extra ones and the one before an update counted, and the free space on that disk. The server
@@ -968,6 +969,7 @@ Test images (`dev`) and images you build yourself never ask.
 | The WebUI shows *No save could be loaded* | The save did not load and there was none to go back to. When the message says *the game refused it*, the save may be damaged: restore a backup of it. Otherwise *Try again*, or load another save on *Saves*. |
 | An upload on the *Saves* tab stops with *the connection broke off* | The container log says why (often: not enough free disk space, or a file that is not a save). Large saves can also be copied into `saves/import/` over the network share. |
 | `Backups: skipped a backup ...`, or the WebUI says *No backup could be made since ...* | The disk is nearly full. Free some space (the game's own saves need it), lower *Backups to keep* (the ones over it go at the next backup), or point *Backups* at a bigger disk. |
+| The WebUI says *A backup does not end* | It has been running for more than two hours, and no other one is made meanwhile. Mostly the disk or the network share with the Backups folder does not answer. Once it does, restart the container. |
 | `No game in /game` or `No mods in /mods`, with `read-only` | The folder must be writable for the first start. |
 | The container stops while a save loads | Not enough memory. Raise or remove the memory limit, or free memory on the host; a late-game save of several GB can need 40-60 GB. See [Memory](#memory-ram). |
 | The container stopped by itself, exit code 137, and `docker inspect` shows `"OOMKilled": true` | It ran out of memory. Raise or remove the limit, or free memory on the host; see [Memory](#memory-ram). Exit code 137 right after you stopped it means the stop time-out was too short: see [Stopping](#stopping-and-unraids-time-outs). |

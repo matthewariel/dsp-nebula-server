@@ -615,6 +615,37 @@ class Retention(Base):
         self.assertEqual({d.name: bk.meta_path(d / name).exists() for d in (self.backups / "main", self.backups / "other")},
                          {"main": False, "other": True})
 
+    def test_the_record_of_a_backup_that_is_not_there(self):
+        """A kill between a backup's record and its first byte, or between a delete and its record's, leaves one. It goes at a
+        start, once it is a day old and nothing there has that name."""
+        c = self.cfg(DSP_WORLD="main")
+        name = lambda n: f"2026-12-{n:02d}_10-00-00_hourly_x"
+        beside = {2: name(2), 3: f"{name(3)}.tar.zst", 4: f".{name(4)}.partial", 5: f".{name(5)}.tar.zst.12ab.moving",
+                  6: f".{name(6)}.deleting"}
+        for folder in ("main", "other", ""):
+            d = self.backups / folder
+            d.mkdir(exist_ok=True)
+            for n in range(1, 8):
+                bk.write_json(bk.meta_path(d / name(n)), {"order": n})
+                if n != 7:  # a backup that is just beginning
+                    os.utime(bk.meta_path(d / name(n)), (time.time() - 90000,) * 2)
+            for x in beside.values():
+                (d / x).write_bytes(b"x")
+            (d / ".my.meta.json").write_text("mine")
+            os.utime(d / ".my.meta.json", (1, 1))
+        with mock.patch.object(bk.shutil, "rmtree"), mock.patch.object(bk.time, "sleep"):
+            bk.Keeper(c).clear_records()
+        for folder in ("main", "other", ""):
+            left = sorted(p.name for p in (self.backups / folder).glob(".*.meta.json"))
+            self.assertEqual(left, [*(f".{name(n)}.meta.json" for n in range(2, 8)), ".my.meta.json"], folder)
+            self.assertTrue(all((self.backups / folder / x).exists() for x in beside.values()))
+        bk.meta_path(self.backups / "main" / name(2)).unlink()  # the keeper does it at its start
+        (self.backups / "main" / name(2)).unlink()
+        bk.write_json(bk.meta_path(self.backups / "main" / name(2)), {})
+        os.utime(bk.meta_path(self.backups / "main" / name(2)), (1, 1))
+        bk.Keeper(c).clear_partials()
+        self.assertFalse(bk.meta_path(self.backups / "main" / name(2)).exists())
+
     def test_entries_match_kind(self):
         self.make("2026-12-01_10-00-00_hourly_x", kind="dir")
         (self.backups / "2026-12-01_10-00-01_hourly_y.tar.zst").mkdir()  # a folder named like an archive
@@ -880,6 +911,108 @@ class Clock(Base):
 
 
 class Disk(Base):
+    def filled(self, room, *reasons, size=1000):
+        """Backups of SIZE bytes each, oldest first, on a backups disk of its own with ROOM bytes more than it always keeps
+        free; what is deleted comes back. Returns their names."""
+        names = []
+        for n, reason in enumerate(reasons):
+            names.append(f"2026-12-01_10-{n:02d}-00_{reason}_x")
+            (self.backups / f"{names[-1]}.tar.zst").write_bytes(b"x" * size)
+        used = lambda: sum(p.stat().st_size for p in self.backups.glob("*.tar.zst"))
+        all_of_it = used() + bk.GB + room
+        bk.disk_bytes = lambda path: 10 * bk.GB
+        bk.free_bytes = lambda path: all_of_it - used() if Path(path) == self.backups else 500 * bk.GB
+        p = mock.patch.object(bk, "same_disk", lambda a, b: False)
+        p.start()
+        self.addCleanup(p.stop)
+        return names
+
+    def names(self):
+        return sorted(e[0] for e in bk.entries(self.backups))
+
+    def test_extra_backups_make_room_for_one_that_is_due(self):
+        """The oldest ones, and no more than it takes."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(500, "activity", "hourly", "activity", "activity", "hourly")
+        made, err = quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertTrue(made)
+        self.assertEqual(self.names(), sorted([*names[1:], made]))
+        self.assertIn("removed 1 extra (after big changes) to make room, as the backups disk has only", err)
+
+    def test_extra_backups_stay_when_they_cannot_make_room(self):
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(-500, "hourly", "activity", "activity")  # with the newest backup of all it would be enough
+        made, err = quiet(bk.backup_set, cfg, "hourly", stem)
+        self.assertEqual((made, self.names()), ("", names))
+        self.assertIn("skipped a backup", err)
+
+    def test_extra_backups_do_not_push_each_other_out(self):
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(500, "activity", "activity", "hourly")
+        self.assertEqual((quiet(bk.backup_set, cfg, "activity", stem)[0], self.names()), ("", names))
+
+    def test_an_extra_backup_in_use_does_not_make_room(self):
+        """One that is being read, the one a restore is about to read, and the one a waiting restore was asked of."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(500, "activity", "activity", "activity", "hourly")
+        path = [self.backups / f"{n}.tar.zst" for n in names]
+        with mock.patch.object(bk, "asked_for", lambda cfg: names[0]), bk.being_read(path[1]):
+            self.assertEqual(quiet(bk.backup_set, cfg, "hourly", stem, spare=path[2])[0], "")
+            self.assertEqual(self.names(), names)
+            made = quiet(bk.backup_set, cfg, "hourly", stem)[0]
+        self.assertEqual(self.names(), sorted([names[0], names[1], names[3], made]))
+
+    def test_extra_backups_whose_room_does_not_come_back(self):
+        """A snapshot of the disk still holds them: only one goes for nothing, not all of them."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(-1500, "activity", "activity", "activity", "hourly")
+        free = bk.free_bytes(self.backups)
+        bk.free_bytes = lambda path: free
+        with mock.patch.object(bk, "ROOM_BACK_S", 0):
+            self.assertEqual(quiet(bk.backup_set, cfg, "hourly", stem)[0], "")
+        self.assertEqual(self.names(), names[1:])
+
+    def test_extra_backups_on_another_disk_with_the_same_number(self):
+        """Two shares of Unraid that look like one disk: extra backups go for the backups disk, never for the game's."""
+        stem, cfg = self.save(), self.cfg(BACKUP_COMPRESSION=0)
+        names = self.filled(-500, "activity", "activity", "hourly")
+        real, game = bk.free_bytes, [4 * bk.GB]
+        bk.free_bytes = lambda path: real(path) if Path(path) == self.backups else game[0]
+        with mock.patch.object(bk, "same_disk", lambda a, b: True):
+            bk.free_bytes, full = (lambda path: 50 * bk.GB if Path(path) == self.backups else game[0]), bk.free_bytes
+            self.assertEqual(quiet(bk.backup_set, cfg, "hourly", stem)[0], "")  # the game's disk is full
+            self.assertEqual(self.names(), names)
+            bk.free_bytes, game[0] = full, 50 * bk.GB
+            made = quiet(bk.backup_set, cfg, "hourly", stem)[0]  # the backups disk is
+        self.assertEqual(self.names(), sorted([names[2], made]))
+
+    def test_two_disks_with_one_device_number(self):
+        """Two shares of Unraid below /mnt/user look like one disk. Each one's room is its own, and the reason names the right one."""
+        cfg = self.cfg()
+        room = {self.backups: 4 * bk.GB, self.saves: 200 * bk.GB}
+        size = {self.backups: 20 * bk.GB, self.saves: 1000 * bk.GB}
+        bk.free_bytes, bk.disk_bytes = (lambda p: room[Path(p)]), (lambda p: size[Path(p)])
+        self.assertEqual(bk.room_for(cfg, 1000, 1), "")
+        self.assertEqual(bk.backup_reserve(cfg, 20 * bk.GB), 2 * bk.GB)
+        room[self.saves] = 4 * bk.GB
+        self.assertIn("on the disk the game saves to", bk.room_for(cfg, 1000, 1))
+        room[self.saves], room[self.backups] = 200 * bk.GB, 1.5 * bk.GB
+        self.assertEqual(bk.room_for(cfg, 1000, 1), "the backups disk has only 1.5 GB free")
+
+    @needs_zstd
+    def test_warning_when_backups_would_be_skipped(self):
+        """The warning never stays silent while a backup does not fit: the room the server keeps free, plus one backup."""
+        for together in (True, False):
+            with mock.patch.object(bk, "same_disk", lambda a, b: together):
+                for total in (20 * bk.GB, 200 * bk.GB):
+                    bk.disk_bytes = lambda path: total
+                    for free in range(0, 20):
+                        bk.free_bytes = lambda path: free * bk.GB
+                        cfg = self.cfg(BACKUP_KEEP=1, BACKUP_ACTIVITY="off")
+                        one = bk.estimate_one(cfg, 860_000_000)
+                        if bk.room_for(cfg, one, 860_000_000):
+                            self.assertIn("always leaves", bk.space_warning(cfg, 860_000_000), (together, total, free))
+
     @needs_zstd
     def test_warning(self):
         cfg = self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="off")
@@ -887,22 +1020,25 @@ class Disk(Base):
         # With extra backups after big changes on, their own few slots count too.
         on = self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="on")
         self.assertEqual(bk.space_warning(on, 860_000_000, free=12 * bk.GB),
-                         "Backups: 12 backups (and 3 after big changes) of about 559 MB need about 8.4 GB; the backups "
-                         "disk has 12.0 GB free. Keep fewer, or point Backups at a bigger disk.")
+                         "Backups: 12 backups (and 3 after big changes, 1 before an update) of about 559 MB need about 8.9 GB; "
+                         "the backups disk has 12.0 GB free, and the server always leaves 10.0 GB of it free. Keep fewer, or "
+                         "point Backups at a bigger disk.")
         w = bk.space_warning(cfg, 860_000_000, free=12 * bk.GB)
-        self.assertEqual(w, "Backups: 12 backups of about 559 MB need about 6.7 GB; the backups disk has 12.0 GB "
-                            "free. Keep fewer, or point Backups at a bigger disk.")
-        # Matthew's 12.5 GB save with 12 kept: about 98 GB before the first backup tells better.
-        self.assertIn("need about 97.9 GB", bk.space_warning(cfg, 12_553_308_761, free=60 * bk.GB))
+        self.assertEqual(w, "Backups: 12 backups (and 1 before an update) of about 559 MB need about 7.3 GB; the backups disk has "
+                            "12.0 GB free, and the server always leaves 10.0 GB of it free. Keep fewer, or point Backups at a "
+                            "bigger disk.")
+        # A 12.5 GB save with 12 kept: about 106 GB before the first backup tells better.
+        self.assertIn("need about 106.1 GB", bk.space_warning(cfg, 12_553_308_761, free=60 * bk.GB))
         # Plain copies (0) count the whole save.
         self.assertIn("about 860 MB", bk.space_warning(self.cfg(BACKUP_COMPRESSION=0), 860_000_000, free=1 * bk.GB))
         self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=0), 860_000_000, free=0), "")
         # A small disk with small saves: no warning just because the disk has less than 10 GB.
+        bk.disk_bytes = lambda path: 20 * bk.GB
         self.assertEqual(bk.space_warning(cfg, 200_000, free=6.9 * bk.GB), "")
         # Once a backup exists, its size is the estimate, and what our backups use counts as free.
         (self.backups / "2026-12-01_10-00-00_hourly_x.tar.zst").write_bytes(b"x" * 1000)
         self.assertEqual(bk.space_warning(self.cfg(BACKUP_KEEP=12, BACKUP_ACTIVITY="off"), 860_000_000,
-                                          free=10 * bk.GB + 12000), "")
+                                          free=10 * bk.GB + 13000), "")
 
     def test_hard_stop(self):
         cfg = self.cfg()
@@ -2038,7 +2174,14 @@ class KeeperSteps(Base):
                 busy, err = quiet(k.busy)
             self.assertTrue(busy)
             told.append(err.count("still not done"))
+            # For the page: since when.
+            slow = bk.state_read(k.cfg).get("slow")
+            self.assertTrue(slow is None if h < 2 else abs(time.time() - h // 2 * 2 * 3600 - slow["since"]) < 200, (h, slow))
         self.assertEqual(told, [0, 1, 0, 1, 0])
+        bk.state_write(k.cfg, last_at=5)
+        k.worker.done = True  # it ended after all
+        self.assertFalse(k.busy())
+        self.assertEqual((bk.state_read(k.cfg)["slow"], bk.state_read(k.cfg)["last_at"]), (None, 5))
 
     def test_hourly_errored_autosave(self):
         self.save("mysave")
@@ -3269,6 +3412,62 @@ class Switch(WBase):
         self.assertEqual(sorted(p.name for p in self.saves.iterdir()), ["main.dsv", "main.moddsv", "main.server"])
         self.assertEqual((self.saves / "main.dsv").read_bytes(), self.lastexit)
         self.assertTrue((self.root / "worlds" / "b" / "b.dsv").exists())
+
+    def test_previous_old_that_somebody_reads_in(self):
+        """On an Unraid user share (FUSE) previous.old/ stays as long as a file in it is open. Switches go on all the same, also
+        when they are killed at any step, and what stayed goes once nobody reads it."""
+        worlds, rmtree, rename = self.root / "worlds", shutil.rmtree, os.rename
+
+        class Killed(BaseException):
+            pass
+
+        def held(p, *a, **kw):  # previous.old/ of main keeps the open file
+            if Path(p) == worlds / "main" / "previous.old" and Path(p).exists():
+                for x in Path(p).iterdir():
+                    if x.name != ".fuse_hidden01":
+                        x.unlink()
+                if kw.get("ignore_errors"):
+                    return None
+                raise OSError(bk.errno.ENOTEMPTY, "Directory not empty", str(p))
+            return rmtree(p, *a, **kw)
+        for at in range(0, 60):
+            self.tearDown()
+            self.setUp()
+            worlds = self.root / "worlds"
+            (worlds / "main" / "previous.old").mkdir()
+            (worlds / "main" / "previous.old" / ".fuse_hidden01").write_bytes(b"open")
+            (worlds / "main" / "previous").mkdir()
+            (worlds / "main" / "previous" / "older.dsv").write_bytes(b"older")
+            w, n = self.request(), []
+
+            def step(do):
+                def run(*a, **kw):
+                    n.append(1)
+                    if len(n) == at:
+                        raise Killed
+                    return do(*a, **kw)
+                return run
+            with mock.patch.object(bk.shutil, "rmtree", step(held)), mock.patch.object(bk.os, "rename", step(rename)), \
+                    mock.patch.object(bk.os, "replace", step(os.replace)):
+                try:
+                    quiet(w.apply)
+                    killed = False
+                except Killed:
+                    killed = True
+            with mock.patch.object(bk.shutil, "rmtree", held):
+                if killed:
+                    quiet(self.w().apply)
+                left = sorted(p.name for p in (worlds / "main").glob("previous*"))
+                self.assertEqual(left, ["previous", "previous.old"], at)
+                self.assertEqual(sorted(p.name for p in (worlds / "main" / "previous").iterdir()),
+                                 ["_autosave_0.dsv", "_autosave_0.server", "main.dsv", "main.server"], at)
+            # Nobody reads it anymore: the next switch away from main takes it along, and the check of the rest is as ever.
+            bk.free_old(worlds / "main" / "previous.old")
+            self.check_done(self.w())
+            if at and not killed:
+                break
+        self.assertGreater(at, 5)
+        self.assertLess(at, 59)
 
     def test_failure_at_each_step_then_resume(self):
         """A disk error at the n-th file operation (rename, copy), for every n: the switch stops, and the next
@@ -5504,7 +5703,7 @@ class RestoreOverCutShort(WBase):
         class Killed(BaseException):
             pass
         real, ends = bk.Worlds.finish_restore, 0
-        for at in range(1, 7):
+        for at in range(1, 6):
             shutil.rmtree(self.folder)
             self.w().make_world("two", "Two", "t")
             (self.folder / "two.server").write_bytes(b"players of the old save")
@@ -5536,6 +5735,33 @@ class RestoreOverCutShort(WBase):
             self.assertEqual(files(self.folder / "previous"), {"server": b"players of the old save"}, at)
             self.assertFalse((self.folder / "previous.restore").exists())
         self.assertEqual(ends, 1)  # the last round was not killed
+
+    def test_finished_while_somebody_reads_in_previous_old(self):
+        """On an Unraid user share (FUSE) that folder stays; the restore is finished all the same, in one go or after a kill."""
+        for at in range(0, 5):
+            shutil.rmtree(self.folder)
+            self.w().make_world("two", "Two", "t")
+            (self.folder / "two.dsv").write_bytes(self.before)
+            for d, f in (("previous.old", ".fuse_hidden01"), ("previous", "two.dsv"), ("previous.restore", "two.dsv"),
+                         ("previous.restore", bk.HELD_ALL)):
+                (self.folder / d).mkdir(exist_ok=True)
+                (self.folder / d / f).write_bytes(d.encode())
+            real, n = (shutil.rmtree, os.rename), []
+
+            def rmtree(p, *a, **kw):
+                return None if Path(p).name == "previous.old" else real[0](p, *a, **kw)
+
+            def rename(*a):
+                n.append(1)
+                if len(n) == at:
+                    raise OSError(5, "Input/output error")
+                return real[1](*a)
+            with mock.patch.object(bk.shutil, "rmtree", rmtree), mock.patch.object(bk.os, "rename", rename):
+                quiet(self.w().recover_restores)
+                quiet(self.w().recover_restores)
+            self.assertEqual(sorted(p.name for p in self.folder.glob("previous*")), ["previous", "previous.old"], at)
+            self.assertEqual({p.name: p.read_bytes() for p in (self.folder / "previous").iterdir()},
+                             {"two.dsv": b"previous.restore"}, at)
 
     def test_refused_while_a_switch_of_it_is_under_way(self):
         w = self.w()

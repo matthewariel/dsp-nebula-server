@@ -64,7 +64,8 @@ except ImportError:  # Python before 3.14: dsp-backup writes plain folders only,
     zstd = None
 
 ACTIONS = ("play", "backup", "keep", "restart", "switch", "import", "copy", "over", "restore", "delete", "damage",
-           "keeper", "small", "move", "oldest", "clock", "exitkill", "mixed", "halfprune", "badlist")
+           "keeper", "small", "move", "oldest", "clock", "exitkill", "mixed", "halfprune", "badlist",
+           "tight")
 WEIGHT = {"play": 3, "backup": 6, "restart": 2, "switch": 3, "over": 4, "restore": 2, "copy": 2, "move": 3, "import": 2}
 NEEDS = {"switch": "load", "import": "import", "copy": "restore", "over": "restore", "delete": "delete",
          "move": "move-backups"}
@@ -163,7 +164,7 @@ exec(code, {"__name__": "__main__", "__file__": sys.argv[0], "__builtins__": __b
 # Runs a command on a backups folder that is a disk of its own, or a second way to the same folder. As root of a new
 # user namespace (unshare), so it needs no rights and is gone with the process. argv: kind, number, folder, mount
 # point, command. size: a disk of N MB; files: a disk with room for N more files (a really full disk: ENOSPC from the
-# kernel); both hold a copy of the folder, written back at the end. bind, overlay: the folder itself again (overlay:
+# kernel); free: a disk with N bytes of free room; all hold a copy of the folder, written back at the end. bind, overlay: the folder itself again (overlay:
 # with another device number, as an Unraid share next to its pool).
 DISK = r"""
 import os, shutil, subprocess, sys
@@ -171,10 +172,14 @@ kind, n, folder, at, cmd = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[
 def mount(*a):
     if subprocess.run(["mount", *a]).returncode:
         sys.exit(77)
-if kind in ("size", "files"):
+if kind in ("size", "files", "free"):
     have = 1 + sum(len(d) + len(f) for _, d, f in os.walk(folder))
-    mount("-t", "tmpfs", "-o", f"size={n}m" if kind == "size" else f"size=20g,nr_inodes={have + n}", "tmpfs", at)
+    mount("-t", "tmpfs", "-o", f"size={n}m" if kind == "size" else "size=9g" if kind == "free" else
+          f"size=20g,nr_inodes={have + n}", "tmpfs", at)
     subprocess.run(["cp", "-a", folder + "/.", at], check=True)
+    if kind == "free":
+        st = os.statvfs(at)
+        mount("--options-mode", "ignore", "-o", f"remount,size={(st.f_blocks - st.f_bfree) * st.f_frsize + n}", at)
     code = subprocess.run(cmd).returncode
     for e in os.scandir(folder):
         shutil.rmtree(e.path) if e.is_dir(follow_symlinks=False) else os.unlink(e.path)
@@ -248,7 +253,7 @@ class Program:
         c = NEEDS.get(action)
         if c and c not in self.commands:
             return f"this dsp-backup has no `world {c}`"
-        if action == "small" and not self.disk:
+        if action in ("small", "tight") and not self.disk:
             return "a small disk needs `unshare -Urm` and a mount in it, which is not allowed here"
         return ""
 
@@ -708,10 +713,11 @@ class Scenario:
     def set_at(self, folder, stem):
         return set_of({p.name[len(stem):]: self.sha_of(p)[0] for p in folder.glob(f"{stem}.*")})
 
-    def check_backups(self, before, r, writes=False, moving=False, only=None, no_room=False):
+    def check_backups(self, before, r, writes=False, moving=False, only=None, no_room=False, extras=()):
         """Every backup is whole; what is gone was allowed to go. WRITES: the command writes a backup, so it may
         delete what is over the number to keep. NO_ROOM: there was none for that backup, so it deletes the same ones, all of
-        them, and writes nothing. MOVING: from old to new, never away."""
+        them, and writes nothing. EXTRAS: the keys of extra backups that may make room for it (do_tight looks which ones did).
+        MOVING: from old to new, never away."""
         after = self.look_backups()
         for key, b in after.items():
             if b.content is None and (b.folder, b.name) not in self.bad:
@@ -724,6 +730,8 @@ class Scenario:
         for key, b in before.items():
             now = after.get(key)
             if now is not None and (now.content == b.content or b.content is None):
+                continue
+            if now is None and key in extras:
                 continue
             if moving and key[0] == "old":
                 there = after.get(("new", *key[1:]))
@@ -1360,10 +1368,62 @@ class Scenario:
             self.lost(f"a backup was written to a disk of {n} MB; the room to keep free is more than that")
         self.next_backup()
 
-    def run_at(self, args, prefix, env):
+    def do_tight(self):
+        """A disk with too little room for one more backup, by less or more than the extra backups after big changes take. They
+        make room for a backup that is due: the oldest first, no more than it takes, never the newest backup of all, and none
+        when all of them would not be enough or when the new one is an extra one, too."""
+        r = self.rng
+        self.next_backup()  # from here on nothing is over the number to keep
+        for reason in r.choices(("activity", "manual"), (3, 1), k=r.randint(1, 4)):
+            self.play()
+            self.tick()
+            self.command(*(self.job(reason) if reason == "activity" else ("now", "start")), writes=True)
+        self.play()
+        self.tick()
+        before, files = self.look_backups(), self.look_saves()[0]
+        mine = sorted((b for k, b in before.items() if k[0] == "new" and self.world_of(b.folder) == self.active),
+                      key=lambda b: (b.nth, b.name), reverse=True)
+        sizes = {b.name: [p.stat().st_size for p in (b.path.iterdir() if b.path.is_dir() else [b.path])] for b in mine}
+        size = {n: sum(x) for n, x in sizes.items()}
+        pages = {n: sum((x + 4095) // 4096 * 4096 for x in xs) for n, xs in sizes.items()}  # what this disk gives back
+        extras = [b for b in mine[1:] if b.kind == "activity"][::-1]  # the oldest first
+        # The server keeps 1 GB free on a disk this small, and takes the newest backup's size for the next one's.
+        need = 10 ** 9 + size[mine[0].name]
+        most, back = sum(size[b.name] for b in extras), sum(pages[b.name] for b in extras)
+        short = r.randint(1, most + 1) if r.random() < 0.6 else r.randint(back + 1, back + 20_000)
+        free = (need - short) // 4096 * 4096
+        short = need - free
+        reason = "activity" if r.random() < 0.2 else "start"
+        how = ("kill", f"drop_extras:c{r.randint(1, 5)}", None) if r.random() < 0.3 else None
+        prefix, env = self.on_disk("free", free)
+        self.note(f"  a disk with {short} bytes too little, and {len(extras)} extra backups: {[size[b.name] for b in extras]}")
+        res = self.run_at(self.job(reason) if reason == "activity" else ("now", reason), prefix, env, how)
+        killed = not res.clean
+        res.clean, res.how = False, res.how or ("full", 0, None)
+        after = self.look_backups()
+        gone = [b for b in extras if ("new", b.folder, b.name) not in after]
+        self.check_backups(before, res, writes=True, no_room=True,
+                           extras={("new", b.folder, b.name) for b in gone})
+        self.check_files(files)
+        if gone != extras[:len(gone)]:
+            self.lost(f"the extra backup {gone[-1].name} made room, and an older extra one is still there")
+        if gone and reason == "activity":
+            self.lost("an extra backup made room for another extra one")
+        if gone and back < short:
+            self.lost(f"{len(gone)} extra backups are gone, and all of them together could not make room")
+        if gone and sum(size[b.name] for b in gone[:-1]) >= short:
+            self.lost(f"{len(gone)} extra backups are gone; fewer of them made enough room")
+        enough = reason != "activity" and most >= short
+        if self.fresh and not gone:
+            self.lost("a backup was made without the room to keep free")
+        if not killed and enough and not self.fresh:
+            self.lost("no backup was made, and extra ones were there to make room for it")
+        self.next_backup()
+
+    def run_at(self, args, prefix, env, how=None):
         keep, self.backups = self.backups, Path(env["DSP_BACKUPS"])
         try:
-            res = self.run(*args, prefix=prefix)
+            res = self.run(*args, prefix=prefix, how=how)
         finally:
             self.backups = keep
         if res.code == 77:

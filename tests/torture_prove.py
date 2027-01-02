@@ -86,7 +86,7 @@ WITHOUT = [
      [("        if half or now.keys() != {n for n, _, _ in out} or not all(same_file(st, now[n]) for n, _, st in out):\n",
        "        if False:\n")]),
     ("a plain backup is deleted under its own name",
-     [("                os.replace(path, half)\n                rmtree_open(half)\n", "                shutil.rmtree(path)\n")]),
+     [("            os.replace(path, half)\n            rmtree_open(half)\n", "            shutil.rmtree(path)\n")]),
     ("what a restore that was cut short brought in stays", [("            (hold / HELD_ALL).touch()\n", "            pass\n")]),
     ("the save the game writes while closing, without the players, is loaded",
      [('    if newest.name != "_autosave_errored.dsv":\n        return newest\n', "    return newest\n")]),
@@ -103,6 +103,16 @@ WITHOUT = [
      [("(gone := prune(cfg, (spare,)))", '(gone := [setattr(cfg, "keep", cfg.keep - 1), prune(cfg, (spare,))][1])')]),
     ("the room to keep free is not looked at",
      [("    if free_b - size < backups_floor(disk_backups):\n", "    if False:\n")]),
+    ("extra backups do not make room for one that is due", [("                and (gone := drop_extras(cfg,", "                and False and (gone := drop_extras(cfg,")]),
+    ("extra backups go though they cannot make enough room",
+     [("        else:\n            return []\n        for name, path, lock", "        for name, path, lock")]),
+    ("all extra backups go, also when fewer make enough room",
+     [("            if not room_for(cfg, size - back, dsv_size):\n                break\n        else:\n            return []\n", ""),
+      ("            if not why or free_bytes(cfg.backups) < want:\n                break\n", "")]),
+    ("the newest extra backup goes before the oldest", [("in reversed(own_entries(cfg)[1:]):", "in own_entries(cfg)[1:]:")]),
+    ("the newest backup of all makes room for the next one", [("in reversed(own_entries(cfg)[1:]):", "in reversed(own_entries(cfg)):")]),
+    ("an extra backup makes room for another extra one",
+     [('        if why and cfg.on and reason != "activity" \\\n', "        if why and cfg.on \\\n")]),
 ]
 # The move has more than one guard against most mistakes; both go then, or the other one does its work.
 WITHOUT_MOVE = [
@@ -134,6 +144,9 @@ WITHOUT_MOVE = [
 ]
 # Only a small disk, or the same folder mounted a second time, shows these (`unshare`, see the runner; not in a container).
 NEED_MOUNT = ("a backup there is no room for deletes one too many", "the room to keep free is not looked at",
+              "extra backups do not make room for one that is due", "extra backups go though they cannot make enough room",
+              "all extra backups go, also when fewer make enough room", "the newest extra backup goes before the oldest",
+              "the newest backup of all makes room for the next one", "an extra backup makes room for another extra one",
               "move: the same folder by another way is not noticed")
 
 

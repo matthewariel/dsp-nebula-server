@@ -234,7 +234,7 @@ export class Demo {
       notice: null, unraid: true, world: this.worldStatus(), players: run ? this.players() : null, port,
       join_port: 'join_port' in this.settings.stored ? this.settings.get('join_port') : port,
       disk: this.disk(), versions: this.versions, job: this.jobNow(), rev: this.rev, speed: run ? this.speed() : null,
-      backup_skipped: null,
+      backup_skipped: null, backup_slow: null,
       backup: run && this.settings.get('backups_on') && this.every ? { every: this.every,
         due: this.lastTimed ? Math.floor(this.lastTimed + this.every * 60) : null } : null, stop: this.stopInfo(),
       steam: { another: !!this.steam.name && this.status.state !== 'waiting-for-sign-in', old: !!this.steam.old, asked: this.steam.asked } };
