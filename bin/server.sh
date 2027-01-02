@@ -379,13 +379,15 @@ read -ra steam_args <<<"${STEAM_ARGS:--silent}"
 login_status server-starting "Starting Steam"
 start_steam "${steam_args[@]}"
 log "Waiting for Steam ($([[ $steam_offline == 1 ]] && echo offline || echo online) mode)"
-asking=0
-for ((i = 0; i < steam_wait; i += 2)); do
-  steam_ready && break
-  # Steam is asking for a sign-in. Five checks in a row, so a state it only passes through does not count.
-  if steam_needs_login; then ((++asking < 5)) || break; else asking=0; fi
-  sleep 2
-done
+# Steam sometimes hangs at a start: after an update of itself, or when a helper of it crashed. The saved sign-in is fine
+# then, and a second start gets through. Only once, and not when Steam asks for a sign-in: that needs a person.
+if ! steam_wait_ready "$steam_wait" && ! steam_needs_login; then
+  log "Steam did not finish signing in within $steam_wait s and does not ask for a sign-in either; closing it and starting it once more"
+  # The time of the health check begins anew, or the second wait would be taken from the load of the save.
+  rm -f "$LOGIN_STATUS_FILE"; login_status server-starting "Starting Steam once more"
+  steam_again "${steam_args[@]}"
+  steam_wait_ready "$steam_wait" || true
+fi
 if ! steam_ready; then
   if steam_needs_login; then
     if [[ "$setup" != off && -z "${DSP_SIGNED_IN_AGAIN:-}" ]]; then
@@ -398,7 +400,7 @@ if ! steam_ready; then
     fi
     steam_login_needed "The saved Steam sign-in has expired. Start this container again with SETUP left on (the default) and sign in on its setup page."
   fi
-  steam_login_needed "Steam did not finish signing in within $steam_wait s. The saved sign-in may have expired. Details: /data/logs/steam-wine.log"
+  steam_login_needed "Steam did not finish signing in, twice, within $steam_wait s each time. Restart the container to try again. If that does not help, the saved sign-in may have expired. Details: /data/logs/steam-wine.log"
 fi
 sleep 5  # the login state flips slightly before Steam answers games
 
@@ -418,8 +420,9 @@ else
   loading="Creating the new game${DSP_WORLD:+ $DSP_WORLD}"
 fi
 load_started="$(date +%s)"
-# Also without the setup page: the WebUI shows it, and the health check gives the load its 30 minutes from here.
-login_status server-loading "$loading"
+# Also without the setup page: the WebUI shows it, and the health check gives the load its 30 minutes from here (the
+# file goes first, or they would count from the start of Steam).
+rm -f "$LOGIN_STATUS_FILE"; login_status server-loading "$loading"
 log "wine DSPGAME.exe ${args[*]}"
 wine DSPGAME.exe "${args[@]}" >>/data/logs/game-wine.log 2>&1 &
 game_pid=$!

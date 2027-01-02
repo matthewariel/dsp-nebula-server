@@ -681,6 +681,39 @@ eq "setup failed: exit code" 1 "$rc"
 eq "setup failed: message" "ERROR: no download" "${out#* }"
 eq "setup failed: page" 'failed|no download' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"])' "$LOGIN_STATUS_FILE")"
 
+# --- the wait for Steam at a start (the part of server.sh from "Starting Steam" on), with a Steam that is played: TRIES has one
+# word for each start of it: ok, stuck (never done, asks for nothing), asks (wants a sign-in), slow (stuck while it downloads an
+# update of itself, then ok). Seconds pass only in sleep. Prints the log and what was done, one per line.
+steam_start() {  # steam_start TRIES [SETUP]
+  local d="$tmp/ss"; rm -rf "$d"; mkdir -p "$d/steam/config" "$d/steam/logs"; : >"$d/steam/config/loginusers.vdf"; : >"$d/wine.log"
+  ( set -euo pipefail
+    STEAM_DIR="$d/steam" STEAM_WINE_LOG="$d/wine.log" LOGIN_STATUS_FILE="$d/status.json" SIGN_IN_MARK="$d/mark" steam_args=(-silent)
+    setup="${2:-auto}" steam_offline=1 steam_wait=20 STEAM_OFFLINE=1 STEAM_FAIL_HOLD=0 tries=0 up=0 t=0 words=($1)
+    DSP_SIGNED_IN_AGAIN=""
+    say() { printf '[x] [ None ] SetLoginState: %s - OK\n' "$1" >>"$STEAM_DIR/logs/steamui_login.txt"; }
+    log() { echo "$*"; }
+    sleep() { t=$((t + $1)); if [[ "${words[tries - 1]}" == slow ]]; then
+      if ((t < 100)); then echo "[x] Downloading update ($t of 103,640 KB)..." >>"$STEAM_WINE_LOG"; else echo "[x] Download complete." >>"$STEAM_WINE_LOG"; ((t != 104)) || say Success; fi; fi; }
+    steam_running() { ((up)); }; steam_set_offline() { echo "OFFLINE $1"; }; wine_crash_quiet() { :; }; wine() { :; }; wineserver() { echo "WINESERVER $*"; }
+    steam_shutdown() { echo "CLOSE after $t"; up=0; }
+    restart_self() { echo "RESTART signed_in_again=$DSP_SIGNED_IN_AGAIN"; exit 0; }
+    start_steam() { STEAM_LOG_MARK="$(log_mark "$STEAM_DIR/logs/steamui_login.txt")"; up=1; t=0; tries=$((tries + 1)); echo "START $*"
+      case "${words[tries - 1]}" in ok) say Success ;; asks) say WaitingForCredentials ;; *) say WaitingForLibraryReady ;; esac; }
+    eval "$(sed -n '/^login_status server-starting "Starting Steam"$/,/^sleep 5/p' "$srv")"
+    echo GOES ON ) 2>&1 | grep -v '^Waiting for Steam\|^OFFLINE 1$' | paste -sd'|'
+}
+srv="$here/../bin/server.sh"
+once_more="Steam did not finish signing in within 20 s and does not ask for a sign-in either; closing it and starting it once more|CLOSE after 20|WINESERVER -k|START -silent"
+eq "Steam's start: signs in" "START -silent|GOES ON" "$(steam_start ok)"
+eq "Steam's start: hangs once, started once more" "START -silent|$once_more|GOES ON" "$(steam_start "stuck ok")"
+eq "Steam's start: hangs twice, given up" "START -silent|$once_more|ERROR: Steam did not finish signing in, twice, within 20 s each time. Restart the container to try again. If that does not help, the saved sign-in may have expired. Details: /data/logs/steam-wine.log|CLOSE after 20" \
+  "$(steam_start "stuck stuck ok")"
+eq "Steam's start: asks for a sign-in, as before: no second start" "START -silent|The saved Steam sign-in has expired.|CLOSE after 8|RESTART signed_in_again=1" "$(steam_start "asks ok")"
+eq "Steam's start: asks after it hung" "START -silent|$once_more|The saved Steam sign-in has expired.|CLOSE after 8|RESTART signed_in_again=1" "$(steam_start "stuck asks")"
+eq "Steam's start: not closed while it downloads its own update" "START -silent|GOES ON" "$(steam_start slow)"
+eq "Steam's start: the time of the health check begins anew with the second start" yes \
+  "$(awk '/^  rm -f "\$LOGIN_STATUS_FILE"; login_status server-starting "Starting Steam once more"$/ { r = NR } /^  steam_again / { s = NR } END { print (r && r < s) ? "yes" : "no" }' "$srv")"
+
 # --- a crash in Wine must end the program: the crash window is turned off once per prefix, before Steam starts
 crash_reg() {  # crash_reg LINE ...: the calls of Wine for a prefix whose registry file has these lines
   local d="$tmp/crash"; rm -rf "$d"; mkdir -p "$d"; : >"$d/calls"
@@ -755,7 +788,7 @@ eq "notices: none" '[]' "$(python -c 'import json, sys; print(json.dumps(json.lo
 eq "json_get" "mods|true|" "$(json_get action <<<'{"action":"mods"}')|$(json_get watch <<<'{"watch":true}')|$(json_get x <<<'not json')"
 
 # What the last run left in /tmp goes at a start of the container, before anything can read it. Its server's process number too:
-# another program may have it by now, and would get the signal of a switch.
+# a switch asked for in the first seconds would signal it.
 for f in dsp-mode dsp-login/status.json dsp-web.pid dsp-save-stop dsp-start dsp-server.pid; do
   eq "container start: /tmp/$f of the last run goes" 1 "$(grep -cE "^  rm -f .*/tmp/$f( |\$)" "$here/../bin/entrypoint.sh")"
 done

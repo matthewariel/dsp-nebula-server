@@ -327,6 +327,35 @@ steam_shutdown() {
   wineserver -k 2>/dev/null || true
 }
 
+# steam_wait_ready WAIT: waits until Steam has signed in. Returns 1 when WAIT seconds are over, or when Steam asks for a
+# sign-in (steam_needs_login tells which): five checks in a row, so a state it only passes through does not count.
+# Seconds in which Steam downloads an update of itself are not counted, for 15 minutes at most: closed in the middle of
+# it on a slow line, it would begin anew and never get to the sign-in.
+steam_wait_ready() {
+  local waited=0 asking=0 updating=0
+  while ((waited < $1)); do
+    if steam_ready; then return 0; fi
+    if steam_needs_login; then ((++asking < 5)) || return 1; else asking=0; fi
+    if ((updating < 900)) && steam_updating; then updating=$((updating + 2)); else waited=$((waited + 2)); fi
+    sleep 2
+  done
+  steam_ready
+}
+# steam_updating: Steam is downloading an update of its own client at this moment (it logs the progress several times a second).
+steam_updating() {
+  local file="${STEAM_WINE_LOG:-/data/logs/steam-wine.log}"
+  (($(date +%s) - $(stat -c %Y "$file" 2>/dev/null || echo 0) < 15)) && grep -q 'Downloading update (' <<<"$(tail -n 5 "$file" 2>/dev/null)"
+}
+# steam_again ARG ...: closes a Steam that is stuck and starts it once more with the same arguments. Whatever is left in
+# Wine after that is ended too: a crashed helper of Steam would be in the way of the new one.
+steam_again() {
+  steam_shutdown 20 15
+  wineserver -k 2>/dev/null || true
+  for _ in 1 2 3 4 5; do steam_running || break; sleep 2; done
+  steam_set_offline "$(steam_offline_want)"  # Steam forgets it at every start
+  start_steam "$@"
+}
+
 # hold_then_exit CODE: waits STEAM_FAIL_HOLD seconds (default 300, 0 = none), then exits with CODE, so a restart
 # policy does not loop fast. A stop request during the wait ends it at once.
 hold_then_exit() {

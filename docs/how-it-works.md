@@ -1192,13 +1192,26 @@ Steam then shows its sign-in window at server start. With `SETUP=auto` the serve
 (`/steam/.sign-in-needed`), runs the setup again, which opens the sign-in page, and then starts. This happens
 once per start; a second failure ends with exit code 78. With `SETUP=off` the first failure does. Both wait `STEAM_FAIL_HOLD` (300 s) before the exit.
 
+## When Steam hangs at a start, and crashes in Wine
+
+Steam sometimes never gets to `Success` and asks for nothing either, for example after an update of its own client. When
+`STEAM_WAIT` is over, `server.sh` closes it, ends what is left in Wine and starts it once more (`steam_again`). The log says so.
+After a second wait it gives up with exit code 78. While Steam downloads an update of itself the time stands still, for 15 min at
+most (`steam_updating`). A Steam that asks for a sign-in is not started again (see above).
+
+When a program crashes in native code, Wine starts `winedbg --auto`, and its crash window would hold the dead program until somebody
+closes it. So `start_steam` sets `HKCU\Software\Wine\WineDbg` `ShowCrashDialog` to 0 in the prefix, once
+(`wine_crash_quiet`). The report still goes to `data/logs/game-wine.log` or `steam-wine.log`, the program ends, and the container with
+it, so its restart policy acts. Tried in this image with a small program that writes to address 0: without the value it was still
+there when the test ended it after 25 s, with it the program ended after 1.7 s with exit code 5.
+
 ## Health check
 
 Every 60 s; failures in the first 30 min do not count. Healthy when the server listens on its port (the one
 it logged, else 8469), while the first-run setup or an update is still busy (Wine, Steam, sign-in, download, mods,
 the update check, the backup before an update), while it waits for a Nebula release (`waiting-for-nebula`: on purpose,
 nothing a restart would fix), after *Save and stop* (`stopped`; `stopping` for 30 min), during a switch (`switching`, for 30 min), while it waits for another save to be picked (`needs-attention`), or for 30 min after the setup finished while the server starts (counted from
-`step_since`). Other modes always report healthy. The check looks the socket up with `ss` and never
+`step_since`, which begins anew when Steam is started a second time and when the save begins to load). Other modes always report healthy. The check looks the socket up with `ss` and never
 connects: a bare TCP connect makes Nebula log an error with a stack trace.
 
 ## Building on this image

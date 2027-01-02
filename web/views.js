@@ -1504,7 +1504,7 @@ const SERVER_CARDS = [
       + 'after a switch counts as failed; the server switches back to the save before. 0: no limit.'],
     ['trash_days', 'Deleted saves kept (days)', 'number', 'A save deleted here waits this many days in '
       + 'saves/trash before it is removed for good. 0: until the next start.'],
-    ['steam_wait', 'Steam wait (seconds)', 'number', 'How long a start waits for Steam before giving up. Used at '
+    ['steam_wait', 'Steam wait (seconds)', 'number', 'How long a start waits for Steam before it closes Steam and tries once more. Used at '
       + 'the next start.'],
     ['extra_args', 'Extra game arguments', 'text', 'More command line arguments for the game, separated by spaces. '
       + 'Normally empty.'],
