@@ -118,7 +118,16 @@ eq('steam: the card', [{ text: 'Signed in as ', name: 'X' }, { text: 'An account
   [{ signed_in: true, name: 'X' }, { signed_in: true, name: '' }, { signed_in: false, name: '' }, null].map((steam) => V.steamCard({ steam })));
 eq('steam: can', [true, false, false, false], [S('server-running', acc(true, false)), S('server-running', acc(false, false)), S('stopping', acc(true, false)),
   S('server-running', { ...acc(true, false), job: { id: 1, kind: 'import', running: true } })].map((s) => V.can(s, 'steam-switch').ok));
-eq('banners: needs attention names the error', true, na[0].text.startsWith('b did not load: x'));
+eq('steam: can go back', [true, true, true, false, false, false], [S('needs-attention', acc(true, true)), S('stopped', acc(true, true)), S('server-loading', acc(true, true)),
+  S('needs-attention', acc(true, false)), S('needs-attention', acc(true, true, true)), S('needs-attention', { ...acc(true, true), auth: auth({ writable: false, why_readonly: 'pin' }) })]
+  .map((s) => V.can(s, 'steam-keep-old').ok));
+{ // What happened, and once what to do about it.
+  const says = (error, x = {}) => V.banners(S('needs-attention', { world: { active: 'b', needs_attention: { world: 'b', error }, ...x } }))[0].text;
+  eq('banners: needs attention, and what to do', 'b did not load: x. Load another save, or try again.', na[0].text);
+  eq('banners: a save the game refused may be damaged', 'b did not load: the game refused it (y). It may be damaged: restore a backup of it, load another save, or try again.', says('b did not load: the game refused it (y)'));
+  const own = 'The save b did not load: the game refused it (y). It may be damaged. Restore a backup of it, or pick another save.';
+  eq('banners: what to do is said once', own, says(own));
+}
 // Update notices (state.notice, bin/dsp-notice)
 {
   const DAY = 86400e3, t = 1_800_000_000_000;

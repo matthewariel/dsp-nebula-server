@@ -2962,7 +2962,12 @@ class ImportMecha(WBase):
         self.assertIn(text, mecha["text"])
         if not text:
             self.assertEqual(mecha["text"], "")
+        self.said = mecha["text"]
         return err
+
+    # What the result of an import says of a mecha that cannot be read. Why exactly is in the log only.
+    PLAIN = ("The mecha of the player who hosted or played this save did not come along: its data could not be read, for example "
+             "because of a mod. Everything else was imported.")
 
     def test_nothing_to_bring(self):
         # A dedicated server's own player: dead, his drones off. And a file that holds the mecha already.
@@ -2986,7 +2991,14 @@ class ImportMecha(WBase):
                 ("a part with version", good, dict(tail=b"a mod's data")), ("planet number", good, dict(planet=6501)),
                 ("no number", good, dict(pos=(float("nan"), 0, 0))), ("a bag with 20", good, dict(slots=20))):
             with self.subTest(text=text, player=player):
-                self.same("left", server, text, **player)
+                people = text in ("Load it once in the current game", "cannot be read here", "respawn")
+                err = self.same("left", server, text if people else self.PLAIN, **player)
+                self.assertIn(text, err)
+                if not people:
+                    self.assertEqual(self.said, self.PLAIN)
+        # A fault of the program itself reads the same, and the log names it.
+        with mock.patch.object(bk, "add_mecha", side_effect=KeyError("slots")):
+            self.assertIn("KeyError('slots')", self.same("left", good, self.PLAIN))
 
     def test_cut_or_flipped_anywhere(self):
         """Any damage leaves the .server as it came or gives one that reads back: never an exception, never a half one."""
@@ -3005,7 +3017,7 @@ class ImportMecha(WBase):
             else:
                 hurt[rng.randrange(low, len(hurt))] = rng.randrange(256)
             d.write_bytes(a), s.write_bytes(b)
-            r = bk.carry_mecha(d, s)
+            r, _ = quiet(bk.carry_mecha, d, s)
             ways[r["way"]] = ways.get(r["way"], 0) + 1
             self.assertFalse(s.with_name(".s.server.partial").exists())
             if r["way"] in ("joins", "command"):
@@ -3025,14 +3037,15 @@ class ImportMecha(WBase):
         for text, data in (("too many places", head[:900] + end * 20),
                            ("no player was found", head[:900] + b"x" * 5000)):
             d.write_bytes(data)
-            self.assertIn(text, bk.carry_mecha(d, s)["text"])
+            r, err = quiet(bk.carry_mecha, d, s)
+            self.assertEqual((r["text"], text in err), (self.PLAIN, True))
         d.write_bytes(head)
         with self.assertRaisesRegex(bk.Unknown, "searching it took too long"):
             bk.read_player(d, seconds=-1)
         with self.assertRaisesRegex(bk.Unknown, "reading it took too long"):
             bk._Block(struct.pack("<i", 1), deadline=time.monotonic() - 1).count(5)
         with mock.patch.object(bk, "SERVER_MAX", 100):
-            self.assertIn("too large", bk.carry_mecha(d, s)["text"])
+            self.assertIn("too large", quiet(bk.carry_mecha, d, s)[1])
         self.assertEqual(s.read_bytes(), good)
 
     def test_found_across_the_pieces_it_is_read_in(self):
@@ -3050,6 +3063,8 @@ class ImportMecha(WBase):
         with mock.patch.object(bk, "server_bytes", side_effect=OSError(28, "No space left on device")):
             mecha, _, _ = self.bring()
         self.assertEqual((mecha["way"], self.now), ("left", made_server(made_entry(HOST, "Host"))))
+        self.assertIn("(No space left on device)", mecha["text"])
+        self.assertNotIn("a mod", mecha["text"])
 
     def test_the_console_says_it(self):
         self.put(None)

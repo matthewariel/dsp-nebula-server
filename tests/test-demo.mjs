@@ -488,6 +488,8 @@ for (const seconds of [1, 12]) {
 }
 { // While the state changes the page asks every 2 seconds: three misses are only 4 seconds then.
   const page = await openPage(D, 'trouble'), badge = () => page.$('hdr-badge-text').textContent;
+  await page.run(3);
+  eq('trouble: said once on the Server tab, in the red note', [1, 0], [page.$('banners').querySelectorAll('.bad').length, page.$('tab-server').querySelectorAll('.state').length]);
   await page.demo.handle('POST', '/api/worlds/retry', SENT.post, '{}');
   await page.run(11);
   page.net.down = true;
@@ -495,6 +497,35 @@ for (const seconds of [1, 12]) {
   eq('no answer: not within some seconds', 'Starting', badge());
   await page.run(12);
   eq('no answer: then it is told', 'No answer', badge());
+  page.close();
+}
+
+// ---- the page's own script: another Steam account. The keyboard goes along to the sign-in page, and the way back is in Settings as
+// long as the old account waits, also when the server could not load its save.
+{
+  const page = await openPage(D, 'empty');
+  const card = () => page.$('steam-account'), labels = () => card().querySelectorAll('button').map((b) => b.textContent);
+  const press = (text) => card().querySelectorAll('button').find((b) => b.textContent === text);
+  page.$('tabbtn-settings').click();
+  await page.run(3);
+  eq('steam card: nothing to go back to', ['Use another Steam account'], labels());
+  press('Use another Steam account').click();
+  page.$('dlg').querySelector('form').fire('submit');
+  for (let i = 0; i < 60 && page.$('setup-view').hidden; i++) await page.run(1);
+  eq('steam: the sign-in page has the keyboard', [false, 'setup-title'], [page.$('setup-view').hidden, document.activeElement.id]);
+  page.close();
+}
+{
+  const page = await openPage(D, 'trouble');
+  page.demo.steam.old = 'TheOldOne';
+  page.$('tabbtn-settings').click();
+  await page.run(12);
+  const back = page.$('steam-account').querySelectorAll('button').find((b) => b.textContent === 'Keep the old account');
+  eq('steam card: the way back while a save needs attention', false, !back || back.disabled);
+  back?.click();
+  page.$('dlg').querySelector('form')?.fire('submit');
+  await page.run(12);
+  eq('steam card: it is asked for', 'TheOldOne', page.demo.steam.name);
   page.close();
 }
 

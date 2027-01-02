@@ -144,8 +144,9 @@ deleted. The backup scenarios run on such a file system too (`scripts/test-user-
 
 The README lists the settings (all in the WebUI) and the variables that seed them. `STOP_WAIT` (seconds to wait
 for the save at a stop, default 90; closing the game and Steam takes up to 45 more, so keep it at least 45 below the
-container's stop timeout), `STEAM_WAIT` (seconds to wait for Steam at start, 180) and `EXTRA_ARGS` (more command line
-arguments for the game) are settings too, on *Settings > Advanced* (see Settings below). These variables are for
+container's stop timeout), `STEAM_WAIT` (seconds to wait for Steam at start, 180, before it is closed and started once more with the
+same wait), `STEAM_CLOSE_WINDOWS` (on/off, default off; see [Steam without its windows](#steam-without-its-windows)) and
+`EXTRA_ARGS` (more command line arguments for the game) are settings too, on *Settings > Advanced* (see Settings below). These variables are for
 special cases and are read at every start:
 
 | Variable | Meaning |
@@ -491,7 +492,7 @@ copy of the `.server`; the originals go to `done/` as they came, and the other e
 - *A dedicated server's own save* (`server`) is left alone: Nebula marks the server's player as dead with his drones
   off, and every player is in the `.server` already.
 - *Anything else* (`left`): another format or revision, bytes too many or too few, a player who was dead when it was
-  saved. The `.server` stays as it came, the import goes on, and its result and the log say why.
+  saved. The `.server` stays as it came and the import goes on. Its result says so in plain words, and the log has the exact reason.
 
 **Start** (`server.sh`, before the setup and Steam, the game stopped): `world init` (folders, README, stale staging
 folders, trash purge; with no state yet, migration: the saves in `Save/` become world `main` in place, nothing
@@ -1282,6 +1283,9 @@ there when the test ended it after 25 s, with it the program ended after 1.7 s w
 into `/tmp/dsp-steam-request`, then SIGHUP to `server.sh`: it saves and stops as for a restart, closes Steam, starts
 itself again and runs `dsp-steam apply` before anything else, with Steam and Wine closed. The waits of the setup, for Steam and before
 an exit after a failure look for the request too, so the way out is there when the download never begins.
+
+In the `steam-login` mode (see [Modes](#modes)), with the server stopped, give the container the command `steam-login --another`:
+it sets the sign-in aside, opens the sign-in page and ends after the sign-in. `steam-login --keep-old` brings the old account back.
 
 Steam has no command that signs out for good, and Valve does not document where a sign-in is kept. These are moved out of its reach:
 

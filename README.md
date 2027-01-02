@@ -185,7 +185,7 @@ The container's WebUI (port 8479 on Unraid; *WebUI* in the container's menu) has
   *Make a new save from it* and *Check backup*.
 - **Settings:** every other setting, in cards: *Game* (CPU cores, game port, Steam offline mode, extra mods),
   *Multiplayer* (join password, player commands; see [Player commands and passwords](#player-commands-and-passwords)),
-  *Updates*, *Advanced*, *Access* (the PIN), and the versions. See [Settings](#settings).
+  *Updates*, *Advanced*, *Steam account*, *Access* (the PIN), and the versions. See [Settings](#settings).
 
 While a save is being loaded, or waits for the players to leave, a line at the top of the page says so until players can join: what
 happens now and for how long, or what it waits for, with *Load now* and *Cancel*. On the *Server* tab the list of steps does that during the load.
@@ -292,8 +292,8 @@ The user in `PUID` must be able to read `join_password.txt`. If you made it as r
 
 - **The Steam sign-in needs a browser once,** at the first start, and again if Steam asks for a new sign-in. The log
   says when, with the address. The page closes by itself afterwards.
-- **Another Steam account:** `docker exec NAME dsp-steam switch`, then sign in on the page; `dsp-steam keep-old` goes
-  back. With the `steam-login` mode: `steam-login --another` or `steam-login --keep-old`, while the server is stopped.
+- **Another Steam account:** `docker exec NAME dsp-steam switch`, then sign in on the page.
+  `docker exec NAME dsp-steam keep-old` goes back. While players are connected both refuse, unless you add `--force`.
 - **`ENV_WINS=on`:** every settings variable with a value wins over the WebUI, at every start. To change a setting,
   edit the file and run `up -d` again: the server saves, stops and starts with the new value. A variable that is empty
   or left out leaves its setting alone. `WEBUI=off` does not turn this on by itself.
@@ -373,8 +373,10 @@ Every setting is set in the WebUI:
   [Player commands and passwords](#player-commands-and-passwords)).
 - *Settings > Updates*: automatic updates, how often a running server looks, the Nebula version (newest or pinned),
   and whether to tell you about [important updates](#important-updates) of the image.
-- *Settings > Advanced*: stop wait, save load time-out, how long deleted saves are kept, Steam wait, extra game
-  arguments.
+- *Settings > Advanced*: stop wait, save load time-out, how long deleted saves are kept, Steam wait, closing
+  Steam's windows, extra game arguments.
+- *Settings > Steam account*: who is signed in, and *Use another Steam account*. Saves and backups stay. The old sign-in
+  is kept until the server has run with the new account; until then *Keep the old account* goes back.
 - *Settings > Access*: the PIN (see [PIN](#pin)).
 - *Backups > Backup settings*: on or off, how often, how many, an extra one after big changes, compression and its
   threads (see [Backups](#backups)).
@@ -496,6 +498,16 @@ There is no password or permission check, and turning off Nebula's SyncUps optio
 (tested with a real client). The speed goes back to normal (60) when a save is loaded. So only let in people you
 trust, with a join password. The game speed on the Server tab can change during a session because of this.
 
+## Joining from another PC
+
+Nebula knows a player by the file `player.key` in the PC's `Documents/Dyson Sphere Program` folder, not by the Steam
+account. On another PC, after a reinstall, or on the other system of a dual-boot PC you are a new player (star picker,
+fresh mecha), unless you copy that file over. Never share it: whoever has it plays as you.
+
+Without the file, type `/playerdata load NAME` in the game chat right after joining, with the name you had before. It brings
+back the old mecha's bag and its place, and replaces what you carry now. `/playerdata list` shows the names, each after the
+first characters of its key. For a name with a space type those characters instead.
+
 ## Mods
 
 - The server installs Nebula and what Nebula needs by itself. The list is in `mods/profile.lock`.
@@ -560,10 +572,8 @@ saves/
      digits, `-` and `_`; it is filled in from the in-game name), then press *Import* or *Import and load*. The same
      place then says that it is being imported, and how it ended. A save written less than a minute ago is first
      checked to be complete; the page does that by itself. A name you typed is also the name the save is shown under.
-- **Your character in an imported save:** Nebula knows a returning player by the file `player.key` in the PC's
-  `Documents/Dyson Sphere Program` folder, not by the Steam account. On another PC, after a reinstall, or on the other
-  system of a dual-boot PC you are a new player (star picker, fresh mecha) unless you copy that file over. Never share
-  it: whoever has it plays as you.
+- **Your character in an imported save:** the `.server` file holds the mechas of those who joined. You get yours when you join
+  from the same PC as before; from another one, see [Joining from another PC](#joining-from-another-pc).
 - **The mecha of who hosted or played the save** is in the `.dsv`, and the import brings it along: bag, logistics slots,
   armor and upgrades. If you hosted with Nebula, join from that PC and it is there. After a single-player save, the
   import tells you to type `/playerdata load mecha` in the chat right after joining. That replaces your bag, and fuel
@@ -909,8 +919,7 @@ Test images (`dev`) and images you build yourself never ask.
 | `Setup: open ... and sign in to Steam` | Open the WebUI and sign in. This is the first start, or the saved sign-in has run out (after some months, or after a password change). |
 | The first start takes a long time before the Steam window appears, and the log has a line starting with `Storage:` | The appdata folder is on `/mnt/user` and goes through Unraid's share layer: about 23 min instead of about 1 min on our servers. It works; to make it faster, see [Storage on Unraid](#storage-on-unraid). |
 | The container stops at once with `Storage: ... is in the server's memory (RAM)` | The *Appdata* or *Backups* path names a pool this server does not have. Fix the pool's name, or use `/mnt/user/appdata/dsp-nebula`; see [Storage on Unraid](#storage-on-unraid). |
-| `Steam is not downloading the game` | Check the internet connection, and that the account you signed in with owns the game. Then start the container again. |
-| Signed in with the wrong Steam account | Stop the container, delete the `steam` folder, start it again and sign in. |
+| Signed in with the wrong Steam account, `Steam is not downloading the game`, or `Steam did not let the game start` | The account has to own the game. If it does not, press *Use another Steam account* on the setup page or under *Settings > Steam account*. If it does and the download does not begin, check the internet connection and start the container again. |
 | `Could not download the mods from Thunderstore` | Check the internet connection and start again. |
 | `WARNING: game ... does not match Nebula ...` | Nebula is made for another game version. With automatic updates this clears up by itself; see [Updating](#updating). |
 | `Waiting for Nebula` / `Nebula does not support it yet` | The game was updated and no Nebula release supports it yet. Nothing to do: the server starts by itself once one is out. |

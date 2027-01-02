@@ -3318,6 +3318,12 @@ class SteamAccount(WholeServer):
 case "$1" in
   DSPGAME.exe) shift; rm -f "$DSP_DATA/logs/player.log"
     if [[ -f "$FAKE/not-owned" ]]; then echo "[Steamworks.NET] SteamAPI_Init() failed." >"$DSP_DATA/logs/player.log"; exit 0; fi
+    if [[ -f "$FAKE/damaged" ]]; then     # what the game logs for a save it does not take; it stays up then
+      echo "Starting dedicated server, loading save" >"$DSP_GAME_LOG"
+      printf '%s\n' "Frame 1 Load Complete" "GameMain.Begin()" "Game loaded. Loading total time" "Frame 1 Load Complete" "Incomplete game save" \
+        "Game loaded. Loading total time" >"$DSP_DATA/logs/player.log"
+      exec sleep 600
+    fi
     exec "$PYTHON" "$FAKE/game.py" "$@" ;;
   [Ss]team.exe)
     if [[ "${2:-}" == -shutdown ]]; then kill "$(cat "$FAKE/steam.pid")"; rm -f "$FAKE/steam.pid"; exit 0; fi
@@ -3433,6 +3439,24 @@ esac
         self.assertEqual(self.steam_starts(), ["oldlogin", "", "newlogin", "", "thirdlogin", "oldlogin"])
         self.assertEqual(self.loads(), ["_autosave_0", "_lastexit_"])
         self.assertNotIn("WARNING: Saves", self.output())
+
+    def test_the_way_back_when_the_save_does_not_load(self):
+        """The new account is fine but the save is refused: the old sign-in is still there, and keep-old works from that wait too."""
+        self.start()
+        self.boot()
+        self.post("/api/steam/switch", {})
+        self.until("waiting-for-sign-in")
+        (self.fake / "damaged").write_text("")
+        self.sign_in()
+        self.until("needs-attention")
+        self.assertEqual(self.page(), {"another": True, "old": True, "asked": False})
+        self.assertEqual(self.post("/api/steam/keep-old", {})[0], 200)
+        self.until(lambda: not self.old_folder())
+        self.until("needs-attention")         # the save is no better for it
+        self.assertEqual(self.name(), {"signed_in": True, "name": "Old Name"})
+        (self.fake / "damaged").unlink()
+        self.assertEqual(self.post("/api/worlds/retry", {})[0], 200)
+        self.until("server-running")
 
     def test_during_the_download_and_after_a_stop(self):
         """The first start: signed in with an account that does not own the game, so the download never begins."""
