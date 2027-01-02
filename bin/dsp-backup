@@ -2787,9 +2787,17 @@ class Keeper:
         if time.monotonic() - self.asked_at < ASK_AGAIN_S:
             return True
         self.asked_at = None
-        log(f"WARNING: The server was asked to save and restart {ASK_AGAIN_S // 60} minutes ago and still runs. The backups go "
-            "on, and it is asked again. If that does not help, restart the container.")
+        if self.restart_wanted():
+            log(f"WARNING: The server was asked to save and restart {ASK_AGAIN_S // 60} minutes ago and still runs. The backups go "
+                "on, and it is asked again. If that does not help, restart the container.")
+        else:
+            log(f"WARNING: The server was asked to save and restart {ASK_AGAIN_S // 60} minutes ago and still runs. The request was "
+                "canceled meanwhile, so it is not asked again. The backups go on.")
         return False
+
+    def restart_wanted(self):
+        """What server.sh was asked to restart for is still to be done: a switch or restore, a restart for new settings, an update."""
+        return bool((self.worlds and self.worlds.request()) or self.mp.restart_request() or self.ready is not None)
 
     def hup(self, why):
         return self.ask(signal.SIGHUP, why)
@@ -4028,10 +4036,11 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         finally:
             self.unlock()
 
-    def failed(self, why):
+    def failed(self, why, refused=False):
         """The game ended (or hung) before the running world finished loading. After a switch: back to the world
         before it (a request; exit 0). When that one fails too, or there was no switch: needs attention (exit 3).
-        Exit 1: no switch was pending, so this is an ordinary failed start."""
+        Exit 1: no switch was pending, so this is an ordinary failed start. REFUSED (the game did not take the save) also
+        needs attention then: it would be refused at the next start, too."""
         with self.lock(None):
             st = self.state()
             a, pl = self.active(), st.get("pending_load") or {}
@@ -4043,9 +4052,9 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                 log(f"Saves: ERROR: {a} did not load again ({why}). Pick another save (WebUI, or `dsp-backup "
                     "world load <id>` in the console).")
                 return 3
-            if not a or pl.get("world") != a:
+            if not a or pl.get("world") != a and not refused:
                 return 1
-            frm = pl.get("from") or ""
+            frm = pl.get("from") or "" if pl.get("world") == a else ""
             now = int(time.time())
             if frm and not pl.get("back") and (self.dir / frm).is_dir():
                 self.put_request({"action": "switch", "to": frm, "when": "now", "by": "switch-back", "back": True,
@@ -5337,6 +5346,7 @@ def world_main(cfg, argv):
     ap.add_argument("--over", action="store_true")
     ap.add_argument("--allow-server-mismatch", action="store_true")
     ap.add_argument("--final", action="store_true")
+    ap.add_argument("--refused", action="store_true")
     ap.add_argument("--id")
     ap.add_argument("--name")
     ap.add_argument("--confirm")
@@ -5500,7 +5510,7 @@ def world_main(cfg, argv):
             need(1)
             why = rest[0] or "the game ended before it finished loading"
             err = last_error(w.game_log)
-            return w.failed(why + (f"; the log's last error: {err}" if err else ""))
+            return w.failed(why + (f"; the log's last error: {err}" if err else ""), a.refused)
         if c == "loaded":
             need(0)
             return 0 if w.loaded() else 5

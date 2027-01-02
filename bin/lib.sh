@@ -291,8 +291,21 @@ storage_check() {
 # Steam's sign-in window is on screen (its title depends on the language, its window class does not).
 steam_window_up() { xdotool search --onlyvisible --classname steamwebhelper >/dev/null 2>&1; }
 
+# wine_crash_quiet: a program that crashes in Wine ends, instead of staying behind a crash window. Wine starts its debugger
+# (winedbg --auto) for a crash in native code, and that one shows a window and holds the dead program until somebody
+# closes it, which nobody can here: the container would look alive for ever and no restart policy would act. With
+# ShowCrashDialog at 0 the debugger still writes its report to the log, then the program ends.
+# https://gitlab.winehq.org/wine/wine/-/blob/master/programs/winedbg/crashdlg.c
+# Read from the registry's file first: a call of Wine takes a second or two, and after the first start it is there.
+wine_crash_quiet() {
+  if grep -iA 20 '^\[Software\\\\Wine\\\\WineDbg\]' "$WINEPREFIX/user.reg" 2>/dev/null | grep -qi '^"ShowCrashDialog"=dword:00000000'; then return 0; fi
+  wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 \
+    || log "WARNING: Wine: could not turn off the crash window; a program that crashes may stay there until the container is restarted"
+}
+
 start_steam() {
   steam_running && return 0
+  wine_crash_quiet
   wine reg add 'HKCU\Software\Valve\Steam\ActiveProcess' /v ActiveUser /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
   # Steam's autostart entry would make wineboot launch a second, broken copy.
   wine reg delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v Steam /f >/dev/null 2>&1 || true
@@ -312,6 +325,35 @@ steam_shutdown() {
   for _ in $(seq $(((wait + 1) / 2))); do steam_running || return 0; sleep 2; done
   log "Steam did not close within $wait s; ending it"
   wineserver -k 2>/dev/null || true
+}
+
+# steam_wait_ready WAIT: waits until Steam has signed in. Returns 1 when WAIT seconds are over, or when Steam asks for a
+# sign-in (steam_needs_login tells which): five checks in a row, so a state it only passes through does not count.
+# Seconds in which Steam downloads an update of itself are not counted, for 15 minutes at most: closed in the middle of
+# it on a slow line, it would begin anew and never get to the sign-in.
+steam_wait_ready() {
+  local waited=0 asking=0 updating=0
+  while ((waited < $1)); do
+    if steam_ready; then return 0; fi
+    if steam_needs_login; then ((++asking < 5)) || return 1; else asking=0; fi
+    if ((updating < 900)) && steam_updating; then updating=$((updating + 2)); else waited=$((waited + 2)); fi
+    sleep 2
+  done
+  steam_ready
+}
+# steam_updating: Steam is downloading an update of its own client at this moment (it logs the progress several times a second).
+steam_updating() {
+  local file="${STEAM_WINE_LOG:-/data/logs/steam-wine.log}"
+  (($(date +%s) - $(stat -c %Y "$file" 2>/dev/null || echo 0) < 15)) && grep -q 'Downloading update (' <<<"$(tail -n 5 "$file" 2>/dev/null)"
+}
+# steam_again ARG ...: closes a Steam that is stuck and starts it once more with the same arguments. Whatever is left in
+# Wine after that is ended too: a crashed helper of Steam would be in the way of the new one.
+steam_again() {
+  steam_shutdown 20 15
+  wineserver -k 2>/dev/null || true
+  for _ in 1 2 3 4 5; do steam_running || break; sleep 2; done
+  steam_set_offline "$(steam_offline_want)"  # Steam forgets it at every start
+  start_steam "$@"
 }
 
 # hold_then_exit CODE: waits STEAM_FAIL_HOLD seconds (default 300, 0 = none), then exits with CODE, so a restart
@@ -423,6 +465,28 @@ load_text() {
   if [[ -n "$2" && "$2" != "$name" ]]; then facts="$2"; fi
   if [[ -n "${3:-}" ]]; then facts+="${facts:+, }$(bytes_text "$3")"; fi
   printf '%s' "$name${facts:+ ($facts)}"
+}
+# load_refused GAME_LOG PLAYER_LOG: why the game did not take the save it was to load; empty while it still loads or has loaded.
+# The program stays up then, without a world, and refuses every player. Read from what the game writes to its own log
+# (player.log), never from the time: a huge save takes many minutes. The game logs "Frame 1 Load Complete" when a load
+# begins (the first one is the scene behind the menu), then, for a save it does not take, a reason or an error, and "Game loaded.
+# Loading total time" without the "GameMain.Begin()" that comes before it in every good load.
+load_refused() {
+  grep -q 'Starting dedicated server, loading save' "$1" 2>/dev/null || return 0
+  if grep -q '==== Game load completed ====' "$1" 2>/dev/null; then return 0; fi
+  # 64 MB at most: a game that writes errors without end would keep this busy, and what matters is at the top.
+  head -c 67108864 "$2" 2>/dev/null | tr -d '\r' | LC_ALL=C awk '
+    /^Frame 1 Load Complete/ { loads++; why = ""; begun = 0; over = 0 }
+    /^GameMain\.Begin\(\)/ { begun = 1 }
+    /^Game loaded\. Loading total time/ { over = 1 }
+    !over && !begun && why == "" && /^(Game save not exist|Invalid game save file|Incomplete game save|Game save is too old|[A-Za-z_.]*Exception:)/ { why = $0 }
+    END { if (loads > 1 && over && !begun && why != "") print substr(why, 1, 200) }' || true
+}
+# load_last WORLD: the seconds the last good load of this save took, from when the game started; empty when that is not known.
+LOAD_LAST="${DSP_LOAD_LAST:-/data/.last-load}"
+load_last() {
+  [[ -n "$1" && -f "$LOAD_LAST" ]] || return 0
+  sed -n 's/^{"world":"'"$1"'","seconds":\([0-9]\{1,6\}\)}$/\1/p' "$LOAD_LAST" 2>/dev/null || true
 }
 bytes_gb() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1e9 }'; }
 # What Steam is doing with the app right now, from the same log: Downloading, Verifying, Committing, ... or empty.

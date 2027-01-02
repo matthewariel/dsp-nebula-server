@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -319,6 +320,39 @@ class Build(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             mods.rollback(self.root)
         self.assertEqual(mods.lock_versions(self.root / "profile.lock")["nebula-NebulaMultiplayerMod"], "0.9.27")
+
+    def test_a_rollback_cut_short_is_finished_by_the_next_one(self):
+        """A kill at every rename of a rollback, and right before its last line: the next one ends with the whole old profile."""
+        old = None
+        for n in range(1, 12):
+            shutil.rmtree(self.root, ignore_errors=True)
+            self.root.mkdir(parents=True)
+            self.build("nebula-NebulaMultiplayerMod-0.9.27", "some-Extra-1.0.0")
+            old = [f for f in tree(self.root) if not f.startswith("cache/")]
+            self.build("nebula-NebulaMultiplayerMod-0.9.28")
+            real, calls = Path.rename, []
+
+            def cut(path, target):
+                calls.append(target)
+                if len(calls) == n:
+                    raise KeyboardInterrupt
+                return real(path, target)
+            with redirect_stdout(io.StringIO()):
+                with mock.patch.object(Path, "rename", cut):
+                    try:
+                        mods.rollback(self.root)
+                        done = True
+                    except KeyboardInterrupt:
+                        done = False
+                if not done:
+                    mods.rollback(self.root)
+            self.assertEqual([f for f in tree(self.root) if not f.startswith("cache/")], old, n)
+            self.assertEqual((self.root / "managed.txt").read_text(), "nebula-NebulaMultiplayerMod-0.9.27 some-Extra-1.0.0\n")
+            with self.assertRaises(mods.Problem):
+                mods.rollback(self.root)
+            if done:
+                break
+        self.assertTrue(done and n > 6, n)  # all of them were tried
 
     def test_first_download_checksum_is_kept(self):
         self.build("some-Extra-1.0.0", "xiaoye97-BepInEx-5.4.17")

@@ -681,6 +681,89 @@ eq "setup failed: exit code" 1 "$rc"
 eq "setup failed: message" "ERROR: no download" "${out#* }"
 eq "setup failed: page" 'failed|no download' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"])' "$LOGIN_STATUS_FILE")"
 
+# --- the wait for Steam at a start (the part of server.sh from "Starting Steam" on), with a Steam that is played: TRIES has one
+# word for each start of it: ok, stuck (never done, asks for nothing), asks (wants a sign-in), slow (stuck while it downloads an
+# update of itself, then ok). Seconds pass only in sleep. Prints the log and what was done, one per line.
+steam_start() {  # steam_start TRIES [SETUP]
+  local d="$tmp/ss"; rm -rf "$d"; mkdir -p "$d/steam/config" "$d/steam/logs"; : >"$d/steam/config/loginusers.vdf"; : >"$d/wine.log"
+  ( set -euo pipefail
+    STEAM_DIR="$d/steam" STEAM_WINE_LOG="$d/wine.log" LOGIN_STATUS_FILE="$d/status.json" SIGN_IN_MARK="$d/mark" steam_args=(-silent)
+    setup="${2:-auto}" steam_offline=1 steam_wait=20 STEAM_OFFLINE=1 STEAM_FAIL_HOLD=0 tries=0 up=0 t=0 words=($1)
+    DSP_SIGNED_IN_AGAIN=""
+    say() { printf '[x] [ None ] SetLoginState: %s - OK\n' "$1" >>"$STEAM_DIR/logs/steamui_login.txt"; }
+    log() { echo "$*"; }
+    sleep() { t=$((t + $1)); if [[ "${words[tries - 1]}" == slow ]]; then
+      if ((t < 100)); then echo "[x] Downloading update ($t of 103,640 KB)..." >>"$STEAM_WINE_LOG"; else echo "[x] Download complete." >>"$STEAM_WINE_LOG"; ((t != 104)) || say Success; fi; fi; }
+    steam_running() { ((up)); }; steam_set_offline() { echo "OFFLINE $1"; }; wine_crash_quiet() { :; }; wine() { :; }; wineserver() { echo "WINESERVER $*"; }
+    steam_shutdown() { echo "CLOSE after $t"; up=0; }
+    restart_self() { echo "RESTART signed_in_again=$DSP_SIGNED_IN_AGAIN"; exit 0; }
+    start_steam() { STEAM_LOG_MARK="$(log_mark "$STEAM_DIR/logs/steamui_login.txt")"; up=1; t=0; tries=$((tries + 1)); echo "START $*"
+      case "${words[tries - 1]}" in ok) say Success ;; asks) say WaitingForCredentials ;; *) say WaitingForLibraryReady ;; esac; }
+    eval "$(sed -n '/^login_status server-starting "Starting Steam"$/,/^sleep 5/p' "$srv")"
+    echo GOES ON ) 2>&1 | grep -v '^Waiting for Steam\|^OFFLINE 1$' | paste -sd'|'
+}
+srv="$here/../bin/server.sh"
+once_more="Steam did not finish signing in within 20 s and does not ask for a sign-in either; closing it and starting it once more|CLOSE after 20|WINESERVER -k|START -silent"
+eq "Steam's start: signs in" "START -silent|GOES ON" "$(steam_start ok)"
+eq "Steam's start: hangs once, started once more" "START -silent|$once_more|GOES ON" "$(steam_start "stuck ok")"
+eq "Steam's start: hangs twice, given up" "START -silent|$once_more|ERROR: Steam did not finish signing in, twice, within 20 s each time. Restart the container to try again. If that does not help, the saved sign-in may have expired. Details: /data/logs/steam-wine.log|CLOSE after 20" \
+  "$(steam_start "stuck stuck ok")"
+eq "Steam's start: asks for a sign-in, as before: no second start" "START -silent|The saved Steam sign-in has expired.|CLOSE after 8|RESTART signed_in_again=1" "$(steam_start "asks ok")"
+eq "Steam's start: asks after it hung" "START -silent|$once_more|The saved Steam sign-in has expired.|CLOSE after 8|RESTART signed_in_again=1" "$(steam_start "stuck asks")"
+eq "Steam's start: not closed while it downloads its own update" "START -silent|GOES ON" "$(steam_start slow)"
+eq "Steam's start: the time of the health check begins anew with the second start" yes \
+  "$(awk '/^  rm -f "\$LOGIN_STATUS_FILE"; login_status server-starting "Starting Steam once more"$/ { r = NR } /^  steam_again / { s = NR } END { print (r && r < s) ? "yes" : "no" }' "$srv")"
+
+# --- a save the game does not take (load_refused, load_watch). The lines are the ones the game writes to its own log: first the
+# scene behind the menu, then the save.
+lr="$tmp/lr"; mkdir -p "$lr"; echo '[Info   :NebulaMultiplayerMod] Starting dedicated server, loading save : x' >"$lr/mods.log"
+menu=('Frame 1 Load Complete' 'Game loaded, time cost: 0.214834s' 'Frame 3 Load Complete' 'GameMain.Begin()' 'Game loaded. Loading total time: 1.029 s' 'GameMain.End()' 'GameMain.OnDestroy()')
+refused() { printf '%s\r\n' "$@" >"$lr/player.log"; load_refused "$lr/mods.log" "$lr/player.log"; }
+eq "refused: the menu only" "" "$(refused "${menu[@]}")"
+eq "refused: a huge save still loads" "" "$(refused "${menu[@]}" 'Frame 1 Load Complete')"
+eq "refused: an error of a mod in the middle of a load" "" "$(refused "${menu[@]}" 'Frame 1 Load Complete' 'NullReferenceException: x' 'Frame 3 Load Complete' 'Frame 5 Load Complete')"
+eq "refused: ... and the load goes well" "" "$(refused "${menu[@]}" 'Frame 1 Load Complete' 'NullReferenceException: x' 'Frame 3 Load Complete' 'Frame 9 Load Complete' 'GameMain.Begin()' 'Game loaded. Loading total time: 2.689 s')"
+eq "refused: an error before the save" "" "$(refused 'NullReferenceException: x' "${menu[@]}" 'IOException: y' 'Frame 1 Load Complete')"
+eq "refused: an incomplete save" "Incomplete game save" "$(refused "${menu[@]}" 'Frame 1 Load Complete' 'Incomplete game save' 'GameMain.OnDestroy()' 'Frame 3 Load Complete' 'Game loaded. Loading total time: 0.4 s')"
+eq "refused: an error while it reads the save" "EndOfStreamException: Unable to read beyond the end of the stream." \
+  "$(refused "${menu[@]}" 'Frame 1 Load Complete' 'EndOfStreamException: Unable to read beyond the end of the stream.' '  at System.IO.BinaryReader' 'Frame 3 Load Complete' 'Game loaded. Loading total time: 9 s' 'NullReferenceException: later')"
+echo '==== Game load completed ====' >>"$lr/mods.log"
+eq "refused: loaded after all" "" "$(load_refused "$lr/mods.log" "$lr/player.log")"
+watch_load() {  # watch_load: load_watch with a program in the game's place; seconds pass only in its sleep
+  ( set -euo pipefail; game="$lr/game" DSP_WORLD=w1 LOAD_LAST="$lr/last" load_refused_file="$lr/why" load_started=$(($(date +%s) - 40)) n=0
+    mkdir -p "$game/BepInEx"; cp "$lr/mods.log" "$game/BepInEx/LogOutput.log"; rm -f "$lr/last" "$lr/why"
+    command sleep 60 & game_pid=$!
+    log() { echo "$*"; }; sleep() { n=$((n + 1)); command sleep 0.02; if [[ -n "${1:-}" ]] && ((n == ${later:-0})); then eval "$then"; fi; if ((n == 20)); then command kill -KILL "$game_pid"; fi; }
+    eval "$(sed -n '/^load_watch() {$/,/^}$/p; /^game_loaded() /p' "$srv" | sed "s#/data/logs#$lr#")"
+    load_watch; echo "looks $n"; kill "$game_pid" 2>/dev/null || true; wait "$game_pid" 2>/dev/null || true ) 2>&1 | paste -sd'|'
+}
+took="$(watch_load)"
+eq "load watch: a good load is timed" "looks 0|1" "$took|$(grep -cE '^\{"world":"w1","seconds":4[0-9]\}$' "$lr/last")"
+eq "load watch: ... and read again, for that save only" "yes||" "$( (LOAD_LAST="$lr/last"; [[ "$(load_last w1)" == 4? ]] && echo yes))|$( (LOAD_LAST="$lr/last"; load_last w2))|$( (LOAD_LAST="$lr/none"; load_last w1))"
+sed -i '$d' "$lr/mods.log"
+out="$(watch_load)"; looks="$(sed -n 's/.*looks \([0-9]*\)$/\1/p' <<<"$out")"
+eq "load watch: a refused save ends the game, after 30 s of 5 s looks" "Saves: ERROR: the game did not take the save (EndOfStreamException: Unable to read beyond the end of the stream.). It runs without a world now; ending it|yes|1" \
+  "$(sed 's/|[^|]*looks.*//' <<<"$out")|$( ((looks >= 6 && looks <= 8)) && echo yes || echo "no: $looks")|$(grep -c EndOfStream "$lr/why")"
+refused "${menu[@]}" 'Frame 1 Load Complete' >/dev/null
+out="$(watch_load)"
+eq "load watch: a load that goes on is left alone" "0 no" "$(grep -c 'ERROR' <<<"$out") $([[ -e "$lr/why" ]] && echo yes || echo no)"
+eq "load watch: only with a save to load, and it ends with every stop" "1 1" "$(grep -cF 'if [[ "$worlds" != off && -n "$loaded_stem" ]]; then load_watch & load_watch_pid=$!; fi' "$srv") $(sed -n '/^keeper_end() {$/,/^}$/p' "$srv" | grep -c 'kill "$load_watch_pid"')"
+eq "load watch: the game's log of the last start is emptied before the game runs" yes "$(awk '/^: >\/data\/logs\/player.log$/ { e = NR } /^wine DSPGAME.exe / { g = NR } END { print (e && e < g) ? "yes" : "no" }' "$srv")"
+
+# --- a crash in Wine must end the program: the crash window is turned off once per prefix, before Steam starts
+crash_reg() {  # crash_reg LINE ...: the calls of Wine for a prefix whose registry file has these lines
+  local d="$tmp/crash"; rm -rf "$d"; mkdir -p "$d"; : >"$d/calls"
+  if (($#)); then printf '%s\n' 'WINE REGISTRY Version 2' '' "$@" >"$d/user.reg"; fi
+  ( WINEPREFIX="$d"; wine() { echo "$*" >>"$d/calls"; }; wine_crash_quiet ); cat "$d/calls"
+}
+crash_key='[Software\\Wine\\WineDbg] 1798888396'
+crash_set='reg add HKCU\Software\Wine\WineDbg /v ShowCrashDialog /t REG_DWORD /d 0 /f'
+eq "crash window: turned off before Steam starts" yes "$(declare -f start_steam | awk '/wine_crash_quiet/ { c = NR } /log_mark/ { l = NR } END { print (c && c < l) ? "yes" : "no" }')"
+eq "crash window: a new prefix" "$crash_set" "$(crash_reg)"
+eq "crash window: an older prefix" "$crash_set" "$(crash_reg '[Software\\Wine\\Other] 1' '"ShowCrashDialog"=dword:00000000x')"
+eq "crash window: on in the registry" "$crash_set" "$(crash_reg "$crash_key" '#time=1' '"ShowCrashDialog"=dword:00000001')"
+eq "crash window: off already, Wine is not called" "" "$(crash_reg "$crash_key" '#time=1' '"ShowCrashDialog"=dword:00000000')"
+
 # --- first-run failure paths, under set -euo pipefail as in server.sh. Each ends through setup_failed or the hold:
 # a message, the page state, exit 1. STEAM_FAIL_HOLD=0 skips the 5-minute wait. Steam and Wine are stand-ins.
 # Each runs in a bash process of its own: in a subshell whose status is tested (|| rc=$?) bash ignores set -e.
@@ -739,6 +822,12 @@ eq "notices: a list of ids" '["backup-space", "steam-sign-in"]' "$(python -c 'im
 ( unset DSP_NOTICES; login_status starting )
 eq "notices: none" '[]' "$(python -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))["notices"]))' "$LOGIN_STATUS_FILE")"
 eq "json_get" "mods|true|" "$(json_get action <<<'{"action":"mods"}')|$(json_get watch <<<'{"watch":true}')|$(json_get x <<<'not json')"
+
+# What the last run left in /tmp goes at a start of the container, before anything can read it. Its server's process number too:
+# a switch asked for in the first seconds would signal it.
+for f in dsp-mode dsp-login/status.json dsp-web.pid dsp-save-stop dsp-start dsp-server.pid dsp-load-refused; do
+  eq "container start: /tmp/$f of the last run goes" 1 "$(grep -cE "^  rm -f .*/tmp/$f( |\$)" "$here/../bin/entrypoint.sh")"
+done
 
 # --- the health check knows the update states (entrypoint.sh)
 for s in update-check backup game-update waiting-for-nebula rolled-back; do
@@ -854,14 +943,16 @@ stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the lo
   printf '%s\n' "${3-==== Game load completed ====}" >"$d/BepInEx/LogOutput.log"
   if [[ -n "${2:-}" ]]; then printf '%s\n' "$2" >"$d/.world-request.json"; fi
   ( set -euo pipefail
-    LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" game="$d" worlds=on UPDATE_PENDING="$d/none" tail_pid="" save_stop_request="$d/none"
+    LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" game="$d" worlds=on load_refused_file="$d/refused" UPDATE_PENDING="$d/none" tail_pid="" save_stop_request="$d/none"
     page_was_open=""; follow_pid=""; script_args=(); hold_pid=""
     sleep 60 & game_pid=$!
     if [[ "$1" == ended ]]; then kill "$game_pid"; wait "$game_pid" 2>/dev/null || true; rc=3; fi
+    if [[ -n "${4:-}" ]]; then echo "$4" >"$load_refused_file"; fi
     log() { echo "$*"; }
     eval "$(declare -f login_status | sed '1s/login_status/real_status/')"
     login_status() { real_status "$@"; echo "STATUS $1|${2:-}"; }
-    keeper_end() { :; }; follow_end() { :; }; dsp-backup() { :; }; wineserver() { :; }
+    keeper_end() { :; }; follow_end() { :; }; wineserver() { :; }
+    dsp-backup() { if [[ "$*" == *--refused ]]; then echo "CALL $*"; return 3; fi; }; needs_attention() { echo "ATTENTION $1"; exit 0; }
     steam_up=1; steam_running() { ((steam_up)); }; steam_shutdown() { steam_up=0; }
     restart_self() { exit 0; }; rollback_restart() { exit 0; }
     eval "$({ sed -n '/^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^dsv_whole() {$/,/^}$/p; /^AUTOSAVE_QUIET_S=/p; /^autosave_now() {$/,/^}$/p; /^autosave_wait() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^stop_saving() /p' "$srv"
@@ -892,6 +983,9 @@ eq "stop: a restart during the load" "STATUS server-starting|Stopping the load|$
 steam="Closing Steam...|STATUS server-starting|Closing Steam|"
 eq "ended during the load: the page shows the steps" "Game process ended (exit 3)|${steam}Saves: restarting to switch back" \
   "$(stop_run ended "" "Loading" | paste -sd'|')"
+eq "ended because the game refused the save: it waits for somebody" \
+  "Game process ended (exit 3)|${steam}CALL world failed the game refused it (Incomplete game save) --refused|ATTENTION The save golden-lantern did not load: the game refused it (Incomplete game save). It may be damaged. Restore a backup of it, or pick another save." \
+  "$(stop_run ended "" "Loading" "Incomplete game save" | paste -sd'|')"
 eq "ended while it ran: the status stays" "Game process ended (exit 3)|Closing Steam..." "$(stop_run ended | paste -sd'|')"
 eq "stop: the container's own stop names the save too" 1 "$(grep -cF 'log "Saves: saving ${DSP_WORLD:-the save} ${1:-before the stop}..."' "$srv")"
 # The start: Steam, then the save that loads, each in the log and in status.json, before the game runs.
@@ -1263,6 +1357,66 @@ out="$(update_case "$(plan_json none "x" 1.0.0.0 0.9.27 0.9.27 true)" 'update_on
 eq "rollback: nothing changed, so it waits" "Nebula 0.9.27 did not load with game 1.0.0.1. The server waits for a Nebula release that supports it." "$(grep -v '^CALL' <<<"$out")"
 out="$(update_case "$(plan_json mods "x" 1.0.0.1 0.9.28 0.9.27 true)" 'update_on_start >/dev/null; update_loaded; [[ -e "$DSP_UPDATE_PENDING" ]] || echo gone')"
 eq "loaded: remembered as good" "Update done: game 1.0.0.1, Nebula 0.9.28|gone|1.0.0.1/0.9.28" "$(grep -v '^CALL' <<<"$out" | paste -sd'|')|$(python -c 'import json, sys; d = json.load(open(sys.argv[1]))["good"][0]; print(d["game"] + "/" + d["nebula"])' "$U/record.json")"
+# --- an update is watched until it has loaded, over every restart, and a first load that hung is rolled back once
+field() { json_get "$1" <"$U/pending"; }
+last_bad() { python -c 'import json, sys; d = json.load(open(sys.argv[1]))["bad"]; print(len(d), d[-1]["game"] + "/" + d[-1]["nebula"], d[-1].get("why", "for good"), d[-1].get("mods", "-"))' "$U/record.json"; }
+update_case "$(plan_json mods "x" 1.0.0.1 0.9.28 0.9.27 true)" 'update_on_start' >/dev/null
+again="$(plan_json none "x" 1.0.0.1 0.9.28 0.9.28 false)"
+# again_case CODE: the next start of the same container; what the one before left is still there.
+again_case() { printf '%s\n' "$again" >"$U/plan.json"; : >"$U/calls"
+  U="$U" PATH="$ubin:$PATH" bash -c 'set -euo pipefail; source "$1"; source "$2"; source "$3"; LOGIN_STATUS_FILE="$U/status.json"; STEAM_DIR="$U/steam"
+    game="$U/gamelog" DSP_WORLD=w1 LOAD_LAST="$U/last" load_started=""; mkdir -p "$game/BepInEx"; setup_page_start() { :; }
+    hangs() { load_started=$(($(date +%s) - $1)); echo "${2:-}" >"$game/BepInEx/LogOutput.log"; }
+    eval "$4"' _ "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" "$1" 2>&1 | sed 's/^\[[0-9:]*\] //' || true; cat "$U/calls"; }
+again_case 'update_unfinished; update_on_start; update_pending_fits' >/dev/null
+eq "restarted before the first load: still watched, and it knows what to go back to" "true 0.9.28 0.9.27" "$(field mods_changed) $(field nebula) $(field from_nebula)"
+out="$(again_case 'hangs 20; update_stopped; update_unfinished; echo "rolled back: ${DSP_ROLLED_BACK:-no}"')"
+eq "stopped early: nothing is rolled back" "rolled back: no||true" "$(paste -sd'|' <<<"$out")|$(field hung)|$(field mods_changed)"
+out="$(again_case 'hangs 400 "[Info] Starting dedicated server, loading save"; update_stopped; update_unfinished; echo "rolled back: ${DSP_ROLLED_BACK:-no}"')"
+eq "stopped while a save loads, and nobody knows how long it takes: nothing is rolled back" "rolled back: no" "$(paste -sd'|' <<<"$out")"
+out="$(again_case 'hangs 400; update_stopped')"
+eq "stopped while it hung: noted for the next start" "Updates: the first load after the update hung; the next start goes back to the game and the mods from before|true|nebula-NebulaMultiplayerMod" "$(paste -sd'|' <<<"$out")|$(field hung)|$(field mods)"
+cp "$U/pending" "$U/hung"
+out="$(again_case 'update_unfinished; echo "rolled back: ${DSP_ROLLED_BACK:-no}"; update_unfinished')"
+eq "the next start goes back, once" "Nebula 0.9.28 did not load with game 1.0.0.1; went back to game 1.0.0.1 with Nebula 0.9.27. The next Nebula release is tried by itself.|rolled back: 1|CALL dsp-mods rollback|no" \
+  "$(paste -sd'|' <<<"$out")|$([[ -e "$U/pending" ]] && echo yes || echo no)"
+eq "... and the pair may try once more after a day" "1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod" "$(last_bad)"
+cp "$U/hung" "$U/pending"; echo nebula-NebulaMultiplayerMod-0.9.28 >"$U/mods/profile.lock"
+again_case 'update_unfinished' >/dev/null
+eq "hung a second time: not tried again" "1 1.0.0.1/0.9.28 for good nebula-NebulaMultiplayerMod" "$(last_bad)"
+cp "$U/hung" "$U/pending"  # the mods are the old ones by now
+eq "hung, but other mods are there now: nothing to roll back" "|no" "$(again_case 'update_unfinished; update_pending_fits || rm -f "$UPDATE_PENDING"')|$([[ -e "$U/pending" ]] && echo yes || echo no)"
+# A kill in the middle of a rollback: the mark is there, the record and the mods may be done or not.
+rm -f "$U/record.json"; sed 's/"hung": "true"/"undo": "crash"/' "$U/hung" >"$U/pending"
+eq "a rollback cut short is finished" "CALL dsp-mods rollback|1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod|no" "$(again_case 'update_unfinished' | grep CALL)|$(last_bad)|$([[ -e "$U/pending" ]] && echo yes || echo no)"
+# What counts as hung: PENDING WHEN SECONDS LOG LAST_GOOD_LOAD [TIME-OUT]
+hung() {
+  printf '#!/usr/bin/env bash\necho "%s"\n' "${6:-30}" >"$ubin/dsp-backup"
+  if [[ -n "$5" ]]; then printf '{"world":"w1","seconds":%s}\n' "$5" >"$U/last"; else rm -f "$U/last"; fi
+  printf '{"game_changed":%s,"mods_changed":false,"game":"1","nebula":"1"}\n' "$1" >"$U/pending"
+  again_case "hangs $3 '$4'; update_hung $2 && echo hung || echo no" | head -n 1
+}
+saving="Starting dedicated server, loading save"
+eq "hung: the save is not even begun, live and at a stop" "no hung no hung" "$(hung true live 590 "" "") $(hung true live 605 "" "") $(hung true stop 290 "" "") $(hung true stop 305 "" "")"
+eq "hung: a huge save with no earlier load is never judged" "no no" "$(hung true live 90000 "$saving" "") $(hung true stop 90000 "$saving" "")"
+eq "hung: a huge save that took 20 minutes before" "no no hung" "$(hung true live 3500 "$saving" 1200) $(hung true stop 3500 "$saving" 1200) $(hung true live 3700 "$saving" 1200)"
+eq "hung: a small save waits for the time-out of the settings, at a stop for 5 minutes" "no hung no hung" "$(hung true live 1700 "$saving" 40) $(hung true live 1900 "$saving" 40) $(hung true stop 200 "$saving" 40) $(hung true stop 305 "$saving" 40)"
+eq "hung: no time-out in the settings" "no" "$(hung true live 9000 "$saving" 40 0)"
+eq "hung: nothing changed, so there is nothing to go back to" "no no" "$(hung false live 9000 "" "") $(hung false stop 9000 "" "")"
+# The watch sees it, and server.sh goes back the same way.
+rm -f "$tmp/usr2"; printf '{"game_changed":true,"mods_changed":true,"game":"1","nebula":"1"}\n' >"$U/pending"
+sleep 30 & gpid=$!
+( trap 'echo got-usr2 >"$tmp/usr2"; exit 0' USR2; command sleep 20 & wait ) & spid=$!
+command sleep 0.2
+out="$( (UPDATE_PENDING="$U/pending"; sleep() { command sleep 0.02; }; update_hung() { [[ "$1" == live ]]; }; : >"$U/empty"; update_watch "$gpid" "$U/empty" "$spid") | sed 's/^\[[0-9:]*\] //')"
+wait "$spid" 2>/dev/null || true
+eq "watch: a load that hangs -> SIGUSR2" "Updates: the first load after the update hangs|true|got-usr2" "$out|$(field hung)|$(cat "$tmp/usr2" 2>/dev/null)"
+kill "$gpid" 2>/dev/null; wait "$gpid" 2>/dev/null || true
+eq "server.sh: an unfinished rollback comes before the setup looks at the mods" yes "$(before 'then update_unfinished; fi' '  first_run')"
+eq "server.sh: the watch is dropped without updates or setup, or when other versions start" "1 1" \
+  "$(grep -A1 -F 'elif [[ "$setup" == off || "$update" == off || "${mods_rebuilt:-false}" == true ]]; then' "$srv" | grep -c '^  rm -f "$UPDATE_PENDING"$') $(grep -cF 'if [[ -f "$UPDATE_PENDING" ]] && ! update_pending_fits; then rm -f "$UPDATE_PENDING"; fi' "$srv")"
+eq "server.sh: every stop before the load looks for a hung update" 1 "$(sed -n '/^stop_begin() {$/,/^}$/p' "$srv" | grep -cF '! game_loaded; then update_stopped')"
+upd_env
 # A mod the user added ends the game while it loads. first_run builds the mods with it, that first load is watched, the
 # rollback puts the old mods back, and the next starts run with those until the list changes. The real plan().
 am="$tmp/addmod"

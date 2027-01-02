@@ -207,6 +207,7 @@ if [[ "$setup" != off ]]; then
   if [[ -w "$GAME_DIR" ]]; then game_swap_recover "$GAME_DIR" "$(steam_game_dir)"; fi
   # shellcheck source=firstrun.sh
   source /usr/local/bin/firstrun.sh
+  if [[ "$update" != off ]]; then update_unfinished; fi
   first_run
 fi
 if [[ "$setup" != off && "$update" != off ]] && updates_on; then
@@ -217,9 +218,11 @@ if [[ "$setup" != off && "$update" != off ]] && updates_on; then
   login_status server-starting "Getting ready to start"
   # Asked for while it waited for a Nebula release, maybe for days: at once, before the backups and the mods are looked at.
   switch_early
-else
+elif [[ "$setup" == off || "$update" == off || "${mods_rebuilt:-false}" == true ]]; then
   rm -f "$UPDATE_PENDING"
 fi
+# An update is watched until it has loaded, over every restart. Only when another game or Nebula starts now it is over.
+if [[ -f "$UPDATE_PENDING" ]] && ! update_pending_fits; then rm -f "$UPDATE_PENDING"; fi
 game_present || die "No game in /game. Start with a writable /game and SETUP left on, and Steam downloads it."
 [[ -d /mods/BepInEx/core ]] || die "No mods in /mods. Start with a writable /mods and SETUP left on, and they are downloaded."
 init_prefix
@@ -379,13 +382,15 @@ read -ra steam_args <<<"${STEAM_ARGS:--silent}"
 login_status server-starting "Starting Steam"
 start_steam "${steam_args[@]}"
 log "Waiting for Steam ($([[ $steam_offline == 1 ]] && echo offline || echo online) mode)"
-asking=0
-for ((i = 0; i < steam_wait; i += 2)); do
-  steam_ready && break
-  # Steam is asking for a sign-in. Five checks in a row, so a state it only passes through does not count.
-  if steam_needs_login; then ((++asking < 5)) || break; else asking=0; fi
-  sleep 2
-done
+# Steam sometimes hangs at a start: after an update of itself, or when a helper of it crashed. The saved sign-in is fine
+# then, and a second start gets through. Only once, and not when Steam asks for a sign-in: that needs a person.
+if ! steam_wait_ready "$steam_wait" && ! steam_needs_login; then
+  log "Steam did not finish signing in within $steam_wait s and does not ask for a sign-in either; closing it and starting it once more"
+  # The time of the health check begins anew, or the second wait would be taken from the load of the save.
+  rm -f "$LOGIN_STATUS_FILE"; login_status server-starting "Starting Steam once more"
+  steam_again "${steam_args[@]}"
+  steam_wait_ready "$steam_wait" || true
+fi
 if ! steam_ready; then
   if steam_needs_login; then
     if [[ "$setup" != off && -z "${DSP_SIGNED_IN_AGAIN:-}" ]]; then
@@ -398,7 +403,7 @@ if ! steam_ready; then
     fi
     steam_login_needed "The saved Steam sign-in has expired. Start this container again with SETUP left on (the default) and sign in on its setup page."
   fi
-  steam_login_needed "Steam did not finish signing in within $steam_wait s. The saved sign-in may have expired. Details: /data/logs/steam-wine.log"
+  steam_login_needed "Steam did not finish signing in, twice, within $steam_wait s each time. Restart the container to try again. If that does not help, the saved sign-in may have expired. Details: /data/logs/steam-wine.log"
 fi
 sleep 5  # the login state flips slightly before Steam answers games
 
@@ -408,6 +413,8 @@ export WINEDLLOVERRIDES="winhttp=n,b;mscoree,mshtml="
 # The mod loader's log is emptied before the game starts (the mod loader writes it anew at every start anyway), so
 # neither the output nor the setup page sees the last start's lines, and nothing the game writes is cut.
 : >"$game/BepInEx/LogOutput.log"
+# The game's own log as well: load_watch must not read the last start's.
+: >/data/logs/player.log
 # What loads now, for the log and the page. The keeper logs the other end ("is loaded", dsp-backup step_loaded).
 if [[ -n "$loaded_stem" ]]; then
   size="$(stat -c %s "$saves/$loaded_stem.dsv" 2>/dev/null)" || size=""
@@ -418,8 +425,9 @@ else
   loading="Creating the new game${DSP_WORLD:+ $DSP_WORLD}"
 fi
 load_started="$(date +%s)"
-# Also without the setup page: the WebUI shows it, and the health check gives the load its 30 minutes from here.
-login_status server-loading "$loading"
+# Also without the setup page: the WebUI shows it, and the health check gives the load its 30 minutes from here (the
+# file goes first, or they would count from the start of Steam).
+rm -f "$LOGIN_STATUS_FILE"; login_status server-loading "$loading"
 log "wine DSPGAME.exe ${args[*]}"
 wine DSPGAME.exe "${args[@]}" >>/data/logs/game-wine.log 2>&1 &
 game_pid=$!
@@ -451,6 +459,35 @@ if [[ -f "$UPDATE_PENDING" ]]; then
   update_watch "$game_pid" "$game/BepInEx/LogOutput.log" "$$" &
   watch_pid=$!
 fi
+# load_watch: runs beside the game until the save has loaded. Notes how long that took (update_hung compares with it). A save the
+# game refused (load_refused, seen the same for 30 seconds) ends the game: it would stay up without a world, and this
+# script goes on below as with every game that ended before it had loaded.
+load_refused_file=/tmp/dsp-load-refused
+rm -f "$load_refused_file"
+load_watch() {
+  local why seen=0
+  while kill -0 "$game_pid" 2>/dev/null; do
+    if game_loaded; then
+      if [[ -n "$DSP_WORLD" ]]; then
+        printf '{"world":"%s","seconds":%s}\n' "$DSP_WORLD" "$(($(date +%s) - load_started))" >"$LOAD_LAST.tmp" && mv -f "$LOAD_LAST.tmp" "$LOAD_LAST" || true
+      fi
+      return 0
+    fi
+    why="$(load_refused "$game/BepInEx/LogOutput.log" /data/logs/player.log)"
+    if [[ -n "$why" ]]; then seen=$((seen + 1)); else seen=0; fi
+    if ((seen > 6)); then
+      log "Saves: ERROR: the game did not take the save ($why). It runs without a world now; ending it"
+      printf '%s\n' "$why" >"$load_refused_file"
+      kill -TERM "$game_pid" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$game_pid" 2>/dev/null || return 0; sleep 1; done
+      kill -KILL "$game_pid" 2>/dev/null || true
+      return 0
+    fi
+    sleep 5
+  done
+}
+load_watch_pid=""
+if [[ "$worlds" != off && -n "$loaded_stem" ]]; then load_watch & load_watch_pid=$!; fi
 # The keeper (dsp-backup): backups while the game runs, the update check, the restart for an update. It is ended
 # first at every stop, so the stop's time is the game's.
 keeper_pid=""
@@ -474,7 +511,8 @@ fi
 keeper_end() {
   if [[ -n "$keeper_pid" ]]; then kill "$keeper_pid" 2>/dev/null || true; wait "$keeper_pid" 2>/dev/null || true; fi
   if [[ -n "$watch_pid" ]]; then kill "$watch_pid" 2>/dev/null || true; fi
-  keeper_pid=""; watch_pid=""
+  if [[ -n "$load_watch_pid" ]]; then kill "$load_watch_pid" 2>/dev/null || true; fi
+  keeper_pid=""; watch_pid=""; load_watch_pid=""
 }
 
 # How far a stop came, in data/.last-stop.json (mode server only; the format is at the top of bin/dsp-stop): one small
@@ -494,6 +532,7 @@ stop_begin() {
   stop_by="$1"
   stop_requested="${EPOCHREALTIME/,/.}"; stop_stage=""; stop_wait=""
   if game_loaded && { [[ "$1" == webui ]] || kill -0 "$game_pid" 2>/dev/null; }; then stop_record saving; fi
+  if [[ -f "$UPDATE_PENDING" ]] && ! game_loaded; then update_stopped || true; fi
 }
 # shellcheck disable=SC2329  # called from stop_begin and save_and_stop
 stop_record() {
@@ -790,12 +829,16 @@ if [[ -f "$UPDATE_PENDING" ]]; then rollback_why=crash rollback_restart "$@"; fi
 # none to go back to, wait for somebody to pick another one instead of a restart loop.
 if [[ "$worlds" != off ]] && ! game_loaded; then
   fail_rc=0
-  DSP_GAME_LOG="$game/BepInEx/LogOutput.log" dsp-backup world failed "the game ended before it had loaded (exit $rc)" || fail_rc=$?
+  # A save the game refused is refused at every start: without a switch to go back from it needs attention, too.
+  why="the game ended before it had loaded (exit $rc)"; refused=()
+  if [[ -s "$load_refused_file" ]]; then why="the game refused it ($(<"$load_refused_file"))"; refused=(--refused); fi
+  DSP_GAME_LOG="$game/BepInEx/LogOutput.log" dsp-backup world failed "$why" "${refused[@]}" || fail_rc=$?
   case "$fail_rc" in
     0) log "Saves: restarting to switch back"
        DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
          restart_self "$@" ;;
-    3) needs_attention "The save ${DSP_WORLD:-} did not load (exit $rc). Pick another save." ;;
+    3) if ((${#refused[@]})); then needs_attention "The save ${DSP_WORLD:-} did not load: $why. It may be damaged. Restore a backup of it, or pick another save."; fi
+       needs_attention "The save ${DSP_WORLD:-} did not load (exit $rc). Pick another save." ;;
   esac
 fi
 exit "$rc"

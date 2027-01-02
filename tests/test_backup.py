@@ -2901,6 +2901,26 @@ class Switch(WBase):
         self.assertNotIn("needs_attention", w.state())
         # an ordinary failed start (no switch pending) is not ours
         self.assertEqual(quiet(w.failed, "x")[0], 1)
+        self.assertNotIn("needs_attention", w.state())
+
+    def test_a_save_the_game_refused_needs_attention(self):
+        """Without a switch to go back from, it would be refused at every start: the server waits, over a restart too, until the
+        save is tried again or another one is loaded. After a switch it goes back as always."""
+        w = self.w()
+        world = w.active()
+        code, _ = quiet(bk.main, ["world", "failed", "the game refused it (Incomplete game save)", "--refused"])
+        self.assertEqual(code, 3)
+        st = bk.Worlds(bk.Config()).state()
+        self.assertEqual((st["needs_attention"]["world"], "Incomplete game save" in st["needs_attention"]["error"]), (world, True))
+        self.assertIsNone(w.request())
+        w.loaded()
+        self.assertNotIn("needs_attention", w.state())
+
+    def test_a_refused_save_after_a_switch_goes_back(self):
+        w = self.request()
+        quiet(w.apply)
+        self.assertEqual(quiet(w.failed, "the game refused it", True)[0], 0)
+        self.assertEqual((w.request()["to"], w.request()["back"]), ("main", True))
 
     def test_new_world_and_restore_request(self):
         w = self.w()
@@ -5499,6 +5519,31 @@ class KeeperReloadRestart(Base):
         self.assertEqual(backups, list(range(0, 1501, 15)))  # every round, also right after it was asked
         self.assertEqual(ended, [1515])  # the backup under way is ended with the server only
         self.assertEqual((code, err.count("restarting for the new settings"), err.count("10 minutes ago and still runs")), (0, 3, 2), err)
+
+    def test_a_canceled_restart_is_not_announced_again(self):
+        """The server did not react, and the restart was canceled: ten minutes later the log says that it is not asked again."""
+        k, asked, t = self.keeper(), [], [5000.0]
+        del k.hup  # the real one
+        mp = bk.Multiplayer(bk.Config())
+        mp.restart_path.parent.mkdir(parents=True, exist_ok=True)
+        bk.write_json(mp.restart_path, {"when": "now", "created": 2})
+        self.loaded(k)
+
+        def kill(pid, sig):
+            if sig == 0 and t[0] > 5000 + 1500:
+                raise ProcessLookupError
+            if sig:
+                asked.append(t[0] - 5000)
+
+        def sleep(s):
+            t[0] += s
+            if t[0] - 5000 == 300:
+                mp.restart_path.unlink()
+        k.step_backup = lambda: None
+        with mock.patch.object(bk.os, "kill", kill), mock.patch.object(bk.time, "sleep", sleep), \
+                mock.patch.object(bk.time, "monotonic", lambda: t[0]), mock.patch.object(bk.signal, "signal"):
+            code, err = self.run_to_the_end(k)
+        self.assertEqual((code, asked, err.count("canceled meanwhile"), err.count("it is asked again")), (0, [0], 1, 0), err)
 
     def run_to_the_end(self, k):
         """(exit code, log) of the keeper's loop."""
