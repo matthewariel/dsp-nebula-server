@@ -98,6 +98,7 @@ def main():
     parser.add_argument("--newest", action="store_true", help="the newest version of Unraid instead of the known ones")
     parser.add_argument("--only", action="append", choices=list(checks.ALL), help="only this check. May be repeated")
     parser.add_argument("--jobs", type=int, default=1, help="how many boxes at a time, each takes up to 3 GB")
+    parser.add_argument("--part", default="1/1", help="1/2 is the first half of the checks, 2/2 the other one: two machines need half the time")
     parser.add_argument("--approve", action="store_true")
     parser.add_argument("--clean", action="store_true", help="remove the images of these tests, also those that make the next run quick")
     parser.add_argument("--list", action="store_true")
@@ -117,6 +118,8 @@ def main():
             return 0
         versions = [unraid.newest()] if options.newest else options.unraid or list(unraid.VERSIONS)
         todo = [(name, version) for name in options.only or checks.ALL for version in (versions if checks.ALL[name][2] == "all" else versions[-1:])]
+        part, parts = map(int, options.part.split("/"))
+        todo = todo[part - 1::parts]
         for version in dict.fromkeys(version for _, version in todo):
             unraid.build(version, SCOPE)
         options.ready = with_pretend_steam(options.image, f"ready-run-{os.getpid()}")

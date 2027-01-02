@@ -63,6 +63,10 @@ jobs:
   # on the image it is about to push, and stops there when one fails.
   install:
     if: github.ref_type != 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]  # on two runners, so this is not what the whole run waits for
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -75,7 +79,7 @@ jobs:
       - name: Room on the disk
         run: sudo rm -rf /usr/local/lib/android
       - name: Install and update
-        run: python3 tests/install/run.py --image dsp-nebula-server:ci --jobs 2
+        run: python3 tests/install/run.py --image dsp-nebula-server:ci --jobs 2 --part ${{ matrix.part }}
 
   # Pull requests and main: build and look inside, nothing is pushed.
   build:

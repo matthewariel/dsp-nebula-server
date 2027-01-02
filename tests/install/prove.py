@@ -42,6 +42,7 @@ FAULTS = [
     ("the variables do not win over the WebUI", "headless", "counts", "docker-compose.headless.yml", 'ENV_WINS: "on" ', 'ENV_WINS: "off" '),
     ("the volume has no fixed name", "windows-file", "", WIN, "    name: dsp-nebula ", "    labels: [dsp-nebula] "),
     ("the wrong PUID is taken as it is", "mistakes", "", ENTRY, '"${PUID:-}" =~ ^[1-9][0-9]*$ &&', '"${PUID:-}" =~ ^[0-9]*$ &&'),
+    ("nobody hears that there can be no backups", "mistakes", "no backups can be made", ENTRY, "! -w /backups/. ]]; then\n  log", "! -w /backups/. ]]; then\n  : log"),
     ("a read-only folder gives only mkdir's own words", "mistakes", "mounted at /appdata is read-only", ENTRY, "for d in /appdata /data /steam; do\n    [[ -d", "for d in /data /steam; do\n    [[ -d"),
 ]
 

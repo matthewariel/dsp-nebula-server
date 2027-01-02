@@ -31,13 +31,13 @@ def check(promise, unraid=""):
 
 # What most checks look at
 
-def image_of(box):
-    return box.docker("inspect", "-f", "{{.Image}}", NAME).strip()
+def image_of(box, name=NAME):
+    return box.docker("inspect", "-f", "{{.Image}}", name).strip()
 
 
-def no_game(box, folder):
+def no_game(box, folder, name=NAME):
     """Nobody has signed in, so there must be no game, neither on the disk nor running."""
-    expect("DSPGAME" not in box.docker("exec", NAME, "ps", "axo", "args"), "the game runs, although nobody has signed in")
+    expect("DSPGAME" not in box.docker("exec", name, "ps", "axo", "args"), "the game runs, although nobody has signed in")
     expect(not box.sh(f"find {folder}/game -name DSPGAME.exe").strip(), "the game is there, although nobody has signed in")
 
 
@@ -47,8 +47,8 @@ def belongs_to(box, folder, user, group):
     expect(box.sh(f"find {folder} -type f | wc -l").strip() != "0", f"{folder} is empty")
 
 
-def has_time_to_stop(box):
-    seen = box.docker("inspect", "-f", "{{.HostConfig.Init}} {{.Config.StopTimeout}}", NAME).strip()
+def has_time_to_stop(box, name=NAME):
+    seen = box.docker("inspect", "-f", "{{.HostConfig.Init}} {{.Config.StopTimeout}}", name).strip()
     expect(seen == "true 150", f"the container has init and stop time {seen!r}, not 'true 150': the save at a stop could be cut short")
 
 
@@ -59,11 +59,17 @@ def shows_steam(box, page):
     return state
 
 
-# Made-up saves: the real header of the game (GameSave.SaveCurrentGame), then filler
+# Made-up saves: every field of the header that the game writes (GameSave.SaveCurrentGame, GameDesc), then filler.
 
 def save_bytes(tick):
-    head = b"VFSAVE" + struct.pack("<qi", 20000, 7) + b"\0\0" + struct.pack("<4i", 0, 10, 35, 29659) + struct.pack("<qq", tick, 638000000000000000)
-    return (head + b"factory" * 3000)[:20000]
+    def text(words):
+        return bytes([len(words)]) + words.encode()
+    account = struct.pack("<iiQ", 0, 1, 0) + text("someone")
+    head = b"\0\0" + struct.pack("<4i", 0, 10, 35, 29659) + struct.pack("<qqi", tick, 638700000000000000, 0)  # flags, game, time, no picture
+    head += account + struct.pack("<Qii", 1000, 4, 0) + account + text(f"Galaxy {tick}")
+    head += struct.pack("<iq4i", 7, 638600000000000000, 0, 10, 35, 29659) + struct.pack("<iiii", 0, 12345, 64, 1)  # seed, 64 stars
+    head += struct.pack("<fi2i", 1.5, 2, 1, 2) + b"\1\0\0"
+    return (b"VFSAVE" + struct.pack("<qi", 20000, 7) + head + b"factory" * 3000)[:20000]
 
 
 def put_save(box, folder, name, tick, user, group):
@@ -121,34 +127,36 @@ def update_from(rig, version):
     """Installs an older release with its own form, gives it saves, a backup and settings, then does Unraid's update."""
     new_style = version != "1.0.0"  # 1.0.0 had no WebUI: its settings were fields of the form, and it knew one save
     appdata = "/mnt/user/appdata/dsp-nebula" if new_style else "/mnt/user/appdata/dyson-sphere-program-nebula"
+    name = NAME if new_style else "Dyson-Sphere-Program-Nebula"
     with rig.box({LATEST: rig.old(version)}) as box:
         box.apply(HERE / f"forms/{version}.xml", {} if new_style else {"Backups to keep": "30", "Stop wait": "100", "Steam offline mode": "0"})
         page = Page(box.ip, 8479)
         page.sign_in()
         ticks = [1000]
         put_save(box, f"{appdata}/data/docs/Dyson Sphere Program/Save", "_autosave_0", 1000, 99, 100)
-        box.docker("exec", "-u", "99:100", NAME, "dsp-backup", "now", "hourly")
+        box.docker("exec", "-u", "99:100", name, "dsp-backup", "now", "hourly")
         if new_style:
             put_save(box, f"{appdata}/saves/import", "Old friends", 2000, 99, 100)
-            box.docker("exec", "-u", "99:100", NAME, "dsp-backup", "world", "import", "Old friends", "--id", "old-friends", "--name", "Old friends")
+            box.docker("exec", "-u", "99:100", name, "dsp-backup", "world", "import", "Old friends", "--id", "old-friends", "--name", "Old friends")
             ticks.append(2000)
             page.post("/api/settings", {"set": {"backup_keep": 30, "stop_wait": 100, "steam_offline": False}})
             page.post("/api/multiplayer", {"set": {"join_password": "galaxy brain"}})
             page.post("/api/pin", {"new": "246810"})
         saves_kept(box, appdata, ticks, "before the update, in the test itself,")
-        backups = sorted(name for name in box.sh(f"ls {appdata}/backups; ls {appdata}/backups/*").split() if "hourly" in name)
-        expect(backups, "the test itself made no backup")
         sums = box.sh(f"find {appdata}/backups -type f -name '*hourly*' -exec sha256sum {{}} +")
-        # Left by nobody else, so a prefix that was made again would not have it.
-        box.sh(f"touch {appdata}/steam/prefix/kept-by-the-test")
-        before = image_of(box)
+        expect(sums, "the test itself made no backup")
+        # Made by nobody else, so a prefix that was made again would not have it.
+        box.sh(f"touch {appdata}/steam/prefix/kept-by-the-test && chown 99:100 {appdata}/steam/prefix/kept-by-the-test")
+        before = image_of(box, name)
 
         box.offer({LATEST: rig.image})
-        box.update(NAME)
-        expect(image_of(box) != before, "the container still has the old image after the update")
-        has_time_to_stop(box)
-        state = shows_steam(box, page)
+        box.update(name)
+        expect(image_of(box, name) != before, "the container still has the old image after the update")
+        has_time_to_stop(box, name)
         when = f"after the update from {version}"
+        state = page.sign_in()
+        # With a PIN nobody gets at the Steam window without it.
+        expect(page.window() != new_style, f"{when} the view of the Steam window " + ("opens without the PIN" if new_style else "does not open"))
         expect(state.get("webui") == "on", f"{when} the WebUI is not on")
         saves_kept(box, appdata, ticks, when)
         listed = [world for world in page.get("/api/worlds")["worlds"] if world["has_save"]]
@@ -163,11 +171,11 @@ def update_from(rig, version):
         got = {key: settings["values"][key] for key in want}
         expect(got == want, f"{when} the settings are {got}, and the owner had set {want}")
         if new_style:
-            expect(settings["multiplayer"]["values"]["join_password"], f"{when} there is no join password any more")
+            expect(settings["multiplayer"]["passwords"]["join_password"], f"{when} there is no join password any more")
             expect(state["auth"]["pin_set"], f"{when} the WebUI asks for no PIN any more")
         expect(box.sh(f"ls {appdata}/steam/prefix/kept-by-the-test", check=False).startswith("/mnt"), f"{when} Steam's folder was made again, so the sign-in would be gone")
         belongs_to(box, appdata, 99, 100)
-        no_game(box, appdata)
+        no_game(box, appdata, name)
 
 
 @check("A container of 1.0.0 with the form of then gets the update and keeps its save, its backup and what was typed into the form", unraid="one")
@@ -347,6 +355,8 @@ def mistakes(rig):
             (["-e", "PUID=nobody"], "PUID is 'nobody'"),
             (["-e", "PGID="], "PGID is ''"),
             (["-v", "/srv/a:/appdata:ro"], "The folder mounted at /appdata is read-only"),
+            (["-v", "/srv/a:/appdata", "-v", "/srv/b:/data:ro"], "The folder mounted at /data is read-only"),
+            (["-v", "/srv/a:/steam:ro"], "The folder mounted at /steam is read-only"),
             (["-v", "/srv/a:/appdata", "-v", "/srv/b:/game:ro"], "No game in /game, and the folder is read-only"),
             (["--tmpfs", "/appdata"], "/appdata is in the server's memory (RAM), not on a disk"),
             (["--user", "1000", "-v", "/srv/a:/appdata"], "needs the container to start as root"),
@@ -354,6 +364,10 @@ def mistakes(rig):
             box.docker("run", "-d", "--name", NAME, "--init", *options, LATEST)
             ended(box, needed)
             box.docker("rm", "-f", NAME)
+        # Without a place for backups the server runs, and says so.
+        box.docker("run", "-d", "--name", NAME, "--init", "-v", "/srv/a:/appdata", "-v", "/srv/b:/backups:ro", LATEST)
+        wait_for(lambda: "Creating Wine prefix" in box.log(NAME), 60, "a start with read-only backups")
+        expect("WARNING: The folder mounted at /backups cannot be written to" in box.log(NAME), "nothing in the log says that no backups can be made")
 
 
 def ended(box, needed):
