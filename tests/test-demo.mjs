@@ -343,6 +343,27 @@ for (const [moment, seconds] of [['first-start', 120], ['empty', 60]]) {
   page.close();
 }
 
+// ---- the page's own script: Feedback opens and closes, in the header and on the setup page, and its log download says how it went
+for (const [moment, id, seconds] of [['evening', 'hdr-feedback', 3], ['first-start', 'setup-feedback', 3]]) {
+  const page = await openPage(D, moment);
+  await page.run(seconds);
+  const [button, menu] = page.$(id).children, shown = () => [button.getAttribute('aria-expanded'), menu.hidden];
+  const links = menu.querySelectorAll('a');
+  eq(`${moment}: feedback is closed at first`, ['false', true], shown());
+  button.click();
+  eq(`${moment}: feedback opens`, ['true', false], shown());
+  eq(`${moment}: every feedback link opens a new tab that knows nothing of this one`, [3, true],
+    [links.length, links.every((a) => a.getAttribute('target') === '_blank' && a.getAttribute('rel') === 'noopener noreferrer')]);
+  menu.querySelectorAll('button')[0].click();
+  // The file is packed by node itself, which takes as long as it takes.
+  const said = () => menu.querySelectorAll('p')[0].textContent;
+  for (let i = 0; i < 20000 && said().startsWith('Preparing'); i++) await new Promise((ok) => setImmediate(ok));
+  yes(`${moment}: the logs are saved, and the list says so (${said()})`, /^Saved dsp-nebula-logs-.*Attach it/.test(said()));
+  links[0].click();
+  eq(`${moment}: feedback closes after a link`, ['false', true], shown());
+  page.close();
+}
+
 // ---- the page's own script: what is typed into a setting stays through the redraws until it is saved, also after a refusal
 {
   const page = await openPage(D, 'evening');

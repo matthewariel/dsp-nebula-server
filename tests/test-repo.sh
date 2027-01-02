@@ -342,6 +342,9 @@ check "Dockerfile makes dsp-web executable" 'grep -qE "^ *(RUN chmod 755 .*)?/us
 check "inspect-image knows the new scripts" 'grep -qF "update\.sh" scripts/inspect-image.sh && grep -qF "dsp-backup" scripts/inspect-image.sh && grep -qF "dsp-web" scripts/inspect-image.sh'
 check "workflow runs the WebUI tests" 'grep -qF "python3 tests/test_web.py" .github/workflows/build.yml && grep -qF "node tests/test-views.mjs" .github/workflows/build.yml'
 check "workflow and CONTRIBUTING run the demo's tests" '[[ -z "$(for t in "node tests/test-demo.mjs" "python3 tests/test_demo.py"; do grep -LF "$t" .github/workflows/build.yml CONTRIBUTING.md; done)" ]]'
+# Feedback: the forum thread has one address everywhere, and the forms of a new issue are there under the names the page asks for.
+check "the page and the issue page link to the template's forum thread" 'thread="$(sed -n "s|.*<Support>\(.*\)</Support>.*|\1|p" templates/dyson-sphere-program-nebula.xml)"; [[ -n "$thread" ]] && grep -qF "const FORUM = '"'"'$thread'"'"';" web/views.js && grep -qxF "    url: $thread" .github/ISSUE_TEMPLATE/config.yml'
+check "the issue forms use labels this repository has" '[[ "$(grep -h "^labels:" .github/ISSUE_TEMPLATE/*.yml | sort | xargs)" == "labels: [bug] labels: [enhancement]" ]]'
 check "CONTRIBUTING lists the WebUI tests" 'grep -qF "python3 tests/test_web.py" CONTRIBUTING.md && grep -qF "node tests/test-views.mjs" CONTRIBUTING.md'
 
 # --- storage on Unraid: the default is /mnt/user/... (works on every server; Matthew, 1.1.0); the pool path /mnt/cache/...

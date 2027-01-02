@@ -227,7 +227,7 @@ export class Demo {
     return { v: 1, now: this.seconds, webui: 'on', status: this.status, auth: this.auth(),
       // Never true here: the demo has no Steam window, only page.js's note in its place.
       vnc: false,
-      notice: null, world: this.worldStatus(), players: run ? this.players() : null, port,
+      notice: null, unraid: true, world: this.worldStatus(), players: run ? this.players() : null, port,
       join_port: 'join_port' in this.settings.stored ? this.settings.get('join_port') : port,
       disk: this.disk(), versions: this.versions, job: this.jobNow(), rev: this.rev, speed: run ? this.speed() : null,
       backup_skipped: null,

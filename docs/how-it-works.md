@@ -833,6 +833,13 @@ temporary file in `DSP_WEB_JOBS` (its size goes first in the tar header), never 
 thread in the idle disk class (its cpu priority stays the process's nice 19), one at a time (else `409 busy`). One line is logged: `WebUI: logs
 downloaded by <ip>`.
 
+**Feedback** (`feedbackView` in `views.js`, `feedbackMenu` in `app.js`). A button in the header, and *Get help* on the setup page, with a list
+of links that open in a new tab: a bug or an idea on GitHub, the Unraid forum thread when `unraid` in `/api/state` is true (Unraid
+gives `HOST_OS=Unraid` to the containers of its Docker page; one made with Compose does not get it), and the log download. The page sends
+nothing. The address of a new issue fills in the form with the image, game and Nebula version and `Unraid`, `Docker` or `Demo`, by the
+field ids of `.github/ISSUE_TEMPLATE/`. Installed servers keep those addresses, so the forms' file names and these ids stay. GitHub reads the
+forms from `main` only. With `--setup-only` there is no log download, and the list names the log file instead.
+
 **Server log** (`GET /api/log`). `{server, game, now}`: the last 150 lines of the server log and the last lines of
 the game's `BepInEx/LogOutput.log`, each read from at most the last 256 KB of the file and cached until it changes.
 It carries an `ETag` made from the three files' stat keys; the page sends it back (`If-None-Match`) and gets a `304`
@@ -1040,7 +1047,7 @@ map to 400 (`bad-request`), 404 (`not-found`), 409 (`exists`, `running`, `refuse
 
 | Endpoint | Body | Runs |
 |---|---|---|
-| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions {image, game, nebula}, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed, stop}`. `stop`: `{note, hint, ended, asked, timeout, unraid}` (see [Stop time-outs](#stop-time-outs)); `ended` only in the state `stopped`: `{ok, save, at, size, next}` or `{ok: false, why, wait, next}`, `next` being the save a start loads; null when `.last-stop.json` has no final stage (it could not be written), and the page then points to the log. An `image` that starts with `dev-` makes the page gold with a DEV BUILD tag; `--setup-only` sends only that version |
+| `GET /api/state` | | polled: `{v, now, webui, status, world (world status), players, port, disk, versions {image, game, nebula}, job, auth {pin_set, authed, writable, why_readonly}, vnc, rev, speed, stop, unraid}`. `stop`: `{note, hint, ended, asked, timeout, unraid}` (see [Stop time-outs](#stop-time-outs)); `ended` only in the state `stopped`: `{ok, save, at, size, next}` or `{ok: false, why, wait, next}`, `next` being the save a start loads; null when `.last-stop.json` has no final stage (it could not be written), and the page then points to the log. An `image` that starts with `dev-` makes the page gold with a DEV BUILD tag; `--setup-only` sends only that version. `unraid`: the container was made on Unraid's Docker page |
 | `GET /api/worlds`, `/api/backups`, `/api/import`, `/api/settings` | | `world list` (+ `trash_days`), `world backups` (+ `at`: each backup's time in seconds since 1970), `world scan`, `settings show`, in-process |
 | `GET /api/log` | | the server log and the game's key lines (see Server log) |
 | `GET /api/logs.tar.gz` | | the support bundle, streamed (see Support bundle) |

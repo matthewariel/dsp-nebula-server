@@ -8,7 +8,8 @@ import {
   headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
   liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, setClock, stopDialog,
-  rollBackText, lostBanner, deleteText, goingView, backupWays, ROLL_BACK, NEW_FROM, CHECK, coresModes, coresHelp, coresLine, coresNote, jobBackup
+  rollBackText, lostBanner, deleteText, goingView, backupWays, ROLL_BACK, NEW_FROM, CHECK, coresModes, coresHelp, coresLine, coresNote, jobBackup,
+  feedbackView
 } from './views.js';
 
 const $ = (id) => document.getElementById(id);
@@ -124,6 +125,7 @@ function render() {
   $('tabs-view').hidden = setup;
   document.body.className = setup ? 'is-setup' : 'is-tabs';
   drawBrand();
+  drawFeedback();
   if (setup) renderSetup(m);
   else { stopVnc(); renderTabs(); }
   if (!setup) drawHeader(m === 'lost');
@@ -318,6 +320,50 @@ function drawHeader(lost) {
   $('hdr-nebula').hidden = !v.nebula;
   $('hdr-badge').className = `status-badge ${v.badge.tone}`;
   $('hdr-badge-text').textContent = v.badge.label;
+}
+
+// Feedback: a button in BOX that opens the list of views.js (feedbackView) under it. It closes with Escape, a click next
+// to it, or when the focus moves on. Returns the function that brings the list up to date.
+function feedbackMenu(box, label) {
+  const list = h('ul'), foot = h('p'), said = h('p', { role: 'status' });
+  const menu = h('div', { class: 'fb-menu', id: `${box.id}-menu`, role: 'group', 'aria-label': label, hidden: true }, list, said, foot);
+  const btn = h('button', { type: 'button', class: 'fb-btn', 'aria-expanded': 'false', 'aria-controls': menu.id, onclick: () => open(menu.hidden) },
+    svg('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+      svg('path', { d: 'M2 3h12v8H7.5L4.5 13.8V11H2z' })), label);
+  const open = (on) => {
+    if (on) said.textContent = '';
+    menu.hidden = !on;
+    btn.setAttribute('aria-expanded', String(on));
+  };
+  box.append(btn, menu);
+  box.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !menu.hidden) { open(false); btn.focus(); } });
+  box.addEventListener('focusout', (ev) => { if (ev.relatedTarget && !box.contains(ev.relatedTarget)) open(false); });
+  // While the event is still on its way down: the Steam window keeps clicks to itself.
+  document.addEventListener('pointerdown', (ev) => { if (!box.contains(ev.target)) open(false); }, true);
+  const item = (x) => {
+    const text = [h('b', {}, x.label), h('span', {}, x.text)];
+    return h('li', {}, x.href
+      ? h('a', { class: 'fb-item', href: x.href, target: '_blank', rel: 'noopener noreferrer', onclick: () => open(false) },
+        text, h('span', { class: 'sr-only' }, 'Opens in a new tab.'))
+      : h('button', { type: 'button', class: 'fb-item', disabled: x.off, onclick: () => {
+        said.textContent = 'Preparing the logs…';
+        downloadLogs((line) => { said.textContent = line; });
+      } }, text));
+  };
+  let drawn = '';
+  return (v) => {
+    const key = JSON.stringify(v);
+    // A link that has the focus stays until the focus is elsewhere, or a keyboard would be back at the top of the page.
+    if (key === drawn || list.contains(document.activeElement)) return;
+    drawn = key;
+    list.replaceChildren(...v.items.map(item));
+    foot.textContent = v.foot;
+  };
+}
+const feedbackMenus = [feedbackMenu($('hdr-feedback'), 'Feedback'), feedbackMenu($('setup-feedback'), 'Get help')];
+function drawFeedback() {
+  const v = feedbackView(state, { demo: !!document.documentElement.dataset.host, lost });
+  for (const draw of feedbackMenus) draw(v);
 }
 
 let lastTabsKey = '';
@@ -623,7 +669,7 @@ function logCard() {
     backupBtn = h('button', { type: 'button', class: 'primary',
       onclick: backUpNow }, 'Back up save now');
     stopBtn = h('button', { type: 'button', id: 'save-stop', onclick: saveAndStop }, 'Save and stop');
-    dlBtn = h('button', { type: 'button', onclick: downloadLogs }, 'Download logs');
+    dlBtn = h('button', { type: 'button', onclick: () => downloadLogs(note) }, 'Download logs');
     logPre = h('pre', { class: 'log', tabindex: '0', 'aria-label': 'Server log', 'aria-live': 'off' });
     logEmpty = h('p', { class: 'muted' }, 'Loading…');
     // What the server does now, until it runs. Only the text is announced, not the seconds.
@@ -671,12 +717,15 @@ function drawLog(jump, force) {
   if (jump || atEnd) logPre.scrollTop = logPre.scrollHeight;
 }
 // Download logs: the support bundle (GET /api/logs.tar.gz, made on the server as it is sent), saved as a file. Read
-// as a blob first, so a refusal shows as a note instead of a downloaded error.
-async function downloadLogs() {
+// as a blob first, so a refusal shows as a note instead of a downloaded error. SAY shows how it went: the note over the
+// tabs, or the line in the Feedback list, which is there on the setup page too. The setup page has no Download logs button.
+async function downloadLogs(say) {
   if (dlBusy) return;
   dlBusy = true;
-  dlBtn.disabled = true;
-  dlBtn.textContent = 'Preparing…';
+  if (dlBtn) {
+    dlBtn.disabled = true;
+    dlBtn.textContent = 'Preparing…';
+  }
   try {
     let res;
     try {
@@ -687,7 +736,7 @@ async function downloadLogs() {
     if (!res || !res.ok) {
       const r = res ? await res.json().catch(() => ({ ok: false, error: 'network' })) : { ok: false, error: 'network' };
       if (r.error === 'pin-required') askPin();
-      note(errorText(r.error, r.message), 'bad');
+      say(errorText(r.error, r.message), 'bad');
       return;
     }
     let blob;
@@ -695,7 +744,7 @@ async function downloadLogs() {
       blob = await res.blob();
     } catch (err) {
       // Sent in chunks: a download that stops early fails here, so a broken file is never saved.
-      note('The download broke off; try again.', 'bad');
+      say('The download broke off; try again.', 'bad');
       return;
     }
     const url = URL.createObjectURL(blob);
@@ -704,11 +753,13 @@ async function downloadLogs() {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
-    note(`Saved ${a.download} (${fmtBytes(blob.size)}). Attach it when you ask for help.`, 'ok');
+    say(`Saved ${a.download} (${fmtBytes(blob.size)}). Attach it when you ask for help.`, 'ok');
   } finally {
     dlBusy = false;
-    dlBtn.textContent = 'Download logs';
-    dlBtn.disabled = !can(state, 'logs').ok;
+    if (dlBtn) {
+      dlBtn.textContent = 'Download logs';
+      dlBtn.disabled = !can(state, 'logs').ok;
+    }
   }
 }
 async function logPoll() {

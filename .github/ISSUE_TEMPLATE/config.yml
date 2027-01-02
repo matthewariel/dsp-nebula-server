@@ -1,0 +1,6 @@
+# The page where people choose a form. Questions that fit neither form may still be opened as a blank issue.
+blank_issues_enabled: true
+contact_links:
+  - name: Ask in the Unraid forum
+    url: https://forums.unraid.net/topic/201684-support-dsp-nebula-server-dyson-sphere-program-dedicated-multiplayer-server/
+    about: The support thread, for people who run the server on Unraid.

@@ -45,6 +45,39 @@ eq('mode: setup-only is always setup', 'setup', V.mode(S('server-running', { web
 eq('mode: sign-in with a PIN and no session', 'pin', V.mode(S('waiting-for-sign-in', { vnc: true, auth: auth({ pin_set: true, writable: false, why_readonly: 'pin' }) })));
 eq('mode: sign-in with a PIN and a session', 'setup', V.mode(S('waiting-for-sign-in', { vnc: true, auth: auth({ pin_set: true, authed: true }) })));
 
+// --- feedback: the links, and what the address of a new issue says
+{
+  const private_ = { active: 'secret-save', request: null };
+  const full = S('server-running', { unraid: true, world: private_, host: 'tower', players: { names: ['Keyes'] },
+    versions: { image: '1.2.1', game: '0.10.35.29659', nebula: '0.9.27' } });
+  const ids = (v) => v.items.map((x) => x.id).join(' ');
+  const link = (v, id) => v.items.find((x) => x.id === id).href;
+  const asked = (v, id) => Object.fromEntries(new URL(link(v, id)).searchParams);
+  const on = V.feedbackView(full);
+  eq('feedback: on Unraid, the forum too', 'bug idea forum logs', ids(on));
+  eq('feedback: elsewhere GitHub only', 'bug idea logs', ids(V.feedbackView({ ...full, unraid: false })));
+  eq('feedback: a bug says this and nothing else', { template: 'bug.yml', image: '1.2.1', game: '0.10.35.29659', nebula: '0.9.27', system: 'Unraid' }, asked(on, 'bug'));
+  eq('feedback: an idea says the image only', { template: 'idea.yml', image: '1.2.1' }, asked(on, 'idea'));
+  eq('feedback: other Docker', 'Docker', asked(V.feedbackView({ ...full, unraid: false }), 'bug').system);
+  eq('feedback: the demo says so', 'Demo', asked(V.feedbackView(full, { demo: true }), 'bug').system);
+  eq('feedback: a version with anything else in it is left out', { template: 'bug.yml', nebula: '0.9.27', system: 'Unraid' },
+    asked(V.feedbackView({ ...full, versions: { image: 'mine&body=x', game: '/home/me 1', nebula: '0.9.27' } }), 'bug'));
+  // The setup page of a container without the WebUI: no game yet, and no logs to download.
+  const setup = V.feedbackView(S('failed', { webui: 'setup-only', unraid: true, versions: { image: '1.2.1' } }));
+  eq('feedback: setup-only', ['bug idea forum', true], [ids(setup), setup.foot.includes('data/logs/server.log')]);
+  eq('feedback: setup in the WebUI has the logs', 'bug idea logs', ids(V.feedbackView(S('game-download'))));
+  eq('feedback: no answer, no download', 'bug idea forum', ids(V.feedbackView(full, { lost: true })));
+  eq('feedback: before the first answer', ['bug idea', { template: 'bug.yml' }], [ids(V.feedbackView(null)), asked(V.feedbackView(null), 'bug')]);
+  const pin = V.feedbackView({ ...full, auth: auth({ pin_set: true, writable: false, why_readonly: 'pin' }) }).items.at(-1);
+  eq('feedback: the logs need the PIN', [true, V.READONLY.pin], [pin.off, pin.text]);
+  // GitHub fills a field in by its id; a wrong one is ignored without a word.
+  for (const id of ['bug', 'idea']) {
+    const { template, ...fields } = asked(on, id);
+    const form = readFileSync(new URL(`../.github/ISSUE_TEMPLATE/${template}`, import.meta.url), 'utf8');
+    for (const f of Object.keys(fields)) eq(`feedback: ${template} has a text field ${f}`, true, new RegExp(`- type: input\\n    id: ${f}\\n`).test(form));
+  }
+}
+
 // --- polling
 eq('poll: hidden stops', null, V.pollDelay(S('server-running'), true));
 eq('poll: running and idle is slow', 10000, V.pollDelay(S('server-running'), false));

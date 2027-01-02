@@ -1164,7 +1164,9 @@ class App:
     def state(self, auth):
         status = self.status()
         st = {"v": 1, "now": int(time.time()), "webui": self.mode, "status": status, "auth": auth,
-              "vnc": bool(status and status.get("state") in SIGN_IN_STATES), "notice": self.notice()}
+              "vnc": bool(status and status.get("state") in SIGN_IN_STATES), "notice": self.notice(),
+              # Unraid gives HOST_OS to every container made on its Docker page. The page then also links to the forum.
+              "unraid": (E.get("HOST_OS") or "").strip().lower() == "unraid"}
         if self.mode == "setup-only":
             st["rev"] = self.counter
             st["versions"] = {"image": E.get("DSP_IMAGE_VERSION", "")}  # a dev build looks different

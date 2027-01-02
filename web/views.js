@@ -886,6 +886,37 @@ export function can(state, action, world) {
   return { ok: true, why: '' };
 }
 
+// Feedback (the button in the header and on the setup page): every place it leads to, in the order shown. A link opens in
+// a new tab; the one without an address is the log download. Nothing is sent from here: the address of a new issue only
+// carries the three versions and the kind of Docker, and GitHub shows them in the form before anyone sends it. The names
+// of the fields are the ids in .github/ISSUE_TEMPLATE/, and installed servers keep using them, so they stay the same.
+const ISSUES = 'https://github.com/matthewariel/dsp-nebula-server/issues/new';
+const FORUM = 'https://forums.unraid.net/topic/201684-support-dsp-nebula-server-dyson-sphere-program-dedicated-multiplayer-server/';
+const versionOnly = (v) => (/^[0-9A-Za-z.+-]{1,40}$/.test(v || '') ? v : '');
+// DEMO: the page is the demo, so an issue from there does not look like one about a real server. LOST: no answer from
+// the container, so there is nothing to download from.
+export function feedbackView(state, { demo, lost } = {}) {
+  const v = (state && state.versions) || {};
+  const unraid = !!(state && state.unraid);
+  const fields = { image: versionOnly(v.image), game: versionOnly(v.game), nebula: versionOnly(v.nebula),
+    system: demo ? 'Demo' : state ? (unraid ? 'Unraid' : 'Docker') : '' };
+  const issue = (template, names) => `${ISSUES}?${new URLSearchParams([['template', template],
+    ...names.filter((n) => fields[n]).map((n) => [n, fields[n]])])}`;
+  const noLogs = lost || !state || state.webui === 'setup-only';
+  const logs = can(state, 'logs');
+  return {
+    items: [
+      { id: 'bug', label: 'Report a bug', text: 'On GitHub, with your versions filled in.', href: issue('bug.yml', ['image', 'game', 'nebula', 'system']) },
+      { id: 'idea', label: 'Suggest something', text: 'An idea for the server or this page, on GitHub.', href: issue('idea.yml', ['image']) },
+      // The forum is for people who run Unraid; on any other system GitHub is the place for questions, too.
+      ...(unraid ? [{ id: 'forum', label: 'Ask in the Unraid forum', text: 'The support thread of this app.', href: FORUM }] : []),
+      ...(noLogs ? [] : [{ id: 'logs', label: 'Download logs to attach', off: !logs.ok,
+        text: logs.ok ? 'Without passwords and the PIN, but with player names and IP addresses.' : logs.why }]),
+    ],
+    foot: (noLogs ? 'The log to attach is data/logs/server.log in the Appdata folder. ' : '') + 'GitHub needs a free account. This page sends nothing by itself.',
+  };
+}
+
 // The support bundle's file name (GET /api/logs.tar.gz) from its Content-Disposition header: only safe characters.
 export function bundleFileName(disposition) {
   const m = /filename="([A-Za-z0-9_.-]{1,120}\.tar\.gz)"/.exec(String(disposition || ''));
