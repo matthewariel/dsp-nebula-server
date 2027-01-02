@@ -8,7 +8,7 @@ import {
   headerView, brandView, joinView, sparkPoints, playerCount, multiplayerView, multiplayerChange, bundleFileName, serverSettingsView,
   serverSettingsChange, guessOs, SAVE_FOLDERS, readSaveHeader, HEADER_BYTES, pngOk, folderSaves, finderRow, finderStatus,
   liveLine, importStarted, importNow, keepEstimate, noticeBanners, noticeLines, hideNotice, RELEASES, setClock, stopDialog,
-  steamWays, steamDialog, steamCard, rollBackText, lostBanner, deleteText, goingView, backupWays, ROLL_BACK, NEW_FROM, CHECK, coresModes, coresHelp, coresLine, coresNote, jobBackup,
+  steamWays, steamDialog, steamCard, OLD_KEPT, rollBackText, lostBanner, deleteText, goingView, backupWays, ROLL_BACK, NEW_FROM, CHECK, coresModes, coresHelp, coresLine, coresNote, jobBackup,
   feedbackView
 } from './views.js';
 
@@ -129,6 +129,8 @@ function render() {
   if (setup) renderSetup(m);
   else { stopVnc(); renderTabs(); }
   if (!setup) drawHeader(m === 'lost');
+  // The button that asked for another account is gone with the tabs, and the Tab key would begin at the top of the page again.
+  if (setup && toSignIn) { toSignIn = false; $('setup-title').focus(); }
   if (opens) logPoll();      // it stops while the setup view is on the page
 }
 
@@ -160,6 +162,7 @@ function renderSetup(m) {
 // Under the steps: another Steam account, and the way back to the old one (views.steamWays). What went wrong with a press is said there
 // too, because the line for it is part of the tabs.
 let waysDrawn = '', waysError = '';
+let toSignIn = false;            // another account was asked for: the setup page gets the keyboard focus once it is there
 function drawWays(ways) {
   const key = JSON.stringify([ways, waysError]);
   if (key === waysDrawn) return;
@@ -182,6 +185,7 @@ async function steamAccount(id) {
     r = await post(path, { force: true });
   }
   waysError = r.ok ? '' : errorText(r.error, r.message);
+  toSignIn = r.ok && id === 'switch';
   run(async () => r, 'The Steam account is being changed.');
 }
 
@@ -566,7 +570,8 @@ function drawServer() {
   const out = [];
   // Not running yet (or stopped): what the server does, with its steps, above the cards.
   if (v.stop) out.push(stopCard(v.stop, time));
-  else if (!v.running) {
+  // That no save could be loaded stands in the red note above the tabs, so it is not said a second time here.
+  else if (!v.running && state?.status?.state !== 'needs-attention') {
     out.push(h('div', { class: `card state ${v.tone}` },
       h('h2', {}, v.title), h('p', {}, v.text), time ? h('p', { class: 'muted live-clock' }, time) : null,
       v.rows.length ? h('ol', { id: 'track-tabs', class: 'track' }, trackRows(t, time)) : null));
@@ -1613,12 +1618,14 @@ function drawSettings() {
 }
 
 function steamAccountCard() {
-  const v = steamCard(lists.settings);
+  const v = steamCard(lists.settings), old = !!(state && state.steam && state.steam.old);
   if (!v) return null;
   return h('section', { class: 'card', id: 'steam-account' }, h('h2', {}, 'Steam account'),
     h('p', {}, v.text, v.name ? [h('b', {}, v.name), '.'] : null),
     h('p', { class: 'muted' }, 'The server runs the full game, so this account has to own Dyson Sphere Program. Use another one when you bought a copy for the server, or signed in with the wrong account.'),
-    h('div', { class: 'actions' }, disabledBtn('Use another Steam account', can(state, 'steam-switch'), () => steamAccount('switch'))));
+    old ? h('p', { class: 'muted' }, OLD_KEPT) : null,
+    h('div', { class: 'actions' }, disabledBtn('Use another Steam account', can(state, 'steam-switch'), () => steamAccount('switch')),
+      old ? disabledBtn('Keep the old account', can(state, 'steam-keep-old'), () => steamAccount('keep-old')) : null));
 }
 
 // Extra mods: grayed examples in the empty box (not saved), and where to find more.

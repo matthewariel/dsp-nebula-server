@@ -3117,7 +3117,11 @@ MECHA_KEYS = ("mecha", *(f"mech{n}" for n in range(2, 10)))  # what the player t
 
 
 class Unknown(Exception):
-    """Something in a save is not as in the formats carry_mecha knows. The text ends up in the log."""
+    """Something in a save is not as in the formats carry_mecha knows. The text goes to the log only."""
+
+
+class Told(Unknown):
+    """The same, with a text that people can do something with: it is in the result of the import as well."""
 
 
 class _Block:
@@ -3472,7 +3476,7 @@ def read_player(path, pause=None, rate=0, seconds=MECHA_SECONDS):
     patch = d.get("data_patch")
     if d.get("data_version") != 13 or patch not in {x[0] for x in MECHA_FORMATS}:
         old = version_tuple(d.get("saved_with")) < (0, 10, 35)
-        raise Unknown(f"the mecha in a save from game {d.get('saved_with')} cannot be read here" + (
+        raise Told(f"the mecha in a save from game {d.get('saved_with')} cannot be read here" + (
             ". Load it once in the current game on the PC, save, and import that one" if old else ""))
     why = "no player was found in it"
     with open(path, "rb") as f:
@@ -3602,7 +3606,7 @@ def add_mecha(data, p):
         if not any(e["key"].startswith(typed) for e in players):
             break
     else:
-        raise Unknown("the .server file holds too many imported mechas already")
+        raise Told("the .server file holds too many imported mechas already")
     place = struct.pack("<Hi3f3d6f", 1, p["planet"], *p["pos"], *p["upos"], *[0.0] * 6)
     # A key of 28 characters like the real ones: /playerdata list shows the first 5, and a load by one that is longer
     # than a key fails.
@@ -3628,8 +3632,8 @@ def carry_mecha(dsv, server, pause=None, rate=0):
             # Somebody who was really destroyed has none until he respawns, and may have switched his drones off himself.
             if p["mecha"]["hp"] > 0 and not p["mecha"]["drones_on"]:
                 return {"way": "server", "type": "", "text": ""}
-            raise Unknown("it was destroyed when the game was saved. Load the save on the PC, respawn, save, and "
-                          "import that one")
+            raise Told("it was destroyed when the game was saved. Load the save on the PC, respawn, save, and "
+                       "import that one")
         new, typed = add_mecha(data, p)
         if new is data:
             return {"way": "there", "type": "", "text": ""}
@@ -3649,7 +3653,13 @@ def carry_mecha(dsv, server, pause=None, rate=0):
         fsync_dir(server.parent)
     except Exception as err:  # whatever a strange file leads to: the import itself goes on without this
         partial.unlink(missing_ok=True)
-        why = str(err) if isinstance(err, Unknown) else type(err).__name__
+        if isinstance(err, Told):
+            why = str(err)
+        else:
+            log(f"Saves: the mecha in {dsv.name} did not come along: {err if isinstance(err, Unknown) else repr(err)}")
+            # A full disk is no fault of the save, so it is not blamed on a mod.
+            why = (f"a file could not be read or written ({err.strerror})" if isinstance(err, OSError)
+                   else "its data could not be read, for example because of a mod. Everything else was imported")
         return {"way": "left", "type": "", "text":
                 f"The mecha of the player who hosted or played this save did not come along: {why}."}
     hand = "" if p["hand_fits"] else (" Only the items held in hand when it was saved did not come along, because the bag "

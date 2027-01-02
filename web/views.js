@@ -260,6 +260,7 @@ export function stopDialog(state) {
 
 // ---- the Steam account (bin/dsp-steam)
 const steamOf = (state) => (state && state.steam) || {};
+export const OLD_KEPT = 'The old sign-in is kept until the server has run with the new account.';
 // The ways out next to the setup's steps, or null when there are none: { text, buttons: [{ id: 'switch'|'keep-old', label }] }.
 // An account that was signed in by mistake is seen here first: the download does not begin, or the server does not start.
 export function steamWays(state) {
@@ -269,8 +270,7 @@ export function steamWays(state) {
   const buttons = [...(x.another ? [{ id: 'switch', label: 'Use another Steam account' }] : []),
     ...(x.old ? [{ id: 'keep-old', label: 'Keep the old account' }] : [])];
   if (!buttons.length) return null;
-  const old = 'The old sign-in is kept until the server has run with the new account.';
-  return { text: [x.another ? 'Signed in with the wrong account? Use another one.' : '', x.old ? old : ''].filter(Boolean).join(' '), buttons };
+  return { text: [x.another ? 'Signed in with the wrong account? Use another one.' : '', x.old ? OLD_KEPT : ''].filter(Boolean).join(' '), buttons };
 }
 // What the dialogs of the two buttons say. ID: as in steamWays.
 export function steamDialog(id, state) {
@@ -294,6 +294,14 @@ export function steamCard(settings) {
   return { text: !x.signed_in ? 'No account is signed in.' : x.name ? 'Signed in as ' : 'An account is signed in.', name: x.signed_in ? x.name : '' };
 }
 
+// What to do about a save that could not be loaded, after the ERROR that says what happened. Nothing when that says it already.
+function naAdvice(error, half) {
+  const end = /[.!?]$/.test(error || '.') ? '' : '.';
+  if (half) return `${end} Put that right, then try again.`;
+  if (/\banother save\b/.test(error || '')) return '';
+  return `${end} ${/\bthe game refused it\b/.test(error) ? 'It may be damaged: restore a backup of it, load' : 'Load'} another save, or try again.`;
+}
+
 // The notes above the tabs: [{ id, tone: bad|warn|info|busy, title, text, actions: [{ id, label }] }]; an update notice
 // also has how (lines) and link. HIDDEN, NOWMS: see noticeBanners.
 export function banners(state, hidden, nowMs) {
@@ -307,7 +315,7 @@ export function banners(state, hidden, nowMs) {
     // A switch that stopped halfway (a full disk) is finished by "Try again"; until then no other save can be loaded.
     const half = !!(w.request && w.request.journal);
     out.push({ id: 'needs-attention', tone: 'bad', title: 'No save could be loaded',
-      text: `${na.error || 'The server waits for another save to be picked.'} ${half ? 'Put that right, then try again.' : 'Load another save, or try again.'}`,
+      text: `${na.error || 'The server waits for another save to be picked.'}${naAdvice(na.error, half)}`,
       actions: [{ id: 'retry', label: 'Try again' }, ...(half ? [] : [{ id: 'worlds', label: 'Saves' }])] });
   }
   out.push(...noticeBanners(state, hidden, nowMs));
@@ -901,10 +909,11 @@ export function can(state, action, world) {
     return no('A switch is under way.');
   }
   // Another Steam account: dsp-steam's reasons.
-  if (action === 'steam-switch') {
+  if (action === 'steam-switch' || action === 'steam-keep-old') {
     if (job && ['import', 'restore'].includes(state.job.kind)) return no('An import or a restore is running; wait until it is done.');
     if (st(state) === 'stopping') return no('The server is stopping; wait until it has stopped.');
     if (steamOf(state).asked) return no('The Steam account is being changed.');
+    if (action === 'steam-keep-old') return steamOf(state).old ? { ok: true, why: '' } : no('There is no old account to go back to.');
     if (!steamOf(state).another) return no('Not with SETUP off, or while nobody is signed in.');
     return { ok: true, why: '' };
   }
@@ -1594,7 +1603,7 @@ const SERVER_CARDS = [
       + 'saves/trash before it is removed for good. 0: until the next start.'],
     ['steam_wait', 'Steam wait (seconds)', 'number', 'How long a start waits for Steam before it closes Steam and tries once more. Used at '
       + 'the next start.'],
-    ['steam_close_windows', 'Close Steam\'s windows while the server runs', 'bool', 'Saves about 2 GB of memory. Nobody sees these windows once '
+    ['steam_close_windows', 'Close Steam\'s windows while the server runs', 'bool', 'Saves memory. Nobody sees these windows once '
       + 'Steam is signed in, and the next start of Steam has them again. New, so it is off at first.'],
     ['extra_args', 'Extra game arguments', 'text', 'More command line arguments for the game, separated by spaces. '
       + 'Normally empty.'],
