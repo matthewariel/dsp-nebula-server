@@ -26,12 +26,13 @@ UPDATE_PENDING="${DSP_UPDATE_PENDING:-/data/.update-pending}"
 # The folders (other values only for the tests).
 GAME_DIR="${DSP_GAME_DIR:-/game}"
 MODS_DIR="${DSP_MODS_DIR:-/mods}"
+PLAYER_LOG="${DSP_PLAYER_LOG:-/data/logs/player.log}"  # the game's own log
 SWAP_JOURNAL=.swap.json
 # A game update needs room for the download next to the game and the kept previous game.
 GAME_UPDATE_FREE_KB=$((10 * 1000 * 1000))
 UPDATE_WAIT_S="${UPDATE_WAIT_S:-3600}"
-# Seconds until a first load counts as hung that has not even begun to read the save. It takes about a minute, whatever the
-# size of the save. Half of it is enough when somebody restarts the server then: they saw that it does not go on.
+# Seconds without a new line in either log until a first load counts as hung that has not even begun to read the save. It gets
+# there in about a minute, whatever the size of the save, but a slow or busy disk can take many times as long.
 UPDATE_HUNG_S="${UPDATE_HUNG_S:-600}"
 
 # The setting (DSP_CFG_AUTO_UPDATE, lib.sh settings_load), else AUTO_UPDATE: anything but off, 0, false or no is on.
@@ -282,36 +283,32 @@ with open(path + ".tmp", "w") as f:
 os.replace(path + ".tmp", path)
 PY
 }
-# update_hung live|stop: the first load after an update hangs; "stop": somebody stops or restarts the server now. Judged by how
-# far it came, never by the time alone, because the load of a huge save takes many minutes:
-#   - It has not begun to read the save after UPDATE_HUNG_S (at a stop: half of it).
+# update_hung: the first load after an update hangs. Judged by how far it came, because a slow disk or a huge save takes many
+# minutes without anything being wrong:
+#   - It has not begun to read the save, and neither log has had a new line for UPDATE_HUNG_S. After three times as long it counts
+#     as hung whatever the logs do: a broken mod can write the same error for ever, and the health check gives up then, too.
 #   - It reads the save, and takes three times as long as the last good load of the same save did (data/.last-load, load_watch),
-#     and longer than the setting "Save load time-out" (at a stop: 5 minutes). Without such a load nothing is said.
-# Only when the update changed something: else there is nothing to go back to.
+#     and longer than the setting "Save load time-out". Without such a load nothing is said.
+# Only when the update changed something: else there is nothing to go back to. A server stopped before that is not judged: its
+# first load is watched again at the next start.
 update_hung() {
-  local p took last limit
+  local p now took line at f last limit
   [[ -f "$UPDATE_PENDING" && -n "${load_started:-}" && -n "${game:-}" ]] || return 1
   p="$(<"$UPDATE_PENDING")"
   [[ "$p" == *'changed":true'* || "$p" == *'changed": true'* ]] || return 1
-  took=$(($(date +%s) - load_started))
+  now="$(date +%s)"; took=$((now - load_started))
   if ! grep -qE 'Starting dedicated server|Listening server on port' "$game/BepInEx/LogOutput.log" 2>/dev/null; then
-    limit="$UPDATE_HUNG_S"; if [[ "$1" == stop ]]; then limit=$((limit / 2)); fi
-    ((took >= limit)); return
+    line="$load_started"
+    for f in "$game/BepInEx/LogOutput.log" "$PLAYER_LOG"; do
+      at="$(stat -c %Y "$f" 2>/dev/null)" || continue
+      if ((at > line)); then line="$at"; fi
+    done
+    ((now - line >= UPDATE_HUNG_S || took >= 3 * UPDATE_HUNG_S)); return
   fi
   last="$(load_last "${DSP_WORLD:-}")"
   [[ -n "$last" ]] && ((took >= 300 && took >= 3 * last)) || return 1
-  [[ "$1" != stop ]] || return 0
   limit="$(timeout 5 dsp-backup settings get world_load_timeout_min 2>/dev/null)" || return 1
   [[ "$limit" =~ ^[0-9]{1,5}$ ]] && ((10#$limit > 0 && took >= 10#$limit * 60))
-}
-# update_stopped: called at every stop before the save has loaded. A first load that hung is noted, so the next start
-# goes back instead of hanging again. Any other load was only stopped early: it is watched again at the next start.
-update_stopped() {
-  [[ -f "$UPDATE_PENDING" ]] || return 0
-  if update_hung stop; then
-    log "Updates: the first load after the update hung; the next start goes back to the game and the mods from before"
-    update_mark hung true || true
-  fi
 }
 # update_unfinished: at a start, before the setup looks at the mods. Carries out the rollback of a load that hung, and
 # finishes one that was cut short. Once: a rollback ends with UPDATE_PENDING gone.
@@ -404,7 +401,7 @@ update_watch() {
       return 0
     fi
     if grep -q '==== Game load completed ====' "$log" 2>/dev/null; then update_loaded; return 0; fi
-    if ((++n % 10 == 0)) && update_hung live; then
+    if ((++n % 10 == 0)) && update_hung; then
       log "Updates: the first load after the update hangs"
       update_mark hung true || true
       kill -USR2 "$server" 2>/dev/null || true
@@ -429,8 +426,7 @@ update_loaded() {
 
 # update_rollback [crash]: the watched pair did not load. It is remembered as bad ("crash": the game ended before
 # it had loaded, without Nebula's own words; tried again after 24 hours); what changed goes back to the previous
-# game and mods. Prints the message (also for the page). A load that hung counts as a crash the first time; the second
-# time the pair is not tried again, or the server would hang once a day for ever.
+# game and mods. Prints the message (also for the page). A load that hung counts as a crash: it may have been the disk.
 # The field undo is written first and says that the rollback has begun: cut short anywhere, the next start finishes it.
 update_rollback() {
   [[ -f "$UPDATE_PENDING" ]] || return 1
@@ -439,9 +435,7 @@ update_rollback() {
   why="$(json_get undo <<<"$p")"
   if [[ -z "$why" ]]; then
     why="${1:-words}"
-    if [[ "$(json_get hung <<<"$p")" == true ]]; then
-      why=crash; if pair_bad "$game" "$nebula"; then why=words; fi
-    fi
+    if [[ "$(json_get hung <<<"$p")" == true ]]; then why=crash; fi
     update_mark undo "$why" || true
   fi
   if [[ "$(json_get mods_changed <<<"$p")" == true ]]; then mods="$(json_get mods <<<"$p")"; mods="${mods:-$(mods_spec)}"; fi

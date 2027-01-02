@@ -700,6 +700,7 @@ steam_start() {  # steam_start TRIES [SETUP]
       if ((t < 100)); then echo "[x] Downloading update ($t of 103,640 KB)..." >>"$STEAM_WINE_LOG"; else echo "[x] Download complete." >>"$STEAM_WINE_LOG"; ((t != 104)) || say Success; fi; fi; }
     steam_running() { ((up)); }; steam_set_offline() { echo "OFFLINE $1"; }; wine_crash_quiet() { :; }; wine() { :; }; wineserver() { echo "WINESERVER $*"; }
     steam_shutdown() { echo "CLOSE after $t"; up=0; }
+    save_next_run() { echo "SAVE again"; }
     restart_self() { echo "RESTART signed_in_again=$DSP_SIGNED_IN_AGAIN"; exit 0; }
     start_steam() { STEAM_LOG_MARK="$(log_mark "$STEAM_DIR/logs/steamui_login.txt")"; up=1; t=0; tries=$((tries + 1)); echo "START $*"
       case "${words[tries - 1]}" in ok) say Success ;; asks) say WaitingForCredentials ;; *) say WaitingForLibraryReady ;; esac; }
@@ -712,11 +713,11 @@ eq "Steam's start: signs in" "START -silent|GOES ON" "$(steam_start ok)"
 eq "Steam's start: hangs once, started once more" "START -silent|$once_more|GOES ON" "$(steam_start "stuck ok")"
 eq "Steam's start: hangs twice, given up" "START -silent|$once_more|ERROR: Steam did not finish signing in, twice, within 20 s each time. Restart the container to try again. If that does not help, the saved sign-in may have expired. Details: /data/logs/steam-wine.log|CLOSE after 20" \
   "$(steam_start "stuck stuck ok")"
-eq "Steam's start: asks for a sign-in, as before: no second start" "START -silent|The saved Steam sign-in has expired.|CLOSE after 8|RESTART signed_in_again=1" "$(steam_start "asks ok")"
-eq "Steam's start: asks after it hung" "START -silent|$once_more|The saved Steam sign-in has expired.|CLOSE after 8|RESTART signed_in_again=1" "$(steam_start "stuck asks")"
+eq "Steam's start: asks for a sign-in, as before: no second start" "START -silent|The saved Steam sign-in has expired.|CLOSE after 8|SAVE again|RESTART signed_in_again=1" "$(steam_start "asks ok")"
+eq "Steam's start: asks after it hung" "START -silent|$once_more|The saved Steam sign-in has expired.|CLOSE after 8|SAVE again|RESTART signed_in_again=1" "$(steam_start "stuck asks")"
 eq "Steam's start: not closed while it downloads its own update" "START -silent|GOES ON" "$(steam_start slow)"
 eq "Steam's start: the time of the health check begins anew with the second start" yes \
-  "$(awk '/^  rm -f "\$LOGIN_STATUS_FILE"; login_status server-starting "Starting Steam once more"$/ { r = NR } /^  steam_again / { s = NR } END { print (r && r < s) ? "yes" : "no" }' "$srv")"
+  "$(awk '/^  login_status_anew server-starting "Starting Steam once more"$/ { r = NR } /^  steam_again / { s = NR } END { print (r && r < s) ? "yes" : "no" }' "$srv")"
 
 # --- a save the game does not take (load_refused, load_watch). The lines are the ones the game writes to its own log: first the
 # scene behind the menu, then the save.
@@ -929,14 +930,15 @@ eq "worlds: applied before the save is picked" yes "$(before '  world_apply' 'lo
 eq "worlds: a request while getting ready restarts before Steam" yes "$(awk '/^switch_early$/ { e = NR } /^start_steam / { s = NR } END { print (e && s && e < s) ? "yes" : "no" }' "$srv")"
 # One that ended the wait for a Nebula release: right after it, before the backups, RESTORE and the mods.
 eq "worlds: a request while it waits for Nebula restarts at once" yes "$(awk '/^  update_on_start$/ { u = NR } /^  switch_early$/ { e = NR } /^init_prefix$/ { i = NR } END { print (u && u < e && e < i) ? "yes" : "no" }' "$srv")"
-early() {  # early RESTART_FOR SAVE_STEM [REQUEST] [RESTORED]
+early() {  # early RESTART_FOR SAVE_STEM [REQUEST] [RESTORED] [LOADED: no or yes, the game has started]
   local d="$tmp/early"; rm -rf "$d"; mkdir -p "$d"; : >"$d/.save-applied"; : >"$d/.restart-request.json"
   if [[ -n "${3:-}" ]]; then : >"$d/.world-request.json"; fi
   bash -c 'set -euo pipefail; restart_for="$1"; save_stem="$2"; script_args=(); log() { :; }
     restart_self() { echo "again $DSP_RESTART"; exit 0; }
-'"$(sed -n '/^switch_early() {$/,/^}$/p' "$srv" | sed "s#/data/#$d/#g")"'
+    if [[ -n "$4" ]]; then load_started=1; game_loaded() { [[ "$loaded" == yes ]]; }; loaded="$4"; fi
+'"$(sed -n '/^save_next_run() {$/,/^}$/p; /^switch_early() {$/,/^}$/p' "$srv" | sed "s#/data/#$d/#g")"'
     if [[ -n "$3" ]]; then restored="$3"; fi
-    switch_early; echo on' _ "$1" "$2" "${4:-}"
+    switch_early; echo on' _ "$1" "$2" "${4:-}" "${5:-}"
   (cd "$d" && find . -type f | LC_ALL=C sort | paste -sd' ')
 }
 eq "worlds: no request, the start goes on" "on ./.restart-request.json ./.save-applied" "$(early "" x | paste -sd' ')"
@@ -944,6 +946,8 @@ eq "worlds: a restart then; SAVE's save, not loaded yet, is loaded by the next r
 eq "worlds: a restart then, SAVE was applied before" "again switch ./.save-applied" "$(early switch "" | paste -sd' ')"
 eq "worlds: a switch then goes before SAVE" "again switch ./.save-applied ./.world-request.json" "$(early switch x req | paste -sd' ')"
 eq "worlds: a restart then, RESTORE goes before SAVE" "again switch ./.save-applied" "$(early switch x "" restored-1 | paste -sd' ')"
+eq "worlds: a restart while SAVE's save loads: the next run loads it" "again switch " "$(early switch x "" "" no | paste -sd' ')"
+eq "worlds: a restart once SAVE's save has loaded: the play since then stays" "again switch ./.save-applied" "$(early switch x "" "" yes | paste -sd' ')"
 eq "worlds: SAVE empty clears the marker" 1 "$(grep -c '^    rm -f /data/.save-applied$' "$srv")"
 eq "worlds: a SAVE that cannot load stops the start" 1 "$(grep -cF '((save_rc != 2)) || die' "$srv")"
 eq "worlds: SAVE once comes before the 1.0 SAVE" yes "$(before 'elif [[ -n "$save_stem" ]]; then' 'elif [[ -n "${SAVE:-}" && "$worlds" == off ]]; then')"
@@ -951,9 +955,14 @@ eq "worlds: the early HUP is not reset later" 0 "$(grep -c '^restart_for=""$' <(
 eq "worlds: the wait loop sees an early request" 1 "$(grep -c '^while \[\[ -z "\$restart_for" \]\]; do$' "$srv")"
 sw="$(sed -n '/^  switch)$/,/;;$/p' "$srv")"
 eq "worlds: switch branch ends the keeper, saves, then starts again" yes "$(awk '/keeper_end/ { k = NR } /save_and_stop/ { s = NR } /restart_self/ { e = NR } END { print (k && s && e && k < s && s < e) ? "yes" : "no" }' <<<"$sw")"
-eq "worlds: switch branch marks the status" 1 "$(grep -c 'login_status switching' <<<"$sw")"
+eq "worlds: switch branch marks the status" 1 "$(grep -c 'login_status_anew switching' <<<"$sw")"
 # The stop of a switch, a restart, an update and a rollback, run with stand-ins: a line in the log for every step, each
 # with the save's name where it matters, and the same steps in status.json for the page.
+# The page reads the status at any moment: it is replaced, never taken away first.
+echo '{"state":"server-starting","step":"server-start","step_since":1000}' >"$LOGIN_STATUS_FILE"
+( date() { [[ -f "$LOGIN_STATUS_FILE" ]] || echo "the status is missing" >&2; command date "$@"; }; login_status_anew server-loading x ) 2>"$tmp/anew"
+eq "status: a new time for the same step, without a moment without the file" "server-loading yes  0" \
+  "$(field state) $([[ "$(field step_since)" -gt 1000 ]] && echo yes) $(cat "$tmp/anew") $(grep -cE 'rm [^;]*LOGIN_STATUS_FILE' "$srv")"
 eq "load_text" "golden-lantern (_lastexit_, 130 MB)|x (1.2 GB)|x (40 kB)|x (_autosave_0)|x" \
   "$(load_text golden-lantern _lastexit_ 130200300)|$(load_text x x 1234567890)|$(load_text "" x 40000)|$(load_text x _autosave_0 "")|$(load_text x "" "")"
 stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the log lines and "STATUS state|detail"
@@ -1385,16 +1394,16 @@ again="$(plan_json none "x" 1.0.0.1 0.9.28 0.9.28 false)"
 again_case() { printf '%s\n' "$again" >"$U/plan.json"; : >"$U/calls"
   U="$U" PATH="$ubin:$PATH" bash -c 'set -euo pipefail; source "$1"; source "$2"; source "$3"; LOGIN_STATUS_FILE="$U/status.json"; STEAM_DIR="$U/steam"
     game="$U/gamelog" DSP_WORLD=w1 LOAD_LAST="$U/last" load_started=""; mkdir -p "$game/BepInEx"; setup_page_start() { :; }
-    hangs() { load_started=$(($(date +%s) - $1)); echo "${2:-}" >"$game/BepInEx/LogOutput.log"; }
+    PLAYER_LOG="$game/player.log"
+    hangs() { local now; now="$(date +%s)"; load_started=$((now - $1)); echo "${2:-}" >"$game/BepInEx/LogOutput.log"; : >"$PLAYER_LOG"  # SECONDS [LOG] [SINCE THE LAST LINE] [THE SAME IN player.log]
+      touch -d "@$((now - ${3:-$1}))" "$game/BepInEx/LogOutput.log"; touch -d "@$((now - ${4:-$1}))" "$PLAYER_LOG"; }
     eval "$4"' _ "$here/../bin/lib.sh" "$here/../bin/firstrun.sh" "$here/../bin/update.sh" "$1" 2>&1 | sed 's/^\[[0-9:]*\] //' || true; cat "$U/calls"; }
 again_case 'update_unfinished; update_on_start; update_pending_fits' >/dev/null
 eq "restarted before the first load: still watched, and it knows what to go back to" "true 0.9.28 0.9.27" "$(field mods_changed) $(field nebula) $(field from_nebula)"
-out="$(again_case 'hangs 20; update_stopped; update_unfinished; echo "rolled back: ${DSP_ROLLED_BACK:-no}"')"
-eq "stopped early: nothing is rolled back" "rolled back: no||true" "$(paste -sd'|' <<<"$out")|$(field hung)|$(field mods_changed)"
-out="$(again_case 'hangs 400 "[Info] Starting dedicated server, loading save"; update_stopped; update_unfinished; echo "rolled back: ${DSP_ROLLED_BACK:-no}"')"
-eq "stopped while a save loads, and nobody knows how long it takes: nothing is rolled back" "rolled back: no" "$(paste -sd'|' <<<"$out")"
-out="$(again_case 'hangs 400; update_stopped')"
-eq "stopped while it hung: noted for the next start" "Updates: the first load after the update hung; the next start goes back to the game and the mods from before|true|nebula-NebulaMultiplayerMod" "$(paste -sd'|' <<<"$out")|$(field hung)|$(field mods)"
+out="$(again_case 'update_unfinished; echo "rolled back: ${DSP_ROLLED_BACK:-no}"')"
+eq "stopped before it was judged: nothing is rolled back" "rolled back: no||true" "$(paste -sd'|' <<<"$out")|$(field hung)|$(field mods_changed)"
+again_case 'update_mark hung true' >/dev/null  # as update_watch does, and then the container was killed
+eq "a load that hung is noted with its mods" "true|nebula-NebulaMultiplayerMod" "$(field hung)|$(field mods)"
 cp "$U/pending" "$U/hung"
 out="$(again_case 'update_unfinished; echo "rolled back: ${DSP_ROLLED_BACK:-no}"; update_unfinished')"
 eq "the next start goes back, once" "Nebula 0.9.28 did not load with game 1.0.0.1; went back to game 1.0.0.1 with Nebula 0.9.27. The next Nebula release is tried by itself.|rolled back: 1|CALL dsp-mods rollback|no" \
@@ -1402,39 +1411,40 @@ eq "the next start goes back, once" "Nebula 0.9.28 did not load with game 1.0.0.
 eq "... and the pair may try once more after a day" "1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod" "$(last_bad)"
 cp "$U/hung" "$U/pending"; echo nebula-NebulaMultiplayerMod-0.9.28 >"$U/mods/profile.lock"
 again_case 'update_unfinished' >/dev/null
-eq "hung a second time: not tried again" "1 1.0.0.1/0.9.28 for good nebula-NebulaMultiplayerMod" "$(last_bad)"
+eq "hung a second time: may try once more after a day, too" "1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod" "$(last_bad)"
 cp "$U/hung" "$U/pending"  # the mods are the old ones by now
 eq "hung, but other mods are there now: nothing to roll back" "|no" "$(again_case 'update_unfinished; update_pending_fits || rm -f "$UPDATE_PENDING"')|$([[ -e "$U/pending" ]] && echo yes || echo no)"
 # A kill in the middle of a rollback: the mark is there, the record and the mods may be done or not.
 rm -f "$U/record.json"; sed 's/"hung": "true"/"undo": "crash"/' "$U/hung" >"$U/pending"
 eq "a rollback cut short is finished" "CALL dsp-mods rollback|1 1.0.0.1/0.9.28 crash nebula-NebulaMultiplayerMod|no" "$(again_case 'update_unfinished' | grep CALL)|$(last_bad)|$([[ -e "$U/pending" ]] && echo yes || echo no)"
-# What counts as hung: PENDING WHEN SECONDS LOG LAST_GOOD_LOAD [TIME-OUT]
+# What counts as hung: PENDING SECONDS LOG LAST_GOOD_LOAD [TIME-OUT] [SINCE THE LAST LINE] [THE SAME IN player.log]
 hung() {
-  printf '#!/usr/bin/env bash\necho "%s"\n' "${6:-30}" >"$ubin/dsp-backup"
-  if [[ -n "$5" ]]; then printf '{"world":"w1","seconds":%s}\n' "$5" >"$U/last"; else rm -f "$U/last"; fi
+  printf '#!/usr/bin/env bash\necho "%s"\n' "${5:-30}" >"$ubin/dsp-backup"
+  if [[ -n "$4" ]]; then printf '{"world":"w1","seconds":%s}\n' "$4" >"$U/last"; else rm -f "$U/last"; fi
   printf '{"game_changed":%s,"mods_changed":false,"game":"1","nebula":"1"}\n' "$1" >"$U/pending"
-  again_case "hangs $3 '$4'; update_hung $2 && echo hung || echo no" | head -n 1
+  again_case "hangs $2 '$3' ${6:-$2} ${7:-$2}; update_hung && echo hung || echo no" | head -n 1
 }
 saving="Starting dedicated server, loading save"
-eq "hung: the save is not even begun, live and at a stop" "no hung no hung" "$(hung true live 590 "" "") $(hung true live 605 "" "") $(hung true stop 290 "" "") $(hung true stop 305 "" "")"
-eq "hung: a huge save with no earlier load is never judged" "no no" "$(hung true live 90000 "$saving" "") $(hung true stop 90000 "$saving" "")"
-eq "hung: a huge save that took 20 minutes before" "no no hung" "$(hung true live 3500 "$saving" 1200) $(hung true stop 3500 "$saving" 1200) $(hung true live 3700 "$saving" 1200)"
-eq "hung: a small save waits for the time-out of the settings, at a stop for 5 minutes" "no hung no hung" "$(hung true live 1700 "$saving" 40) $(hung true live 1900 "$saving" 40) $(hung true stop 200 "$saving" 40) $(hung true stop 305 "$saving" 40)"
-eq "hung: no time-out in the settings" "no" "$(hung true live 9000 "$saving" 40 0)"
-eq "hung: nothing changed, so there is nothing to go back to" "no no" "$(hung false live 9000 "" "") $(hung false stop 9000 "" "")"
+eq "hung: the save is not even begun, and not a line for 10 minutes" "no hung" "$(hung true 590 "" "") $(hung true 605 "" "")"
+eq "hung: a slow start that still writes to one of the logs goes on" "no no hung" "$(hung true 1500 "" "" 30 20) $(hung true 1500 "" "" 30 1500 20) $(hung true 1500 "" "" 30 605 700)"
+eq "hung: not begun after half an hour, whatever the logs do" "hung" "$(hung true 1805 "" "" 30 2 2)"
+eq "hung: a huge save with no earlier load is never judged" "no" "$(hung true 90000 "$saving" "")"
+eq "hung: a huge save that took 20 minutes before" "no hung" "$(hung true 3500 "$saving" 1200) $(hung true 3700 "$saving" 1200)"
+eq "hung: a small save waits for the time-out of the settings" "no no hung" "$(hung true 310 "$saving" 95) $(hung true 1700 "$saving" 40) $(hung true 1900 "$saving" 40)"
+eq "hung: no time-out in the settings" "no" "$(hung true 9000 "$saving" 40 0)"
+eq "hung: nothing changed, so there is nothing to go back to" "no" "$(hung false 9000 "" "")"
 # The watch sees it, and server.sh goes back the same way.
 rm -f "$tmp/usr2"; printf '{"game_changed":true,"mods_changed":true,"game":"1","nebula":"1"}\n' >"$U/pending"
 sleep 30 & gpid=$!
 ( trap 'echo got-usr2 >"$tmp/usr2"; exit 0' USR2; command sleep 20 & wait ) & spid=$!
 command sleep 0.2
-out="$( (UPDATE_PENDING="$U/pending"; sleep() { command sleep 0.02; }; update_hung() { [[ "$1" == live ]]; }; : >"$U/empty"; update_watch "$gpid" "$U/empty" "$spid") | sed 's/^\[[0-9:]*\] //')"
+out="$( (UPDATE_PENDING="$U/pending"; sleep() { command sleep 0.02; }; update_hung() { return 0; }; : >"$U/empty"; update_watch "$gpid" "$U/empty" "$spid") | sed 's/^\[[0-9:]*\] //')"
 wait "$spid" 2>/dev/null || true
 eq "watch: a load that hangs -> SIGUSR2" "Updates: the first load after the update hangs|true|got-usr2" "$out|$(field hung)|$(cat "$tmp/usr2" 2>/dev/null)"
 kill "$gpid" 2>/dev/null; wait "$gpid" 2>/dev/null || true
 eq "server.sh: an unfinished rollback comes before the setup looks at the mods" yes "$(before 'then update_unfinished; fi' '  first_run')"
 eq "server.sh: the watch is dropped without updates or setup, or when other versions start" "1 1" \
   "$(grep -A1 -F 'elif [[ "$setup" == off || "$update" == off || "${mods_rebuilt:-false}" == true ]]; then' "$srv" | grep -c '^  rm -f "$UPDATE_PENDING"$') $(grep -cF 'if [[ -f "$UPDATE_PENDING" ]] && ! update_pending_fits; then rm -f "$UPDATE_PENDING"; fi' "$srv")"
-eq "server.sh: every stop before the load looks for a hung update" 1 "$(sed -n '/^stop_begin() {$/,/^}$/p' "$srv" | grep -cF '! game_loaded; then update_stopped')"
 upd_env
 # A mod the user added ends the game while it loads. first_run builds the mods with it, that first load is watched, the
 # rollback puts the old mods back, and the next starts run with those until the list changes. The real plan().

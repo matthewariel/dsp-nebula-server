@@ -34,6 +34,7 @@ name, because the registry does, and is deleted with the rest.
 Environment: WINEPREFIX (/steam/prefix), SETUP, DSP_STEAM_REQUEST (/tmp/dsp-steam-request), DSP_BACKUP_LIB, and what dsp-backup
 needs to find the server and count its players.
 """
+import contextlib
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -300,6 +301,17 @@ class Account:
 
     # -- the request
 
+    @contextlib.contextmanager
+    def locked(self):
+        """One at a time. "loaded" runs beside server.sh, which may start again and apply a request at that moment, and a
+        button may be pressed while "loaded" deletes the old sign-in. Before the first start there is no prefix, and nothing to guard."""
+        if not self.prefix.is_dir():
+            yield
+            return
+        with open(self.prefix / ".dsp-sign-in.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def request(self):
         """The action in the request file, or ""."""
         try:
@@ -354,15 +366,15 @@ def main(argv):
         elif args == ["phase"]:
             text = s.phase()
         elif args in (["signed"], ["loaded"]) or (args[:1] == ["apply"] and args[1:] in ([], ["switch"], ["keep-old"])):
-            # One at a time: "loaded" runs beside server.sh, which may start again and apply a request at that moment.
-            with open(s.prefix / ".dsp-sign-in.lock", "w") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with s.locked():
                 getattr(s, args[0])(*args[1:])
         elif args == ["switch"]:
-            r = s.ask("switch", by, "--force" in argv)
+            with s.locked():
+                r = s.ask("switch", by, "--force" in argv)
             text = "The server saves and stops, then the sign-in page opens. `dsp-steam keep-old` brings the old account back."
         elif args == ["keep-old"]:
-            r, text = s.ask("keep-old", by, "--force" in argv), "Bringing the old account back"
+            with s.locked():
+                r, text = s.ask("keep-old", by, "--force" in argv), "Bringing the old account back"
         else:
             print(__doc__, file=sys.stderr)
             return 2
