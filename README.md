@@ -223,7 +223,7 @@ While a save is being loaded, or waits for the players to leave, a line at the t
 happens now and for how long, or what it waits for, with *Load now* and *Cancel*. On the *Server* tab the list of steps does that during the load.
 
 The header shows the address, the game port (*Settings > Game > Game port*), how long the game has run and when the next backup is due on the
-left; on the right the image version (*dsp-nebula 1.2.0*), the Nebula and game versions, and the status:
+left; on the right the image version (*dsp-nebula 1.2.1*), the Nebula and game versions, and the status:
 *Running*, *Starting*, *Switching*, *Stopping*, *Needs attention* or *Stopped*. The page brings its own fonts and loads
 nothing from the internet.
 
@@ -1003,7 +1003,7 @@ The version is about the image itself: the game, Nebula and the mods update at r
 you have to do anything, is in its notes.
 
 `latest` (the default, also in the Unraid template) follows the newest release. To stay on one version, set the image tag to
-it, such as `1.2.0`. `1.2` and `1` follow the newest release whose number starts that way. A tag older than what you run is a
+it, such as `1.2.1`. `1.2` and `1` follow the newest release whose number starts that way. A tag older than what you run is a
 step back: read *Going back to 1.0.0* under [Saves](#saves) first.
 
 The notes of each release on [GitHub](https://github.com/matthewariel/dsp-nebula-server/releases) start with the

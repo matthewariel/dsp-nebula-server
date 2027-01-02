@@ -29,7 +29,7 @@ OUT = Path(os.environ.get("OUT") or ROOT / "docs" / "screenshots")
 # another size would be shown squeezed, another name not at all. tests/test-repo.sh checks both.
 SIZE = (1280, 900)
 LIMIT = 300_000
-VERSION = "1.2.0"                     # the release in the page's header
+VERSION = "1.2.1"                     # the release in the page's header
 EVENING = "2026-12-19T20:41:00Z"      # with the time zone UTC: 8:41 PM on a Saturday
 # The demo's own parts go, and the page's own list of steps, which the demo hides, is back.
 CSS = "#demo-bar, #demo-foot, #demo-steam, .demo-hint { display: none !important; } #setup-view .steps { display: block !important; }"
@@ -87,7 +87,7 @@ def cores(page):
 # and the picture scaled down to it, so that it ends between two parts of the page and not in one. It is a width, or the
 # first and the last part of the page to show ("" = from the top of the page): the width is then measured, see measured().
 PICTURES = {
-    "setup": ("first-start", "", 1536, setup),
+    "setup": ("first-start", "", 1552, setup),
     "server": ("evening", "server", 1472, evening),
     "saves": ("evening", "saves", 1666, evening),
     "backups": ("evening", "backups", ("#tab-backups > .row-head", "#tab-backups > .backups"), evening),
