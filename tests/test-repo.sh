@@ -295,6 +295,10 @@ check "README: Without the WebUI" 'grep -qF "### Without the WebUI" README.md &&
 hl=docker-compose.headless.yml
 check "headless: the image, WEBUI off and ENV_WINS on" 'grep -qF "image: $image:latest" $hl && grep -qE "^      WEBUI: \"off\" " $hl && grep -qE "^      ENV_WINS: \"on\" " $hl'
 check "headless: ports, stop time and init as in docker-compose.yml" '[[ "$(grep -E "^    (init|restart|stop_grace_period|container_name)|^      - \"" docker-compose.yml | sed "s/ *#.*//")" == "$(grep -E "^    (init|restart|stop_grace_period|container_name)|^      - \"" $hl | sed "s/ *#.*//")" ]]'
+win=docker-compose.windows.yml
+check "windows: image, ports, stop time and init as in docker-compose.yml" '[[ "$(grep -E "^    (image|init|restart|stop_grace_period|container_name)|^      - \"" docker-compose.yml | sed "s/ *#.*//")" == "$(grep -E "^    (image|init|restart|stop_grace_period|container_name)|^      - \"" $win | sed "s/ *#.*//")" ]]'
+check "windows: PUID, PGID, LOGIN_URL and WEBUI as in docker-compose.yml" '[[ "$(grep -E "^      [A-Z_]+:" docker-compose.yml | sed "s/ *#.*//")" == "$(grep -E "^      [A-Z_]+:" $win | sed "s/ *#.*//")" ]]'
+check "windows: a volume with a fixed name, or the saves seem gone in another folder" 'grep -qE "^      - data:/appdata " $win && grep -qE "^    name: dsp-nebula " $win'
 check "headless: the join password is a secret, never in the file" 'grep -qF "JOIN_PASSWORD_FILE: /run/secrets/join_password" $hl && ! grep -qE "^ *(JOIN|COMMANDS)_PASSWORD:" $hl'
 check "headless and README: how to change the password in the file" 'grep -qF "up -d --force-recreate" $hl && grep -qF "docker-compose.headless.yml up -d --force-recreate" README.md'
 check "headless and README: a \$ in a password, and BACKUP_KEEP with an existing server" 'grep -qF "write \$ as \$\$" $hl && grep -qF "write each \`\$\` as \`\$\$\`" README.md && grep -qF "Check BACKUP_KEEP below first" $hl && grep -qF "**Already have a server?**" README.md'
@@ -561,6 +565,9 @@ check "index.html has no inline event handlers" '! grep -qiE " on[a-z]+=" web/in
 check "the page never sets innerHTML" '! grep -qF "innerHTML" web/app.js web/views.js'
 check "app.js loads tracker.js and views.js" 'grep -q "from '"'"'./tracker.js'"'"'" web/app.js && grep -q "from '"'"'./views.js'"'"'" web/app.js'
 check "app.js loads noVNC only when needed" 'grep -qF "import('"'"'./core/rfb.js'"'"')" web/app.js && ! grep -qE "^import .*core/rfb" web/app.js'
+for f in tests/install/*.py tests/install/unraid/*.py; do check "python syntax $f" 'python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"'; done
+check "install tests: every planted mistake still fits" 'python3 tests/install/prove.py --fits'
+check "install tests: the template of each older release, as it was" 'for v in 1.0.0 1.1.0 1.2.0; do git rev-parse -q --verify "v$v^{commit}" >/dev/null || continue; git show "v$v:templates/dyson-sphere-program-nebula.xml" | cmp -s - "tests/install/forms/$v.xml" || exit 1; done'
 if command -v node >/dev/null; then
   for f in app tracker views; do cp "web/$f.js" "$tmp/$f.mjs"; done
   for f in "$tmp/app.mjs" "$tmp/tracker.mjs" "$tmp/views.mjs" tests/test-tracker.mjs tests/test-views.mjs; do check "node --check ${f##*/}" 'node --check "$f"'; done

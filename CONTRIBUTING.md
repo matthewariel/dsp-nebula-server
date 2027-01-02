@@ -87,7 +87,16 @@ python3 tests/test_demo.py
 python3 tests/torture_backup.py
 ```
 
-The last one tries for one minute to make `bin/dsp-backup` lose a backup or a save: random scenarios, several at once,
+How people install and update the server is tested with a built image. It needs Docker, 3 GB of memory for each of `--jobs` and about 20 GB of
+disk space, and the first run downloads the older releases:
+
+```
+scripts/build.sh dsp-nebula-server:test
+python3 tests/install/run.py --image dsp-nebula-server:test --jobs 2     # --list names the checks, --only NAME runs one
+python3 tests/install/run.py --clean                                     # remove the images it keeps for the next run
+```
+
+`torture_backup.py` tries for one minute to make `bin/dsp-backup` lose a backup or a save: random scenarios, several at once,
 with small made-up saves in a temporary folder. Commands are killed halfway, the disk fills up, files are damaged and
 two things happen at the same time; after each step it checks that every backup and every save is still there and whole.
 Each scenario has a number. When one fails, the line it prints runs that scenario again, and its folder is kept

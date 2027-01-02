@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stands where Unraid has its docker program. Writes every "create" and "run" down, one argument on each line, then does it.
+case $1 in
+  create | run) { for word in "$@"; do printf '%s\n' "$word"; done; } > /pretend/last-command ;;
+esac
+exec /usr/local/bin/docker "$@"

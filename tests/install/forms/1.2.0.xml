@@ -1,0 +1,39 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>dsp-nebula</Name>
+  <Repository>ghcr.io/matthewariel/dsp-nebula-server:latest</Repository>
+  <Registry>https://github.com/matthewariel/dsp-nebula-server/pkgs/container/dsp-nebula-server</Registry>
+  <Network>bridge</Network>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://forums.unraid.net/topic/201684-support-dsp-nebula-server-dyson-sphere-program-dedicated-multiplayer-server/</Support>
+  <Project>https://github.com/matthewariel/dsp-nebula-server</Project>
+  <ReadMe>https://github.com/matthewariel/dsp-nebula-server#readme</ReadMe>
+  <TemplateURL>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/templates/dyson-sphere-program-nebula.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/assets/icon.png</Icon>
+  <License>GPL-3.0-or-later</License>
+  <Category>GameServers:</Category>
+  <ExtraSearchTerms>dyson sphere program dsp nebula multiplayer dedicated server</ExtraSearchTerms>
+  <Overview>Dyson Sphere Program (DSP) dedicated server with the Nebula multiplayer mod: it takes the heavy factory simulation off your gaming PC, even if you play solo, and friends can join a galaxy that's always up. A built-in WebUI manages saves, backups, settings and updates; try the demo at https://matthewariel.github.io/dsp-nebula-server/demo/ first if you like. You need a Steam account that owns the game (you sign in once, in the WebUI) and memory to match your save, from 12 GB for a new game to 40-60 GB for a late one: see Memory in the README before you install.</Overview>
+  <Requires>A Steam account that owns Dyson Sphere Program, and memory to match your save: 12 GB for a new or small game, about 18 GB for a large one, 40-60 GB for a late-game save of 8 GB or more (README, Memory).</Requires>
+  <Date>2026-12-27</Date>
+  <Changes>What is new, and what an update asks of you if anything: https://github.com/matthewariel/dsp-nebula-server/releases. The notes start with the game and Nebula versions that were tested. latest follows the newest release. The dev tag is for testers, not for a live server.</Changes>
+  <!-- The WebUI: server status, saves, backups, settings, and the Steam sign-in whenever one is needed. -->
+  <WebUI>http://[IP]:[PORT:6080]/</WebUI>
+  <!-- init reaps Wine's child processes and passes the stop signal on. The 150 s stop timeout only applies to a plain
+       "docker stop": Unraid's Stop button and its shutdowns use the global Docker stop timeout instead, and a
+       shutdown is capped by Settings, Disk Settings, Shutdown time-out (see docs/how-it-works.md, Stop time-outs). -->
+  <ExtraParams>--init --stop-timeout=150</ExtraParams>
+
+  <!-- Only the core settings: the four shown below, and WebUI on/off, PUID and PGID under "Show more settings".
+       Everything else (updates, CPU cores, Steam, backups, mods, time-outs) is set in the
+       WebUI: its Settings and Backups tabs (README, Settings). -->
+  <Config Name="Game port" Target="8469" Default="8469" Mode="tcp" Description="Port players connect to; forward it on your router for players outside your network." Type="Port" Display="always" Required="true" Mask="false">8469</Config>
+  <Config Name="WebUI port" Target="6080" Default="8479" Mode="tcp" Description="The WebUI: server status, saves, backups, settings and the Steam sign-in. Plain HTTP: home network only." Type="Port" Display="always" Required="true" Mask="false">8479</Config>
+  <Config Name="Appdata" Target="/appdata" Default="/mnt/user/appdata/dsp-nebula" Mode="rw" Description="Everything the server keeps: the game, its settings and your saves (about 17 GB, more with big saves). Best on a fast SSD pool. For a first start of about 1 minute instead of 23, use the pool's own path, such as /mnt/cache/appdata/dsp-nebula with your pool's name in place of cache, when appdata is kept on that pool only (README, Storage)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/dsp-nebula</Config>
+  <Config Name="Backups" Target="/backups" Default="/mnt/user/appdata/dsp-nebula/backups" Mode="rw" Description="Where save backups go, one folder per save. Recommended: a share on the array, such as /mnt/user/backups/dsp-nebula. Late-game saves are several GB each, so a dozen backups can fill an SSD pool; and on the same disk they protect against mistakes, not against a failed disk." Type="Path" Display="always" Required="false" Mask="false">/mnt/user/appdata/dsp-nebula/backups</Config>
+
+  <Config Name="WebUI" Target="WEBUI" Default="on|off" Description="on: manage the server from your browser. off: headless, no WebUI once the server is set up; the Steam sign-in page still opens if Steam needs you again. It is switched here only, and changing it restarts the server, also to turn the WebUI back on." Type="Variable" Display="advanced" Required="false" Mask="false">on</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Description="User that owns the files. 99 is nobody on Unraid." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Description="Group that owns the files. 100 is users on Unraid." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+</Container>
