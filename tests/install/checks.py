@@ -380,6 +380,37 @@ def ended(box, needed):
     expect(box.docker("inspect", "-f", "{{.State.ExitCode}}", NAME).strip() != "0", f"{needed!r} counts as a clean end")
 
 
+@check("A server keeps running where only its own user may write, as on a network share, and where the read-only folder is one it does not use", unraid="one")
+def folders_of_the_user(rig):
+    # Root without these two rights is to other people's files what a network share with root_squash makes of it: anybody.
+    squashed = ["--cap-drop", "DAC_OVERRIDE", "--cap-drop", "FOWNER"]
+    with rig.box({LATEST: rig.image}) as box:
+        def start(*options, owner=1000, mode=755):
+            box.docker("rm", "-f", NAME, check=False)
+            box.sh("rm -rf /srv/a /srv/b; for d in steam game mods data backups; do mkdir -p /srv/a/$d /srv/b/$d; done;"
+                   f" chown -R {owner}:{owner} /srv/a /srv/b && chmod -R {mode} /srv/a /srv/b")
+            box.docker("run", "-d", "--name", NAME, "--init", *options, LATEST)
+
+        def runs(case):
+            def waiting():
+                expect(box.docker("inspect", "-f", "{{.State.Running}}", NAME).strip() == "true", f"{case} the server stops")
+                return "waiting-for-sign-in" in box.docker("exec", NAME, "/usr/local/bin/entrypoint.sh", "health", check=False)
+            wait_for(waiting, 180, f"the sign-in {case}")
+
+        start("-v", "/srv/a:/appdata", *squashed)
+        runs("with a folder that root may not write to")
+        expect("WARNING: PUID" not in box.log(NAME), "the log warns about a folder that the user can write to")
+        start("-v", "/srv/a:/appdata", owner=1234, mode=700)
+        runs("with a folder of another user")
+        belongs_to(box, "/srv/a/data", 1000, 1000)
+        start("-v", "/srv/b:/appdata:ro", *(part for name in ("steam", "game", "mods", "data", "backups") for part in ("-v", f"/srv/a/{name}:/{name}")))
+        runs("with a read-only /appdata beside four folders of their own")
+        # Nobody can help here, and the log names the folder and the owner before the first thing goes wrong.
+        start("-v", "/srv/a:/appdata", *squashed, owner=1234)
+        wait_for(lambda: "WARNING: PUID 1000 and PGID 1000 may not write to /appdata/data, and the server has to." in box.log(NAME), 30, "a warning about folders that the user may not write to")
+        expect("is read-only" not in box.log(NAME), "a folder of another user counts as read-only")
+
+
 def pretend_curl(box):
     box.write("/usr/local/bin/curl", compose.CURL.replace("@PROJECT@", "matthewariel/dsp-nebula-server"))
     box.sh("chmod +x /usr/local/bin/curl")

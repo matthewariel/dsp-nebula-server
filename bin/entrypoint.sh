@@ -62,11 +62,17 @@ if [[ "$(id -u)" == 0 ]]; then
     echo "ERROR: PUID is '${PUID:-}' and PGID is '${PGID:-}'. Both must be numbers above 0: 99 and 100 on Unraid, elsewhere what \`id -u\` and \`id -g\` show. Correct them in the container's settings, then start it again." >&2
     exit 1
   fi
-  for d in /appdata /data /steam; do
-    [[ -d "$d" && ! -w "$d/." && "$mode" =~ ^(server|steam-login)$ ]] || continue
-    echo "ERROR: The folder mounted at $d is read-only, and the server has to write there. Mount it writable (Unraid: Edit, then Edit beside the path, Access Mode: Read/Write), then start the container again." >&2
-    exit 1
-  done
+  # The server always writes to /data and /steam. Only a mount that is read-only by itself ends the start here. That root
+  # may not write says nothing: on a network share (NFS with root_squash), or without the right DAC_OVERRIDE, only PUID may.
+  if [[ "$mode" =~ ^(server|steam-login)$ ]]; then
+    for d in /data /steam; do
+      at="$d"
+      if [[ -d /appdata ]] && ! mountpoint -q "$d"; then at=/appdata; if [[ -d "/appdata$d" ]]; then d="/appdata$d"; else d=/appdata; fi; fi
+      [[ "$(findmnt -n -o OPTIONS --target "$d" 2>/dev/null)" =~ ^ro(,|$) ]] || continue
+      echo "ERROR: The folder mounted at $at is read-only, and the server has to write there. Mount it writable (Unraid: Edit, then Edit beside the path, Access Mode: Read/Write), then start the container again." >&2
+      exit 1
+    done
+  fi
   [[ "$(id -g dsp)" == "$PGID" ]] || groupmod -o -g "$PGID" dsp
   [[ "$(id -u dsp)" == "$PUID" ]] || usermod -o -u "$PUID" dsp
   chown "$PUID:$PGID" /home/dsp
@@ -92,6 +98,12 @@ if [[ "$(id -u)" == 0 ]]; then
   done
   # A Backups volume may be a share with other files in it: only the folder itself is given to the user.
   if [[ -d /backups && -w /backups/. && "$(stat -c %u:%g /backups/.)" != "$PUID:$PGID" ]]; then chown "$PUID:$PGID" /backups/.; fi
+  # Asked as the user the server runs as. The answer can be wrong on a network share, so this only warns.
+  if [[ "$mode" =~ ^(server|steam-login)$ ]]; then
+    for d in /data /steam; do
+      setpriv --reuid "$PUID" --regid "$PGID" --init-groups test -w "$d/." || echo "WARNING: PUID $PUID and PGID $PGID may not write to $(readlink -f "$d"), and the server has to. If it does not start, give that folder to this user and group, or set PUID and PGID to its owner." >&2
+    done
+  fi
   # Written again below by the dsp user, whose id may differ from the last start's. The setup page's status is from
   # the last start too (a restarted container keeps /tmp): without this, the health check would read it. And a request
   # made in the first seconds would signal the number in dsp-server.pid, which this start's server has not claimed yet.

@@ -24,6 +24,9 @@ Two ways to mount them:
 - Four volumes, one per path. A path that has a volume of its own stays as it is, so both can be mixed.
 
 The container starts as root only to give the folders to `PUID:PGID`, then runs everything as that user.
+It refuses to start only where the mount of `/data` or `/steam` (or of `/appdata`, when they are in it) is read-only by its options.
+Where root may not write (NFS with `root_squash`, `--cap-drop DAC_OVERRIDE`) the user often may, so a folder that the user
+cannot write to either gives a warning and nothing more.
 
 ## First run (`bin/firstrun.sh`)
 

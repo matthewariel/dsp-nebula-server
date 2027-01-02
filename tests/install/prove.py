@@ -43,7 +43,9 @@ FAULTS = [
     ("the volume has no fixed name", "windows-file", "", WIN, "    name: dsp-nebula ", "    labels: [dsp-nebula] "),
     ("the wrong PUID is taken as it is", "mistakes", "", ENTRY, '"${PUID:-}" =~ ^[1-9][0-9]*$ &&', '"${PUID:-}" =~ ^[0-9]*$ &&'),
     ("nobody hears that there can be no backups", "mistakes", "no backups can be made", ENTRY, "! -w /backups/. ]]; then\n  log", "! -w /backups/. ]]; then\n  : log"),
-    ("a read-only folder gives only mkdir's own words", "mistakes", "mounted at /appdata is read-only", ENTRY, "for d in /appdata /data /steam; do\n    [[ -d", "for d in /data /steam; do\n    [[ -d"),
+    ("a read-only folder gives only mkdir's own words", "mistakes", "mounted at /appdata is read-only", ENTRY, '--target "$d" 2>/dev/null)" =~ ^ro(,|$)', '--target "$d" 2>/dev/null)" =~ ^r-only$'),
+    ("a folder that only the user may write to counts as read-only", "folders-of-the-user", "the server stops", ENTRY, '[[ "$(findmnt -n -o OPTIONS --target "$d" 2>/dev/null)" =~ ^ro(,|$) ]] ||', '[[ ! -w "$d/." ]] ||'),
+    ("nobody hears that the user may not write", "folders-of-the-user", "a warning about folders", ENTRY, '--init-groups test -w "$d/." ||', '--init-groups true ||'),
 ]
 
 
