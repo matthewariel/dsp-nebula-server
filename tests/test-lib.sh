@@ -984,12 +984,15 @@ eq "load_text" "golden-lantern (_lastexit_, 130 MB)|x (1.2 GB)|x (40 kB)|x (_aut
   "$(load_text golden-lantern _lastexit_ 130200300)|$(load_text x x 1234567890)|$(load_text "" x 40000)|$(load_text x _autosave_0 "")|$(load_text x "" "")"
 stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the log lines and "STATUS state|detail"
   # LOG: the game's log, by default one that says the save is loaded. KIND ended: the game ended by itself.
+  # With STEM set, SAVE names a save that this start was to load; the last line then says what the next start loads.
   local d="$tmp/stop"; rm -rf "$d"; mkdir -p "$d/save" "$d/BepInEx"
   printf '%s\n' "${3-==== Game load completed ====}" >"$d/BepInEx/LogOutput.log"
   if [[ -n "${2:-}" ]]; then printf '%s\n' "$2" >"$d/.world-request.json"; fi
   ( set -euo pipefail
     LOGIN_STATUS_FILE="$d/status.json" DSP_WORLD=golden-lantern mode=other STOP_WAIT=5 saves="$d/save" game="$d" worlds=on load_refused_file="$d/refused" UPDATE_PENDING="$d/none" tail_pid="" save_stop_request="$d/none"
-    page_was_open=""; follow_pid=""; script_args=(); hold_pid=""
+    page_was_open=""; follow_pid=""; script_args=(); hold_pid=""; save_stem="${STEM:-}"; load_started=1; start_request="$d/start"
+    : >"$d/.save-applied"; update_rollback() { echo "back to the pair before"; }
+    stopped() { echo "STOPPED"; if [[ -n "${PICKED:-}" ]]; then echo '{"action": "switch", "to": "x"}' >"$d/.world-request.json"; fi; }
     sleep 60 & game_pid=$!
     if [[ "$1" == ended ]]; then kill "$game_pid"; wait "$game_pid" 2>/dev/null || true; rc=3; fi
     if [[ -n "${4:-}" ]]; then echo "$4" >"$load_refused_file"; fi
@@ -999,8 +1002,8 @@ stop_run() {  # stop_run KIND [REQUEST] [LOG]: the branch of KIND; prints the lo
     keeper_end() { :; }; follow_end() { :; }; wineserver() { :; }
     dsp-backup() { if [[ "$*" == *--refused ]]; then echo "CALL $*"; return 3; fi; }; needs_attention() { echo "ATTENTION $1"; exit 0; }
     steam_up=1; steam_running() { ((steam_up)); }; steam_shutdown() { steam_up=0; }
-    restart_self() { exit 0; }; rollback_restart() { exit 0; }
-    eval "$({ sed -n '/^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^dsv_whole() {$/,/^}$/p; /^AUTOSAVE_QUIET_S=/p; /^autosave_now() {$/,/^}$/p; /^autosave_wait() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^steam_refused() {$/,/^}$/p; /^stop_saving() /p' "$srv"
+    restart_self() { if [[ -n "${STEM:-}" ]]; then if [[ -f "$d/.save-applied" ]]; then echo "next: the newest save"; else echo "next: SAVE's save"; fi; fi; exit 0; }
+    eval "$({ sed -n '/^save_next_run() {$/,/^}$/p; /^rollback_restart() {$/,/^}$/p; /^stop_by=""/,/^stop_wait=""$/p; /^stop_begin() {$/,/^}$/p; /^stop_record() {$/,/^}$/p; /^exit_save_whole() {$/,/^}$/p; /^dsv_whole() {$/,/^}$/p; /^AUTOSAVE_QUIET_S=/p; /^autosave_now() {$/,/^}$/p; /^autosave_wait() {$/,/^}$/p; /^stop_end() /p; /^save_and_stop() {$/,/^}$/p; /^stop_wait_now() {$/,/^}$/p; /^stop_state=""$/p; /^stop_step() /p; /^end_game() {$/,/^}$/p; /^game_loaded() /p; /^steam_refused() {$/,/^}$/p; /^stop_saving() /p' "$srv"
              if [[ "$1" == ended ]]; then sed -n '/^log "Game process ended/,$p' "$srv"; else
                printf 'restart_for=%s\n' "$1"; sed -n '/^next_step="$restart_for"$/,/^esac$/p' "$srv"; fi; } | sed "s#/data/#$d/#g")" ) 2>&1
 }
@@ -1015,7 +1018,7 @@ eq "stop: a restart" "STATUS server-starting|Saving before the restart|Saves: sa
   "$(stop_run switch | paste -sd'|')"
 eq "stop: an update" "STATUS server-starting|Saving before the update|Saves: saving golden-lantern before the update...|${slow}${closing//%s/server-starting}WARNING: the save before the restart did not complete|Restarting the server to apply the update" \
   "$(stop_run update | paste -sd'|')"
-eq "stop: a rollback" "Nebula did not load with this game; ending the game|${closing//%s/server-starting}" "$(stop_run rollback | paste -sd'|')|"
+eq "stop: a rollback" "Nebula did not load with this game; ending the game|${closing//%s/server-starting}back to the pair before|" "$(stop_run rollback | paste -sd'|')|"
 eq "stop: status.json has state, detail and since" "server-starting|Closing Steam|True" \
   "$(python -c 'import json, sys, time; d = json.load(open(sys.argv[1])); print("%s|%s|%s" % (d["state"], d["detail"], abs(time.time() - d["since"]) < 60))' "$tmp/stop/status.json")"
 # The save had not loaded yet: nothing to save, and no word of a save that failed.
@@ -1024,6 +1027,12 @@ eq "stop: a switch during the load" "STATUS switching|Stopping the load|${early}
   "$(stop_run switch '{"action": "switch", "to": "personal-game-test1"}' "Loading" | paste -sd'|')"
 eq "stop: a restart during the load" "STATUS server-starting|Stopping the load|${early}${closing//%s/server-starting}Restarting the server for the new settings" \
   "$(stop_run switch "" "Loading" | paste -sd'|')"
+# SAVE's save had not loaded when the server starts again: the next start loads it, and not the newest one in its place.
+for kind in switch update save-stop rollback; do
+  eq "stop: $kind before SAVE's save has loaded: the next start loads it" "next: SAVE's save" "$(STEM=x stop_run "$kind" "" "Loading" | tail -n 1)"
+  eq "stop: $kind once SAVE's save has loaded: the play since then stays" "next: the newest save" "$(STEM=x stop_run "$kind" | tail -n 1)"
+done
+eq "stop: another save was picked while it was stopped: that one goes before SAVE" "next: the newest save" "$(STEM=x PICKED=1 stop_run save-stop "" "Loading" | tail -n 1)"
 # The game ended by itself. Before its save had loaded, the page shows the steps to the save before.
 steam="Closing Steam...|STATUS server-starting|Closing Steam|"
 eq "ended during the load: the page shows the steps" "Game process ended (exit 3)|${steam}Saves: restarting to switch back" \

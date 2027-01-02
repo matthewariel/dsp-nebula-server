@@ -784,6 +784,7 @@ rollback_restart() {
   # The page, when it was open for the update, shows what happened while the previous pair starts.
   if [[ -n "$page_was_open" ]] && declare -F setup_page_start >/dev/null; then setup_page_start; login_status rolled-back "$msg"; fi
   [[ -z "${DSP_ROLLED_BACK:-}" ]] || return 0
+  save_next_run
   DSP_ROLLED_BACK=1 DSP_UNATTENDED=1 DSP_RESTART=rollback SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@"
 }
 
@@ -810,6 +811,7 @@ case "$next_step" in
     keeper_end
     if save_and_stop; then stop_text="Saved and stopped"; else stop_text="Stopped, but the game was not saved"; fi
     stopped "$stop_text"
+    save_next_run     # only now: another save may have been picked while it was stopped, and that one goes first
     log "Starting the server again"
     # As a start of the container: somebody is at the page (a Steam sign-in may ask), and step_since starts anew.
     login_status_anew server-starting "Getting ready to start"
@@ -831,6 +833,7 @@ case "$next_step" in
     save_and_stop "before the update" || log "WARNING: the save before the restart did not complete"
     stop_end
     log "Restarting the server to apply the update"
+    save_next_run
     DSP_UNATTENDED=1 DSP_RESTART=update DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@" ;;
   switch)
@@ -849,6 +852,7 @@ case "$next_step" in
       save_and_stop "before the restart" || log "WARNING: the save before the restart did not complete"
       stop_end
       log "Restarting the server for the new settings"
+      save_next_run
       DSP_UNATTENDED=1 DSP_RESTART=restart DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
         SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@"
     fi
