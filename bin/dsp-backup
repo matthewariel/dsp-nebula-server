@@ -2697,6 +2697,29 @@ class Keeper:
                 backup = p.with_name(p.name[1:-len(".partial")])
                 if not backup.exists():
                     meta_path(backup).unlink(missing_ok=True)
+        self.clear_records()
+
+    def clear_records(self):
+        """The small records (.<name>.meta.json) of backups that are not there: a kill between a backup's record and its first
+        byte, or between a delete and its record's, leaves one. Only in the folder in use, only when nothing else there has
+        the backup's name in its own (one being written, moved or deleted), and only a day old: another process may be just
+        about to write the backup."""
+        for _, folder in save_folders(self.cfg.backup_root)[0]:
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                continue
+            for n in names:
+                m = META.fullmatch(n)
+                if not m or not NAME.match(m[1]) or any(m[1] in x for x in names if x != n):
+                    continue
+                try:
+                    backup = folder / m[1]
+                    if time.time() - (folder / n).stat().st_mtime > 86400 \
+                            and not any(os.path.lexists(p) for p in (backup, backup.with_name(f"{m[1]}.tar.zst"))):
+                        (folder / n).unlink()
+                except OSError:
+                    pass  # gone meanwhile, or not ours to delete: it takes no room worth a line in the log
 
     def step_backup(self):
         if not self.cfg.on or self.busy():

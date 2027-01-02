@@ -602,6 +602,37 @@ class Retention(Base):
         self.assertEqual({d.name: bk.meta_path(d / name).exists() for d in (self.backups / "main", self.backups / "other")},
                          {"main": False, "other": True})
 
+    def test_the_record_of_a_backup_that_is_not_there(self):
+        """A kill between a backup's record and its first byte, or between a delete and its record's, leaves one. It goes at a
+        start, once it is a day old and nothing there has that name."""
+        c = self.cfg(DSP_WORLD="main")
+        name = lambda n: f"2026-12-{n:02d}_10-00-00_hourly_x"
+        beside = {2: name(2), 3: f"{name(3)}.tar.zst", 4: f".{name(4)}.partial", 5: f".{name(5)}.tar.zst.12ab.moving",
+                  6: f".{name(6)}.deleting"}
+        for folder in ("main", "other", ""):
+            d = self.backups / folder
+            d.mkdir(exist_ok=True)
+            for n in range(1, 8):
+                bk.write_json(bk.meta_path(d / name(n)), {"order": n})
+                if n != 7:  # a backup that is just beginning
+                    os.utime(bk.meta_path(d / name(n)), (time.time() - 90000,) * 2)
+            for x in beside.values():
+                (d / x).write_bytes(b"x")
+            (d / ".my.meta.json").write_text("mine")
+            os.utime(d / ".my.meta.json", (1, 1))
+        with mock.patch.object(bk.shutil, "rmtree"), mock.patch.object(bk.time, "sleep"):
+            bk.Keeper(c).clear_records()
+        for folder in ("main", "other", ""):
+            left = sorted(p.name for p in (self.backups / folder).glob(".*.meta.json"))
+            self.assertEqual(left, [*(f".{name(n)}.meta.json" for n in range(2, 8)), ".my.meta.json"], folder)
+            self.assertTrue(all((self.backups / folder / x).exists() for x in beside.values()))
+        bk.meta_path(self.backups / "main" / name(2)).unlink()  # the keeper does it at its start
+        (self.backups / "main" / name(2)).unlink()
+        bk.write_json(bk.meta_path(self.backups / "main" / name(2)), {})
+        os.utime(bk.meta_path(self.backups / "main" / name(2)), (1, 1))
+        bk.Keeper(c).clear_partials()
+        self.assertFalse(bk.meta_path(self.backups / "main" / name(2)).exists())
+
     def test_entries_match_kind(self):
         self.make("2026-12-01_10-00-00_hourly_x", kind="dir")
         (self.backups / "2026-12-01_10-00-01_hourly_y.tar.zst").mkdir()  # a folder named like an archive
