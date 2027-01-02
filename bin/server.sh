@@ -54,13 +54,20 @@ if [[ "$(trap -p HUP)" != *restart_for* && -z "${DSP_HUP_RESET:-}" ]]; then
   DSP_HUP_RESET=1 SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@"
 fi
 unset DSP_HUP_RESET
+# save_next_run: before this script starts again. save-var noted SAVE's save as loaded; when it was not yet, the next run
+# loads it, or the newest save would run in its place. Not when another one was asked for, nor when RESTORE was carried out in this
+# run: its save goes first, and is the newest one then. Nor once it has loaded, or the play since then would be undone.
+save_next_run() {
+  if [[ -z "$save_stem" || -n "${restored:-}" || -f /data/.world-request.json ]]; then return 0; fi
+  # Before load_started is set, the log is the last start's.
+  if [[ -n "${load_started:-}" ]] && game_loaded; then return 0; fi
+  rm -f /data/.save-applied
+}
 # A switch or a restart asked for (SIGHUP) before the game runs: this script starts again, which carries it out.
 switch_early() {
   [[ "$restart_for" == switch ]] || return 0
   log "A switch or restart was requested; starting again to carry it out"
-  # save-var noted SAVE's save as loaded, and it was not yet: the next run loads it (unless another one was asked for, or
-  # RESTORE was carried out in this run: its save goes first, and is the newest one then).
-  if [[ -n "$save_stem" && -z "${restored:-}" && ! -f /data/.world-request.json ]]; then rm -f /data/.save-applied; fi
+  save_next_run
   rm -f /data/.restart-request.json  # done with this; the next run may wait again before `multiplayer apply` drops it
   DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" \
     restart_self "${script_args[@]}"
@@ -127,7 +134,7 @@ needs_attention() {
   wait "$pid" 2>/dev/null || true
   if [[ "${restart_for:-}" == switch ]]; then
     # The wait may have taken hours: step_since starts anew, or the page and the health check count them to this start.
-    DSP_NEEDS_ATTENTION=""; rm -f "$LOGIN_STATUS_FILE"; login_status server-starting "Getting ready to start"
+    DSP_NEEDS_ATTENTION=""; login_status_anew server-starting "Getting ready to start"
     DSP_NEEDS_ATTENTION="" DSP_UNATTENDED=1 DSP_RESTART=switch SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "${script_args[@]}"
   fi
@@ -208,6 +215,12 @@ start_display
 [[ -n "${DSP_SIGNED_IN_AGAIN:-}" ]] || storage_check
 # shellcheck source=update.sh
 source /usr/local/bin/update.sh
+# A rollback that was cut short (the field undo) is finished even when SETUP was turned off since: the mods may be back and the
+# game not, and an old Nebula does not load with a new game.
+if [[ "$setup" == off || "$update" == off ]] && [[ -f "$UPDATE_PENDING" && -n "$(json_get undo <"$UPDATE_PENDING")" ]]; then
+  if [[ -w "$GAME_DIR" ]]; then game_swap_recover "$GAME_DIR" "$(steam_game_dir)"; fi
+  update_unfinished
+fi
 if [[ "$setup" != off ]]; then
   # A game update cut short (a stop, a full disk) is finished or undone first, whatever AUTO_UPDATE says now:
   # otherwise the first run would take a half-moved game for a missing one.
@@ -394,7 +407,7 @@ log "Waiting for Steam ($([[ $steam_offline == 1 ]] && echo offline || echo onli
 if ! steam_wait_ready "$steam_wait" && ! steam_needs_login; then
   log "Steam did not finish signing in within $steam_wait s and does not ask for a sign-in either; closing it and starting it once more"
   # The time of the health check begins anew, or the second wait would be taken from the load of the save.
-  rm -f "$LOGIN_STATUS_FILE"; login_status server-starting "Starting Steam once more"
+  login_status_anew server-starting "Starting Steam once more"
   steam_again "${steam_args[@]}"
   steam_wait_ready "$steam_wait" || true
 fi
@@ -405,6 +418,7 @@ if ! steam_ready; then
       log "The saved Steam sign-in has expired."
       steam_shutdown
       : >"$SIGN_IN_MARK"
+      save_next_run
       # The setup page, when it is open, stays open across the restart of this script (same process).
       DSP_SIGNED_IN_AGAIN=1 SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@"
     fi
@@ -432,9 +446,9 @@ else
   loading="Creating the new game${DSP_WORLD:+ $DSP_WORLD}"
 fi
 load_started="$(date +%s)"
-# Also without the setup page: the WebUI shows it, and the health check gives the load its 30 minutes from here (the
-# file goes first, or they would count from the start of Steam).
-rm -f "$LOGIN_STATUS_FILE"; login_status server-loading "$loading"
+# Also without the setup page: the WebUI shows it, and the health check gives the load its 30 minutes from here (anew, or
+# they would count from the start of Steam).
+login_status_anew server-loading "$loading"
 log "wine DSPGAME.exe ${args[*]}"
 wine DSPGAME.exe "${args[@]}" >>/data/logs/game-wine.log 2>&1 &
 game_pid=$!
@@ -542,7 +556,6 @@ stop_begin() {
   stop_by="$1"
   stop_requested="${EPOCHREALTIME/,/.}"; stop_stage=""; stop_wait=""
   if game_loaded && { [[ "$1" == webui ]] || kill -0 "$game_pid" 2>/dev/null; }; then stop_record saving; fi
-  if [[ -f "$UPDATE_PENDING" ]] && ! game_loaded; then update_stopped || true; fi
 }
 # shellcheck disable=SC2329  # called from stop_begin and save_and_stop
 stop_record() {
@@ -790,13 +803,13 @@ case "$next_step" in
     stop_begin webui
     # A Start server from before this stop (pressed twice at the last start) must not undo it.
     rm -f "$save_stop_request" "$start_request"
-    stop_state=stopping; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the stop")"
+    stop_state=stopping; login_status_anew "$stop_state" "$(stop_saving "before the stop")"
     keeper_end
     if save_and_stop; then stop_text="Saved and stopped"; else stop_text="Stopped, but the game was not saved"; fi
     stopped "$stop_text"
     log "Starting the server again"
     # As a start of the container: somebody is at the page (a Steam sign-in may ask), and step_since starts anew.
-    rm -f "$LOGIN_STATUS_FILE"; login_status server-starting "Getting ready to start"
+    login_status_anew server-starting "Getting ready to start"
     DSP_UNATTENDED="" DSP_SIGNED_IN_AGAIN="" DSP_RESTART=start DSP_ROLLED_BACK="" SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
       SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "$@" ;;
   steam-account)
@@ -804,14 +817,14 @@ case "$next_step" in
     # the sign-in and shows the sign-in page. A switch or an update that waits is carried out by that start too.
     stop_begin restart
     keeper_end
-    stop_state=server-starting; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the Steam account changes")"
+    stop_state=server-starting; login_status_anew "$stop_state" "$(stop_saving "before the Steam account changes")"
     save_and_stop "before the Steam account changes" || log "WARNING: the save before the restart did not complete"
     stop_end
     DSP_ROLLED_BACK="" steam_account_restart ;;
   update)
     stop_begin update
     keeper_end
-    stop_state=server-starting; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the update")"
+    stop_state=server-starting; login_status_anew "$stop_state" "$(stop_saving "before the update")"
     save_and_stop "before the update" || log "WARNING: the save before the restart did not complete"
     stop_end
     log "Restarting the server to apply the update"
@@ -829,7 +842,7 @@ case "$next_step" in
     if [[ -f /data/.world-request.json ]]; then DSP_SWITCHING="$(json_get to </data/.world-request.json)"; fi
     export DSP_SWITCHING
     if [[ ! -f /data/.world-request.json ]]; then
-      stop_state=server-starting; rm -f "$LOGIN_STATUS_FILE"; stop_step "$(stop_saving "before the restart")"
+      stop_state=server-starting; login_status_anew "$stop_state" "$(stop_saving "before the restart")"
       save_and_stop "before the restart" || log "WARNING: the save before the restart did not complete"
       stop_end
       log "Restarting the server for the new settings"
@@ -838,7 +851,7 @@ case "$next_step" in
     fi
     stop_for=switch
     if [[ "$(json_get action </data/.world-request.json)" == restore ]]; then stop_for=restore; fi
-    stop_state=switching; rm -f "$LOGIN_STATUS_FILE"; login_status switching "$(stop_saving "before the $stop_for")"
+    stop_state=switching; login_status_anew switching "$(stop_saving "before the $stop_for")"
     save_and_stop "before the $stop_for${DSP_SWITCHING:+ to $DSP_SWITCHING}" || log "Saves: the save before the switch did not complete; the newest complete save goes along"
     stop_end
     log "Restarting the server to switch saves"

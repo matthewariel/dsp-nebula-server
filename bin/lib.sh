@@ -208,7 +208,7 @@ login_status() {
   for id in ${DSP_NOTICES:-}; do [[ "$id" =~ ^[a-z-]+$ ]] && notices+="${notices:+,}\"$id\""; done
   now="$(date +%s)"
   mkdir -p "${LOGIN_STATUS_FILE%/*}"
-  if [[ -f "$LOGIN_STATUS_FILE" ]]; then old="$(<"$LOGIN_STATUS_FILE")"; fi
+  if [[ -z "${STATUS_ANEW:-}" && -f "$LOGIN_STATUS_FILE" ]]; then old="$(<"$LOGIN_STATUS_FILE")"; fi
   # A failure belongs to the step that was under way.
   step="$(status_step "$state")" || step="$(sed -n 's/.*"step":"\([a-z-]*\)".*/\1/p' <<<"$old")"
   if [[ -n "$step" && "$old" == *"\"step\":\"$step\""* ]]; then begun="$(sed -n 's/.*"step_since":\([0-9]*\).*/\1/p' <<<"$old")"; fi
@@ -218,6 +218,9 @@ login_status() {
     "$(status_text "${DSP_NEEDS_ATTENTION:-}")" >"$LOGIN_STATUS_FILE.tmp"
   mv -f "$LOGIN_STATUS_FILE.tmp" "$LOGIN_STATUS_FILE"
 }
+# login_status_anew STATE [DETAIL]: the same, but step_since starts now although the step stays. The file is never missing for it:
+# the page and the health check may read it at any moment.
+login_status_anew() { STATUS_ANEW=1 login_status "$@"; }
 # notice_add ID: a note for the page (backup-space, steam-sign-in); its text lives in web/tracker.js.
 notice_add() {
   [[ " ${DSP_NOTICES:-} " == *" $1 "* ]] || DSP_NOTICES="${DSP_NOTICES:+$DSP_NOTICES }$1"
@@ -543,6 +546,7 @@ steam_account_asked() { [[ -f "$STEAM_REQUEST" ]] && declare -F restart_self >/d
 steam_account_restart() {
   steam_shutdown
   log "Steam account: starting again to change it"
+  save_next_run
   DSP_UNATTENDED="" DSP_SIGNED_IN_AGAIN="" DSP_RESTART=steam SETUP_PAGE_PID="${SETUP_PAGE_PID:-}" \
     SETUP_WEB_PID="${SETUP_WEB_PID:-}" restart_self "${script_args[@]}"
 }

@@ -368,12 +368,13 @@ for from `/mods/state.json`.
 
    `/data/.update-pending` stays until that pair has loaded, was rolled back, or another game or Nebula is installed, also
    when the container is restarted in between. A first load that *hangs* (`update_hung`) is rolled back as well: one that
-   has not begun to read the save after 10 minutes, or that takes three times as long as the last good load of the same
+   has not begun to read the save and has written nothing to either log for 10 minutes (or not begun after 30 minutes,
+   whatever it writes), or that takes three times as long as the last good load of the same
    save (`/data/.last-load`) and longer than *Save load time-out*. Without an earlier load of that save, a hang while it
-   is read is not recognized, because a huge save takes many minutes. Stopped or restarted while it hangs (5 minutes are
-   enough then), it gets the field `hung`, and the next start rolls back before it looks at the mods (`update_unfinished`).
-   Stopped earlier, it is only watched again. The first hang counts as `crash` (24 h), a second one of the same pair for
-   good. The rollback writes the field `undo` first, so one that was cut short is finished by the next start.
+   is read is not recognized, because a huge save takes many minutes. A hang is marked with the field `hung`, and when the container
+   ends before the rollback, the next start rolls back before it looks at the mods (`update_unfinished`). Stopped earlier, it is
+   only watched again. A hang counts as `crash` (24 h). The rollback writes the field `undo` first, so one that was cut
+   short is finished by the next start, also with `SETUP=off`.
 
 While the server runs, the keeper (`dsp-backup keeper`) runs the same check every `UPDATE_CHECK_HOURS` (the first one
 hour after the start; `UPDATE_CHECK_SECONDS` overrides it for tests). When it would update, it downloads the new mods

@@ -2730,6 +2730,29 @@ exec {shutil.which("rm")} "$@"
         self.assertNotIn("no whole save", line)
 
 
+class RollbackCutShort(WholeServer):
+    def test_finished_with_the_setup_off(self):
+        """Killed after the mods had gone back and before the game had, and then SETUP was turned off: the game goes back, too."""
+        game, mods, pending = self.b / "game", self.b / "mods", self.data / ".update-pending"
+        shutil.copy(ROOT / "bin" / "dsp-mods", self.b / "bin" / "dsp-mods")
+        for d, build in ((game, "2.0.0.0"), (game / ".previous", "1.0.0.0")):
+            (d / "Updates").mkdir(parents=True)
+            (d / "DSPGAME_Data").mkdir()
+            (d / "DSPGAME.exe").write_text("")
+            (d / "Updates" / "Versions.txt").write_text(f"{build},False,2027-01-01\n")
+        (mods / "managed.txt").write_text("nebula-NebulaMultiplayerMod\n")
+        (mods / "profile.lock").write_text("nebula-NebulaMultiplayerMod-0.9.27\n")
+        pending.write_text(json.dumps({"game_changed": True, "mods_changed": True, "game": "2.0.0.0", "nebula": "0.9.28", "from_game": "1.0.0.0",
+                                       "from_nebula": "0.9.27", "undo": "crash", "mods": "nebula-NebulaMultiplayerMod"}))
+        self.start()
+        self.boot()
+        self.assertEqual((game / "Updates" / "Versions.txt").read_text(), "1.0.0.0,False,2027-01-01\n")
+        self.assertFalse((game / ".previous").exists())
+        self.assertFalse(pending.exists())
+        self.assertIn("went back to game 1.0.0.0 with Nebula 0.9.27", self.output())
+        self.assertEqual(self.loads(), ["_autosave_0"])
+
+
 class SaveAndStop(WholeServer):
     wait_job = Actions.wait_job
 
@@ -3250,6 +3273,25 @@ class SteamFiles(unittest.TestCase):
                     shutil.rmtree(a.prefix)
             self.assertGreater(steps, 20, name)
 
+    def test_a_button_waits_while_the_old_one_is_deleted(self):
+        """Keep the old account, pressed while `dsp-steam loaded` deletes it: refused, not "ok" and a restart for nothing."""
+        a = self.account()
+        a.apply("switch")
+        self.sign_in(a)
+        env = {**os.environ, "WINEPREFIX": str(a.prefix), "DSP_STEAM_REQUEST": str(self.b / "asked"), "DSP_BACKUP_LIB": str(BACKUP),
+               "DSP_DATA": str(self.b / "data"), "DSP_SERVER_PIDFILE": str(self.b / "no-pid")}
+        with a.locked():                 # as `loaded` does
+            p = subprocess.Popen([sys.executable, str(STEAM), "keep-old", "--json"], env=env, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(p.stdout.close)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                p.wait(1.5)
+            self.assertTrue(a.loaded())
+        self.assertEqual(json.loads(p.communicate(timeout=20)[0])["error"], "refused")
+        # Before the first start there is no prefix: the same answer, and no error about a file.
+        env["WINEPREFIX"] = str(self.b / "none")
+        r = subprocess.run([sys.executable, str(STEAM), "switch", "--json"], env=env, stdout=subprocess.PIPE, text=True, timeout=20)
+        self.assertEqual(json.loads(r.stdout)["error"], "refused")
+
     def test_name(self):
         a = self.account()
         self.assertEqual(a.show(), {"signed_in": True, "name": "Old Name"})
@@ -3409,6 +3451,26 @@ esac
         self.assertFalse(self.old_folder())
         self.assertEqual(self.steam_starts(), ["oldlogin", "", "oldlogin"])
         self.no_names()
+
+    def test_save_from_the_template_survives_the_change(self):
+        """SAVE names a save in the Save folder, and the account is changed before it has loaded: it loads all the same, once."""
+        self.start()
+        self.boot()
+        self.post("/api/steam/switch", {})
+        self.until("waiting-for-sign-in")
+        self.kill()
+        for name in ("steam.pid", "window"):
+            (self.fake / name).unlink(missing_ok=True)
+        self.boot("waiting-for-sign-in", SAVE="_autosave_0")
+        self.assertEqual(self.post("/api/steam/keep-old", {})[0], 200)
+        self.until("server-running")
+        self.assertEqual(self.loads(), ["_autosave_0", "_autosave_0"])
+        # It has loaded: another change goes on with the exit save.
+        self.post("/api/steam/switch", {})
+        self.until("waiting-for-sign-in")
+        self.post("/api/steam/keep-old", {})
+        self.until("server-running")
+        self.assertEqual(self.loads()[2:], ["_lastexit_"])
 
     def test_the_new_account_does_not_own_the_game(self):
         self.start()
