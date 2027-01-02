@@ -407,13 +407,14 @@ running world only.
 | `saves/` | `DSP_WORLDS`; default `/appdata/saves`, else `/data/saves` (Compose with separate volumes) |
 | `saves/README.txt` | written at every start: which world runs, what goes where |
 | `saves/import/` (`done/`, `rejected/`) | drop zone; sources move to `done/` after an import, refused ones to `rejected/` with `<name>.why.txt` |
-| `saves/worlds/<id>/` | `world.json` (`id`, `name`, `created`, `source`, `last_played`), `<id>.dsv` + its other files while the world is not running, `previous/` (the Save folder's other files from its last good switch-out, one generation; `previous/failed-<time>/` what a load that failed left), `kept/` (other named saves, as 1.0's Save folder may hold; never deleted), `RUNNING.txt` on the running world; `previous.restore/` only while a restore over it runs |
+| `saves/worlds/<id>/` | `world.json` (`id`, `name`, `created`, `source`, `last_played`; `moving` while an import's originals still have to move to `done/`: {file: [size, mtime in ns]}, finished by the next import or start), `<id>.dsv` + its other files while the world is not running, `previous/` (the Save folder's other files from its last good switch-out, one generation; `previous/failed-<time>/` what a load that failed left), `kept/` (other named saves, as 1.0's Save folder may hold; never deleted), `RUNNING.txt` on the running world; `previous.restore/` only while a restore over it runs |
 | `saves/trash/<time>_<id>/` | deleted worlds, purged at a start after `TRASH_DAYS` (14) days |
 | `backups/<id>/` | that world's backups (the 1.0 ones stay in `backups/` and count as `legacy_world`'s, `main`, when they are older than `migrated_at`; newer ones there, or any on an install without a migration, belong to no known world: listed with world `""`, never pruned, restored only with `--new`) |
 | `data/.world-state.json` | `{active, since, previous, legacy_world, migrated_at, pending_load, switch_failed, needs_attention, retry}`; like the request, written to a temporary file that is fsynced, renamed over, and the folder fsynced |
 | `data/.world-request.json` | the pending request, `{action: switch, to, when: idle\|now, by, created}` or `{action: restore, backup, when}`; plus `journal` once `world apply` has begun (for a restore: `begun`) |
 | `data/.save-applied` | `{value, identity}`: SAVE applies once per value and file |
 | `data/.worlds.lock` | `flock`: every command that changes worlds takes it (10 s, then `busy`); `world apply` waits for it |
+| `data/.import.lock` | `flock`: held for a whole import, from the look at the files until the originals are in `done/`. A second import is `busy` after 10 s; a start waits for a running one (30 minutes at most), so it does not import the same files again. A killed import leaves it free |
 | `/tmp/dsp-server.pid` | `server.sh`'s pid (the same across its `exec`s); `world load --now` sends SIGHUP to it, only when `/proc/<pid>/cmdline` names `server.sh` |
 
 World id: `[a-z0-9][a-z0-9_-]{0,39}`, not `import`, `previous`, `trash`, `worlds`, `done`, `rejected`, `saves`,
@@ -438,6 +439,28 @@ own and never changes the file. When the game has loaded (`world loaded`, called
 `>> Creating new game (SEED, STARS, RESOURCES)` from the game's log goes into the world's `world.json`
 (`galaxy_seed`, `star_count`, `resource_multiplier`), so the WebUI shows the seed and the stars before the first autosave; after that
 the save's own header is read.
+
+**The mecha in an imported `.dsv`** (`carry_mecha`). The `.dsv` holds the mecha of whoever played at that PC. Nebula's
+`.server` holds those of the players who joined, and for the host an entry without one; a dedicated server hands out
+mechas from the `.server` alone. So the import reads the mecha in its own copy of the `.dsv` and writes it into its own
+copy of the `.server`; the originals go to `done/` as they came, and the other entries stay byte for byte.
+
+- *Finding it.* The file is searched in 4 MB pieces for the number that ends every mecha with the bag right behind it
+  (at most 2 GB and 60 s); then a player has to fit exactly between a start in the 8 MB before and the factories
+  behind. Exactly one fit counts. `MECHA_FORMATS` lists the known versions, each read in real saves: GameData patch
+  20 with Player 6 and Mecha 10 or 11 (game 0.10.32 and 0.10.33), patch 23 with Player 8 and Mecha 11 (0.10.35). A new
+  format goes in there only after it was read in real saves.
+- *The host's entry* is the last one in the file, because Nebula writes it last. It is filled when it holds no mecha, no
+  other entry with its key holds one (Nebula takes the first of those), and it stands on the same planet at the same
+  place as the player of the `.dsv` (`joins`). An entry with a mecha is never replaced. Nebula writes the host's
+  entry without one; loaded and saved again it has a bag of 4 slots, which counts as none too.
+- *Else*, and without a `.server`, the mecha goes into an entry of its own (`command`). Its key starts with `mecha`, and
+  Nebula's `/playerdata load mecha` copies it into the mecha of the player who types it: bag, logistics slots, warpers,
+  energy and looks, and it takes him to where the save was made. Any player can do that, as with every entry.
+- *A dedicated server's own save* (`server`) is left alone: Nebula marks the server's player as dead with his drones
+  off, and every player is in the `.server` already.
+- *Anything else* (`left`): another format or revision, bytes too many or too few, a player who was dead when it was
+  saved. The `.server` stays as it came, the import goes on, and its result and the log say why.
 
 **Start** (`server.sh`, before the setup and Steam, the game stopped): `world init` (folders, README, stale staging
 folders, trash purge; with no state yet, migration: the saves in `Save/` become world `main` in place, nothing
@@ -513,7 +536,7 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 | `world list` | `active`, `since`, `worlds_folder`, `save_override` (SAVE as set), `request`, `pending_load`, `switch_failed`, `needs_attention`, `ignored` [{`name`, `why`}], `worlds` [{`id`, `name`, `running`, `created`, `source`, `last_played`, `size`, `large` (>= 1 GB), `has_save`, `has_server`, `mod_files`, `galaxy_seed` and `star_count` (without a save: from `world.json`), `backups` (count), `save`: {`file`, `game_name`, `saved_with`, `game_tick`, `play_time_h`, `save_time_utc`, `galaxy_seed`, `star_count`, `dark_fog`, `resource_multiplier`, `length_ok`} or null}] |
 | `world status` | `active`, `since`, `previous`, `request`, `pending_load`, `switch_failed` {`world`, `back_to`, `error`, `at`}, `needs_attention` {`world`, `error`, `at`}, `save_override`, `server_running` |
 | `world scan` | `folder`, `installed_game`, `ignored`, `sets` [{`name`, `source` (import or save-folder), `files`, `size`, `save` {header fields}, `status` (ok, warn, needs-confirm, copying, refused), `refused` [text], `warnings` [{`code` (older, no-server, server-mismatch, mods), `text`}], `mod_files`, `suggested_id`}] |
-| `world import NAME [--id ID] [--name TEXT] [--source import\|save-folder] [--allow-server-mismatch] [--load [--now [--force]]]` | `id`, `name`, `warnings`, `load` (as `world load`) or, when the import is done but the load was refused, `load_error` {`error`, `message`} (`ok` stays true). The display name: TEXT, else ID when it is given and is not the `suggested_id`, else the in-game name (which stays in `save.game_name`) |
+| `world import NAME [--id ID] [--name TEXT] [--source import\|save-folder] [--allow-server-mismatch] [--load [--now [--force]]]` | `id`, `name`, `warnings`, `mecha` {`way`: joins, command, there, server or left, `type`: for command, what to type in the game, `text`: for the person, "" when there is nothing to say}, `load` (as `world load`) or, when the import is done but the load was refused, `load_error` {`error`, `message`} (`ok` stays true). The display name: TEXT, else ID when it is given and is not the `suggested_id`, else the in-game name (which stays in `save.game_name`) |
 | `world load ID [--now [--force]] [--by web]` | `requested` (the request), `signalled` |
 | `world cancel` | `cancelled`, `request` |
 | `world new ID [--name TEXT]` / `world rename ID TEXT` | `id` (, `name`) |
@@ -925,7 +948,7 @@ help. The folder is read when the tab opens, when `rev` changes, when an import 
 `copying` (its files are less than a minute old). A row that can be imported is amber until *Import* is pressed (an old
 named save in the Save folder is not: it may stay there). A name that is not valid, or a refused request, is told next to
 the name. When `POST /api/import` is accepted, the page takes that save's finished uploads away (`importStarted`), and a
-line stands where the row was (`importNow`, from `job` in `/api/state`): that it is being imported, then the result.
+line stands where the row was (`importNow`, from `job` in `/api/state`): that it is being imported, then the result, with what became of the mecha in it (`mecha.text`).
 While it runs, that save has no row although the folder still holds it; when it failed, its row comes back first and says
 why. With `load_error` in the result ({`error`, `message`}, in place of `load`) the save is imported and only its load was
 refused: the line says so, in amber. The tab has no other card for an import.
@@ -1225,7 +1248,8 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
   the keeper's steps; worlds: the full header parser, ids, migration, import checks, `world apply` with a disk error
   injected at every file operation and a stop after every journal step (then resumed), the switch back, SAVE once,
   per-world prune, trash, the JSON commands and the SIGHUP to a stand-in `server.sh`; moving old backups, killed before every file
-  operation, with one folder under two paths and each guard alone; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
+  operation, with one folder under two paths and each guard alone; the mecha in an imported save (made-up `.dsv` and `.server`
+  files, also cut and damaged at random) and the import's lock, with an import killed at its worst moments; offline (compression needs Python 3.14, as in the image; CI runs it in the built image too).
 - `python3 tests/torture_backup.py`: random scenarios, several at once, that try to make `dsp-backup` lose a backup or
   a save: the real program in real processes, killed at any change it makes to the files or in the middle of a write,
   asked to stop, on a full disk, or held while the game saves or another command runs; the start after that may be cut

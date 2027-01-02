@@ -544,7 +544,7 @@ saves/
      bring over and press *Upload*. The browser may ask to upload the whole folder; only the saves you tick are
      sent, each with its `.server` (the players' mechas), `.moddsv` and `.dsv.<mod>` files. You can also drop or choose
      those files yourself. A single-player save has no `.server`: factories, research and the galaxy come over, and
-     players join with fresh mechas.
+     your own mecha (see below).
      It needs free room for the save twice (the upload, then its copy when it is imported) plus 5 GB. Each file shows
      its progress and can be canceled; keep the page open until they are in. This works from any PC that opens the
      WebUI, also a gaming PC in another room. The server can keep running.
@@ -561,6 +561,11 @@ saves/
   `Documents/Dyson Sphere Program` folder, not by the Steam account. On another PC, after a reinstall, or on the other
   system of a dual-boot PC you are a new player (star picker, fresh mecha) unless you copy that file over. Never share
   it: whoever has it plays as you.
+- **The mecha of who hosted or played the save** is in the `.dsv`, and the import brings it along: bag, logistics slots,
+  armor and upgrades. If you hosted with Nebula, join from that PC and it is there. After a single-player save, the
+  import tells you to type `/playerdata load mecha` in the chat right after joining. That replaces your bag, and fuel
+  in the mecha, ammo and fighters do not come along that way. Anyone on the server can use this command. If the mecha
+  cannot be read, for example in a save from an older game, everything else is imported and the result says why.
 - **The same by hand (no WebUI):** copy the files into `saves/import/` and restart the container: each good save
   becomes a save of its own and the log names it. If there was none yet, the new one runs. Refused files go to
   `import/rejected/` with a `.why.txt`.
