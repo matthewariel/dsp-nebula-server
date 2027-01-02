@@ -3607,6 +3607,10 @@ class Switch(WBase):
         log = Path(self.tmp.name) / "LogOutput.log"
         log.write_text("[Error  : Unity Log] NullReferenceException: \"x\"\\boom\n")
         self.assertEqual(bk.last_error(log), "[Error  : Unity Log] NullReferenceException: 'x'/boom")
+        # The lines under an error that only say where in the program it was are not the error.
+        log.write_text("OutOfMemoryException: Out of memory\n\nGameData.Import (System.IO.BinaryReader r); (IL_0313)\n"
+                       "  at Foo.Bar (System.Exception e)\nUnityEngine.Debug:LogException(Exception)\n")
+        self.assertEqual(bk.last_error(log), "OutOfMemoryException: Out of memory")
         self.assertEqual(quiet(w.failed, "the game ended before it had loaded (exit 1)")[0], 0)
         req = w.request()
         self.assertEqual((req["to"], req["back"], req["failed_world"]), ("main", True, "b"))

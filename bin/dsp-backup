@@ -6089,7 +6089,8 @@ def status_running(path=None):
 
 
 def last_error(game_log, limit=300):
-    """The last error-like line of the mod loader's log, for "did not load" messages ("" when none)."""
+    """The last error-like line of the mod loader's log, for "did not load" messages ("" when none). The lines that say where in
+    the program an error came from are left out: "UnityEngine.Debug:LogException(Exception)" tells nobody what went wrong."""
     try:
         with open(game_log, "rb") as f:
             f.seek(max(0, os.fstat(f.fileno()).st_size - (256 << 10)))
@@ -6097,7 +6098,7 @@ def last_error(game_log, limit=300):
     except OSError:
         return ""
     for line in reversed(lines):
-        if re.search(r"Exception|\[(Error|Fatal)", line):
+        if re.search(r"Exception|\[(Error|Fatal)", line) and not re.search(r"\(IL_|^\s*at |^\(wrapper |^[\w.]+:\w+\s?\(", line):
             return clean_text(line.replace('"', "'").replace("\\", "/"), limit)
     return ""
 
@@ -6306,7 +6307,7 @@ def world_main(cfg, argv):
             need(1)
             why = rest[0] or "the game ended before it finished loading"
             err = last_error(w.game_log)
-            return w.failed(why + (f"; the log's last error: {err}" if err else ""), a.refused)
+            return w.failed(why + (f"; the log's last error: {err}" if err and err not in why else ""), a.refused)
         if c == "loaded":
             need(0)
             return 0 if w.loaded() else 5
