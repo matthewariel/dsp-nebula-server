@@ -443,8 +443,10 @@ if [[ -n "$pinned" ]]; then cpus_hold "$pinned" "$game_pid" & hold_pid=$!; fi
 # Steam's windows, closed once the save has loaded (the setting, off by default; lib.sh says how).
 if steam_close_windows_want; then steam_web_keeper "$game_pid" "$game/BepInEx/LogOutput.log" & steam_web_pid=$!; fi
 
-# Show the mod loader's log on the container's output.
-tail -n +1 -F "$game/BepInEx/LogOutput.log" 2>/dev/null &
+# Show the mod loader's log on the container's output. Nebula writes the whole request of each player who joins, and its
+# Authorization line holds the join password, only encoded: people copy this output into public questions. Written this way,
+# and not with a pipe, tail_pid is the tail; sed ends with it.
+tail -n +1 -F "$game/BepInEx/LogOutput.log" 2>/dev/null > >(LC_ALL=C sed -u 's/\(authorization:\).*/\1 (removed)/I') &
 tail_pid=$!
 # The setup page, when a setup ran at this start, follows the load and closes once the game is loaded.
 follow_pid=""

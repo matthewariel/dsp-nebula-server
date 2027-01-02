@@ -839,7 +839,7 @@ and `save`, the id asked for; a running move has `progress` {`done`, `count`, `b
 lists again only when `rev` changes. The Server tab also asks for `/api/log` every 5 s while it is open and visible.
 
 **Support bundle** (`GET /api/logs.tar.gz`, *Download logs* on the Server tab). One `.tar.gz`,
-`dsp-nebula-logs-<host>-<UTC time>.tar.gz`, with one folder of that name holding `server.log` and `server.log.1`,
+`dsp-nebula-logs-<image version>-<UTC time>.tar.gz`, with one folder of that name holding `server.log` and `server.log.1`,
 the game's `LogOutput.log` (and `LogOutput.log.1` if there is one), `versions.txt` (image, Nebula, game, Wine,
 Python, kernel, `profile.lock`, the own mods in `/mods/user`, the extra mods), `summary.txt` (state, running save,
 players, game port, free disk for saves and backups, memory and the container's limit, cpus allowed, uptime),
@@ -847,7 +847,11 @@ players, game port, free disk for saves and backups, memory and the container's 
 changes nothing. Secrets: in `settings.json` every value under a name that says password, PIN, token, secret,
 hash, salt, credential or key (`ServerPassword`, `RemoteAccessPassword`, the PIN record...) becomes `(removed)`
 (empty ones stay empty; the PIN record keeps its `state`), in `nebula.cfg` every such `Name = value` line, and in
-the game's log every line that mentions one, as on the Server tab. A `settings.json` that is not valid JSON is
+the game's log every line that mentions one, as on the Server tab. From every log: the known secret values, also in base64;
+what follows `Authorization:` (websocket-sharp logs each join's request with it, which is `nebula-player:<join password>` in
+base64; the Server tab and the container's output leave it out too); public IP addresses behind `WebUI:` and in brackets, the
+value of `Host:` and Nebula's Ngrok address, each as `(public address 1)` or `(server name 2)`, the same number for the same one
+(`address_hider`); Steam IDs. A `settings.json` that is not valid JSON is
 left out. Each log is its last 20 MB (whole lines), the logs 60 MB in all, the newest first
 (`DSP_LOGS_FILE_MAX`, `DSP_LOGS_TOTAL_MAX`: tests only). It is made while it is sent: each log is copied through a
 temporary file in `DSP_WEB_JOBS` (its size goes first in the tar header), never the whole bundle in memory, on a

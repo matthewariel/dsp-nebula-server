@@ -962,7 +962,7 @@ export function feedbackView(state, { demo, lost } = {}) {
       // The forum is for people who run Unraid; on any other system GitHub is the place for questions, too.
       ...(unraid ? [{ id: 'forum', label: 'Ask in the Unraid forum', text: 'The support thread of this app.', href: FORUM }] : []),
       ...(noLogs ? [] : [{ id: 'logs', label: 'Download logs to attach', off: !logs.ok,
-        text: logs.ok ? 'Without passwords and the PIN, but with player names and IP addresses.' : logs.why }]),
+        text: logs.ok ? 'Without passwords, the PIN and public IP addresses. Player names, home network addresses and the names of your saves stay in.' : logs.why }]),
     ],
     foot: (noLogs ? 'The log to attach is data/logs/server.log in the Appdata folder. ' : '') + 'GitHub needs a free account. This page sends nothing by itself.',
   };

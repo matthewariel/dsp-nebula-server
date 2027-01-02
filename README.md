@@ -209,7 +209,8 @@ to it is from the last time someone played. The speed itself cannot be set: the 
 The **Server log** on the Server tab needs the same right as changes: the PIN when one is set, and without one the
 home network. *Download logs* saves one file to attach when you ask for help: the server log, the game's log,
 the versions, a short summary (save, players, disk, memory) and the settings, with every password, PIN and
-token removed. It still holds player names and IP addresses: share it only with people you trust.
+token removed, and public IP addresses too. Player names, home network addresses and the names of your saves stay in:
+look through it before you post it.
 
 During the first start, a Steam sign-in or a game download, the setup view takes the whole page: the
 list of steps and the Steam window.
@@ -939,6 +940,7 @@ before it stops (with Compose it then tries again).
 
 Logs are in `data/logs/` (`server.log` is what the Server tab shows), and the game's own log is
 `data/game/BepInEx/LogOutput.log`. To share them all at once: WebUI > Server > *Download logs*, and attach the file.
+Do not post `LogOutput.log` itself: Nebula writes the join password into it, only encoded, when somebody joins.
 
 The WebUI is not encrypted. Use it on your home network only, set a [PIN](#pin) if others share that network,
 and prefer the QR code for the Steam sign-in.
@@ -947,8 +949,8 @@ and prefer the QR code for the Steam sign-in.
 
 Ask in the [support thread on the Unraid forum](https://forums.unraid.net/topic/201684-support-dsp-nebula-server-dyson-sphere-program-dedicated-multiplayer-server/), or open an issue at
 https://github.com/matthewariel/dsp-nebula-server/issues. *Feedback* at the top of the WebUI has the links. Add the logs: WebUI > Server >
-*Download logs*, and attach the file (passwords and the PIN are removed from it; player names and IP addresses
-stay in). Without the WebUI: the image tag, the `Versions:` line from the log, and the last lines of the log.
+*Download logs*, and attach the file (passwords, the PIN and public IP addresses are removed from it; player names,
+home network addresses and the names of your saves stay in). Without the WebUI: the image tag, the `Versions:` line from the log, and the last lines of the log.
 Please do not ask the Nebula team about this container.
 
 ## Releases

@@ -866,8 +866,8 @@ eq('log: loading', { lines: [], empty: 'Loading…' }, V.logView(null, 'server')
 eq('log: server lines', { lines: ['[10:00:00] a', 'b'], empty: '' }, V.logView({ server: ['[10:00:00] a', 'b'], game: [] }, 'server'));
 eq('log: game empty', 'The game has not written anything yet.', V.logView({ server: ['x'], game: [] }, 'game').empty);
 eq('log: server empty', 'Nothing logged yet.', V.logView({ server: [], game: [] }, 'server').empty);
-eq('bundle name: from the header', 'dsp-nebula-logs-tower-20261221-101500Z.tar.gz',
-  V.bundleFileName('attachment; filename="dsp-nebula-logs-tower-20261221-101500Z.tar.gz"'));
+eq('bundle name: from the header', 'dsp-nebula-logs-1.2.1-20261221-101500Z.tar.gz',
+  V.bundleFileName('attachment; filename="dsp-nebula-logs-1.2.1-20261221-101500Z.tar.gz"'));
 eq('bundle name: nothing odd gets through', 'dsp-nebula-logs.tar.gz', V.bundleFileName('attachment; filename="../x/evil.tar.gz"'));
 eq('bundle name: no header', 'dsp-nebula-logs.tar.gz', V.bundleFileName(null));
 eq('download logs: with write access', true, V.can(S('server-running'), 'logs').ok);

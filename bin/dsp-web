@@ -145,6 +145,16 @@ LOGS_DEADLINE_S = float(E.get("DSP_LOGS_DEADLINE_S") or 600)
 # A "name: value" or "name=value" in a line of the server's own log: the line goes when the name is a secret one.
 LOG_NAME_VALUE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]{0,63})[\"']?[ \t]{0,8}[:=][ \t]{0,8}[\"']?"
                             r"(?=[^\s\"'])")
+# A player who joins sends the join password in this header, only encoded, and Nebula writes the whole request to its log.
+LOG_AUTH = re.compile(r"(?i)(authorization:)[^\r\n]*")
+JOIN_USER = "nebula-player"  # the user name every Nebula client sends with it
+# Where an address stands in the logs (see address_hider). A pattern for addresses anywhere would take versions such as
+# 5.4.17.0 for one. In the server log: who used the page. In the game's log: the address a player typed to join (Host), the
+# tunnel's address, and IPv6 addresses in brackets; Nebula itself takes out only IPv4 and IPv6 written in full.
+LOG_CLIENT = re.compile(r"(\bWebUI: (?:logs download(?:ed)? by |error answering )?)([0-9A-Fa-f.:]*[0-9A-Fa-f])")
+LOG_HOST = re.compile(r"(?i)(^\s*Host:[ \t]*|>> Ngrok address:[ \t]*)([^\r\n]*[^\s])")
+LOG_IPV6 = re.compile(r"\[([0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)(?:%\w+)?\]")
+STEAM_ID = re.compile(r"(?<!\d)7656119\d{10}(?!\d)")
 LOG_HIDDEN = b"(a line about a password or key, removed)\n"
 LOG_LINE_MAX = 1 << 20  # a longer run with no line end is filtered in parts (memory stays small)
 REMOVED = "(removed)"
@@ -340,6 +350,7 @@ def clean_log(lines, limit=LOG_LINES, hide=False):
     for line in lines:
         if LOG_NOISE.search(line):
             continue
+        line = LOG_AUTH.sub(r"\1 " + REMOVED, line)
         line = "".join(c if c.isprintable() or c == "\t" else " " for c in line[:400])
         out.append("(a line about a password or key, not shown here)" if hide and log_secret(line) else line)
     return out[-limit:]
@@ -436,6 +447,43 @@ def client_is_home(ip):
     if a.version == 6 and a.ipv4_mapped:
         a = a.ipv4_mapped
     return any(a in n for n in HOME_NETS if n.version == a.version)
+
+
+def address_hider():
+    """A function that takes public addresses, server names and Steam IDs out of a line of a log. The support bundle is often
+    put where everyone can read it. The same address gets the same number every time, so repeated tries can still be told
+    apart. Addresses of the home network stay: they help, and say nothing to anybody outside."""
+    numbers = {}
+
+    def number(what, value):
+        return f"({what} {numbers.setdefault(value, len(numbers) + 1)})"
+
+    def address(text):
+        """TEXT, or what stands for it when it is a public address."""
+        try:
+            a = ipaddress.ip_address(text)
+        except ValueError:
+            return text
+        a = getattr(a, "ipv4_mapped", None) or a
+        return text if a.is_unspecified or client_is_home(str(a)) else number("public address", str(a))
+
+    def host(m):
+        name = split_host(m.group(2))[0]
+        if name in ("localhost", "(ipv4 address)", "(ipv6 address)"):  # the last two are Nebula's own words
+            return m.group(0)
+        try:
+            ipaddress.ip_address(name)
+        except ValueError:
+            return m.group(1) + number("server name", name)
+        hidden = address(name)
+        return m.group(0) if hidden == name else m.group(1) + hidden
+
+    def hide(text):
+        text = LOG_CLIENT.sub(lambda m: m.group(1) + address(m.group(2)), text)
+        text = LOG_HOST.sub(host, text)
+        text = LOG_IPV6.sub(lambda m: m.group(0) if address(m.group(1)) == m.group(1) else f"[{address(m.group(1))}]", text)
+        return STEAM_ID.sub("(Steam ID)", text)
+    return hide
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1247,8 +1295,9 @@ class App:
     # -- the support bundle (GET /api/logs.tar.gz)
 
     def bundle_name(self):
-        host = re.sub(r"[^A-Za-z0-9_.-]+", "-", socket.gethostname() or "server").strip("-.")[:40] or "server"
-        return f"dsp-nebula-logs-{host}-{time.strftime('%Y%m%d-%H%M%SZ', time.gmtime())}"
+        """The name of the file, and of the folder in it. Not the host's name: people attach the file to public questions."""
+        version = re.sub(r"[^A-Za-z0-9_.-]+", "-", self.versions().get("image") or "").strip("-.")[:40] or "unknown"
+        return f"dsp-nebula-logs-{version}-{time.strftime('%Y%m%d-%H%M%SZ', time.gmtime())}"
 
     def wine_version(self):
         def read():
@@ -1420,18 +1469,20 @@ class App:
                 if m and secret_name(m.group(2)):
                     vals.add(m.group(4).strip())
         vals.update(self.bk.mp_secrets(E))
+        # As a joining player sends it (LOG_AUTH).
+        vals.update([base64.b64encode(x.encode("utf-8", "replace")).decode() for v in vals for x in (v, f"{JOIN_USER}:{v}")])
         return sorted({v.encode("utf-8", "replace") for v in vals if len(v.strip()) >= 4}, key=len, reverse=True)
 
     def bundle_logs(self):
         """(name in the bundle, path, hide every line that mentions a secret) for each log that is there. The game's
         log is filtered as on the Server tab; the server's own logs lose only lines with a secret name and a value.
-        Known secret values go from all of them."""
+        Known secret values, and what address_hider finds, go from all of them."""
         return [(name, path, hide) for name, path, hide in (
             ("server.log.1", LOG_FILE + ".1", False), ("server.log", LOG_FILE, False),
             ("LogOutput.log.1", GAME_LOG + ".1", True), ("LogOutput.log", GAME_LOG, True)) if os.path.lexists(path)]
 
     @staticmethod
-    def log_filter(hide, secrets):
+    def log_filter(hide, secrets, hide_addresses):
         """A function from a line (bytes) to the line kept in the bundle."""
         def keep(line):
             for v in secrets:
@@ -1441,7 +1492,8 @@ class App:
             if (hide and log_secret(text)) or (not LOG_SAFE.search(text) and any(
                     secret_name(m.group(1)) for m in LOG_NAME_VALUE.finditer(text))):
                 return LOG_HIDDEN
-            return line
+            clean = hide_addresses(LOG_AUTH.sub(r"\1 " + REMOVED, text))
+            return line if clean == text else clean.encode("utf-8", "replace")
         return keep
 
     def copy_log(self, f, cap, keep, dest):
@@ -1521,7 +1573,7 @@ class App:
                     notes.append(f"{member}: not there")
                 else:
                     add_bytes(member, text)
-            secrets = self.secret_values()
+            secrets, hide_addresses = self.secret_values(), address_hider()
             JOBS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             for member, path, hide in reversed(self.bundle_logs()):  # newest first: they get the room
                 cap = min(LOGS_FILE_MAX, budget)
@@ -1530,7 +1582,7 @@ class App:
                     continue
                 try:
                     with open_regular(path) as f, tempfile.TemporaryFile(dir=JOBS_DIR) as tmp:
-                        self.copy_log(f, cap, self.log_filter(hide, secrets), tmp)
+                        self.copy_log(f, cap, self.log_filter(hide, secrets, hide_addresses), tmp)
                         size = min(tmp.tell(), cap)
                         tmp.seek(0)
                         info = tarfile.TarInfo(f"{name}/{member}")
@@ -1542,7 +1594,8 @@ class App:
                     notes.append(f"{member}: cannot be read ({e.strerror or e})")
             notes.append(f"each log: its last {human_bytes(LOGS_FILE_MAX)} at most; secret values: {REMOVED}")
             add_bytes("README.txt", "A support bundle from the dsp-nebula server: attach it to your question.\n"
-                      "It holds player names and IP addresses: share it only with people you trust.\n"
+                      "Passwords, the PIN, public IP addresses and the server's name on the internet are taken out. Player names,\n"
+                      "home network addresses and the names of your saves stay in: look through it before you post it.\n"
                       "summary.txt: state, save, players, disk, memory, cpus. versions.txt: image, Nebula, game,\n"
                       "Wine, mods. server.log: the container's own lines. LogOutput.log: the game's log.\n\n"
                       + "\n".join(notes[:50]) + "\n", counted=False)

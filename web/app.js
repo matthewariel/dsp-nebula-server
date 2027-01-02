@@ -677,9 +677,9 @@ function playersCardEl(c) {
 let logWhich = 'server', logData = null, logTimer = null, logEl = null, logPre = null, logEmpty = null, logJump = true;
 let logPaused = false, pauseBtn = null, backupBtn = null, stopBtn = null, logTag = null, dlBtn = null, dlBusy = false;
 let logLive = null;
-const DL_TITLE = 'One file with the logs, versions and settings (passwords and the PIN removed), '
+const DL_TITLE = 'One file with the logs, versions and settings (passwords, the PIN and public IP addresses removed), '
   + 'to attach when you ask for help. '
-  + 'It holds player names and IP addresses: share it only with people you trust.';
+  + 'Player names, home network addresses and the names of your saves stay in.';
 try { if (localStorage.getItem('dsp-log') === 'game') logWhich = 'game'; } catch (err) { /* no storage */ }
 function logCard() {
   if (!logEl) {

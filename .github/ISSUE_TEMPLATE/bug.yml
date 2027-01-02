@@ -18,8 +18,8 @@ body:
       label: Logs
       description: |
         In the WebUI, press **Feedback** and then **Download logs to attach**, and drag the file into this field. It is also on the Server tab.
-        The server takes the passwords and the PIN out of it. Player names, IP addresses and the names of your saves stay in, and everyone can read an issue here, so look through the file first.
-        No such button? Then copy the last lines of the container's log.
+        The server takes the passwords, the PIN and public IP addresses out of it. Player names, home network addresses and the names of your saves stay in, and everyone can read an issue here, so look through the file first.
+        No such button? Then copy the last lines of the container's log, and take out the IP addresses.
     validations:
       required: false
   - type: input
