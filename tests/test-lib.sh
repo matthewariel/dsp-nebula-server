@@ -789,6 +789,7 @@ eq "hold: no request" "rc=78" "$(hold_asked 'restart_self() { :; }; rm -f "$STEA
 eq "hold: the steam-login mode has nothing to start again" "rc=78" "$(hold_asked 'echo {} >"$STEAM_REQUEST"' | paste -sd' ')"
 # A page that has Steam's window open must not look on while Steam runs with the old account again.
 eq "another account: the view of Steam's window closes before the start" "pkill -x x11vnc|steam_shutdown|again" "$(isolated '
+  save_next_run() { :; }   # server.sh has it
   script_args=(); log() { :; }; restart_self() { echo again; exit 0; }
   pkill() { echo "pkill $*"; return 1; }; steam_shutdown() { echo steam_shutdown; }
   steam_account_restart' 2>&1 | paste -sd'|')"
