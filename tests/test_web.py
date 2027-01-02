@@ -256,7 +256,7 @@ class State(Web):
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
         self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "join_port", "disk",
                                   "versions", "job", "auth", "vnc", "rev", "speed", "backup", "backup_skipped",
-                                  "notice", "stop"})
+                                  "notice", "stop", "steam"})
         self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["join_port"], s["job"]),
                          ("on", None, False, None, 8469, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
