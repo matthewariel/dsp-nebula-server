@@ -1,6 +1,7 @@
 # What runs when (see CONTRIBUTING.md for the branches):
-#   pull request, push to main: the tests, build the image, look inside it. Nothing is pushed.
-#   push to dev: the same, then push ghcr.io/<owner>/dsp-nebula-server:dev and :dev-<short commit>. Never "latest".
+#   every push and pull request: the tests, and beside them the install tests (job "install").
+#   pull request, push to main: then build the image and look inside it. Nothing is pushed.
+#   push to dev: build, look inside, then push ghcr.io/<owner>/dsp-nebula-server:dev and :dev-<short commit>. Never "latest".
 #   tag vMAJOR.MINOR.PATCH (v1.0.0), on a commit of main: the tests, build, look inside, push the image as X.Y.Z, and
 #     as X.Y, X and "latest" when it is the newest release of that line, then make the GitHub release, whose notes
 #     start with the game and Nebula versions (scripts/release-notes.sh), and last the demo of the WebUI (demo.yml).
@@ -56,6 +57,25 @@ jobs:
         run: node tests/test-demo.mjs
       - name: Demo of the WebUI (compared with the real server)
         run: python3 tests/test_demo.py
+
+  # Installs the image as people do, on a pretend Unraid and with plain Docker. It builds the image itself, so it runs next
+  # to the others, and no job waits for it: a push to dev is out as early as without it. A release runs the same checks
+  # on the image it is about to push, and stops there when one fails.
+  install:
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: scripts/build.sh dsp-nebula-server:ci
+      # The older releases and the boxes take about 30 GB. This is only the runner's own copy of Android's tools.
+      - name: Room on the disk
+        run: sudo rm -rf /usr/local/lib/android
+      - name: Install and update
+        run: python3 tests/install/run.py --image dsp-nebula-server:ci --jobs 2
 
   # Pull requests and main: build and look inside, nothing is pushed.
   build:
@@ -191,6 +211,12 @@ jobs:
           scripts/inspect-image.sh "$IMAGE:$VERSION" | tee inspect.txt
       - name: Backups with the image's own Python and zstd
         run: docker run --rm --entrypoint python3 -v "$PWD:/src:ro" -w /src "$IMAGE:$VERSION" tests/test_backup.py
+      - name: Room on the disk (see the job install)
+        if: env.RERUN != '1'
+        run: sudo rm -rf /usr/local/lib/android
+      - name: Install and update (on the image that is pushed below)
+        if: env.RERUN != '1'
+        run: python3 tests/install/run.py --image "$IMAGE:$VERSION" --jobs 2
       # The notes before any push, so nothing that can fail is left after it but the release itself.
       - name: Release notes
         run: |
