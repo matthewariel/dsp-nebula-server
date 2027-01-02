@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stands before curl in the image under test: Steam's installer is the stand-in beside it, everything else is the real curl.
+case " $* " in
+  *" https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe "*)
+    while [ "$1" != -o ]; do shift; done
+    exec cp /opt/pretend-steam/SteamSetup.exe "$2" ;;
+esac
+exec /usr/bin/curl "$@"

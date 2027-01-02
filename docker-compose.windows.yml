@@ -1,0 +1,29 @@
+# Dyson Sphere Program (DSP) + Nebula dedicated server, for Docker Desktop on Windows.
+# https://github.com/matthewariel/dsp-nebula-server  README, "Windows".
+#   docker compose -f docker-compose.windows.yml up -d
+# First start: open http://localhost:8479/ (the WebUI) and sign in to Steam. Everything else is set in the WebUI.
+# The same server as in docker-compose.yml. Only the place of the files is another one: a volume of Docker instead of a
+# folder of Windows, because Wine and Steam write many small files, and that is slow in a Windows folder.
+
+services:
+  dsp-nebula:
+    image: ghcr.io/matthewariel/dsp-nebula-server:latest
+    container_name: dsp-nebula
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 150s        # the server saves on stop; do not shorten this
+    ports:
+      - "8469:8469/tcp"            # Nebula. Forward this port for players outside your network.
+      - "127.0.0.1:8479:6080/tcp"  # the WebUI, this PC only. For the home network: "8479:6080/tcp", and set a PIN
+    environment:
+      PUID: "1000"                 # leave both: the volume belongs to this user inside Docker, not to one of Windows
+      PGID: "1000"
+      LOGIN_URL: "http://localhost:8479/"   # only what the log prints; keep it in step with the port above
+      WEBUI: "on"
+      # First values for settings: README, "Environment variables". The list with examples is in docker-compose.yml.
+    volumes:
+      - data:/appdata              # everything: saves, backups, settings, the game, the Steam sign-in
+
+volumes:
+  data:
+    name: dsp-nebula               # a fixed name, so the saves are still found when this file moves to another folder

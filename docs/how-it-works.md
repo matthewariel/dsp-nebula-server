@@ -1388,6 +1388,18 @@ This image itself has no files in either folder; `scripts/inspect-image.sh` chec
 - `node tests/test-demo.mjs` and `python3 tests/test_demo.py`: the demo's pretend server against the page and against the
   real `bin/dsp-web`, and the built demo site; offline.
 - `scripts/inspect-image.sh IMAGE`: a built image, without starting it.
+- `python3 tests/install/run.py --image IMAGE`: installs a built image the way people do, up to Steam's sign-in window. A
+  check runs in a box of its own: a container with a Docker inside and no way to the internet. For Unraid it has the real
+  code of Unraid's Docker page (7.3 and 7.4), which turns our template into the command, and Stop gives 10 seconds as
+  there. Checked: a new install, Stop, Start and Edit; updates of containers made by 1.0.0, 1.1.0 and 1.2.0 with the
+  templates of then (`tests/install/forms`), with saves, a backup, settings and a PIN; the README's steps for Compose,
+  `docker run`, *Without the WebUI* and Windows, each typed as it stands there by a user who is not root, with a real update of the image; and
+  the messages after a wrong `PUID` or a read-only folder. Steam is a stand-in there (`tests/install/steam`): a small
+  Windows program that Steam's installer leaves in its place. It opens a window in Wine and writes the line that the setup
+  waits for. So nobody can sign in, and no game is ever there.
+  `tests/install/approved/unraid.txt` is the command that Unraid runs; after a change of the template look at the difference and use `--approve`.
+  `python3 tests/install/prove.py --image IMAGE` plants one mistake at a time in a copy, and the check has to find it.
+- `tests/install/windows.ps1`: the README's steps on a real Docker Desktop for Windows, run by hand on that PC.
 
 Not covered by tests: a real start (it needs a Steam account that owns the game), a real game update through
 Steam, `server.sh`'s update and rollback paths end to end, whether a backup costs the running game anything

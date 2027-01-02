@@ -107,8 +107,9 @@ The server runs Steam in offline mode, which is meant to leave your account free
 ## Other Docker hosts
 
 **Tested on Unraid.** The image is the same everywhere, so Docker Compose and other Linux Docker hosts should
-work the same way. So far that is little tested: a test build made from this image ran on one PC with CachyOS for speed
-tests, but nobody has reported a normal install there yet. If you run it somewhere else, a report in the
+work the same way. The steps below run in an automatic test for every release, on Linux: install, update, stop and start,
+up to the Steam sign-in page. With the game it is little tested: a test build made from this image ran on one PC with CachyOS for
+speed tests, but nobody has reported a normal install there yet. If you run it somewhere else, a report in the
 [issue tracker](https://github.com/matthewariel/dsp-nebula-server/issues) is welcome, working or not.
 
 - The host needs a 64-bit x86 CPU (amd64). The image does not run on ARM: no Raspberry Pi, no ARM NAS, and no
@@ -150,6 +151,37 @@ A setting's first value can go in as more `-e NAME=value` lines (see
 [Environment variables](#environment-variables-compose--docker-run)); after that the WebUI wins. Portainer and the container
 apps of NAS systems ask for the same things in their own forms: the image, the two ports, one folder mounted at
 `/appdata`, `PUID` and `PGID`, and a stop timeout of 150 seconds if the form has one.
+
+### Windows (Docker Desktop)
+
+**Not yet tried with the game.** Windows 11 should work with [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/)
+and Linux containers, its default. If Docker Desktop says that WSL is missing, run `wsl --install --no-distribution` in a
+terminal as administrator, then start it again. In PowerShell, in a folder of your choice:
+
+```powershell
+curl.exe -O https://raw.githubusercontent.com/matthewariel/dsp-nebula-server/main/docker-compose.windows.yml
+docker compose -f docker-compose.windows.yml up -d
+docker compose -f docker-compose.windows.yml logs -f
+```
+
+Open `http://localhost:8479/` when the log asks for the sign-in. It is `curl.exe`, because plain `curl` is another command in
+Windows PowerShell. Update with `docker compose -f docker-compose.windows.yml pull`, then the `up -d` line again.
+
+- **Memory:** Docker may use only half of the PC's memory unless you say otherwise. If that is less than the server needs (see
+  [Memory](#memory-ram)), put this into the file `%UserProfile%\.wslconfig` with your number, run `wsl --shutdown` and start
+  Docker Desktop again:
+
+  ```
+  [wsl2]
+  memory=24GB
+  ```
+- **Your files** are in the Docker volume `dsp-nebula`, not in a Windows folder. Saves and backups go in and out through
+  the WebUI, and Docker Desktop shows every file under *Volumes*. `docker compose down -v` and Docker Desktop's *Clean / Purge data*
+  delete them, backups included.
+- **Other players:** when Windows asks whether Docker Desktop may use the network, choose *Allow*, or nobody else can join.
+- **Starting with Windows:** switch on *Settings > General > Start Docker Desktop when you sign in to your computer*. The server
+  then comes back by itself after you sign in.
+- **Before you shut Windows down,** press *Save and stop* in the WebUI. Windows may not wait for the save.
 
 ### What is different from Unraid
 
@@ -887,7 +919,7 @@ game or Nebula is updated.
 - **The image itself** (the server's own scripts): on Unraid use the Docker tab and *apply update*. That stops the
   server, so set the [stop time-out](#stopping-and-unraids-time-outs) first, or press *Save and stop* in the WebUI before it. With Compose:
   `docker compose pull && docker compose up -d` (with `docker-compose.headless.yml`: see
-  [Without the WebUI](#without-the-webui)). With `docker run`: `docker pull` the image, `docker stop dsp-nebula` (it saves;
+  [Without the WebUI](#without-the-webui); on Windows: see [Windows](#windows-docker-desktop)). With `docker run`: `docker pull` the image, `docker stop dsp-nebula` (it saves;
   `docker rm -f` would not), `docker rm dsp-nebula`, then the same `docker run` command again.
 
 The log says at every start which versions run:
