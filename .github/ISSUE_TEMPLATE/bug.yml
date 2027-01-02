@@ -1,0 +1,54 @@
+# The WebUI opens this form with the versions and the system filled in (web/views.js, feedbackView). Servers that are
+# installed keep the address they have, so the name of this file and the ids image, game, nebula and system must stay.
+# tests/test-repo.sh checks that they fit together.
+name: Report a bug
+description: Something does not work, or you are stuck.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens?
+      description: What did you do, what did you expect, and what happened instead? If the page shows an error, copy it here.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Logs
+      description: |
+        In the WebUI, press **Feedback** and then **Download logs to attach**, and drag the file into this field. It is also on the Server tab.
+        The server takes the passwords and the PIN out of it. Player names, IP addresses and the names of your saves stay in, and everyone can read an issue here, so look through the file first.
+        No such button? Then copy the last lines of the container's log.
+    validations:
+      required: false
+  - type: input
+    id: image
+    attributes:
+      label: Image version
+      description: In the WebUI at the top, after "dsp-nebula".
+      placeholder: 1.2.1
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Where does it run?
+      description: Add the version if you know it.
+      placeholder: Unraid 7.2, Docker on Debian 13, Docker Desktop on Windows 11
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game version
+      placeholder: 0.10.35.29659
+    validations:
+      required: false
+  - type: input
+    id: nebula
+    attributes:
+      label: Nebula version
+      placeholder: 0.9.27
+    validations:
+      required: false

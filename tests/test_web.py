@@ -248,13 +248,22 @@ class Static(Web):
 
 
 class State(Web):
+    def test_unraid(self):
+        """Unraid tells its containers, and the page's Feedback links go by it: on the setup page, too."""
+        for args, host_os, want in (((), None, False), ((), "Unraid", True), (("--setup-only",), "Unraid", True), ((), "Debian", False)):
+            with self.subTest(args=args, host_os=host_os):
+                self.env.pop("HOST_OS", None)
+                self.start(*args, **({"HOST_OS": host_os} if host_os else {}))
+                self.assertIs(self.req("GET", "/api/state")[2]["unraid"], want)
+                self.stop()
+
     def test_state_with_and_without_status(self):
         self.start()
         st, h, s = self.req("GET", "/api/state")
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
         self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "join_port", "disk",
                                   "versions", "job", "auth", "vnc", "rev", "speed", "backup", "backup_skipped",
-                                  "notice", "stop"})
+                                  "notice", "stop", "unraid"})
         self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["join_port"], s["job"]),
                          ("on", None, False, None, 8469, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
@@ -1092,7 +1101,7 @@ class SetupOnly(Web):
         self.assertEqual(self.req("GET", "/status.json")[2]["state"], "waiting-for-sign-in")
         st, _, s = self.req("GET", "/api/state")
         self.assertEqual((st, s["webui"], s["vnc"], set(s)), (200, "setup-only", True,
-                                                              {"v", "now", "webui", "status", "auth", "vnc", "rev", "notice", "versions"}))
+                                                              {"v", "now", "webui", "status", "auth", "vnc", "rev", "notice", "versions", "unraid"}))
         self.assertEqual(set(s["versions"]), {"image"})
         for p in ("/api/worlds", "/api/backups", "/api/import", "/api/settings"):
             self.assertEqual(self.req("GET", p)[0], 404, p)

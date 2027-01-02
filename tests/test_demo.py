@@ -633,7 +633,10 @@ class OldBackups(T.MoveBackups):
 class Site(unittest.TestCase):
     """The built site: only its own files, by relative paths."""
     LINKS = {"https://github.com/matthewariel/dsp-nebula-server", "https://github.com/matthewariel/dsp-nebula-server/releases",
-             "https://github.com/matthewariel/dsp-nebula-server#readme", "https://thunderstore.io/c/dyson-sphere-program/"}
+             "https://github.com/matthewariel/dsp-nebula-server#readme", "https://thunderstore.io/c/dyson-sphere-program/",
+             # Feedback (views.js, feedbackView)
+             "https://github.com/matthewariel/dsp-nebula-server/issues/new",
+             "https://forums.unraid.net/topic/201684-support-dsp-nebula-server-dyson-sphere-program-dedicated-multiplayer-server/"}
     URL = "https://example.test/some/folder/demo/"
 
     def setUp(self):

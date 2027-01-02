@@ -36,6 +36,7 @@ class Node {
   enter(text) { this.value = text; this.fire('input'); }
   tick(on) { this.checked = on; this.fire('change'); }
   get type() { return this.attrs.type || ''; }
+  get download() { return this.attrs.download; }
   // A dialog and its form: pressing its button is form.fire('submit').
   showModal() { this.open = true; }
   close() { this.open = false; }

@@ -158,6 +158,26 @@
   .status-badge.warn .dot { background: var(--wait); }
   .status-badge.bad { border-color: var(--bad-line); background: var(--bad-bg); color: var(--bad); }
   .status-badge.bad .dot { background: var(--bad); }
+  /* Feedback: a small button in the header, and next to the setup's title; its links open under it (app.js, feedbackMenu). */
+  .fb { position: relative; flex: none; }
+  .fb-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 14px; }
+  .fb-btn[aria-expanded=true] { border-color: var(--accent); color: var(--bright); }
+  .fb-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 10; width: 330px; padding: 6px; text-align: left;
+             background: #121b33; border: 1px solid var(--field-line); border-radius: var(--r); box-shadow: 0 12px 32px rgba(0, 0, 0, .6); }
+  .fb-menu ul { list-style: none; margin: 0; padding: 0; }
+  .fb-menu li { margin: 0; }
+  .fb-item { display: block; width: 100%; min-height: 44px; padding: 8px 12px; border: 0; border-radius: 7px; text-align: left;
+             text-decoration: none; font: 500 14px/1.4 var(--body); }
+  .fb-item:hover:not([disabled]), .fb-item:focus-visible { background: rgba(56, 200, 255, .1); }
+  .fb-item:focus-visible { outline-offset: -2px; }
+  .fb-item b { display: block; color: var(--bright); }
+  .fb-item[disabled] { opacity: 1; }        /* its second line says why it is off, so it has to be readable */
+  .fb-item[disabled] b { color: var(--muted2); }
+  .fb-item > span { display: block; font-size: 12.5px; color: var(--muted); }
+  .fb-menu p { margin: 4px 6px 0; padding: 8px 6px 4px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
+  .fb-menu p[role=status]:empty { display: none; }
+  .setup-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .setup-head .fb { margin: -5px 0 8px; }
   nav[role=tablist] { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 22px 0 20px; overflow-x: auto;
                       scrollbar-width: none; }
   nav[role=tablist] button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
@@ -441,7 +461,12 @@
   @media (max-width: 600px) {
     .cards3 { grid-template-columns: minmax(0, 1fr); }
     .hdr-right { width: 100%; justify-content: flex-start; margin-left: 0; }
-    .hdr-right .status-badge { order: -1; }
+    .hdr-right .status-badge, .hdr-right .fb { order: -1; }
+    /* The button is in the middle of a narrow screen: its links take the whole width, right under it. */
+    .hdr-right { position: relative; }
+    .hdr-right .fb { position: static; }
+    .hdr-right .fb-menu { left: 0; top: auto; width: auto; margin-top: 6px; }
+    .fb-btn { min-height: 44px; }
     .hdr-versions { align-items: flex-start; padding-right: 0; border-right: 0; }
     nav[role=tablist] { margin-top: 16px; }
     nav[role=tablist] button { padding: 12px 11px; font-size: 13px; letter-spacing: .06em; }
@@ -469,7 +494,7 @@
 <aside>
   <div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><circle cx="18" cy="18" r="6" fill="currentColor"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.6"/><ellipse cx="18" cy="18" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.35" transform="rotate(60 18 18)"/></svg><div><div class="brand-name">DYSON SPHERE PROGRAM <span class="dev-tag" hidden>DEV BUILD</span></div><div class="brand-line">Nebula multiplayer server</div></div></div>
   <div id="setup-banners"></div>
-  <h1>Set up the server</h1>
+  <div class="setup-head"><h1>Set up the server</h1><div id="setup-feedback" class="fb"></div></div>
   <p id="setup-eta" class="muted eta" hidden></p>
 
   <ol id="track" aria-label="Setup steps"></ol>
@@ -528,6 +553,7 @@
     <div class="hdr-right">
       <div class="hdr-versions"><div id="hdr-image"></div><div id="hdr-nebula"></div></div>
       <span id="hdr-badge" class="status-badge" role="status"><span class="dot" aria-hidden="true"></span><span id="hdr-badge-text">Checking</span></span>
+      <div id="hdr-feedback" class="fb"></div>
       <button id="login-btn" type="button" hidden>Enter PIN</button>
       <button id="logout-btn" type="button" hidden>Sign out</button>
     </div>

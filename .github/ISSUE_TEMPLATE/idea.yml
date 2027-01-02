@@ -1,0 +1,21 @@
+# The WebUI opens this form with the image version filled in (web/views.js, feedbackView): the name of this file and the
+# id image must stay, see bug.yml.
+name: Suggest something
+description: An idea, or something that could be easier.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: What do you want to do, and how do you do it now?
+    validations:
+      required: true
+  - type: input
+    id: image
+    attributes:
+      label: Image version
+      description: In the WebUI at the top, after "dsp-nebula".
+      placeholder: 1.2.1
+    validations:
+      required: false
