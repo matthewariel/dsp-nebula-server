@@ -81,8 +81,9 @@ def put_save(box, folder, name, tick, user, group):
 
 
 def saves_kept(box, folder, ticks, when):
-    """Every save is somewhere below the folder, byte for byte, with the file of its players beside it."""
-    found = box.sh(f"find {folder} -name '*.dsv' -exec sha256sum {{}} +")
+    """Every save is somewhere below the folder, byte for byte, with the file of its players beside it. An import leaves the
+    first file in saves/import/done, and that one does not count."""
+    found = box.sh(f"find {folder} -name '*.dsv' ! -path '*/saves/import/*' -exec sha256sum {{}} +")
     for tick in ticks:
         line = next((line for line in found.splitlines() if line.startswith(hashlib.sha256(save_bytes(tick)).hexdigest())), None)
         expect(line, f"{when} a save is gone or changed. There are:\n{found}")
@@ -323,7 +324,8 @@ def windows_file(rig):
         follow_the_log(box, log, HOME, "Setup: open http://localhost:8479/ and sign in to Steam")
         only_from_here(box)
         has_time_to_stop(box)
-        volume = box.docker("volume", "inspect", "-f", "{{.Mountpoint}}", "dsp-nebula").strip()
+        volume = box.docker("volume", "inspect", "-f", "{{.Mountpoint}}", "dsp-nebula", check=False).strip()
+        expect(volume.startswith("/"), f"there is no volume dsp-nebula, and the README says that the files are in it: {volume}")
         belongs_to(box, volume, 1000, 1000)
         no_game(box, volume)
         put_save(box, f"{volume}/data/docs/Dyson Sphere Program/Save", "_autosave_0", 5000, 1000, 1000)
@@ -371,10 +373,10 @@ def mistakes(rig):
 
 
 def ended(box, needed):
-    """The container stops by itself, and the last line of its log is the one with the reason."""
+    """The container stops by itself, and its log ends with the reason. Docker may swap lines of output and errors, so the last three count."""
     wait_for(lambda: box.docker("inspect", "-f", "{{.State.Running}}", NAME).strip() == "false", 60, f"an end because of {needed!r}")
     lines = box.log(NAME).strip().splitlines()
-    expect(lines and needed in lines[-1], f"the log should end with a line that says {needed!r}. It ends with:\n" + "\n".join(lines[-3:]))
+    expect(needed in "\n".join(lines[-3:]), f"the log should end with a line that says {needed!r}. It ends with:\n" + "\n".join(lines[-3:]))
     expect(box.docker("inspect", "-f", "{{.State.ExitCode}}", NAME).strip() != "0", f"{needed!r} counts as a clean end")
 
 

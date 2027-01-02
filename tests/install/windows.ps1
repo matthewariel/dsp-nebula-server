@@ -147,7 +147,7 @@ try {
     Check 'the page is open only for this PC' ($web.Count -gt 0 -and -not ($web | Where-Object { $_ -notin '127.0.0.1', '::1' })) ($web -join ' ')
     # Windows makes blocking rules while its question waits for an answer, and a blocking rule beats every other one.
     $blocked = @(Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*Docker*' })
-    Check 'the firewall of Windows does not block Docker' ($blocked.Count -eq 0) (($blocked | ForEach-Object { "$($_.DisplayName) ($($_.Profile))" }) -join ', ')
+    Check 'the firewall of Windows does not block Docker' ($blocked.Count -eq 0) ((($blocked | ForEach-Object { "$($_.DisplayName) ($($_.Profile))" }) -join ', ') + '. Press Allow when Windows asks, or remove these rules and allow com.docker.backend.exe')
 
     # No double quotes in what goes to docker: Windows PowerShell loses them on the way.
     Invoke-Docker (@('exec', '-u', '1000:1000', $Own, 'sh', '-c', 'IFS=; for f; do mkdir -p ${f%/*} && head -c 3000000 /dev/urandom | base64 > $f || exit 1; done', 'sh') + $Kept) | Out-Null
@@ -187,5 +187,5 @@ try {
     if (-not $Keep) { Remove-Own }
     if ($script:Failures -eq 0) { exit 2 }
 }
-Say $(if ($script:Failures) { "$($script:Failures) checks failed" } else { 'All checks passed' })
+Say $(if ($script:Failures) { "$($script:Failures) failed" } else { 'All checks passed' })
 exit ([int]($script:Failures -gt 0))

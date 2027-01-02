@@ -25,8 +25,8 @@ WIN = "docker-compose.windows.yml"
 # A file that starts with / is one in the image, and the change is made in all images but the old releases.
 FAULTS = [
     ("the form loses its stop time, so a big save is cut short", "unraid-install", "another command", FORM, " --stop-timeout=150", ""),
-    ("the files belong to another user than Unraid's own", "unraid-install", "another command", FORM, 'Target="PUID" Default="99"', 'Target="PUID" Default="98"'),
-    ("the container does not hand its files over to PUID", "unraid-install", "do not belong to 99:100", ENTRY, 'then chown -R "$PUID:$PGID" "$d/."; fi', 'then :; fi'),
+    ("the files belong to another user than Unraid's own", "unraid-install", "another command", FORM, 'Mask="false">99</Config>', 'Mask="false">98</Config>'),
+    ("the container hands its files over to PUID, and forgets PGID", "unraid-install", "do not belong to 99:100", ENTRY, 'then chown -R "$PUID:$PGID" "$d/."; fi', 'then chown -R "$PUID" "$d/."; fi'),
     ("the view of the Steam window is closed", "unraid-install", "does not open", WEB, '"/websockify"', '"/websockify-gone"'),
     ("a stop does not end Steam in time, so Unraid kills the container", "unraid-install", "ended the container with", SETUP, """trap 'log "Stop requested: closing Steam"; steam_shutdown; exit 0' TERM INT""", "trap '' TERM INT"),
     ("the update makes a Steam folder of its own, so the sign-in is gone", "update-from-1-0-0", "Steam's folder was made again", ENTRY, '    cd /data\n', '    rm -rf /steam/prefix\n    cd /data\n'),
@@ -71,7 +71,7 @@ def prove(fault, image, unraid):
             (place / "image").mkdir()
             (place / "image/file").write_text((REPO / "bin" / pathlib.Path(file).name).read_text().replace(old, new))
             (place / "image/Dockerfile").write_text(f"FROM {image}\nCOPY --chmod=755 file {file}\n" if has_buildkit() else f"FROM {image}\nCOPY file {file}\nRUN chmod 755 {file}\n")
-            subprocess.run(["docker", "build", "-q", "-t", tag, place / "image"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["docker", "build", "-q", "-t", tag, place / "image"], check=True, capture_output=True)
             image = tag
         else:
             target = place / "repo" / file
