@@ -3289,6 +3289,15 @@ def pid_alive(pid):
 HELD_ALL = ".all"  # in previous.restore/: every file of the save before is in there, the backup's come in now
 
 
+def free_old(old):
+    """Deletes previous.old/ and returns the name the next one may have: another one when it is still there. On an Unraid
+    user share (FUSE) a folder stays as long as somebody has a file of it open, and a switch must not stop for that. What
+    stayed goes the next time."""
+    for p in old.parent.glob(f"{old.name}*"):
+        shutil.rmtree(p, ignore_errors=True)
+    return old.with_name(f"{old.name}-{time.time_ns()}") if os.path.lexists(old) else old
+
+
 class Worlds:
     def __init__(self, cfg, env=None):
         e = os.environ if env is None else env
@@ -3954,10 +3963,9 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                         os.rename(new, cur / j.get("aside", "failed"))
                     else:
                         if cur.is_dir():
-                            shutil.rmtree(old, ignore_errors=True)
-                            os.rename(cur, old)
+                            os.rename(cur, free_old(old))
                         os.rename(new, cur)
-                shutil.rmtree(old, ignore_errors=True)
+                free_old(old)
             self.journal(req, "swapped")
         if j["step"] == "swapped":
             # d. the new world's save into the Save folder, the .dsv last
@@ -4414,11 +4422,10 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         the folder has its new name, a start has to know that the restore is only to be finished."""
         hold, cur, old = folder / "previous.restore", folder / "previous", folder / "previous.old"
         if cur.is_dir():
-            shutil.rmtree(old, ignore_errors=True)
-            os.rename(cur, old)
+            os.rename(cur, free_old(old))
         os.rename(hold, cur)
         (cur / HELD_ALL).unlink(missing_ok=True)
-        shutil.rmtree(old, ignore_errors=True)
+        free_old(old)
 
     def interrupted(self, wid):
         """WID's folder holds the trace of a restore over it that was cut short."""

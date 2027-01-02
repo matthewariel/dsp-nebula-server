@@ -2752,6 +2752,62 @@ class Switch(WBase):
         self.assertEqual((self.saves / "main.dsv").read_bytes(), self.lastexit)
         self.assertTrue((self.root / "worlds" / "b" / "b.dsv").exists())
 
+    def test_previous_old_that_somebody_reads_in(self):
+        """On an Unraid user share (FUSE) previous.old/ stays as long as a file in it is open. Switches go on all the same, also
+        when they are killed at any step, and what stayed goes once nobody reads it."""
+        worlds, rmtree, rename = self.root / "worlds", shutil.rmtree, os.rename
+
+        class Killed(BaseException):
+            pass
+
+        def held(p, *a, **kw):  # previous.old/ of main keeps the open file
+            if Path(p) == worlds / "main" / "previous.old" and Path(p).exists():
+                for x in Path(p).iterdir():
+                    if x.name != ".fuse_hidden01":
+                        x.unlink()
+                if kw.get("ignore_errors"):
+                    return None
+                raise OSError(bk.errno.ENOTEMPTY, "Directory not empty", str(p))
+            return rmtree(p, *a, **kw)
+        for at in range(0, 60):
+            self.tearDown()
+            self.setUp()
+            worlds = self.root / "worlds"
+            (worlds / "main" / "previous.old").mkdir()
+            (worlds / "main" / "previous.old" / ".fuse_hidden01").write_bytes(b"open")
+            (worlds / "main" / "previous").mkdir()
+            (worlds / "main" / "previous" / "older.dsv").write_bytes(b"older")
+            w, n = self.request(), []
+
+            def step(do):
+                def run(*a, **kw):
+                    n.append(1)
+                    if len(n) == at:
+                        raise Killed
+                    return do(*a, **kw)
+                return run
+            with mock.patch.object(bk.shutil, "rmtree", step(held)), mock.patch.object(bk.os, "rename", step(rename)), \
+                    mock.patch.object(bk.os, "replace", step(os.replace)):
+                try:
+                    quiet(w.apply)
+                    killed = False
+                except Killed:
+                    killed = True
+            with mock.patch.object(bk.shutil, "rmtree", held):
+                if killed:
+                    quiet(self.w().apply)
+                left = sorted(p.name for p in (worlds / "main").glob("previous*"))
+                self.assertEqual(left, ["previous", "previous.old"], at)
+                self.assertEqual(sorted(p.name for p in (worlds / "main" / "previous").iterdir()),
+                                 ["_autosave_0.dsv", "_autosave_0.server", "main.dsv", "main.server"], at)
+            # Nobody reads it anymore: the next switch away from main takes it along, and the check of the rest is as ever.
+            bk.free_old(worlds / "main" / "previous.old")
+            self.check_done(self.w())
+            if at and not killed:
+                break
+        self.assertGreater(at, 5)
+        self.assertLess(at, 59)
+
     def test_failure_at_each_step_then_resume(self):
         """A disk error at the n-th file operation (rename, copy), for every n: the switch stops, and the next
         world apply finishes it with the same result."""
@@ -4964,7 +5020,7 @@ class RestoreOverCutShort(WBase):
         class Killed(BaseException):
             pass
         real, ends = bk.Worlds.finish_restore, 0
-        for at in range(1, 7):
+        for at in range(1, 6):
             shutil.rmtree(self.folder)
             self.w().make_world("two", "Two", "t")
             (self.folder / "two.server").write_bytes(b"players of the old save")
@@ -4996,6 +5052,33 @@ class RestoreOverCutShort(WBase):
             self.assertEqual(files(self.folder / "previous"), {"server": b"players of the old save"}, at)
             self.assertFalse((self.folder / "previous.restore").exists())
         self.assertEqual(ends, 1)  # the last round was not killed
+
+    def test_finished_while_somebody_reads_in_previous_old(self):
+        """On an Unraid user share (FUSE) that folder stays; the restore is finished all the same, in one go or after a kill."""
+        for at in range(0, 5):
+            shutil.rmtree(self.folder)
+            self.w().make_world("two", "Two", "t")
+            (self.folder / "two.dsv").write_bytes(self.before)
+            for d, f in (("previous.old", ".fuse_hidden01"), ("previous", "two.dsv"), ("previous.restore", "two.dsv"),
+                         ("previous.restore", bk.HELD_ALL)):
+                (self.folder / d).mkdir(exist_ok=True)
+                (self.folder / d / f).write_bytes(d.encode())
+            real, n = (shutil.rmtree, os.rename), []
+
+            def rmtree(p, *a, **kw):
+                return None if Path(p).name == "previous.old" else real[0](p, *a, **kw)
+
+            def rename(*a):
+                n.append(1)
+                if len(n) == at:
+                    raise OSError(5, "Input/output error")
+                return real[1](*a)
+            with mock.patch.object(bk.shutil, "rmtree", rmtree), mock.patch.object(bk.os, "rename", rename):
+                quiet(self.w().recover_restores)
+                quiet(self.w().recover_restores)
+            self.assertEqual(sorted(p.name for p in self.folder.glob("previous*")), ["previous", "previous.old"], at)
+            self.assertEqual({p.name: p.read_bytes() for p in (self.folder / "previous").iterdir()},
+                             {"two.dsv": b"previous.restore"}, at)
 
     def test_refused_while_a_switch_of_it_is_under_way(self):
         w = self.w()
