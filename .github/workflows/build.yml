@@ -75,7 +75,7 @@ jobs:
           persist-credentials: false
       - name: Build
         run: scripts/build.sh dsp-nebula-server:ci
-      # The older releases and the boxes take about 30 GB. This is only the runner's own copy of Android's tools.
+      # The older releases and the boxes take about 20 GB. This is only the runner's own copy of Android's tools.
       - name: Room on the disk
         run: sudo rm -rf /usr/local/lib/android
       - name: Install and update
