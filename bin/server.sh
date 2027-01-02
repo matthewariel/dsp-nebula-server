@@ -16,7 +16,8 @@
 #   every start). settings_load (lib.sh) reads them at
 #   each start into DSP_CFG_* shell variables, leaving the environment as it came in (the next seed reads it):
 #   EXTRA_ARGS, WORKERS (the CPU cores: auto or cpus:LIST; game or a number from 1.1; see "CPU cores" below),
-#   STEAM_OFFLINE (default 1), STEAM_WAIT (seconds, default 180), STOP_WAIT (default 90; read again at the stop),
+#   STEAM_OFFLINE (default 1), STEAM_CLOSE_WINDOWS (default off), STEAM_WAIT (seconds, default 180),
+#   STOP_WAIT (default 90; read again at the stop),
 #   AUTO_UPDATE (update.sh), NEBULA_VERSION and MODS (firstrun.sh). The keeper reads AUTO_UPDATE, UPDATE_CHECK_HOURS,
 #   WORLD_LOAD_TIMEOUT_MIN and the backup settings itself; dsp-backup reads TRASH_DAYS. Other modes keep plain
 #   environment behavior (the DSP_CFG_* variables are not set there).
@@ -425,6 +426,8 @@ wine DSPGAME.exe "${args[@]}" >>/data/logs/game-wine.log 2>&1 &
 game_pid=$!
 hold_pid=""
 if [[ -n "$pinned" ]]; then cpus_hold "$pinned" "$game_pid" & hold_pid=$!; fi
+# Steam's windows, closed once the save has loaded (the setting, off by default; lib.sh says how).
+if steam_close_windows_want; then steam_web_keeper "$game_pid" "$game/BepInEx/LogOutput.log" & steam_web_pid=$!; fi
 
 # Show the mod loader's log on the container's output.
 tail -n +1 -F "$game/BepInEx/LogOutput.log" 2>/dev/null &
@@ -472,6 +475,7 @@ if [[ "$backups" != off || "$keeper_auto" == on || "$worlds" != off ]]; then
 fi
 # shellcheck disable=SC2329  # called from end_game and the stop trap
 keeper_end() {
+  steam_web_end
   if [[ -n "$keeper_pid" ]]; then kill "$keeper_pid" 2>/dev/null || true; wait "$keeper_pid" 2>/dev/null || true; fi
   if [[ -n "$watch_pid" ]]; then kill "$watch_pid" 2>/dev/null || true; fi
   keeper_pid=""; watch_pid=""
