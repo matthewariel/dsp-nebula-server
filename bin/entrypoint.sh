@@ -57,7 +57,16 @@ esac
 # Started as root: make the mounted folders belong to the dsp user (PUID/PGID, e.g. 99/100 on Unraid),
 # then run everything else without root.
 if [[ "$(id -u)" == 0 ]]; then
-  [[ "${PUID:-1000}" =~ ^[1-9][0-9]*$ && "${PGID:-1000}" =~ ^[1-9][0-9]*$ ]] || { echo "PUID and PGID must be numbers above 0" >&2; exit 1; }
+  # Also when a form was left empty: a guess would hand every file to another user.
+  if ! [[ "${PUID:-}" =~ ^[1-9][0-9]*$ && "${PGID:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: PUID is '${PUID:-}' and PGID is '${PGID:-}'. Both must be numbers above 0: 99 and 100 on Unraid, elsewhere what \`id -u\` and \`id -g\` show. Correct them in the container's settings, then start it again." >&2
+    exit 1
+  fi
+  for d in /appdata /data /steam; do
+    [[ -d "$d" && ! -w "$d/." && "$mode" =~ ^(server|steam-login)$ ]] || continue
+    echo "ERROR: The folder mounted at $d is read-only, and the server has to write there. Mount it writable (Unraid: Edit, then Edit beside the path, Access Mode: Read/Write), then start the container again." >&2
+    exit 1
+  done
   [[ "$(id -g dsp)" == "$PGID" ]] || groupmod -o -g "$PGID" dsp
   [[ "$(id -u dsp)" == "$PUID" ]] || usermod -o -u "$PUID" dsp
   chown "$PUID:$PGID" /home/dsp
@@ -89,7 +98,7 @@ if [[ "$(id -u)" == 0 ]]; then
   rm -rf /tmp/dsp-web  # the WebUI's job files, made by the user of the last start
   exec setpriv --reuid "$PUID" --regid "$PGID" --init-groups "$0" "$@"
 fi
-if [[ -d /appdata && ! -L /data ]]; then echo "A volume at /appdata needs the container to start as root (it then runs as PUID:PGID). Remove the user setting, or mount /steam, /game, /mods and /data one by one." >&2; exit 1; fi
+if [[ -d /appdata && ! -L /data ]] && ! mountpoint -q /data; then echo "A volume at /appdata needs the container to start as root (it then runs as PUID:PGID). Remove the user setting, or mount /steam, /game, /mods and /data one by one." >&2; exit 1; fi
 shift || true
 # For the health check above.
 printf '%s\n' "$mode" >/tmp/dsp-mode 2>/dev/null || true
@@ -110,6 +119,10 @@ if [[ "$mode" == server ]]; then log "Container started (image ${DSP_IMAGE_VERSI
 ram="$(storage_ram | tr '\n' ' ')"; ram="${ram% }"
 if [[ -n "$ram" && "$mode" != shell ]]; then
   die "Storage: ${ram// /, } is in the server's memory (RAM), not on a disk. On Unraid this happens when the path names a pool that does not exist (/mnt/cache/... needs a pool called cache). Fix the pool's name in Appdata (and Backups), or use the default /mnt/user/appdata/dsp-nebula, then start again. Nothing was downloaded."
+fi
+# The server can run without backups, so this only warns. Without the line nobody would notice until one is needed.
+if [[ "$mode" == server && -d /backups && ! -w /backups/. ]]; then
+  log "WARNING: The folder mounted at /backups cannot be written to, so no backups of the saves can be made. Mount it writable (Unraid: Edit, then Edit beside the path, Access Mode: Read/Write) and let it belong to PUID $(id -u) and PGID $(id -g)."
 fi
 # The WebUI (bin/dsp-web, port 6080 in the container): on all the time in mode server unless WEBUI=off. It runs in a
 # subshell that restarts it when it ends (5 s, after five quick ends 60 s); the subshell stays the same process
