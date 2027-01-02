@@ -436,7 +436,7 @@ running world only.
 | `saves/` | `DSP_WORLDS`; default `/appdata/saves`, else `/data/saves` (Compose with separate volumes) |
 | `saves/README.txt` | written at every start: which world runs, what goes where |
 | `saves/import/` (`done/`, `rejected/`) | drop zone; sources move to `done/` after an import, refused ones to `rejected/` with `<name>.why.txt` |
-| `saves/worlds/<id>/` | `world.json` (`id`, `name`, `created`, `source`, `last_played`; `moving` while an import's originals still have to move to `done/`: {file: [size, mtime in ns]}, finished by the next import or start), `<id>.dsv` + its other files while the world is not running, `previous/` (the Save folder's other files from its last good switch-out, one generation; `previous/failed-<time>/` what a load that failed left), `kept/` (other named saves, as 1.0's Save folder may hold; never deleted), `RUNNING.txt` on the running world; `previous.restore/` only while a restore over it runs |
+| `saves/worlds/<id>/` | `world.json` (`id`, `name`, `created`, `source`, `last_played`; `moving` while an import's originals still have to move to `done/`: {file: [size, mtime in ns]}, finished by the next import or start; while they cannot move, a start does not import them again), `<id>.dsv` + its other files while the world is not running, `previous/` (the Save folder's other files from its last good switch-out, one generation; `previous/failed-<time>/` what a load that failed left), `kept/` (other named saves, as 1.0's Save folder may hold; never deleted), `RUNNING.txt` on the running world; `previous.restore/` only while a restore over it runs |
 | `saves/trash/<time>_<id>/` | deleted worlds, purged at a start after `TRASH_DAYS` (14) days |
 | `backups/<id>/` | that world's backups (the 1.0 ones stay in `backups/` and count as `legacy_world`'s, `main`, when they are older than `migrated_at`; newer ones there, or any on an install without a migration, belong to no known world: listed with world `""`, never pruned, restored only with `--new`) |
 | `data/.world-state.json` | `{active, since, previous, legacy_world, migrated_at, pending_load, switch_failed, needs_attention, retry}`; like the request, written to a temporary file that is fsynced, renamed over, and the folder fsynced |
@@ -488,8 +488,11 @@ copy of the `.server`; the originals go to `done/` as they came, and the other e
 - *Else*, and without a `.server`, the mecha goes into an entry of its own (`command`). Its key starts with `mecha`, and
   Nebula's `/playerdata load mecha` copies it into the mecha of the player who types it: bag, logistics slots, warpers,
   energy and looks, and it takes him to where the save was made. Any player can do that, as with every entry.
+- *In hand.* A stack at the mouse pointer is in no slot of the bag, and Nebula has no field for it. It goes into the first
+  free slot; with a full bag it stays behind, and the result says so.
 - *A dedicated server's own save* (`server`) is left alone: Nebula marks the server's player as dead with his drones
-  off, and every player is in the `.server` already.
+  off, and every player is in the `.server` already. That player keeps his health. One who was really destroyed has
+  none, so he is not taken for a server when his drones are switched off.
 - *Anything else* (`left`): another format or revision, bytes too many or too few, a player who was dead when it was
   saved. The `.server` stays as it came, the import goes on, and its result and the log say why.
 

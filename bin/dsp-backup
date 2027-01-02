@@ -3342,7 +3342,7 @@ def _mecha(r):
     r.skip(4)
     radius, capacity = r.get("fq")
     r.skip(8)
-    hp = r.i32()
+    hp = m["hp"] = r.i32()
     r.skip(8)
     shield_energy = r.get("q")[0]
     r.flag()
@@ -3387,6 +3387,23 @@ def _mecha(r):
     return m
 
 
+def _with_hand(bag, slots, hand):
+    """(BAG with the stack HAND, whether it has a place there). What a player holds at the mouse pointer is in no slot, and
+    Nebula has no place for it. BAG: the bytes of the storage with SLOTS slots, HAND: item, count and proliferator."""
+    item, count, inc = hand
+    if not 0 < item < 12000 or count <= 0:  # with a count of 0 he builds from the bag, and everything is still in there
+        return bag, True
+    rows = [struct.unpack_from("<5i", bag, 40 + 20 * k) for k in range(slots)]
+    free = next((k for k, row in enumerate(rows) if not row[0] and not row[1]), None)
+    if free is None:
+        return bag, False
+    # How many fit in one slot is not in a save for an item that lies in no slot. 100 is a guess, and sorting
+    # the bag in the game puts it right. A small one would spread everything picked up later over many slots.
+    stack = next((row[3] for row in rows if row[0] == item and row[3]), max(count, 100))
+    at = 40 + 20 * free
+    return bag[:at] + struct.pack("<5i", item, 0, count, stack, max(inc, 0)) + bag[at + 20:], True
+
+
 def _player(r, patch, stars, bag_at):
     """The Player block of a .dsv at R: the planet, the position, the mecha and the bag, read up to the factories that
     follow. Anything else there (a mod's data, a newer game) does not end in the right place and is Unknown."""
@@ -3398,7 +3415,8 @@ def _player(r, patch, stars, bag_at):
     p["pos"], p["upos"] = r.get("3f"), r.get("3d")
     r.skip(24)
     r.flag()
-    r.skip(36)
+    r.skip(24)
+    hand = r.get("3i")
     if (patch, v, struct.unpack_from("<i", r.data, r.at)[0]) not in MECHA_FORMATS:
         raise Unknown("another version of the game")
     m = p["mecha"] = _mecha(r)
@@ -3409,7 +3427,7 @@ def _player(r, patch, stars, bag_at):
     if not 30 <= slots:
         raise Unknown(f"a bag with {slots} slots")
     columns, unlocked, many, _ = _delivery(r)
-    bag = r.data[start:r.at]
+    bag, p["hand_fits"] = _with_hand(r.data[start:r.at], slots, hand)
     nav = r.version(0, 1, 2, 3)
     r.flag()
     r.skip(28 + 4 * nav)
@@ -3606,8 +3624,9 @@ def carry_mecha(dsv, server, pause=None, rate=0):
             data = server.read_bytes()
         p = read_player(dsv, pause, rate)
         if not p["alive"]:
-            # Nebula's dedicated server marks its own player as dead and switches his drones off.
-            if not p["mecha"]["drones_on"]:
+            # Nebula's dedicated server marks its own player as dead and switches his drones off, but leaves him his health.
+            # Somebody who was really destroyed has none until he respawns, and may have switched his drones off himself.
+            if p["mecha"]["hp"] > 0 and not p["mecha"]["drones_on"]:
                 return {"way": "server", "type": "", "text": ""}
             raise Unknown("it was destroyed when the game was saved. Load the save on the PC, respawn, save, and "
                           "import that one")
@@ -3633,11 +3652,14 @@ def carry_mecha(dsv, server, pause=None, rate=0):
         why = str(err) if isinstance(err, Unknown) else type(err).__name__
         return {"way": "left", "type": "", "text":
                 f"The mecha of the player who hosted or played this save did not come along: {why}."}
+    hand = "" if p["hand_fits"] else (" Only the items held in hand when it was saved did not come along, because the bag "
+                                      "is full.")
     if typed:
         return {"way": "command", "type": f"/playerdata load {typed}", "text":
                 f"The mecha in this save came along. After joining, type /playerdata load {typed} in the chat, before "
-                "picking anything up: it replaces the bag."}
-    return {"way": "joins", "type": "", "text": "The host's mecha came along: join from the PC that hosted this save."}
+                "picking anything up: it replaces the bag." + hand}
+    return {"way": "joins", "type": "", "text":
+            "The host's mecha came along: join from the PC that hosted this save." + hand}
 
 
 # --- Worlds
@@ -4368,6 +4390,19 @@ Backups are in the backups folder, one subfolder per save. Never change anything
             log("Saves: WARNING: the import is still running; what is left in import/ is imported at the next start")
             return []
 
+    def imported_as(self, names):
+        """The save that was made from these files of import/, or "". Such files are still there when they could not move
+        to done/ (finish_moves), for example because the folder is read-only."""
+        try:
+            here = {n: [st.st_size, st.st_mtime_ns] for n in names for st in [(self.imp / n).lstat()]}
+        except OSError:
+            return ""
+        for wid in self.ids():
+            files = self.info(wid).get("moving")
+            if isinstance(files, dict) and here.items() <= files.items():
+                return wid
+        return ""
+
     def import_folder(self):
         try:
             got = self.scan()
@@ -4378,6 +4413,11 @@ Backups are in the backups folder, one subfolder per save. Never change anything
             log(f"Saves: import/{item['name']} is {item['why']}; left alone")
         for e in got["sets"]:
             if e["source"] != "import":
+                continue
+            wid = self.imported_as(e["files"])
+            if wid:  # or every start would make one more copy of it, until the disk is full
+                log(f"Saves: import/{e['name']}.dsv is the save {wid} already; it is not imported again. Move its files "
+                    "out of import/ yourself")
                 continue
             try:
                 done.append(self.import_set(e["name"])["id"])

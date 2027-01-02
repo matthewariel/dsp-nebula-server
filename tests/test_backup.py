@@ -2754,19 +2754,20 @@ def made_appearance(armor=False):
 
 
 def made_player(planet=103, pos=(10.5, 200.25, -3.0), upos=(1e5, -2e5, 3e5), alive=1, drones_on=1, version=8,
-                mecha=11, bag=((1101, 77), (1210, 5)), slots=60, sand=4321, armor=False, factories=2, tail=b""):
+                mecha=11, bag=((1101, 77), (1210, 5)), slots=60, sand=4321, armor=False, factories=2, tail=b"",
+                hp=1234, hand=(0, 0, 0)):
     """What stands in a .dsv around its player: some bytes, the planet, the player with the mecha and the bag, the number
     of planets with a factory and the stations between planets."""
     out = b"galaxy, history and statistics" * 9 + struct.pack("<i", planet)
     out += struct.pack("<3iB2i", version, planet, 10, alive, 3, 0) + struct.pack("<3f3d4f", *pos, *upos, 0, 0, 0, 1)
-    out += struct.pack("<ifB3d3i", 0, 0.0, 0, 0, 0, 0, 0, 0, 0)
+    out += struct.pack("<ifB3d3i", 0, 0.0, 0, 0, 0, 0, *hand)
     out += struct.pack("<i5d2iB", mecha, 2e8, 1.5e8, 1e6, 2e6, 3e6, 0, 0, 1) + (b"\1" if mecha >= 11 else b"")
     out += made_storage(4, [(1801, 30)]) + made_storage(1, [(1210, 20)]) + struct.pack("<d", 0)
     out += struct.pack("<10d", *range(101, 111)) + struct.pack("<d", 111) + struct.pack("<2i7f", 3, 4, *range(1, 8))
     out += struct.pack("<2i", 0, 1) + struct.pack("<5i2i", 0, 1, 2, 3, 4, 1, 1) + struct.pack("<7i", *range(7))  # a task
     out += struct.pack("<2i2i", 0, 1, 1101, 5)  # the lab
     out += made_drones(drones_on) + struct.pack("<3fi3fi3fi", *[0] * 12)
-    out += struct.pack("<3i2B2f2q3iq", 0, 500, 0, 1, 1, 0.0, 9.5, 7000, 0, 1234, 0, 0, 6500) + struct.pack("<Bq", 0, 0)
+    out += struct.pack("<3i2B2f2q3iq", 0, 500, 0, 1, 1, 0.0, 9.5, 7000, 0, hp, 0, 0, 6500) + struct.pack("<Bq", 0, 0)
     out += struct.pack("<8iBiB2qiBiB", 1601, 2, 50, 0, 0, 1, 2, 3, 1, 0, 0, 900, 1000, 4, 0, 5, 1)
     out += made_storage(3, [(1601, 100)]) + made_storage(1) + struct.pack("<B3i", 3, 0, 0, 0) * 2
     out += struct.pack("<2fif4i", *[0] * 8) * 4 + struct.pack("<2f4i2iB", 50, 60, 1, 2, 3, 4, 0, 0, 1)
@@ -2970,6 +2971,42 @@ class ImportMecha(WBase):
         self.same("server", None, alive=0, drones_on=0)
         self.same("there", made_server(made_entry(HOST, "Host", bag=[(1, 1)])))
 
+    def test_destroyed_with_the_drones_off(self):
+        """A player can switch his drones off himself. Destroyed like that he is not a dedicated server, and hears why his
+        mecha stayed behind."""
+        for server in (made_server(made_entry(GUEST, "Guest", bag=[(1, 1)]), made_entry(HOST, "Host")), None):
+            self.same("left", server, "respawn, save, and import that one", alive=0, drones_on=0, hp=0)
+
+    def bag_of(self, entry):
+        """The slots of the bag in an entry that hold something: {slot: (item, filter, count, stack size, proliferator)}."""
+        at = entry.index(struct.pack("<10i", 2, 0, 0, 0, 0, 0, 0, 0, 60, 0)) + 40
+        rows = [struct.unpack_from("<5i", entry, at + 20 * k) for k in range(60)]
+        return {k: row for k, row in enumerate(rows) if row[0]}
+
+    def test_what_the_player_held_in_hand(self):
+        """A stack at the mouse pointer is in no slot: it goes into the first free one of the bag."""
+        host, first, second = made_server(made_entry(HOST, "Host")), (1101, 0, 77, 100, 0), (1210, 0, 5, 100, 0)
+        for n, (server, hand, slot) in enumerate((
+                (host, (2001, 300, 40), (2001, 0, 300, 300, 40)), (None, (2303, 7, 0), (2303, 0, 7, 100, 0)),
+                (host, (1101, 250, 3), (1101, 0, 250, 100, 3)),      # a slot of the bag says how many of these fit
+                (host, (1210, 0, 9), None))):                        # builds from the bag: nothing is missing there
+            with self.subTest(hand=hand):
+                self.put(server, hand=hand)
+                mecha, players, _ = self.bring(wid=f"mine-{n}")
+                self.assertEqual(mecha["way"], "joins" if server else "command")
+                self.assertEqual(self.bag_of(players[0]["raw"]), {0: first, 1: second, **({2: slot} if slot else {})})
+                self.assertNotIn("in hand", mecha["text"])
+
+    def test_no_place_for_what_was_held_in_hand(self):
+        full = [(1101, 77)] * 60
+        for server in (made_server(made_entry(HOST, "Host")), None):
+            self.put(server, bag=full, hand=(2001, 300, 0), size=8000)
+            mecha, players, err = self.bring()
+            self.assertEqual(len(self.bag_of(players[0]["raw"])), 60)
+            self.assertIn("Only the items held in hand when it was saved did not come along", mecha["text"])
+            self.assertIn(mecha["text"], err)
+            shutil.rmtree(self.root / "worlds" / "mine")
+
     def test_unknown_formats_leave_the_server_file(self):
         host = made_entry(HOST, "Host")
         good = made_server(host)
@@ -3146,6 +3183,26 @@ class ImportLock(WBase):
         self.assertEqual(sorted(x.name for x in (self.imp / "done").iterdir()), ["mine.dsv", "next.dsv", "next.server"])
         self.assertTrue((self.imp / "mine.server").exists())
         self.assertNotIn("moving", self.w_.info("own-name"))
+
+    def test_originals_that_cannot_move(self):
+        """import/ is read-only: every start would make one more copy of the same save, until the disk is full."""
+        self.set_of(self.imp, "mine")
+        replace = os.replace
+
+        def refuse(src, dst):
+            if Path(dst).parent == self.imp / "done":
+                raise PermissionError(13, "Permission denied")
+            replace(src, dst)
+        with mock.patch.object(bk.os, "replace", refuse):
+            got = [quiet(self.w().import_all) for _ in range(3)]
+            self.assertEqual(([ids for ids, _ in got], self.made()), ([["my-cluster"], [], []], ["my-cluster"]))
+            self.assertIn("import/mine.dsv is the save my-cluster already", got[2][1])
+            (self.imp / "mine.server").write_bytes(b"another file under that name")  # so this is another set
+            os.utime(self.imp / "mine.server", (time.time() - 120,) * 2)
+            self.assertEqual(quiet(self.w().import_all)[0], ["my-cluster-2"])
+        self.assertEqual(quiet(self.w().import_all)[0], [])  # it can move again: so it does
+        self.assertFalse((self.imp / "mine.dsv").exists())
+        self.assertNotIn("moving", self.w_.info("my-cluster"))
 
 
 class Switch(WBase):
