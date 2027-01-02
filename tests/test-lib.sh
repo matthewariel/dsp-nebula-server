@@ -681,6 +681,20 @@ eq "setup failed: exit code" 1 "$rc"
 eq "setup failed: message" "ERROR: no download" "${out#* }"
 eq "setup failed: page" 'failed|no download' "$(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["state"] + "|" + d["detail"])' "$LOGIN_STATUS_FILE")"
 
+# --- a crash in Wine must end the program: the crash window is turned off once per prefix, before Steam starts
+crash_reg() {  # crash_reg LINE ...: the calls of Wine for a prefix whose registry file has these lines
+  local d="$tmp/crash"; rm -rf "$d"; mkdir -p "$d"; : >"$d/calls"
+  if (($#)); then printf '%s\n' 'WINE REGISTRY Version 2' '' "$@" >"$d/user.reg"; fi
+  ( WINEPREFIX="$d"; wine() { echo "$*" >>"$d/calls"; }; wine_crash_quiet ); cat "$d/calls"
+}
+crash_key='[Software\\Wine\\WineDbg] 1798888396'
+crash_set='reg add HKCU\Software\Wine\WineDbg /v ShowCrashDialog /t REG_DWORD /d 0 /f'
+eq "crash window: turned off before Steam starts" yes "$(declare -f start_steam | awk '/wine_crash_quiet/ { c = NR } /log_mark/ { l = NR } END { print (c && c < l) ? "yes" : "no" }')"
+eq "crash window: a new prefix" "$crash_set" "$(crash_reg)"
+eq "crash window: an older prefix" "$crash_set" "$(crash_reg '[Software\\Wine\\Other] 1' '"ShowCrashDialog"=dword:00000000x')"
+eq "crash window: on in the registry" "$crash_set" "$(crash_reg "$crash_key" '#time=1' '"ShowCrashDialog"=dword:00000001')"
+eq "crash window: off already, Wine is not called" "" "$(crash_reg "$crash_key" '#time=1' '"ShowCrashDialog"=dword:00000000')"
+
 # --- first-run failure paths, under set -euo pipefail as in server.sh. Each ends through setup_failed or the hold:
 # a message, the page state, exit 1. STEAM_FAIL_HOLD=0 skips the 5-minute wait. Steam and Wine are stand-ins.
 # Each runs in a bash process of its own: in a subshell whose status is tested (|| rc=$?) bash ignores set -e.
@@ -739,6 +753,12 @@ eq "notices: a list of ids" '["backup-space", "steam-sign-in"]' "$(python -c 'im
 ( unset DSP_NOTICES; login_status starting )
 eq "notices: none" '[]' "$(python -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))["notices"]))' "$LOGIN_STATUS_FILE")"
 eq "json_get" "mods|true|" "$(json_get action <<<'{"action":"mods"}')|$(json_get watch <<<'{"watch":true}')|$(json_get x <<<'not json')"
+
+# What the last run left in /tmp goes at a start of the container, before anything can read it. Its server's process number too:
+# another program may have it by now, and would get the signal of a switch.
+for f in dsp-mode dsp-login/status.json dsp-web.pid dsp-save-stop dsp-start dsp-server.pid; do
+  eq "container start: /tmp/$f of the last run goes" 1 "$(grep -cE "^  rm -f .*/tmp/$f( |\$)" "$here/../bin/entrypoint.sh")"
+done
 
 # --- the health check knows the update states (entrypoint.sh)
 for s in update-check backup game-update waiting-for-nebula rolled-back; do

@@ -291,8 +291,21 @@ storage_check() {
 # Steam's sign-in window is on screen (its title depends on the language, its window class does not).
 steam_window_up() { xdotool search --onlyvisible --classname steamwebhelper >/dev/null 2>&1; }
 
+# wine_crash_quiet: a program that crashes in Wine ends, instead of staying behind a crash window. Wine starts its debugger
+# (winedbg --auto) for a crash in native code, and that one shows a window and holds the dead program until somebody
+# closes it, which nobody can here: the container would look alive for ever and no restart policy would act. With
+# ShowCrashDialog at 0 the debugger still writes its report to the log, then the program ends.
+# https://gitlab.winehq.org/wine/wine/-/blob/master/programs/winedbg/crashdlg.c
+# Read from the registry's file first: a call of Wine takes a second or two, and after the first start it is there.
+wine_crash_quiet() {
+  if grep -iA 20 '^\[Software\\\\Wine\\\\WineDbg\]' "$WINEPREFIX/user.reg" 2>/dev/null | grep -qi '^"ShowCrashDialog"=dword:00000000'; then return 0; fi
+  wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 \
+    || log "WARNING: Wine: could not turn off the crash window; a program that crashes may stay there until the container is restarted"
+}
+
 start_steam() {
   steam_running && return 0
+  wine_crash_quiet
   wine reg add 'HKCU\Software\Valve\Steam\ActiveProcess' /v ActiveUser /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
   # Steam's autostart entry would make wineboot launch a second, broken copy.
   wine reg delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v Steam /f >/dev/null 2>&1 || true
