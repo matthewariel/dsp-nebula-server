@@ -1506,6 +1506,8 @@ const SERVER_CARDS = [
       + 'saves/trash before it is removed for good. 0: until the next start.'],
     ['steam_wait', 'Steam wait (seconds)', 'number', 'How long a start waits for Steam before giving up. Used at '
       + 'the next start.'],
+    ['steam_close_windows', 'Close Steam\'s windows while the server runs', 'bool', 'Saves about 2 GB of memory. Nobody sees these windows once '
+      + 'Steam is signed in, and the next start of Steam has them again. New, so it is off at first.'],
     ['extra_args', 'Extra game arguments', 'text', 'More command line arguments for the game, separated by spaces. '
       + 'Normally empty.'],
   ]],

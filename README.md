@@ -436,6 +436,7 @@ with a line in the log, and the default applies: also a number out of range for 
 | `WORLD_LOAD_TIMEOUT_MIN` | First value only. Minutes a save may take to load after a switch before the server switches back to the save before, default `30`. `0`: no limit. |
 | `TRASH_DAYS` | First value only. Days a deleted save stays in `saves/trash/` before it is removed for good, default `14`; `0`: until the next start. |
 | `STEAM_WAIT` | First value only. Seconds a start waits for Steam before giving up, default `180`. |
+| `STEAM_CLOSE_WINDOWS` | First value only (*Settings > Advanced*). `on`: once the save has loaded, the server closes Steam's windows, which nobody sees, to save memory. They are back at the next start of Steam. Default `off`. See [Memory](#memory-ram). |
 | `EXTRA_ARGS` | First value only. More command line arguments for the game, separated by spaces. Normally empty. |
 | `UPDATE_NOTICES` | First value only (*Settings > Updates*). `on` (default): the WebUI and the log say when an important release of this image is out. `off`, or a word it does not know: never asks. See [Important updates](#important-updates). |
 | `UPS` | Not used anymore. 1.0 passed it to the game as Nebula's `-ups`, but on a dedicated server that never holds: the game always runs at 60 ticks per second. A `UPS` that is still set is ignored, with one line in the log at each start; remove it when convenient. |
@@ -789,7 +790,9 @@ speed, 30 means the game runs at half speed.
 | Late game, large Dyson sphere | 8.7-9.8 GB | 34-38 GB | 35-39 GB | 40-45 GB | 14-26 |
 | Very late game | 12.5 GB | 45.6 GB | 47.4 GB | 50-60 GB | about 7 |
 
-- About 2.8 GB of this is the Steam client, whatever the save.
+- About 2.8 GB of this is the Steam client, whatever the save. A large part of that is its windows, which
+  nobody sees. *Settings > Advanced > Close Steam's windows while the server runs* closes them once the save has loaded.
+  It is new and off at first, and the table was measured with the windows open.
 - The size of the save file is only a rough guide. Look at your own server once it has loaded your save.
 - Large saves still grow for several minutes after loading, and memory grows slowly while the server runs. One test server with
   an 8 GB limit and an idle new game was ended after about 2 days.
