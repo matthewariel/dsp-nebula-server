@@ -843,7 +843,7 @@ and `save`, the id asked for; a running move has `progress` {`done`, `count`, `b
 lists again only when `rev` changes. The Server tab also asks for `/api/log` every 5 s while it is open and visible.
 
 **Support bundle** (`GET /api/logs.tar.gz`, *Download logs* on the Server tab). One `.tar.gz`,
-`dsp-nebula-logs-<host>-<UTC time>.tar.gz`, with one folder of that name holding `server.log` and `server.log.1`,
+`dsp-nebula-logs-<image version>-<UTC time>.tar.gz`, with one folder of that name holding `server.log` and `server.log.1`,
 the game's `LogOutput.log` (and `LogOutput.log.1` if there is one), `versions.txt` (image, Nebula, game, Wine,
 Python, kernel, `profile.lock`, the own mods in `/mods/user`, the extra mods), `summary.txt` (state, running save,
 players, game port, free disk for saves and backups, memory and the container's limit, cpus allowed, uptime),
@@ -851,7 +851,11 @@ players, game port, free disk for saves and backups, memory and the container's 
 changes nothing. Secrets: in `settings.json` every value under a name that says password, PIN, token, secret,
 hash, salt, credential or key (`ServerPassword`, `RemoteAccessPassword`, the PIN record...) becomes `(removed)`
 (empty ones stay empty; the PIN record keeps its `state`), in `nebula.cfg` every such `Name = value` line, and in
-the game's log every line that mentions one, as on the Server tab. A `settings.json` that is not valid JSON is
+the game's log every line that mentions one, as on the Server tab. From every log: the known secret values, also in base64;
+what follows `Authorization:` (websocket-sharp logs each join's request with it, which is `nebula-player:<join password>` in
+base64; the Server tab and the container's output leave it out too); public IP addresses behind `WebUI:` and in brackets, the
+value of `Host:` and Nebula's Ngrok address, each as `(public address 1)` or `(server name 2)`, the same number for the same one
+(`address_hider`); Steam IDs. A `settings.json` that is not valid JSON is
 left out. Each log is its last 20 MB (whole lines), the logs 60 MB in all, the newest first
 (`DSP_LOGS_FILE_MAX`, `DSP_LOGS_TOTAL_MAX`: tests only). It is made while it is sent: each log is copied through a
 temporary file in `DSP_WEB_JOBS` (its size goes first in the tar header), never the whole bundle in memory, on a
@@ -1302,11 +1306,13 @@ Each move is a rename on the same disk and can be done twice, so the next start 
 
 - **The old sign-in is deleted** (`dsp-steam loaded`) once a save has loaded with the new account. Until then *Keep the
   old account* brings it back: also when the new account turns out not to own the game.
+- **What is not deleted:** copies of `/steam`, such as an Appdata backup; the image never signs an account out at Steam. A
+  config folder (or one of the others above) that is a link is refused, because only the link would be deleted.
 - **The new account does not own the game.** Without the game's files: the download ends at a line in Steam's
   `content_log.txt` that says so, or after the usual wait without progress. With them: the game ends at its start and its log has
   `SteamAPI_Init() failed`, which Valve gives for an account without a license ([5]), among other reasons; so the page says "most likely".
   The exact words in `content_log.txt` are a guess (*No License*, *No subscription*): nobody has seen them here yet.
-- **The name** on the card is Steam's public display name (`PersonaName`), only in `GET /api/settings`. It is left out when it
+- **The name** on the card is Steam's public display name (`PersonaName`), only in `GET /api/settings` and only for those who may change things. It is left out when it
   equals the login name. `/api/state` has `steam: {another, old, asked}`: which buttons there are. Nothing here writes a
   name or an ID to the log, `status.json` or the support bundle.
 

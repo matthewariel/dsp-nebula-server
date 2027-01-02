@@ -1779,10 +1779,12 @@ class LogBundle(Web):
         self.assertEqual(st, 200)
         self.assertEqual(hd["content-type"], "application/gzip")
         self.assertRegex(hd["content-disposition"],
-                         r'^attachment; filename="dsp-nebula-logs-[A-Za-z0-9_.-]+-\d{8}-\d{6}Z\.tar\.gz"$')
+                         r'^attachment; filename="dsp-nebula-logs-1\.1\.0-\d{8}-\d{6}Z\.tar\.gz"$')
         top = hd["content-disposition"].split('"')[1][:-len(".tar.gz")]
         names = sorted(n.split("/", 1)[1] for n in files)
         self.assertTrue(all(n.startswith(top + "/") for n in files))
+        # Not the computer's name: with host networking that is the name somebody gave the server.
+        self.assertNotIn(socket.gethostname(), hd["content-disposition"] + "".join(files))
         self.assertEqual(names, ["LogOutput.log", "README.txt", "nebula.cfg", "server.log", "server.log.1",
                                  "settings.json", "summary.txt", "versions.txt"])
         f = {n.split("/", 1)[1]: v.decode() for n, v in files.items()}
@@ -1930,6 +1932,66 @@ class LogBundle(Web):
         self.assertEqual(f["server.log.1"], "(a line about a password or key, removed)\n[09:00:01] older part\n")
         self.assertIn("Listening server on port 8469", f["LogOutput.log"])
 
+    def test_the_join_password_of_a_handshake(self):
+        """Nebula logs the whole request of a player who joins, with the join password in base64: in the bundle and on the
+        Server tab neither that line's value nor the same text anywhere else."""
+        self.fill()
+        sent = base64.b64encode(b"nebula-player:sw0rdfish").decode()
+        wrong = base64.b64encode(b"nebula-player:my-other-password").decode()
+        pad = " " * 28
+        self.glog.write_text("[Info   :NebulaMultiplayerMod] WebSocket.acceptHandshake|A handshake request from [::ffff:(IPv4 Address)]:42574:\n"
+                             f"{pad}GET /socket HTTP/1.1\r\n{pad}Authorization: Basic {sent}\r\n{pad}Upgrade: websocket\r\n"
+                             f"{pad}proxy-authorization: Basic {wrong}\n"
+                             f"[Info   : SomeMod] got {sent} and {base64.b64encode(b'sw0rdfish').decode()}\n")
+        self.start(DSP_LOG_FILE=self.data / "logs" / "server.log")
+        log = self.files_of(self.bundle()[3])["LogOutput.log"]
+        tab = "\n".join(self.req("GET", "/api/log")[2]["game"])
+        self.assertIn(f"{pad}Authorization: (removed)\r\n{pad}Upgrade: websocket\r\n", log)
+        self.assertIn("got (removed) and (removed)", log)
+        self.assertIn("Authorization: (removed)", tab)
+        for where, text in (("bundle", log), ("tab", tab.split("SomeMod")[0])):
+            for secret in (sent, wrong):
+                self.assertNotIn(secret, text, where)
+
+    def test_public_addresses(self):
+        """Public addresses, the server's name on the internet and Steam IDs go; home addresses and versions stay."""
+        self.fill()
+        logs = self.data / "logs"
+        (logs / "server.log").write_text("[10:00:00] WebUI: 203.0.113.77 login -> ok\n"
+                                         "[10:00:01] WebUI: 192.168.1.20 login -> ok\n"
+                                         "[10:00:02] WebUI: 2001:db8::5 login -> pin-wrong\n"
+                                         "[10:00:03] WebUI: logs downloaded by 203.0.113.77 (1 MB)\n"
+                                         "[10:00:04] WebUI: error answering ::ffff:203.0.113.78: OSError()\n"
+                                         "[10:00:05] WebUI: 3 wrong PINs within 5 minutes\n")
+        self.glog.write_text("[Message: BepInEx] BepInEx 5.4.17.0 - DSPGAME\n"
+                             "[Info   : Nebula] A handshake request from [2001:db8::5]:42574:\n"
+                             "       Host: myhome.duckdns.org:8469\r\n"
+                             "       Host: (IPv4 Address):8469\n"
+                             "       Host: 192.168.1.2:8469\n"
+                             "       Host: [2001:db8::6]:8469\n"
+                             "[Info   : Nebula] from [fe80::1%3]:1 and [::ffff:(IPv4 Address)]:2 at [10:00:00]\n"
+                             "[Info   : Nebula] >> Ngrok address: 0.tcp.ngrok.io:12345\n"
+                             "[Info   : SomeMod] player 76561190000000001, seed 176561190000000001\n")
+        self.start(DSP_LOG_FILE=logs / "server.log")
+        f = self.files_of(self.bundle()[3])
+        self.assertEqual(f["LogOutput.log"], "[Message: BepInEx] BepInEx 5.4.17.0 - DSPGAME\n"
+                         "[Info   : Nebula] A handshake request from [(public address 1)]:42574:\n"
+                         "       Host: (server name 2)\r\n"
+                         "       Host: (IPv4 Address):8469\n"
+                         "       Host: 192.168.1.2:8469\n"
+                         "       Host: (public address 3)\n"
+                         "[Info   : Nebula] from [fe80::1%3]:1 and [::ffff:(IPv4 Address)]:2 at [10:00:00]\n"
+                         "[Info   : Nebula] >> Ngrok address: (server name 4)\n"
+                         "[Info   : SomeMod] player (Steam ID), seed 176561190000000001\n")
+        # The same address has the same number in every log.
+        self.assertEqual(f["server.log"].split("\n")[:6], [
+            "[10:00:00] WebUI: (public address 5) login -> ok",
+            "[10:00:01] WebUI: 192.168.1.20 login -> ok",
+            "[10:00:02] WebUI: (public address 1) login -> pin-wrong",
+            "[10:00:03] WebUI: logs downloaded by (public address 5) (1 MB)",
+            "[10:00:04] WebUI: error answering (public address 6): OSError()",
+            "[10:00:05] WebUI: 3 wrong PINs within 5 minutes"])
+
     def test_links_and_odd_files_are_left_out(self):
         """A symbolic link (or a FIFO) where a log or nebula.cfg should be is left out, never followed."""
         self.fill()
@@ -1976,7 +2038,7 @@ class LogBundle(Web):
         f = self.files_of(files)
         for n in ("server.log", "server.log.1", "LogOutput.log"):
             self.assertIn(f"{n}: left out (the bundle is full)", f["README.txt"])
-        self.assertIn("player names and IP addresses", f["README.txt"])
+        self.assertIn("names of your saves stay in", f["README.txt"])
         self.assertLessEqual(sum(len(v.encode()) for n, v in f.items() if n != "README.txt"), 500)
 
     def test_stalled_client_loses_the_slot(self):
@@ -3185,6 +3247,20 @@ class SteamFiles(unittest.TestCase):
         self.assertEqual((a.phase(), self.whole(a), a.old.exists()), ("", before, False))
         self.assertEqual(sorted(a.reg.read_bytes().split(b"\n")), sorted(reg.split(b"\n")))
 
+    def test_a_folder_that_is_a_link_is_refused(self):
+        """Only the link would be deleted in the end, and the old account's files would stay where it points to."""
+        a = self.account()
+        config, elsewhere = a.prefix / STEAM_DIR / "config", self.b / "elsewhere"
+        config.rename(elsewhere)
+        config.symlink_to(elsewhere)
+        before = self.whole(a)
+        for go in (lambda: a.apply("switch"), lambda: a.ask("switch", "web")):
+            with self.assertRaises(bk.Fail) as e:
+                go()
+            self.assertEqual(e.exception.code, "refused")
+            self.assertIn("config in Steam's folder is a link", e.exception.message)
+        self.assertEqual((a.phase(), self.whole(a), a.old.exists(), config.is_symlink()), ("", before, False, True))
+
     def test_the_old_one_is_gone_once_the_game_has_loaded(self):
         a = self.account()
         a.apply("switch")
@@ -3570,6 +3646,13 @@ esac
         for path in ("/api/steam/switch", "/api/steam/keep-old"):
             r = self.post(path, {})
             self.assertEqual((r[0], r[2]["error"]), (401, "pin-required"), path)
+        # And so does the name; the settings can be read without it.
+        for host in (None, f"203.0.113.9:{self.port}"):
+            r = self.req("GET", "/api/settings", host=host)
+            self.assertEqual((r[0], r[2]["steam"]), (200, None), host)
+        h = self.post("/api/login", {"pin": "246810"})[1]
+        r = self.req("GET", "/api/settings", headers={"Cookie": h["set-cookie"].split(";")[0]})
+        self.assertEqual(r[2]["steam"], {"signed_in": True, "name": "Old Name"})
 
 
 class StopRequests(Web):

@@ -787,6 +787,22 @@ hold_asked() { isolated 'STEAM_REQUEST="$FRESH/steam-request"; '"$1"'
 eq "hold: another Steam account was asked for" "again rc=0" "$(hold_asked 'restart_self() { :; }; echo {} >"$STEAM_REQUEST"' | paste -sd' ')"
 eq "hold: no request" "rc=78" "$(hold_asked 'restart_self() { :; }; rm -f "$STEAM_REQUEST"' | paste -sd' ')"
 eq "hold: the steam-login mode has nothing to start again" "rc=78" "$(hold_asked 'echo {} >"$STEAM_REQUEST"' | paste -sd' ')"
+# A page that has Steam's window open must not look on while Steam runs with the old account again.
+eq "another account: the view of Steam's window closes before the start" "pkill -x x11vnc|steam_shutdown|again" "$(isolated '
+  script_args=(); log() { :; }; restart_self() { echo again; exit 0; }
+  pkill() { echo "pkill $*"; return 1; }; steam_shutdown() { echo steam_shutdown; }
+  steam_account_restart' 2>&1 | paste -sd'|')"
+# The game's log on the container's output, with the lines of server.sh itself: the join password of a handshake is cut out,
+# also behind bytes that are no UTF-8, and the process that end_game ends is the tail, after which nothing is left running.
+tail_out="$(bash -c 'set -euo pipefail; game="$1"; mkdir -p "$game/BepInEx"; log="$game/BepInEx/LogOutput.log"
+  printf "first\n  Authorization: Basic c2VjcmV0\xff\xfeZZ\r\n  authorization: Basic eHl6\nlast\n" >"$log"
+  eval "$2"
+  for _ in {1..100}; do kids="$(pgrep -P "$tail_pid" || true)"; [[ -z "$kids" ]] || break; sleep 0.05; done
+  sleep 0.3; echo "$(ps -o comm= -p "$tail_pid") ${kids:+with its filter}"
+  kill "$tail_pid"
+  for _ in {1..100}; do kill -0 $tail_pid $kids 2>/dev/null || { echo ended; break; }; sleep 0.05; done' _ "$tmp/tail" \
+  "$(sed -n '/^tail -n +1 -F /,/^tail_pid=/p' "$here/../bin/server.sh")" 2>/dev/null | paste -sd'|')"
+eq "container log: no join password of a handshake" "first|  Authorization: (removed)|  authorization: (removed)|last|tail with its filter|ended" "$tail_out"
 # The first download with an account that does not own the game: said in plain words at once, not after the long wait.
 rc=0; out="$(isolated '
   STEAM_DIR="$FRESH/notowned"; mkdir -p "$STEAM_DIR/logs"

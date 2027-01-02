@@ -544,6 +544,9 @@ STEAM_REQUEST=/tmp/dsp-steam-request
 steam_account_asked() { [[ -f "$STEAM_REQUEST" ]] && declare -F restart_self >/dev/null; }
 # As a start by hand (DSP_UNATTENDED and DSP_SIGNED_IN_AGAIN empty): somebody is at the page to sign in.
 steam_account_restart() {
+  # The view of Steam's window goes first, as after a sign-in: a page that has it open would look on while Steam runs with
+  # the old account again. The sign-in page opens it again when somebody has to sign in.
+  pkill -x x11vnc 2>/dev/null || true
   steam_shutdown
   log "Steam account: starting again to change it"
   save_next_run
