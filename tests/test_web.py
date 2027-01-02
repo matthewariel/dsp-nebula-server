@@ -1959,6 +1959,18 @@ class LogBundle(Web):
             for secret in (sent, wrong):
                 self.assertNotIn(secret, text, where)
 
+    def test_a_join_password_with_a_quote(self):
+        """BepInEx writes a quote and a backslash into nebula.cfg with a backslash before it. The game sends the password without."""
+        self.fill()
+        password = 'sword"fish\\new'
+        written = password.replace("\\", "\\\\").replace('"', '\\"')
+        cfg = self.glog.parent / "config" / "nebula.cfg"
+        cfg.write_text(cfg.read_text() + f"\n[Network]\nServerPassword = {written}\n")
+        sent = [base64.b64encode(text.encode()).decode() for text in (password, f"nebula-player:{password}")]
+        self.glog.write_text("".join(f"[Info   : SomeMod] got {text} here\n" for text in (password, written, *sent)))
+        self.start(DSP_LOG_FILE=self.data / "logs" / "server.log")
+        self.assertEqual(self.files_of(self.bundle()[3])["LogOutput.log"], "[Info   : SomeMod] got (removed) here\n" * 4)
+
     def test_public_addresses(self):
         """Public addresses, the server's name on the internet and Steam IDs go; home addresses and versions stay."""
         self.fill()

@@ -1478,7 +1478,8 @@ class App:
             for line in text.split("\n"):
                 m = CFG_LINE.match(line)
                 if m and secret_name(m.group(2)):
-                    vals.add(m.group(4).strip())
+                    # As it stands in the file, and as the game sends it: BepInEx writes a quote or a backslash with one more.
+                    vals.update((m.group(4).strip(), self.bk.cfg_unescape(m.group(4).strip())))
         vals.update(self.bk.mp_secrets(E))
         # As a joining player sends it (LOG_AUTH).
         vals.update([base64.b64encode(x.encode("utf-8", "replace")).decode() for v in vals for x in (v, f"{JOIN_USER}:{v}")])
