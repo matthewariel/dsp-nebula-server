@@ -4,7 +4,8 @@ the CSRF rules, the Host rule (DNS rebinding), the PIN (set in the WebUI only, s
 ending old sessions), the server log, the support bundle (logs download) and the game speed, uploads of saves (auth, names, limits, cut short), every action's exact dsp-backup command line and the mapping of its answer, input checks,
 long jobs, the real dsp-backup end to end (a switch request and SIGHUP to a stand-in server.sh, players connected,
 cancel, rename, delete, settings), stops: the whole server.sh with a stand-in game (cut off at different moments, Save and
-stop), what dsp-stop makes of it, the relay to the Steam window, --setup-only, and what it costs at rest (cpu,
+stop), what dsp-stop makes of it, another Steam account (the files of a sign-in, cut off at every step, and the whole
+server.sh with a stand-in Steam), the relay to the Steam window, --setup-only, and what it costs at rest (cpu,
 wake-ups, memory, nice 19, too many connections, a connection that never sends).
 Each test starts dsp-web on a free port with its own folders. A stand-in dsp-backup records what it was asked.
 Usage: python3 tests/test_web.py"""
@@ -36,6 +37,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "bin" / "dsp-web"
 BACKUP = ROOT / "bin" / "dsp-backup"
+STEAM = ROOT / "bin" / "dsp-steam"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_backup import bk, dsv, full_dsv  # noqa: E402  (a save with every header field)
 
@@ -3046,6 +3048,432 @@ class SaveAndStop(WholeServer):
         self.assertEqual((st, out["error"]), (409, "refused"))
         self.assertIn("nothing to save", out["message"])
         self.assertFalse((self.b / "run" / "dsp-save-stop").exists())
+
+
+# What Steam keeps of a sign-in, made up. Each account has files of its own, so a mixture of two shows.
+STEAM_DIR = "drive_c/Program Files (x86)/Steam"
+LOCAL_DIR = "drive_c/users/tester/AppData/Local/Steam"
+
+
+def sign_in_files(prefix, login, shown, number):
+    """Steam's files after LOGIN has signed in below PREFIX, and the lines in Wine's registry."""
+    steam, local = prefix / STEAM_DIR, prefix / LOCAL_DIR
+    for d in (steam / "config", steam / "userdata" / number / "config", local / "htmlcache"):
+        d.mkdir(parents=True, exist_ok=True)
+    (steam / "config" / "loginusers.vdf").write_text(
+        '"users"\n{\n\t"7656%s"\n\t{\n\t\t"AccountName"\t\t"%s"\n\t\t"PersonaName"\t\t"%s"\n\t\t"RememberPassword"\t\t"1"\n'
+        '\t\t"MostRecent"\t\t"1"\n\t}\n}\n' % (number, login, shown))
+    (steam / "config" / "config.vdf").write_text(f"token of {login}")
+    (steam / "userdata" / number / "config" / "localconfig.vdf").write_text(f"tickets of {login}")
+    (local / "local.vdf").write_text(f"token of {login}")
+    (local / "htmlcache" / "Cookies").write_text(f"cookies of {login}")
+    (steam / f"ssfn{number}").write_text(f"guard of {login}")
+    (prefix / "user.reg").write_bytes((
+        'WINE REGISTRY Version 2\n;; All keys relative to REGISTRY\n\n[Software\\\\Valve\\\\Steam] 1798888462\n#time=1dd9aaa6b241186\n'
+        f'"AutoLoginUser"="{login}"\n"Language"="english"\n"RememberPassword"=dword:00000001\n\n'
+        '[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1798888462\n#time=1dd9aaa6b241186\n"ActiveUser"=dword:00000000\n').encode())
+
+
+class SteamFiles(unittest.TestCase):
+    """bin/dsp-steam on its own: what it moves, and a kill at every single step of it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.b = Path(self.tmp.name)
+        self.mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_steam", SourceFileLoader("dsp_steam", str(STEAM))))
+        self.mod.__spec__.loader.exec_module(self.mod)
+        self.mod.REQUEST = self.b / "request"
+        self.n = 0
+
+    def account(self, prefix=None):
+        if not prefix:
+            self.n += 1
+            prefix = self.b / f"prefix{self.n}"
+            (prefix / STEAM_DIR / "steamapps").mkdir(parents=True)
+            (prefix / STEAM_DIR / "steamapps" / "game").write_text("the game")
+            sign_in_files(prefix, "oldlogin", "Old Name", "111")
+        return self.mod.Account(SimpleNamespace(**{k: getattr(bk, k) for k in ("write_json", "fsync_dir", "Fail")}, log=lambda m: None), prefix)
+
+    def whole(self, a):
+        """Every file that holds a sign-in with its text, and the registry's lines."""
+        files = {}
+        for name in a.live():
+            p = a.prefix / name
+            for f in [p] if p.is_file() else [x for x in p.rglob("*") if x.is_file()]:
+                files[str(f.relative_to(a.prefix))] = f.read_text()
+        return files, a.reg_values()
+
+    def sign_in(self, a, login="newlogin", shown="New Name", number="222"):
+        sign_in_files(a.prefix, login, shown, number)
+        a.signed()
+
+    def test_switch_and_back(self):
+        a = self.account()
+        before, reg = self.whole(a), a.reg.read_bytes()
+        self.assertEqual(len(before[0]), 6)
+        self.assertEqual(len(before[1]), 2)
+        a.apply("switch")
+        self.assertEqual((a.phase(), self.whole(a), a.saved()), ("waiting", ({}, []), None))
+        self.assertEqual(a.old.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(a.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual((a.prefix / STEAM_DIR / "steamapps" / "game").read_text(), "the game")
+        self.assertIn(b'"Language"="english"', a.reg.read_bytes())
+        # Steam was open without a sign-in, which leaves files too; nobody has signed in, so nothing counts as the new account.
+        (a.prefix / STEAM_DIR / "config").mkdir()
+        (a.prefix / STEAM_DIR / "config" / "config.vdf").write_text("fresh")
+        a.signed()
+        self.assertEqual(a.phase(), "waiting")
+        a.apply("keep-old")
+        self.assertEqual((a.phase(), self.whole(a), a.old.exists()), ("", before, False))
+        self.assertEqual(sorted(a.reg.read_bytes().split(b"\n")), sorted(reg.split(b"\n")))
+
+    def test_the_old_one_is_gone_once_the_game_has_loaded(self):
+        a = self.account()
+        a.apply("switch")
+        self.assertFalse(a.loaded())
+        self.sign_in(a)
+        new = self.whole(a)
+        # A button pressed while the game loads wins.
+        self.mod.REQUEST.write_text("{}")
+        self.assertFalse(a.loaded())
+        self.mod.REQUEST.unlink()
+        self.assertTrue(a.loaded())
+        self.assertEqual((a.phase(), self.whole(a), a.old.exists()), ("", new, False))
+        left = "".join(p.read_text(errors="replace") + str(p) for p in a.prefix.rglob("*") if p.is_file())
+        self.assertNotIn("oldlogin", left)
+        self.assertNotIn("111", left)
+
+    def test_killed_at_every_step(self):
+        """A kill before or after any single change on the disk, and once more while the next start makes it good: what is
+        there afterwards is one whole sign-in, or none with the whole old one put aside."""
+        class Cut(BaseException):
+            pass
+        real = {k: getattr(os, k) for k in ("replace", "rename", "unlink", "rmdir", "mkdir", "fsync")}
+        count = [0, 0, ""]           # calls so far, the one to die at, before or after it
+
+        def cut_at(fn, n, when):
+            """Runs FN and dies at change number N; True when it got that far."""
+            count[:] = [0, n, when]
+
+            def patched(name):
+                def call(*a, **kw):
+                    count[0] += 1
+                    if count[0] == count[1] and count[2] == "before":
+                        raise Cut
+                    r = real[name](*a, **kw)
+                    if count[0] == count[1]:
+                        raise Cut
+                    return r
+                return call
+            try:
+                for k in real:
+                    setattr(os, k, patched(k))
+                fn()
+                return False
+            except Cut:
+                return True
+            finally:
+                for k, v in real.items():
+                    setattr(os, k, v)
+
+        def signed(a):
+            a.apply("switch")
+            self.sign_in(a)
+
+        def waiting(a):
+            a.apply("switch")
+            (a.prefix / STEAM_DIR / "config").mkdir()
+            (a.prefix / STEAM_DIR / "config" / "config.vdf").write_text("fresh")
+        ref = self.account()
+        old = self.whole(ref)
+        signed(ref)
+        new, none = self.whole(ref), ({}, [])
+        fresh = ({f"{STEAM_DIR}/config/config.vdf": "fresh"}, [])
+        cases = {  # what runs, and what may be there after it: (phase, the sign-in Steam finds)
+            "switch": (lambda a: None, lambda a: a.apply("switch"), [("", old), ("waiting", none)]),
+            "switch again": (signed, lambda a: a.apply("switch"), [("signed", new), ("waiting", none)]),
+            "keep-old": (signed, lambda a: a.apply("keep-old"), [("signed", new), ("", old)]),
+            "keep-old while waiting": (waiting, lambda a: a.apply("keep-old"), [("waiting", fresh), ("", old)]),
+            "loaded": (signed, lambda a: a.loaded(), [("signed", new), ("", new)])}
+        for name, (prepare, act, allowed) in cases.items():
+            steps = 0
+            for when in ("before", "after"):
+                n = 0
+                while True:
+                    n += 1
+                    a = self.account()
+                    prepare(a)
+                    if not cut_at(lambda: act(a), n, when):
+                        break
+                    steps += 1
+                    with self.subTest(case=name, when=when, step=n):
+                        a = self.account(a.prefix)     # the next start, killed as well, and the one after it
+                        cut_at(a.apply, n // 2 + 1, when)
+                        a = self.account(a.prefix)
+                        a.apply()
+                        self.assertIn((a.phase(), self.whole(a)), allowed)
+                        self.assertEqual(a.old.exists(), bool(a.phase()))
+                        if a.phase():
+                            a.apply("keep-old")
+                            self.assertEqual((a.phase(), self.whole(a)), ("", old))
+                    shutil.rmtree(a.prefix)
+            self.assertGreater(steps, 20, name)
+
+    def test_name(self):
+        a = self.account()
+        self.assertEqual(a.show(), {"signed_in": True, "name": "Old Name"})
+        for login, shown, want in (("x", 'A \\"B\\" \\\\ C', 'A "B" \\ C'), ("Same", "same", ""), ("x", "a\u202eb\u0007c", "abc"),
+                                   ("x", "", ""), ("x", "n" * 200, "n" * 64)):
+            sign_in_files(a.prefix, login, shown, "111")
+            self.assertEqual(a.show(), {"signed_in": True, "name": want})
+        # Two accounts: the one used last. A file without an account, and none at all.
+        a.users.write_text('"users"\n{\n"1"\n{\n"AccountName" "a"\n"PersonaName" "First"\n"MostRecent" "0"\n}\n'
+                           '"2"\n{\n"accountname" "b"\n"personaname" "Second"\n"mostrecent" "1"\n}\n}\n')
+        self.assertEqual(a.show()["name"], "Second")
+        a.users.write_text('"users"\n{\n}\n')
+        self.assertEqual(a.show(), {"signed_in": False, "name": ""})
+        a.users.unlink()
+        self.assertEqual(a.show(), {"signed_in": False, "name": ""})
+
+
+# Steam for the account tests: signs in by itself with a whole sign-in, shows its window without one, and writes the sign-in
+# of the account in $FAKE/sign-in as soon as somebody puts one there. As Wine does, the registry is written at its end.
+FAKE_STEAM = r'''import json, os, signal, sys, time
+from pathlib import Path
+sys.path.insert(0, os.environ["TESTS"])
+from test_web import sign_in_files, STEAM_DIR, LOCAL_DIR
+fake, prefix = Path(os.environ["FAKE"]), Path(os.environ["WINEPREFIX"])
+log, user, window = Path(os.environ["STEAM_LOG"]), fake / "active-user", fake / "window"
+def say(state):
+    with open(log, "a") as f:
+        f.write(f"SetLoginState: {state}\n")
+def end(*_):
+    user.unlink(missing_ok=True)
+    window.unlink(missing_ok=True)
+    os._exit(0)
+signal.signal(signal.SIGTERM, end)
+parts = [prefix / STEAM_DIR / "config/loginusers.vdf", prefix / STEAM_DIR / "config/config.vdf", prefix / LOCAL_DIR / "local.vdf"]
+texts = [p.read_text() for p in parts if p.exists()]
+reg = (prefix / "user.reg").read_text() if (prefix / "user.reg").exists() else ""
+who = [n for n in ("oldlogin", "newlogin", "thirdlogin") if any(n in t for t in texts + [reg])]
+whole = len(who) == 1 and len(texts) == 3 and all(who[0] in t for t in texts + [reg])
+with open(fake / "steam-starts", "a") as f:
+    f.write(("+".join(who) if whole or not who else "MIXED " + "+".join(who)) + "\n")
+if not whole:
+    window.write_text("")
+    say("WaitingForCredentials")
+    while not (fake / "sign-in").exists():
+        time.sleep(0.05)
+    sign_in_files(prefix, *json.loads((fake / "sign-in").read_text()))
+    (fake / "sign-in").unlink()
+user.write_text("1")
+say("Success")
+time.sleep(600)
+'''
+
+
+class SteamAccount(WholeServer):
+    """Another Steam account, through the whole server.sh: the page's buttons, the stop with its save, the sign-in page, and back."""
+
+    def setUp(self):
+        super().setUp()
+        b, bin_ = self.b, self.b / "bin"
+        self.prefix = b / "steam" / "prefix"
+        shutil.rmtree(self.prefix / STEAM_DIR / "config")
+        sign_in_files(self.prefix, "oldlogin", "Old Name", "111")
+        shutil.copy(STEAM, bin_ / "dsp-steam")
+        (self.fake / "steam.py").write_text(FAKE_STEAM)
+        (bin_ / "wine").write_text(r'''#!/bin/bash
+case "$1" in
+  DSPGAME.exe) shift; rm -f "$DSP_DATA/logs/player.log"
+    if [[ -f "$FAKE/not-owned" ]]; then echo "[Steamworks.NET] SteamAPI_Init() failed." >"$DSP_DATA/logs/player.log"; exit 0; fi
+    exec "$PYTHON" "$FAKE/game.py" "$@" ;;
+  [Ss]team.exe)
+    if [[ "${2:-}" == -shutdown ]]; then kill "$(cat "$FAKE/steam.pid")"; rm -f "$FAKE/steam.pid"; exit 0; fi
+    echo $$ >"$FAKE/steam.pid"; exec "$PYTHON" "$FAKE/steam.py" ;;
+  reg) if [[ "$2" == query && -f "$FAKE/active-user" ]]; then echo "    ActiveUser    REG_DWORD    0x6f"; fi ;;
+esac
+''')
+        for name, text in (("websockify", "exec sleep 600"), ("xdotool", '[[ -f "$FAKE/window" ]]'), ("x11vnc", ""), ("pkill", ""), ("wineboot", "")):
+            (bin_ / name).write_text(f"#!/bin/bash\n{text}\n")
+            (bin_ / name).chmod(0o755)
+        # The wait in which Steam saves its session is half a minute.
+        f = bin_ / "firstrun.sh"
+        f.write_text(f.read_text().replace("  sleep 30 &\n", "  sleep 1 &\n").replace("    sleep 3\n", "    sleep 0.2\n")
+                     .replace("/steam/.sign-in-needed", f"{b}/steam/.sign-in-needed"))
+        (b / "mods" / "managed.txt").write_text("nebula-NebulaMultiplayerMod\n")
+        (self.data / "logs").mkdir(exist_ok=True)
+        self.env.update({"SETUP": "auto", "AUTO_UPDATE": "off", "DSP_WEBUI": "on", "TESTS": str(ROOT / "tests"), "STEAM_OFFLINE": "0",
+                         "DSP_STEAM_CMD": str(bin_ / "dsp-steam"), "DSP_STEAM_LIB": str(STEAM),
+                         "DSP_STEAM_REQUEST": str(b / "run" / "dsp-steam-request")})
+
+    def boot(self, *args, **kw):
+        (self.b / "run" / "dsp-steam-request").unlink(missing_ok=True)      # entrypoint.sh
+        super().boot(*args, **kw)
+
+    def sign_in(self, login="newlogin", shown="New Name", number="222"):
+        tmp = self.fake / "sign-in.tmp"
+        tmp.write_text(json.dumps([login, shown, number]))
+        tmp.rename(self.fake / "sign-in")
+
+    def steam_starts(self):
+        return (self.fake / "steam-starts").read_text().split("\n")[:-1]
+
+    def page(self):
+        return self.req("GET", "/api/state")[2]["steam"]
+
+    def name(self):
+        return self.req("GET", "/api/settings")[2]["steam"]
+
+    def old_folder(self):
+        return (self.prefix / ".dsp-old-sign-in").exists()
+
+    def no_names(self):
+        """Nobody's name, login or number is in what anybody may read, nor in what people send along with a question."""
+        state = json.dumps(self.req("GET", "/api/state")[2])
+        bundle = subprocess.run(["tar", "-xzO"], input=self.req("GET", "/api/logs.tar.gz")[2], capture_output=True, check=True).stdout.decode(errors="replace")
+        for where, text in (("output", self.output()), ("state", state), ("status", self.status.read_text()), ("bundle", bundle), ("web log", self.log()),
+                            ("server log", (self.b / "server.log").read_text())):
+            for secret in ("oldlogin", "newlogin", "Old Name", "New Name", "7656", "token of"):
+                self.assertNotIn(secret, text, where)
+
+    def test_another_account(self):
+        self.start()
+        self.boot()
+        self.assertEqual(self.name(), {"signed_in": True, "name": "Old Name"})
+        self.assertEqual(self.page(), {"another": True, "old": False, "asked": False})
+        self.assertEqual(self.post("/api/steam/keep-old", {})[2]["error"], "refused")
+        self.assertEqual(self.post("/api/steam/switch", {})[2], {"ok": True, "already": False})
+        self.until("waiting-for-sign-in")
+        self.assertEqual(self.last(), None)                          # the save of that stop is whole
+        self.assertIn("Saves: saving", self.output())
+        self.assertEqual(self.page(), {"another": False, "old": True, "asked": False})
+        self.assertEqual(self.name(), {"signed_in": False, "name": ""})
+        self.assertEqual(self.post("/api/steam/switch", {})[2], {"ok": True, "already": True})
+        # The container is restarted while nobody has signed in: the same page again, with the same way back.
+        self.kill()
+        for name in ("steam.pid", "window"):
+            (self.fake / name).unlink(missing_ok=True)
+        self.boot("waiting-for-sign-in")
+        self.assertEqual(self.page(), {"another": False, "old": True, "asked": False})
+        self.sign_in()
+        self.until("server-running")
+        self.until(lambda: not self.old_folder())
+        self.assertEqual(self.name(), {"signed_in": True, "name": "New Name"})
+        self.assertEqual(self.page(), {"another": True, "old": False, "asked": False})
+        self.assertEqual(self.steam_starts(), ["oldlogin", "", "", "newlogin"])
+        self.assertEqual(self.loads(), ["_autosave_0", "_lastexit_"])
+        self.assertTrue((self.b / "game" / "DSPGAME.exe").exists())
+        self.no_names()
+
+    def test_keep_the_old_one(self):
+        self.start()
+        self.boot()
+        self.post("/api/steam/switch", {})
+        self.until("waiting-for-sign-in")
+        self.assertEqual(self.post("/api/steam/keep-old", {})[0], 200)
+        self.until(lambda: len(self.loads()) == 2)
+        self.until("server-running")
+        self.assertEqual(self.name(), {"signed_in": True, "name": "Old Name"})
+        self.assertFalse(self.old_folder())
+        self.assertEqual(self.steam_starts(), ["oldlogin", "", "oldlogin"])
+        self.no_names()
+
+    def test_the_new_account_does_not_own_the_game(self):
+        self.start()
+        self.boot()
+        self.post("/api/steam/switch", {})
+        self.until("waiting-for-sign-in")
+        (self.fake / "not-owned").write_text("")
+        self.sign_in()
+        # Not the page's first guess, which is a lack of memory.
+        self.until(lambda: "does not own Dyson Sphere Program" in self.status.read_text())
+        self.assertEqual(self.state_now(), "failed")
+        self.assertEqual(self.page(), {"another": True, "old": True, "asked": False})
+        # A third account, which is the wrong one too, then back to the first. The saves were not touched by any of it.
+        self.post("/api/steam/switch", {})
+        self.until("waiting-for-sign-in")
+        self.sign_in("thirdlogin", "Third", "333")
+        self.until(lambda: self.state_now() == "failed" and "does not own" in self.status.read_text())
+        (self.fake / "not-owned").unlink()
+        self.post("/api/steam/keep-old", {})
+        self.until("server-running")
+        self.assertEqual(self.name()["name"], "Old Name")
+        self.assertEqual(self.steam_starts(), ["oldlogin", "", "newlogin", "", "thirdlogin", "oldlogin"])
+        self.assertEqual(self.loads(), ["_autosave_0", "_lastexit_"])
+        self.assertNotIn("WARNING: Saves", self.output())
+
+    def test_during_the_download_and_after_a_stop(self):
+        """The first start: signed in with an account that does not own the game, so the download never begins."""
+        (self.b / "game" / "DSPGAME.exe").unlink()
+        self.start()
+        self.boot("game-download")
+        self.until(lambda: (self.fake / "steam-starts").exists())
+        self.assertEqual(self.page(), {"another": True, "old": False, "asked": False})
+        self.post("/api/steam/switch", {})
+        self.until("waiting-for-sign-in")
+        self.sign_in()
+        self.until(lambda: self.steam_starts()[-1] == "newlogin")
+        # Steam says it in its download log (the words are a guess): told at once, and the way out still works.
+        with open(self.prefix / STEAM_DIR / "logs" / "content_log.txt", "a") as f:
+            f.write("[2027-01-01 10:00:00] AppID 1366540 update canceled : Failed to start (No License)\n")
+        self.until("failed")
+        self.assertIn("does not own Dyson Sphere Program", json.loads(self.status.read_text())["detail"])
+        (self.b / "game" / "DSPGAME.exe").write_text("")
+        self.post("/api/steam/keep-old", {})
+        self.until("server-running")
+        # Save and stop, and then another account: the sign-in page opens from there too.
+        self.post("/api/stop")
+        self.until("stopped")
+        self.assertEqual(self.post("/api/steam/switch", {})[0], 200)
+        self.until("waiting-for-sign-in")
+        self.assertEqual(self.steam_starts(), ["oldlogin", "", "newlogin", "oldlogin", ""])
+
+    def test_the_steam_login_mode(self):
+        """Without the page: --another once per change, --keep-old, and the arguments nobody knows."""
+        text = (ROOT / "bin" / "steam-login.sh").read_text().replace("/usr/local/", f"{self.b}/").replace("/data/", f"{self.data}/")
+        (self.b / "bin" / "steam-login.sh").write_text(text)
+
+        def login(*args):
+            p = subprocess.run(["bash", str(self.b / "bin" / "steam-login.sh"), *args], env={**self.env, "DSP_MODE": "steam-login"}, cwd=self.b,
+                               capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+            return p.returncode, p.stdout + p.stderr
+        phase = lambda: subprocess.run([sys.executable, str(STEAM), "phase"], env=self.env, capture_output=True, text=True).stdout.strip()  # noqa: E731
+        self.start()
+        self.sign_in()
+        rc, out = login("--another")
+        self.assertEqual((rc, phase(), self.name()["name"]), (0, "signed", "New Name"), out)
+        self.assertNotIn("newlogin", out)
+        # The container's restart policy starts it again with the same arguments: the new account stays.
+        rc, out = login("--another")
+        self.assertIn("signed in already", out)
+        self.assertEqual((rc, self.name()["name"]), (0, "New Name"))
+        self.assertEqual(login("--keep-old")[0], 0)
+        self.assertEqual((phase(), self.name()["name"], self.old_folder()), ("", "Old Name", False))
+        self.assertEqual(login("--other")[0], 1)
+        self.assertEqual(self.name()["name"], "Old Name")
+        self.assertEqual(self.steam_starts(), ["", "newlogin"])
+
+    def test_what_is_refused(self):
+        self.env["SETUP"] = "off"
+        self.start()
+        self.boot()
+        self.assertEqual(self.page()["another"], False)
+        r = self.post("/api/steam/switch", {})
+        self.assertEqual((r[0], r[2]["error"]), (409, "refused"))
+        self.assertEqual(self.post("/api/steam/switch", {"force": "yes"})[2]["error"], "bad-request")
+        self.assertEqual(self.post("/api/steam/switch", {"name": "x"})[0], 400)
+        self.assertFalse((self.b / "run" / "dsp-steam-request").exists())
+        # The name has the settings' own rule: not for a page that reached the server under a name from the internet.
+        r = self.req("GET", "/api/settings", host=f"evil.example:{self.port}")
+        self.assertEqual(r[0], 403)
+        self.assertNotIn("Old Name", str(r[2]))
+        # The buttons need the PIN when there is one.
+        self.assertEqual(self.post("/api/pin", {"new": "246810"})[0], 200)
+        for path in ("/api/steam/switch", "/api/steam/keep-old"):
+            r = self.post(path, {})
+            self.assertEqual((r[0], r[2]["error"]), (401, "pin-required"), path)
 
 
 class StopRequests(Web):

@@ -90,6 +90,7 @@ steam_sign_in() {
   start_steam "$@"
   local state=starting gone=0
   until steam_logged_in && [[ -f "$STEAM_DIR/config/loginusers.vdf" ]]; do
+    if steam_account_asked; then steam_account_restart; fi   # Keep the old account
     if [[ "$state" == starting ]] && steam_window_up; then state=waiting-for-sign-in; login_status "$state"; fi
     # Steam restarts itself while it updates, so only a longer absence counts as gone.
     if steam_running; then gone=0; elif ((++gone >= 20)); then
@@ -108,9 +109,14 @@ steam_sign_in() {
   sleep 30 &
   wait $! || true
   steam_shutdown
+  if steam_account_asked; then steam_account_restart; fi
   rm -f "$SIGN_IN_MARK"
+  # When the old account waits for its way back: from here on a start goes on with the new one.
+  if [[ -n "$(steam_account_phase)" ]]; then dsp-steam signed || log "WARNING: Steam account: the sign-in page opens once more at the next start"; fi
 }
 
+# For the log and the page, when Steam says so (steam_not_owned).
+NOT_OWNED="Steam says that the account that is signed in does not own Dyson Sphere Program. Use the account that owns it: \"Use another Steam account\" in the WebUI, or dsp-steam switch in the container's console."
 # game_download MODE: lets the signed-in Steam client download the game into its own library (steam_game_dir).
 # The app record says "update required" (app_manifest_stub), so Steam downloads the newest public build by itself.
 #   install  the first start: a sign-in Steam asks for opens the sign-in page; anything else is a setup failure
@@ -133,6 +139,13 @@ game_download() {
   CONTENT_MARK="$(log_mark "$STEAM_DIR/logs/content_log.txt")"; export CONTENT_MARK
   start_steam -silent
   until app_installed; do
+    if steam_account_asked; then steam_account_restart; fi   # signed in with the wrong account
+    if steam_not_owned; then
+      [[ "$mode" == update ]] || setup_failed "$NOT_OWNED"
+      log "Updates: $NOT_OWNED"
+      steam_shutdown
+      return 1
+    fi
     if steam_needs_login; then
       # Five checks in a row, so a state Steam only passes through does not count.
       if ((++asking >= 5)); then
@@ -173,7 +186,7 @@ game_download() {
     sig="${used:-0}:$(content_log_app | wc -l):$(steam_login_state)"
     if [[ "$sig" == "$prev" ]]; then quiet=$((quiet + 3)); else quiet=0; prev="$sig"; fi
     if ((quiet >= stall)); then
-      [[ "$mode" == update ]] || setup_failed "Steam is not downloading the game. Check the internet connection, and that this Steam account owns the game."
+      [[ "$mode" == update ]] || setup_failed "Steam is not downloading the game. Check the internet connection, and that this Steam account owns the game. If it does not: \"Use another Steam account\" in the WebUI, or dsp-steam switch in the container's console."
       log "Updates: Steam is not downloading the game update; staying on the game that is installed."
       steam_shutdown
       return 1
@@ -254,6 +267,11 @@ mods_install() {
 first_run() {
   local need_login=0 need_game=0 need_mods=0
   [[ -n "$(steam_exe)" && -f "$STEAM_DIR/config/loginusers.vdf" && ! -e "$SIGN_IN_MARK" ]] || need_login=1
+  # The old account is set aside and nobody has signed in yet, also after a restart of the container.
+  if [[ "$(steam_account_phase)" == waiting ]]; then
+    need_login=1
+    log "Steam account: waiting for a new sign-in. To go back to the old account: \"Keep the old account\" in the WebUI, or dsp-steam keep-old in the container's console."
+  fi
   game_present || need_game=1
   if mods_needed; then
     if updates_on && mods_held; then

@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""The Steam account of this server: who is signed in, and "Use another Steam account" with its way back.
+
+  dsp-steam show [--json]                 whether an account is signed in, and its public name on Steam.
+  dsp-steam switch [--force] [--json]     asks server.sh to save, stop, set the sign-in aside and open the sign-in page.
+                                          Refused while players are connected, unless --force is given.
+  dsp-steam keep-old [--json]             asks it to bring the old account back and start the server with that.
+  With --by WHO the log says who asked. The WebUI's buttons are these two commands.
+ internal (server.sh, firstrun.sh and steam-login.sh, with Steam and Wine closed):
+  dsp-steam apply [switch|keep-old]       carries out the request (or the one named), and first finishes a change that was cut short.
+  dsp-steam phase                         prints how far a change is: nothing, or one of the words below.
+  dsp-steam signed                        somebody has signed in on the page.
+  dsp-steam loaded                        the game runs with the new account: the old sign-in is deleted for good.
+
+Steam has no command to sign out for good, so the files that hold a sign-in are moved out of its reach: the config folder
+(the accounts, and older tokens), userdata, the ssfn files, and Steam's folder in AppData\\Local (local.vdf holds the token
+that signs in without a password, htmlcache the cookies), and two values in the registry (user.reg): the name of the
+account to sign in by itself. Steam then starts as on its first day. The game, the mods and the saves are not touched.
+None of this is documented by Valve; docs/how-it-works.md names the sources.
+
+The old sign-in waits in <prefix>/.dsp-old-sign-in, readable for the server's user only. state.json there says how far the
+change is. It is written before anything moves, and every step can be done twice, so a kill at any moment is made good
+by the next `apply`:
+  out      the old sign-in is being moved out
+  waiting  it is out; the sign-in page is open until somebody signs in
+  signed   somebody has signed in, but the game has not run with that account yet
+  clear    another account once more: the new sign-in is being deleted, the old one goes on waiting
+  back     the old sign-in is being moved back
+  done     the old sign-in is being deleted
+
+What this never does: print or log the name somebody signs in with, a Steam ID or a token. state.json holds the login
+name, because the registry does, and is deleted with the rest.
+
+Environment: WINEPREFIX (/steam/prefix), SETUP, DSP_STEAM_REQUEST (/tmp/dsp-steam-request), DSP_BACKUP_LIB, and what dsp-backup
+needs to find the server and count its players.
+"""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+E = os.environ
+HERE = Path(__file__).resolve().parent
+REQUEST = Path(E.get("DSP_STEAM_REQUEST") or "/tmp/dsp-steam-request")
+ACTIONS = ("switch", "keep-old")
+STEAM = "drive_c/Program Files (x86)/Steam"
+# What holds a sign-in, as patterns below the prefix.
+HOLDERS = (f"{STEAM}/config", f"{STEAM}/userdata", f"{STEAM}/ssfn*", "drive_c/users/*/AppData/Local/Steam")
+REG_KEY = r"[Software\\Valve\\Steam]"
+REG_VALUES = ("AutoLoginUser", "RememberPassword")
+# The phases in which files move; apply finishes them before anything else happens.
+MOVING = ("out", "clear", "back", "done")
+NAME_MAX = 64
+
+
+def load_backup_module():
+    """bin/dsp-backup as a module: its log, its errors, and how it finds and signals server.sh."""
+    path = E.get("DSP_BACKUP_LIB") or str(HERE / "dsp-backup")
+    loader = importlib.machinery.SourceFileLoader("dsp_backup", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_backup", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def accounts(text):
+    """The accounts in a loginusers.vdf, each as a dictionary with its keys in lower case. The file has one block for each
+    account: a Steam ID, then lines of "key" "value" between braces."""
+    out, depth = [], 0
+    for line in text.splitlines():
+        line = line.strip()
+        if line == "{":
+            depth += 1
+            if depth == 2:
+                out.append({})
+        elif line == "}":
+            depth -= 1
+        elif depth == 2:
+            m = re.fullmatch(r'"(\w+)"\s+"((?:[^"\\]|\\.)*)"', line)
+            if m:
+                out[-1][m.group(1).lower()] = re.sub(r"\\(.)", r"\1", m.group(2))
+    return [a for a in out if a.get("accountname")]
+
+
+def public_name(account):
+    """The display name of ACCOUNT, fit to be shown, or "". Some people use their login name as display name too: that one
+    is not shown, because it is half of what somebody needs to sign in."""
+    raw = account.get("personaname", "")
+    name = " ".join("".join(c for c in raw if unicodedata.category(c)[0] != "C" or c == " ").split())[:NAME_MAX]
+    return "" if name.casefold() == account.get("accountname", "").casefold() else name
+
+
+class Account:
+    """The sign-in below PREFIX, and the old one set aside. BK: the dsp-backup module."""
+
+    def __init__(self, bk, prefix=None):
+        self.bk = bk
+        self.prefix = Path(prefix or E.get("WINEPREFIX") or "/steam/prefix")
+        self.users = self.prefix / STEAM / "config" / "loginusers.vdf"
+        self.reg = self.prefix / "user.reg"
+        self.old = self.prefix / ".dsp-old-sign-in"
+        self.path = self.old / "state.json"
+
+    # -- what is there
+
+    def saved(self):
+        """The account Steam signs in with at its next start, or None. Steam marks the one used last."""
+        try:
+            found = accounts(self.users.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            return None
+        return next((a for a in found if a.get("mostrecent") == "1"), found[0] if found else None)
+
+    def state(self):
+        """state.json, or {} when no change is under way. A file that is there but cannot be read stops everything: going on
+        could start Steam with half of each sign-in."""
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def phase(self):
+        return self.state().get("phase", "")
+
+    def live(self):
+        """What holds a sign-in right now, as paths below the prefix."""
+        return sorted(str(p.relative_to(self.prefix)) for pattern in HOLDERS for p in self.prefix.glob(pattern))
+
+    def show(self):
+        """For the page's settings: {signed_in, name}. The name is "" when there is none to show."""
+        account = self.saved()
+        return {"signed_in": bool(account), "name": public_name(account) if account else ""}
+
+    def buttons(self):
+        """For the page's state, without any name: another (an account is signed in that can be changed), old (there is an
+        old one to go back to), asked (one of the two was pressed and is about to happen)."""
+        try:
+            phase = self.phase()
+        except (OSError, ValueError):
+            return None
+        setup = (E.get("SETUP") or "auto") != "off"
+        return {"another": setup and phase != "waiting" and bool(self.saved()), "old": phase in ("waiting", "signed"),
+                "asked": REQUEST.exists()}
+
+    # -- the change, one step after the other. Steam and Wine are closed here.
+
+    def enter(self, phase, **more):
+        """Writes how far the change is, whole or not at all, and on the disk before the next file moves."""
+        self.bk.write_json(self.path, {"v": 1, **self.state(), **more, "phase": phase}, mode=0o600)
+
+    def sync_dirs(self, *paths):
+        """The moves above are on the disk, and not only in memory, before the next phase is written. Without this a power
+        cut could keep the word "waiting" and lose the move it stands for."""
+        for d in {(self.prefix / p).parent for p in paths} | {self.old}:
+            if d.is_dir():
+                self.bk.fsync_dir(d)
+
+    def remove(self, path):
+        """Deletes the file or folder PATH; fine when it is gone already."""
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+
+    def out(self):
+        """Moves the sign-in out of Steam's reach. Each move is one rename on the same disk, so a file is in the one place
+        or in the other, and a second run goes on with those still missing."""
+        if not self.phase():
+            self.remove(self.old)     # an empty one from a start that was cut short before state.json was written
+            self.old.mkdir(mode=0o700)
+            self.enter("out", had={name: f"{i}-{Path(name).name}" for i, name in enumerate(self.live())}, reg=self.reg_values())
+        had = self.state()["had"]
+        for name, place in had.items():
+            if (self.prefix / name).exists():
+                os.rename(self.prefix / name, self.old / place)
+        self.sync_dirs(*had)
+        self.reg_set([])
+        self.enter("waiting")
+
+    def clear(self):
+        """Deletes the sign-in that is there now; the old one goes on waiting."""
+        self.enter("clear")
+        for name in self.live():
+            self.remove(self.prefix / name)
+        self.reg_set([])
+        self.enter("waiting")
+
+    def back(self):
+        """Deletes the new sign-in and moves the old one back. What is no longer in the old one's folder was moved back by a
+        run that was cut short, so it has to stay."""
+        self.enter("back")
+        state = self.state()
+        had = state["had"]
+        for name in self.live():
+            if name not in had or (self.old / had[name]).exists():
+                self.remove(self.prefix / name)
+        for name, place in had.items():
+            if (self.old / place).exists():
+                (self.prefix / name).parent.mkdir(parents=True, exist_ok=True)
+                os.rename(self.old / place, self.prefix / name)
+        self.sync_dirs(*had)
+        self.reg_set(state["reg"])
+        self.done()
+
+    def done(self):
+        """Deletes what is left of the old sign-in. state.json goes last: without it nobody would know that the rest is to go."""
+        self.enter("done")
+        for p in list(self.old.iterdir()):
+            if p != self.path:
+                self.remove(p)
+        self.path.unlink()
+        self.old.rmdir()
+
+    def signed(self):
+        """Somebody signed in on the page and Steam has closed: from here on a start goes on with that account. Nothing
+        happens when Steam kept no account; the page then opens once more."""
+        if self.phase() == "waiting" and self.saved():
+            self.enter("signed")
+
+    def loaded(self):
+        """The game has loaded with the new account, so that one is saved and owns the game. Its files go to the disk first:
+        a power cut must not take both sign-ins. Not when one of the two buttons was pressed in the meantime."""
+        if self.phase() != "signed" or not self.saved() or REQUEST.exists():
+            return False
+        for name in self.live():
+            p = self.prefix / name
+            for f in [p] if p.is_file() else [x for x in p.glob("*") if x.is_file()]:
+                with open(f, "rb") as h:
+                    os.fsync(h.fileno())
+        self.done()
+        self.bk.log("Steam account: the server runs with the new account; the old sign-in is deleted")
+        return True
+
+    def apply(self, action=""):
+        """Finishes a change that was cut short, then carries out ACTION or the request in the request file."""
+        unfinished = self.phase()
+        if unfinished in MOVING:
+            self.bk.log("Steam account: finishing the change that was cut short")
+            getattr(self, unfinished)()
+        elif not unfinished and self.old.is_dir():
+            self.remove(self.old)      # the last folder of a change that was cut short just before its end
+        action = action or self.request()
+        phase = self.phase()
+        if action == "switch" and (phase == "signed" or (not phase and self.live())):
+            if phase:
+                self.clear()
+            else:
+                self.out()
+            self.bk.log("Steam account: the sign-in is set aside. Sign in with another account, or keep the old one")
+        elif action == "keep-old" and phase in ("waiting", "signed"):
+            self.back()
+            self.bk.log("Steam account: the old account is back")
+        REQUEST.unlink(missing_ok=True)
+
+    # -- the registry. Wine keeps it in a text file while no Wine program runs.
+
+    def reg_lines(self):
+        """(the lines of user.reg, the line after REG_KEY, the end of its values), or ([], 0, 0) without that key."""
+        try:
+            lines = self.reg.read_bytes().decode("latin-1").split("\n")
+        except FileNotFoundError:
+            return [], 0, 0
+        for i, line in enumerate(lines):
+            if line.lower().startswith(REG_KEY.lower()):
+                end = next((j for j in range(i + 1, len(lines)) if not lines[j].strip() or lines[j].startswith("[")), len(lines))
+                return lines, i + 1, end
+        return [], 0, 0
+
+    def reg_ours(self, line):
+        return line.lower().startswith(tuple(f'"{v.lower()}"=' for v in REG_VALUES))
+
+    def reg_values(self):
+        """The lines of user.reg that name the account to sign in by itself."""
+        lines, a, b = self.reg_lines()
+        return [x for x in lines[a:b] if self.reg_ours(x)]
+
+    def reg_set(self, values):
+        """Puts VALUES in place of those lines. A new file replaces the old one: a full disk leaves the registry as it was."""
+        lines, a, b = self.reg_lines()
+        if not lines or [x for x in lines[a:b] if self.reg_ours(x)] == values:
+            return
+        lines[a:b] = [x for x in lines[a:b] if not self.reg_ours(x)] + values
+        tmp = self.reg.with_name("user.reg.dsp-tmp")
+        with open(tmp, "wb") as f:
+            f.write("\n".join(lines).encode("latin-1"))
+            f.flush()
+            os.fsync(f.fileno())
+        shutil.copymode(self.reg, tmp)
+        os.replace(tmp, self.reg)
+        self.bk.fsync_dir(self.reg.parent)
+
+    # -- the request
+
+    def request(self):
+        """The action in the request file, or ""."""
+        try:
+            action = json.loads(REQUEST.read_text()).get("action")
+        except (OSError, ValueError, AttributeError):
+            return ""
+        return action if action in ACTIONS else ""
+
+    def ask(self, action, by, force=False):
+        """Writes the request and signals server.sh, which saves and stops first when a game runs."""
+        fail = self.bk.Fail
+        phase = self.phase()
+        if action == "switch":
+            if phase == "waiting":
+                return {"already": True}
+            if E.get("SETUP") == "off":
+                raise fail("refused", "SETUP is off, so this server cannot show Steam's sign-in window. Turn SETUP on, or use the steam-login mode.")
+            if not self.saved():
+                raise fail("refused", "No Steam account is signed in yet. The sign-in page opens by itself.")
+        elif phase not in ("waiting", "signed"):
+            raise fail("refused", "There is no old account to go back to.")
+        worlds = self.bk.Worlds(self.bk.Config())
+        n = worlds.players_now()
+        if n and not force:
+            raise fail("players-connected", f"{n} player(s) are connected and would be disconnected.", players=n)
+        tmp = REQUEST.with_name(f"{REQUEST.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"action": action, "by": by, "at": int(time.time())}) + "\n")
+        os.replace(tmp, REQUEST)
+        if not worlds.signal_server():
+            REQUEST.unlink(missing_ok=True)
+            raise fail("busy", "The server is starting or restarting; try again in a moment.")
+        self.bk.log(f"Steam account: {'another account' if action == 'switch' else 'the old account'} was asked for by {by}")
+        return {"already": False}
+
+
+def main(argv):
+    as_json = "--json" in argv
+    args = [a for a in argv if a not in ("--json", "--force")]
+    by = "console"
+    if "--by" in args[:-1]:
+        i = args.index("--by")
+        by = args[i + 1]
+        del args[i:i + 2]
+    bk = load_backup_module()
+    bk.drop_root(argv, __file__)
+    s = Account(bk)
+    r, text = {}, ""
+    try:
+        if args == ["show"]:
+            r = s.show()
+            text = (f"Signed in{' as ' + r['name'] if r['name'] else ''}" if r["signed_in"] else "No Steam account is signed in")
+        elif args == ["phase"]:
+            text = s.phase()
+        elif args in (["signed"], ["loaded"]) or (args[:1] == ["apply"] and args[1:] in ([], ["switch"], ["keep-old"])):
+            # One at a time: "loaded" runs beside server.sh, which may start again and apply a request at that moment.
+            with open(s.prefix / ".dsp-sign-in.lock", "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                getattr(s, args[0])(*args[1:])
+        elif args == ["switch"]:
+            r = s.ask("switch", by, "--force" in argv)
+            text = "The server saves and stops, then the sign-in page opens. `dsp-steam keep-old` brings the old account back."
+        elif args == ["keep-old"]:
+            r, text = s.ask("keep-old", by, "--force" in argv), "Bringing the old account back"
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+        if as_json:
+            print(json.dumps({"ok": True, **r}))
+        elif text:
+            print(text)
+        return 0
+    except bk.Fail as f:
+        print(json.dumps({"ok": False, "error": f.code, "message": f.message, **f.extra}) if as_json else f.message)
+        return bk.EXIT.get(f.code, 2)
+    except (OSError, ValueError) as err:
+        # Without the path: the folder below userdata is a Steam ID.
+        msg = getattr(err, "strerror", None) or "the file state.json cannot be read"
+        if as_json:
+            print(json.dumps({"ok": False, "error": "io", "message": msg}))
+        bk.log(f"Steam account: ERROR: {msg}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
