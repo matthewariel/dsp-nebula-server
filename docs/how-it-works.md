@@ -157,6 +157,26 @@ special cases and are read at every start:
 An optional read-only mount at `/seed` can hold `options.xml`, `Achievement` and `Property` from an install that
 was started once; each one is copied into the documents folder when it is not there yet.
 
+## Steam without its windows
+
+Steam draws its windows with a browser of its own (`steamwebhelper.exe`, several processes), also with `-silent`, where nobody
+sees them. With `steam_close_windows` on, `steam_web_keeper` (`bin/lib.sh`, in the background of `server.sh`) closes it once the
+save has loaded, and looks again every minute until the game ends.
+
+- Steam starts an ended browser again at once. When that one start fails it writes a line with `chrome_ipc_client.cpp` to
+  `logs/steam-wine.log`, does not try again, and goes on serving the game. So `steam_web_close` takes the rights of the
+  browser's file away (`chmod 0`), ends the browser, waits for that line (15 s at most) and gives the rights back.
+  Steam's words and timing may change with an update of Steam.
+- It waits until the browser is 30 s old, Steam's own log says `Success` for the sign-in since this start, no sign-in page is open,
+  no app record is unfinished and Steam is not updating itself (its words in `steam-wine.log`, or a file in `package/` that
+  is less than 2 minutes old).
+- Steam opens the browser again all the same: 30 minutes of rest, 3 tries in one run of the server, then it stays. Anything unexpected
+  (no browser, two of them, a file that is not there, a folder that keeps no rights, Steam gone) leaves Steam alone, with
+  one line in the log for each reason.
+- A browser file without rights would keep Steam from starting. The rights come back when the keeper ends or is told to, at every
+  stop (`steam_web_end`, before the save), and in `start_steam` before every start of Steam, also with the setting off.
+- Every start, restart, update and sign-in starts Steam anew, so its windows are there when a sign-in needs them.
+
 ## Stop time-outs
 
 The server saves when it stops and needs up to 150 s: `STOP_WAIT` (90; the *Stop wait* setting, read by
@@ -633,6 +653,7 @@ at the seed, `setting_from_env` and `setting_env_note`; `EXTRA_ARGS` from a vari
 | `world_load_timeout_min` | `WORLD_LOAD_TIMEOUT_MIN` | 0-1440 min (0: no limit) | the keeper (live) |
 | `trash_days` | `TRASH_DAYS` | 0-100000 days | `Config` (each `dsp-backup` run, the WebUI) |
 | `steam_wait` | `STEAM_WAIT` | 10-3600 s | `server.sh` at a start |
+| `steam_close_windows` | `STEAM_CLOSE_WINDOWS` | on/off (default off) | `server.sh` at a start; see [Steam without its windows](#steam-without-its-windows) |
 | `extra_args` | `EXTRA_ARGS` | up to 1000 characters on one line | `server.sh` at a start |
 | `update_notices` | `UPDATE_NOTICES` | on/off (default on) | `bin/dsp-notice` before each check, `dsp-web` (live) |
 | `join_port` | none (WebUI only) | 1-65535, default 8469 | `dsp-web` (`join_port` in `/api/state`: the port the header and the Server tab's join address show; not set, the game's own port) |
@@ -668,7 +689,7 @@ environment behavior. `ENV_WINS=on` puts the environment first (below). A hook's
   the worker it starts reads them itself. Compression applies from the next backup.
 - `server.sh` (mode server) runs `settings_load --started` (`bin/lib.sh`) right after the seed, before the setup:
   `dsp-backup settings shell --started` prints `DSP_CFG_<KEY>=VALUE` lines for `auto_update`, `nebula_version`,
-  `workers`, `steam_offline`, `stop_wait`, `steam_wait`, `extra_args` and `mods`, which become shell variables of
+  `workers`, `steam_offline`, `stop_wait`, `steam_wait`, `steam_close_windows`, `extra_args` and `mods`, which become shell variables of
   that name, not exported. The variables of the template (`MODS`, `WORKERS`, ...) are never written: `server.sh` starts
   itself again for a restart (`exec`), and a value written over them would come back at the next seed as the
   template's. Every reader takes `${DSP_CFG_X-${X:-default}}`: the setting when it is set (also when empty, such as
@@ -677,7 +698,7 @@ environment behavior. `ENV_WINS=on` puts the environment first (below). A hook's
   hook's `WORKERS_DEFAULT` still applies. A `MODS` this version cannot read (not stored) is passed on as it is, as
   in 1.0, and `dsp-mods` reports it.
 - `--started` also writes `data/.settings-started.json`: the values of the settings read only at a start
-  (`SETTINGS_RESTART`: `nebula_version`, `workers`, `steam_offline`, `extra_args`) this run uses. `settings
+  (`SETTINGS_RESTART`: `nebula_version`, `workers`, `steam_offline`, `steam_close_windows`, `extra_args`) this run uses. `settings
   show` lists those that differ now as `pending_restart`; the WebUI then says *Applies at the next restart* on that
   card and offers the same restart as *Multiplayer* (`dsp-backup restart`, the keeper's `step_restart`), which runs
   `server.sh` again and so reads them. `stop_wait` is read again at the stop (`stop_wait_now`, 5 s at most, else the

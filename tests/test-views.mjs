@@ -1003,7 +1003,7 @@ eq('mp: fixed ones are never sent', { set: { invincible: true } },
 
 // --- Settings > Game, Updates, Advanced (the settings that moved from the template)
 const SRV_DEFAULTS = { auto_update: true, update_check_hours: 6, nebula_version: '', workers: 'auto',
-  steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, extra_args: '',
+  steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, steam_close_windows: false, extra_args: '',
   update_notices: true, join_port: 8469 };
 const SRV = (x = {}) => {
   const values = { ...SRV_DEFAULTS, ...(x.values || {}) };
@@ -1012,7 +1012,7 @@ const SRV = (x = {}) => {
   return { values, origin: { ...origin, ...(x.origin || {}) }, env: { ...env, ...(x.env || {}) },
     ranges: { update_check_hours: [0, 720], stop_wait: [5, 3600], world_load_timeout_min: [0, 1440],
       trash_days: [0, 100000], steam_wait: [10, 3600], join_port: [1, 65535] },
-    restart_keys: ['nebula_version', 'workers', 'steam_offline', 'extra_args'],
+    restart_keys: ['nebula_version', 'workers', 'steam_offline', 'steam_close_windows', 'extra_args'],
     pending_restart: x.pending || [], restart: x.restart || null, ...(x.extra || {}) };
 };
 eq('server settings: not loaded', null, V.serverSettingsView(null, S('server-running')));
@@ -1042,9 +1042,9 @@ eq('server settings: no ticks per second field', [false, false, 'ups'],
 eq('server settings: an old ups in the values shows nothing', ['workers', 'steam_offline', 'join_port'],
   V.serverSettingsView(SRV({ values: { ups: 90 } }), S('server-running'))[0].rows.map((r) => r.key));
 eq('server settings: updates rows', ['auto_update', 'update_check_hours', 'nebula_version', 'update_notices'], scards[1].rows.map((r) => r.key));
-eq('server settings: advanced rows', ['stop_wait', 'world_load_timeout_min', 'trash_days', 'steam_wait', 'extra_args'], scards[2].rows.map((r) => r.key));
+eq('server settings: advanced rows', ['stop_wait', 'world_load_timeout_min', 'trash_days', 'steam_wait', 'steam_close_windows', 'extra_args'], scards[2].rows.map((r) => r.key));
 eq('server settings: every row has a one-line help', true, scards.every((c) => c.rows.every((r) => r.help && !r.help.includes('\n'))));
-eq('server settings: restart rows say so', ['workers', 'steam_offline', 'nebula_version', 'extra_args'],
+eq('server settings: restart rows say so', ['workers', 'steam_offline', 'nebula_version', 'steam_close_windows', 'extra_args'],
   scards.flatMap((c) => c.rows.filter((r) => r.help.endsWith('Applies at the next restart.')).map((r) => r.key)));
 eq('server settings: badges default', true, scards.every((c) => c.rows.every((r) => r.badge === 'default')));
 eq('server settings: field values', [{ mode: 'auto', cpus: [], gone: [], keep: '' }, true, { mode: 'newest', version: '' }],
@@ -1209,7 +1209,7 @@ for (const [name, f, key] of [['hours -1', { update_check_hours: '-1' }, 'update
   ['version empty pin', { nebula_version: { mode: 'pin', version: '' } }, 'nebula_version']]) {
   eq(`change refused: ${name}`, key, V.serverSettingsChange(upd, { ...usame, ...f }).key);
 }
-const asame = { stop_wait: '90', world_load_timeout_min: '30', trash_days: '14', steam_wait: '180', extra_args: '' };
+const asame = { stop_wait: '90', world_load_timeout_min: '30', trash_days: '14', steam_wait: '180', steam_close_windows: false, extra_args: '' };
 eq('change: advanced', { set: { stop_wait: 120, world_load_timeout_min: 0, extra_args: '-a -b' } },
   V.serverSettingsChange(adv, { ...asame, stop_wait: '120', world_load_timeout_min: '0', extra_args: '  -a   -b ' }));
 for (const [name, f, key] of [['stop 4', { stop_wait: '4' }, 'stop_wait'], ['stop 1.5', { stop_wait: '1.5' }, 'stop_wait'],
@@ -1218,6 +1218,7 @@ for (const [name, f, key] of [['stop 4', { stop_wait: '4' }, 'stop_wait'], ['sto
   ['args too long', { extra_args: 'x'.repeat(1001) }, 'extra_args']]) {
   eq(`change refused: ${name}`, key, V.serverSettingsChange(adv, { ...asame, ...f }).key);
 }
+eq('change: close Steam\'s windows', { set: { steam_close_windows: true } }, V.serverSettingsChange(adv, { ...asame, steam_close_windows: true }));
 eq('settingLabel', ['Stop wait (seconds)', 'nope'], [V.settingLabel('stop_wait'), V.settingLabel('nope')]);
 eq('restartBits: the multiplayer card uses it too', Object.keys(V.restartBits(true, null, S('server-running'))),
   Object.keys(V.multiplayerView(MP(), S('server-running'))).filter((k) => !['switches', 'passwords', 'status'].includes(k)));

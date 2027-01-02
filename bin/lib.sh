@@ -20,7 +20,7 @@ die() { log "ERROR: $*" >&2; exit 1; }
 # --- Settings (the WebUI's Settings tab; data/settings.json, kept by dsp-backup)
 # settings_load [--started]: the values server.sh uses (`dsp-backup settings shell`) into the shell variables
 # DSP_CFG_AUTO_UPDATE, DSP_CFG_NEBULA_VERSION, DSP_CFG_WORKERS, DSP_CFG_STEAM_OFFLINE, DSP_CFG_STOP_WAIT,
-# DSP_CFG_STEAM_WAIT, DSP_CFG_EXTRA_ARGS and DSP_CFG_MODS. They are not exported, and the environment variables of the
+# DSP_CFG_STEAM_WAIT, DSP_CFG_STEAM_CLOSE_WINDOWS, DSP_CFG_EXTRA_ARGS and DSP_CFG_MODS. They are not exported, and the environment variables of the
 # same names (MODS, WORKERS, ...) stay as the template gave them: the next start seeds from those, and a value written
 # over them would come back as "the template's" after a restart. Each reader takes DSP_CFG_X when it is set (also
 # when empty) and the environment's X otherwise: `${DSP_CFG_X-${X:-default}}`. When dsp-backup cannot answer at all,
@@ -303,15 +303,190 @@ wine_crash_quiet() {
     || log "WARNING: Wine: could not turn off the crash window; a program that crashes may stay there until the container is restarted"
 }
 
+# --- Steam without its windows (the setting steam_close_windows, off by default)
+# Steam draws its windows with a browser of its own (steamwebhelper.exe, several processes), also with -silent, where
+# nobody ever sees them, and that takes about 2 GB of memory. With the setting on it is closed once the save has loaded.
+# How, as seen with a running server: when the browser is ended, Steam starts it again within half a second. When that one
+# start fails, Steam writes a line to steam-wine.log, does not try again, and goes on serving the game. So the browser's
+# file loses its rights for that moment (chmod 0) and gets them back right away. No file is replaced or removed, and
+# nothing of the sign-in is touched. The next start of Steam has its windows again, as a sign-in or an update needs them.
+# A file left without rights would keep Steam from starting. They come back on every way out of steam_web_keeper, at
+# every stop (steam_web_end), and before every start of Steam (start_steam), should all of it have been killed in between.
+STEAM_WINE_LOG=/data/logs/steam-wine.log
+STEAM_WEB_EVERY_S=60    # how often the running server looks
+STEAM_WEB_AGE_S=30      # the browser is busy with its menus for its first 25 s
+STEAM_WEB_TRY_S=15      # how long to wait for Steam's one new try (0.4 s when it was measured)
+STEAM_WEB_STAYS_S=20    # gone this long: Steam does not try again
+STEAM_WEB_REST_S=1800   # when Steam opens its windows again all the same: this long until the next try
+STEAM_WEB_TRIES=3       # and never more often than this in one run of the server
+steam_web_pid=""; steam_web_file=""; steam_web_mode=""; steam_web_nap_pid=""; steam_web_why=""
+steam_close_windows_want() {
+  local v="${DSP_CFG_STEAM_CLOSE_WINDOWS-${STEAM_CLOSE_WINDOWS:-off}}"
+  case "${v,,}" in 1|on|true|yes) return 0 ;; *) return 1 ;; esac
+}
+# steam_web_rights: a browser file nobody may read gets its rights back. Ours is the only way it gets like that.
+steam_web_rights() {
+  find "$STEAM_DIR/bin/cef" -maxdepth 2 -type f -name steamwebhelper.exe ! -perm -400 -exec chmod 755 {} + 2>/dev/null || true
+}
+# steam_web_list: one line for each process of the browser: "PID main FILE" for the browser itself, "PID part FILE" for
+# those it starts. FILE is below Steam's folder. Only a program that is steamwebhelper.exe in Steam's own browser folder
+# counts, not a command line that just has the name in it. DSP_PROC is only there for the tests.
+steam_web_list() {
+  local d path dir kind arg
+  local -a a
+  for d in "${DSP_PROC:-/proc}"/[0-9]*; do
+    a=()
+    mapfile -d '' -t a 2>/dev/null <"$d/cmdline" || continue
+    path="${a[0]:-}"; path="${path//\\//}"
+    [[ "${path,,}" =~ ^[a-z]:/(.*/)?steam/bin/cef/[a-z0-9][a-z0-9._-]*/steamwebhelper\.exe$ ]] || continue
+    kind=main
+    for arg in "${a[@]:1}"; do if [[ "$arg" == *--type=* ]]; then kind=part; fi; done
+    dir="${path%/*}"
+    printf '%s %s bin/cef/%s/%s\n' "${d##*/}" "$kind" "${dir##*/}" "${path##*/}"
+  done 2>/dev/null
+  return 0
+}
+steam_web_count() { steam_web_list | awk -v k="$1" '$2 == k { n++ } END { print n + 0 }'; }
+# steam_web_kill main|part: looked up again right here, so a number that now belongs to another program is not hit.
+steam_web_kill() {
+  local pid kind file
+  # shellcheck disable=SC2034  # file is only there to take the rest of the line
+  while read -r pid kind file; do
+    if [[ "$kind" == "$1" ]]; then kill -KILL "$pid" 2>/dev/null || true; fi
+  done < <(steam_web_list)
+}
+# steam_web_mb: the memory that is the browser's own, all its processes together, in MB.
+steam_web_mb() {
+  local pid kind file
+  # shellcheck disable=SC2034
+  while read -r pid kind file; do cat "/proc/$pid/status" 2>/dev/null || true; done < <(steam_web_list) \
+    | awk '/^RssAnon:/ { kb += $2 } END { printf "%d", kb / 1024 }'
+}
+# Does Steam load or install an update of its own? It replaces the browser's files then. Its words are in steam-wine.log
+# since this start; the folder package is where it puts what it has downloaded.
+steam_updating() {
+  local word
+  word="$(log_since "$STEAM_WINE_LOG" "${STEAM_WINE_MARK:-0:0}" \
+    | grep -aoE '(Downloading|Installing) update|Extracting package|Cleaning up|(Download|Update|Verification) complete' | tail -n 1)" || true
+  [[ ! "$word" =~ ^(Downloading|Installing|Extracting|Cleaning) ]] || return 0
+  [[ -n "$(find "$STEAM_DIR/package" -type f -mmin -2 2>/dev/null | head -n 1)" ]]
+}
+# steam_web_blocked: why Steam's windows have to stay for now; prints nothing when they may go.
+steam_web_blocked() {
+  local state flags
+  state="$(steam_login_state)"; flags="$(app_state_flags)"
+  if [[ "$state" != Success ]]; then echo "Steam does not say that it is signed in (${state:-no word about it})"
+  elif pgrep -x x11vnc >/dev/null; then echo "the sign-in page is open"
+  elif [[ -n "$flags" && "$flags" != 4 ]]; then echo "Steam is busy with the game's files"
+  elif steam_updating; then echo "Steam is updating itself"
+  fi
+}
+# A pause that a stop ends at once (a trap waits for a command in the foreground, but not for `wait`).
+steam_web_nap() { sleep "$1" & steam_web_nap_pid=$!; wait "$steam_web_nap_pid" 2>/dev/null; steam_web_nap_pid=""; }
+steam_web_give_back() {
+  [[ -n "$steam_web_file" ]] || return 0
+  chmod "$steam_web_mode" "$steam_web_file" 2>/dev/null
+  steam_web_file=""
+}
+# steam_web_close FILE: closes the browser. 0: it is gone. 1: Steam has it open again. 2: not possible here, and
+# steam_web_why says why.
+steam_web_close() {
+  local file="$STEAM_DIR/$1" mark end
+  steam_web_why=""
+  if [[ ! -f "$file" || -L "$file" || ! -r "$file" ]]; then steam_web_why="the file of its browser is not where it should be"; return 2; fi
+  mark="$(log_mark "$STEAM_WINE_LOG")"
+  steam_web_mode="$(stat -c %a "$file")" || { steam_web_why="the rights of its browser's file cannot be read"; return 2; }
+  steam_web_file="$file"
+  chmod 0 "$file" 2>/dev/null
+  # Root may read everything, and some network folders keep no rights: Steam would just start the browser again.
+  if [[ -r "$file" ]]; then
+    steam_web_give_back
+    steam_web_why="the rights of a file cannot be taken away in this Steam folder"
+    return 2
+  fi
+  steam_web_kill main
+  end=$((SECONDS + STEAM_WEB_TRY_S))
+  until log_since "$STEAM_WINE_LOG" "$mark" | grep -aqF chrome_ipc_client.cpp; do
+    ((SECONDS < end)) && steam_running || break
+    steam_web_nap 0.2
+  done
+  # Its other processes end with it; one that hangs would keep its memory.
+  if [[ "$(steam_web_count main)" == 0 ]]; then steam_web_kill part; fi
+  steam_web_give_back
+  end=$((SECONDS + STEAM_WEB_STAYS_S))
+  while ((SECONDS < end)); do
+    [[ "$(steam_web_count main)" == 0 ]] || return 1
+    steam_web_nap 1
+  done
+  if ! steam_running; then steam_web_why="Steam itself has ended"; return 2; fi
+}
+# steam_web_keeper GAME_PID GAME_LOG (server.sh, in the background): closes Steam's windows once the save has loaded and
+# everything looks as it should, and looks again every minute until the game ends. Whatever is not as expected leaves Steam
+# alone, with one line in the log for each reason.
+steam_web_keeper() {
+  local game_pid="$1" game_log="$2" tries=0 closed="" rest=0 told="|" why pid kind file mains mb rc
+  set +e
+  trap 'kill "$steam_web_nap_pid" 2>/dev/null; steam_web_give_back; exit 0' TERM INT
+  until grep -q '==== Game load completed ====' "$game_log" 2>/dev/null; do
+    kill -0 "$game_pid" 2>/dev/null || return 0
+    steam_web_nap 5
+  done
+  while kill -0 "$game_pid" 2>/dev/null; do
+    why=""; mains="$(steam_web_count main)"
+    if [[ "$mains" == 0 ]]; then
+      if [[ -z "$closed" ]]; then why="its browser does not run"; fi
+    elif [[ "$mains" != 1 ]]; then why="its browser runs more than once"
+    elif [[ -n "$closed" ]]; then
+      closed=""; rest=$((SECONDS + STEAM_WEB_REST_S))
+      log "Steam: it opened its windows again by itself"
+    elif ((tries >= STEAM_WEB_TRIES)); then
+      log "Steam: its windows stay open now: it opened them again $tries times"
+      return 0
+    elif ((SECONDS >= rest)); then
+      read -r pid kind file < <(steam_web_list | grep ' main ')
+      if (($(ps -o etimes= -p "$pid" 2>/dev/null || echo 0) >= STEAM_WEB_AGE_S)); then
+        why="$(steam_web_blocked)"
+        if [[ -z "$why" ]]; then
+          tries=$((tries + 1)); mb="$(steam_web_mb)"
+          steam_web_close "$file"; rc=$?
+          case "$rc" in
+            0) closed=1
+               log "Steam: its windows are closed; they used $(awk -v m="$mb" 'BEGIN { printf "%.1f", m / 1024 }') GB of memory. They come back when Steam starts again." ;;
+            1) closed=1 ;;  # the next look says so, and waits before another try
+            *) log "Steam: its windows stay as they are: $steam_web_why"; return 0 ;;
+          esac
+          continue
+        fi
+      fi
+    fi
+    if [[ -n "$why" && "$told" != *"|$why|"* ]]; then
+      told+="$why|"
+      log "Steam: its windows are left alone for now: $why"
+    fi
+    steam_web_nap "$STEAM_WEB_EVERY_S"
+  done
+}
+# steam_web_end: ends the keeper, before anything else of a stop. 2 s at most: the stop's time is the game's.
+steam_web_end() {
+  [[ -n "$steam_web_pid" ]] || return 0
+  kill "$steam_web_pid" 2>/dev/null || true
+  for _ in $(seq 20); do kill -0 "$steam_web_pid" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL "$steam_web_pid" 2>/dev/null || true
+  steam_web_pid=""
+  steam_web_rights
+}
+
 start_steam() {
   steam_running && return 0
   wine_crash_quiet
+  steam_web_rights
   wine reg add 'HKCU\Software\Valve\Steam\ActiveProcess' /v ActiveUser /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
   # Steam's autostart entry would make wineboot launch a second, broken copy.
   wine reg delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v Steam /f >/dev/null 2>&1 || true
   STEAM_LOG_MARK="$(log_mark "$STEAM_DIR/logs/steamui_login.txt")"
+  STEAM_WINE_MARK="$(log_mark "$STEAM_WINE_LOG")"
   log "Starting Steam${*:+ ($*)}"
-  (cd "$STEAM_DIR" && exec wine "$(basename "$(steam_exe)")" "$@" >>/data/logs/steam-wine.log 2>&1) &
+  (cd "$STEAM_DIR" && exec wine "$(basename "$(steam_exe)")" "$@" >>"$STEAM_WINE_LOG" 2>&1) &
 }
 
 # steam_shutdown [WAIT] [ASK]: asks Steam to close itself, so its files are written out properly, and waits up to

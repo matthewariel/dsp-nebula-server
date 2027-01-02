@@ -5,19 +5,20 @@ import { cpuText } from '../views.js';
 
 export const DEFAULTS = { backups_on: true, backup_keep: 12, backup_every: 60, backup_compression: 2, backup_threads: 'auto',
   backup_activity: true, mods: [], auto_update: true, update_check_hours: 6, nebula_version: '', workers: 'auto',
-  steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, extra_args: '',
+  steam_offline: true, stop_wait: 90, world_load_timeout_min: 30, trash_days: 14, steam_wait: 180, steam_close_windows: false, extra_args: '',
   update_notices: true, join_port: 8469 };
 export const ENV = { backups_on: 'BACKUP_KEEP', backup_keep: 'BACKUP_KEEP', backup_every: 'BACKUP_EVERY',
   backup_compression: 'BACKUP_COMPRESSION', backup_threads: 'BACKUP_THREADS', backup_activity: 'BACKUP_ACTIVITY', mods: 'MODS',
   auto_update: 'AUTO_UPDATE', update_check_hours: 'UPDATE_CHECK_HOURS', nebula_version: 'NEBULA_VERSION', workers: 'WORKERS',
   steam_offline: 'STEAM_OFFLINE', stop_wait: 'STOP_WAIT', world_load_timeout_min: 'WORLD_LOAD_TIMEOUT_MIN',
-  trash_days: 'TRASH_DAYS', steam_wait: 'STEAM_WAIT', extra_args: 'EXTRA_ARGS', update_notices: 'UPDATE_NOTICES' };
+  trash_days: 'TRASH_DAYS', steam_wait: 'STEAM_WAIT', steam_close_windows: 'STEAM_CLOSE_WINDOWS',
+  extra_args: 'EXTRA_ARGS', update_notices: 'UPDATE_NOTICES' };
 export const RANGE = { backup_keep: [1, 1000], backup_every: [0, 100000], backup_compression: [0, 4],
   update_check_hours: [0, 720], stop_wait: [5, 3600], world_load_timeout_min: [0, 1440], trash_days: [0, 100000],
   steam_wait: [10, 3600], join_port: [1, 65535] };
-const BOOL = ['backups_on', 'auto_update', 'steam_offline', 'backup_activity', 'update_notices'];
+const BOOL = ['backups_on', 'auto_update', 'steam_offline', 'steam_close_windows', 'backup_activity', 'update_notices'];
 const FRACTION = ['update_check_hours'];
-export const RESTART = ['nebula_version', 'workers', 'steam_offline', 'extra_args'];
+export const RESTART = ['nebula_version', 'workers', 'steam_offline', 'steam_close_windows', 'extra_args'];
 const MOD = /^[A-Za-z0-9_.]+-[A-Za-z0-9_.]+(-\d[A-Za-z0-9_.]*)?$/;
 const MODS_MAX = 30, THREADS_MAX = 64, ARGS_MAX = 1000;
 // As Python's str.isprintable: no control characters, no space but the plain one.

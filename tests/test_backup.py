@@ -4265,7 +4265,8 @@ class EnvWins(Base):
             "NEBULA_VERSION": ("nebula_version", "0.9.20", "0.9.20", "0.9.21"), "WORKERS": ("workers", "8", "8", "game"),
             "STEAM_OFFLINE": ("steam_offline", "0", False, True), "STOP_WAIT": ("stop_wait", "60", 60, 70),
             "WORLD_LOAD_TIMEOUT_MIN": ("world_load_timeout_min", "45", 45, 50), "TRASH_DAYS": ("trash_days", "3", 3, 5),
-            "STEAM_WAIT": ("steam_wait", "200", 200, 100), "EXTRA_ARGS": ("extra_args", "-a -b", "-a -b", "-c"),
+            "STEAM_WAIT": ("steam_wait", "200", 200, 100), "STEAM_CLOSE_WINDOWS": ("steam_close_windows", "on", True, False),
+            "EXTRA_ARGS": ("extra_args", "-a -b", "-a -b", "-c"),
             "UPDATE_NOTICES": ("update_notices", "off", False, True), "BACKUP_KEEP": ("backup_keep", "5", 5, 24)}
 
     def setUp(self):
@@ -4670,6 +4671,7 @@ class ServerSettings(Base):
         "world_load_timeout_min": ("WORLD_LOAD_TIMEOUT_MIN", "45", 45, 0),
         "trash_days": ("TRASH_DAYS", "3", 3, 30),
         "steam_wait": ("STEAM_WAIT", "300", 300, 200),
+        "steam_close_windows": ("STEAM_CLOSE_WINDOWS", "on", True, False),
         "extra_args": ("EXTRA_ARGS", " -a   -b ", "-a -b", ""),
         "backup_activity": ("BACKUP_ACTIVITY", "off", False, True),
         "update_notices": ("UPDATE_NOTICES", "off", False, True),
@@ -4718,11 +4720,11 @@ class ServerSettings(Base):
         show = self.s().show(mods_dir=str(Path(self.tmp.name) / "nomods"))
         for key in self.CASES:
             self.assertEqual((show["values"][key], show["origin"][key]["from"]), (bk.SETTINGS_DEFAULTS[key], "default"))
-        self.assertEqual(show["restart_keys"], ["nebula_version", "workers", "steam_offline", "extra_args"])
+        self.assertEqual(show["restart_keys"], ["nebula_version", "workers", "steam_offline", "steam_close_windows", "extra_args"])
         self.assertEqual((show["pending_restart"], show["restart"]), ([], None))
 
     def test_webui_values_are_checked(self):
-        bad = {"auto_update": ["on", 1, None], "steam_offline": ["1", 0],
+        bad = {"auto_update": ["on", 1, None], "steam_offline": ["1", 0], "steam_close_windows": ["on", 1, None],
                "update_check_hours": [-1, 721, "6", True, float("nan")],
                "stop_wait": [4, 3601, 1.5, None],
                "world_load_timeout_min": [-1, 1441, 0.5], "trash_days": [-1, 100001, "14"],
@@ -4863,11 +4865,11 @@ class ServerSettings(Base):
         quiet(self.s().seed)
         sh = self.shell("--started")
         self.assertEqual(sh, {"DSP_CFG_AUTO_UPDATE": "on", "DSP_CFG_NEBULA_VERSION": "", "DSP_CFG_WORKERS": "",
-                              "DSP_CFG_STEAM_OFFLINE": "1", "DSP_CFG_STOP_WAIT": "90", "DSP_CFG_STEAM_WAIT": "180",
+                              "DSP_CFG_STEAM_OFFLINE": "1", "DSP_CFG_STOP_WAIT": "90", "DSP_CFG_STEAM_WAIT": "180", "DSP_CFG_STEAM_CLOSE_WINDOWS": "off",
                               "DSP_CFG_EXTRA_ARGS": "", "DSP_CFG_MODS": "A-B"})
         started = json.loads((self.data / ".settings-started.json").read_text())["values"]
         self.assertEqual(started, {"nebula_version": "", "workers": "auto", "steam_offline": True,
-                                   "extra_args": ""})
+                                   "steam_close_windows": False, "extra_args": ""})
         mods = str(Path(self.tmp.name) / "nomods")
         self.assertEqual(self.s().show(mods_dir=mods)["pending_restart"], [])
         # Changed in the WebUI: the ones read only at a start wait for a restart; the others do not.

@@ -2530,6 +2530,27 @@ class StopCutOff(WholeServer):
         self.assertEqual(self.loads(), ["_autosave_0", "_lastexit_"])
         self.assertNotIn("WARNING: Stop", self.output())
 
+    def test_steam_windows_setting_reaches_server_sh_and_a_stop_saves(self):
+        # The stand-in Steam has no browser, so with the setting on the log says once that there is nothing to close.
+        # DSP_PROC is an empty folder: a real Steam on the computer that runs this test is never looked at.
+        line = "Steam: its windows are left alone for now: its browser does not run"
+        (self.b / "no-proc").mkdir()
+        self.start()
+        self.game(save=1)
+        self.boot(DSP_PROC=str(self.b / "no-proc"), STEAM_CLOSE_WINDOWS="on")
+        self.until(lambda: line in self.output())
+        self.term()
+        rc, took = self.ends()
+        self.assertEqual((rc, self.last()["stage"], self.output().count(line)), (0, "saved", 1))
+        self.assertLess(took, 10)
+        # Off again in the WebUI, which wins over the variable: nothing looks at Steam.
+        self.assertEqual(self.post("/api/settings", {"set": {"steam_close_windows": False}})[0], 200)
+        self.boot(DSP_PROC=str(self.b / "no-proc"), STEAM_CLOSE_WINDOWS="on")
+        self.assertIn("DSP_CFG_STEAM_CLOSE_WINDOWS=off", subprocess.run(
+            [sys.executable, str(self.b / "bin" / "dsp-backup"), "settings", "shell"], env={**self.env, "STEAM_CLOSE_WINDOWS": "on"},
+            capture_output=True, text=True).stdout)
+        self.assertEqual(self.output().count(line), 1)
+
     def test_killed_while_writing(self):
         self.start()
         self.game(save=6)

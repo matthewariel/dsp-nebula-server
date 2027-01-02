@@ -273,14 +273,14 @@ print(c[0].get(sys.argv[3]) if c else "MISSING")' "$tpl" "$1" "$2"
 # Settings live in the WebUI (data/settings.json); a variable only seeds the first value. Each one: a commented example
 # in the compose file with the code's default, a row in the README's variables table, and not in the template.
 for pair in AUTO_UPDATE:on UPDATE_CHECK_HOURS:6 NEBULA_VERSION: MODS: WORKERS:auto STEAM_OFFLINE:1 \
-            BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 BACKUP_THREADS:auto BACKUP_ACTIVITY:on STOP_WAIT:90 STEAM_WAIT:180 WORLD_LOAD_TIMEOUT_MIN:30 \
+            BACKUP_KEEP:12 BACKUP_EVERY:60 BACKUP_COMPRESSION:2 BACKUP_THREADS:auto BACKUP_ACTIVITY:on STOP_WAIT:90 STEAM_WAIT:180 STEAM_CLOSE_WINDOWS:off WORLD_LOAD_TIMEOUT_MIN:30 \
             TRASH_DAYS:14 EXTRA_ARGS: UPDATE_NOTICES:on SAVE: RESTORE:; do
   var="${pair%%:*}"; def="${pair#*:}"
   check "template has no $var (set in the WebUI)" '[[ "$(tpl_attr "$var" Default)" == MISSING ]] && ! grep -q "\b$var\b" "$tpl"'
   check "compose has $var: \"$def\" as a commented example" 'grep -qE "^      # $var: \"$def\" " docker-compose.yml && ! grep -qE "^      $var:" docker-compose.yml'
   check "README lists $var" 'grep -qE "^\| \`$var\` \|" README.md'
 done
-for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION BACKUP_THREADS BACKUP_ACTIVITY STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT EXTRA_ARGS UPDATE_NOTICES; do
+for var in AUTO_UPDATE UPDATE_CHECK_HOURS NEBULA_VERSION MODS WORKERS STEAM_OFFLINE BACKUP_KEEP BACKUP_EVERY BACKUP_COMPRESSION BACKUP_THREADS BACKUP_ACTIVITY STOP_WAIT WORLD_LOAD_TIMEOUT_MIN TRASH_DAYS STEAM_WAIT STEAM_CLOSE_WINDOWS EXTRA_ARGS UPDATE_NOTICES; do
   check "README: $var sets the first value only" 'grep -qE "^\| \`$var\` \| First value only" README.md'
 done
 # ENV_WINS=on: the variables overrule the WebUI; the headless example uses it.
@@ -316,7 +316,7 @@ check "README: Settings are set in the WebUI" 'grep -qF "Every setting is set in
 check "compose: points to the README's variables table" 'grep -qF "README, \"Environment variables" docker-compose.yml'
 check "compose: only PUID, PGID, LOGIN_URL and WEBUI are set" '[[ "$(sed -n "/^    environment:/,/^    volumes:/p" docker-compose.yml | grep -cE "^      [A-Z_]+:")" == 4 ]]'
 # The code's defaults, the same as the compose examples and the README.
-for pair in auto_update:True update_check_hours:6 nebula_version:'""' workers:'"auto"' steam_offline:True stop_wait:90 world_load_timeout_min:30 trash_days:14 steam_wait:180 extra_args:'""' update_notices:True; do
+for pair in auto_update:True update_check_hours:6 nebula_version:'""' workers:'"auto"' steam_offline:True stop_wait:90 world_load_timeout_min:30 trash_days:14 steam_wait:180 steam_close_windows:False extra_args:'""' update_notices:True; do
   key="${pair%%:*}"; def="${pair#*:}"
   check "code default $key $def" 'grep -qF "\"$key\": $def" bin/dsp-backup'
 done

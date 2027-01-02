@@ -38,6 +38,7 @@ services:
       # BACKUP_ACTIVITY: "on"      # an extra backup after big changes between the timed ones
       # STOP_WAIT: "90"            # seconds a stop waits for the exit save; at least 45 below stop_grace_period
       # STEAM_WAIT: "180"          # seconds a start waits for Steam
+      # STEAM_CLOSE_WINDOWS: "off" # on = closes Steam's windows, which nobody sees, once the save has loaded: less memory
       # WORLD_LOAD_TIMEOUT_MIN: "30"  # minutes a save may take to load after a switch before switching back
       # TRASH_DAYS: "14"           # days a deleted save stays in saves/trash
       # UPDATE_NOTICES: "on"       # on = says when an important release of this image is out; off = never asks

@@ -2,7 +2,8 @@
 # Offline checks for bin/lib.sh and firstrun.sh: the CPU cores and worker threads, options.xml edit, Steam
 # sign-in state (also across a log Steam has moved aside), the offline flags in loginusers.vdf, game version and
 # version pair, Steam's app record, download progress, moving the game, mod list, and the first-run failure paths
-# under set -euo pipefail (a fresh Steam folder, no Steam installer, Steam gone before a sign-in).
+# under set -euo pipefail (a fresh Steam folder, no Steam installer, Steam gone before a sign-in), and Steam's windows closed
+# while a stand-in Steam runs.
 # Needs bash and python only; starts no container, no Wine, no Steam. Exit code 0 = every check passed.
 # Usage: tests/test-lib.sh
 set -euo pipefail
@@ -1134,7 +1135,7 @@ eq "no bare wait or wait -n in the server scripts" "" "$bare"
 eq "settings: seeded before world init" yes "$(before 'dsp-backup settings seed' 'dsp-backup world init')"
 eq "settings: read (settings_load --started) after the seed and before the setup" yesyes "$(before 'dsp-backup settings seed' '  settings_load --started')$(before '  settings_load --started' '  first_run')"
 # The template's variables stay as they came in (the next start seeds from them): server.sh never writes them.
-eq "settings: server.sh never writes a template variable" "" "$(grep -nE '^[[:space:]]*(export[[:space:]]+)?(MODS|UPS|EXTRA_ARGS|WORKERS|STEAM_OFFLINE|STEAM_WAIT|STOP_WAIT|AUTO_UPDATE|UPDATE_CHECK_HOURS|NEBULA_VERSION|TRASH_DAYS|WORLD_LOAD_TIMEOUT_MIN)=' "$srv" "$here/../bin/lib.sh" "$here/../bin/update.sh" "$here/../bin/firstrun.sh")"
+eq "settings: server.sh never writes a template variable" "" "$(grep -nE '^[[:space:]]*(export[[:space:]]+)?(MODS|UPS|EXTRA_ARGS|WORKERS|STEAM_OFFLINE|STEAM_WAIT|STEAM_CLOSE_WINDOWS|STOP_WAIT|AUTO_UPDATE|UPDATE_CHECK_HOURS|NEBULA_VERSION|TRASH_DAYS|WORLD_LOAD_TIMEOUT_MIN)=' "$srv" "$here/../bin/lib.sh" "$here/../bin/update.sh" "$here/../bin/firstrun.sh")"
 eq "settings: the keeper gets no AUTO_UPDATE of its own (it reads the settings)" 0 "$(grep -c 'AUTO_UPDATE=' "$srv")"
 eq "settings: extra arguments and workers from the settings" 2 "$(grep -cE '^read -ra extra <<<"\$\{DSP_CFG_EXTRA_ARGS-\$\{EXTRA_ARGS:-\}\}"; args\+=|^workers="\$\{DSP_CFG_WORKERS-\$\{WORKERS:-\}\}"; workers="\$\{workers:-\$WORKERS_DEFAULT\}"$' "$srv")"
 # Ticks per second is gone (Nebula's -ups never holds on a dedicated server): no -ups in the game's arguments, no
@@ -1515,6 +1516,131 @@ rc=0; out="$(isolated '
   start_steam() { STEAM_LOG_MARK=0:0; }; steam_set_offline() { :; }; steam_running() { return 1; }; sleep() { :; }
   r=0; GAME_STALL=30 game_download update || r=$?; echo "rc=$r"' 2>&1)" || rc=$?
 eq "update download stalls: dropped, not a setup failure" "0 yes rc=1" "$rc $(grep -q 'Steam is not downloading the game update; staying on the game that is installed' <<<"$out" && echo yes) $(tail -n 1 <<<"$out")"
+
+# --- Steam without its windows (steam_close_windows): a stand-in Steam that starts its browser again as the real one does
+# steam.py DIR HOW: the browser is a main process and two parts. When the main one ends: "gives-up" tries once more, and with a file it
+# cannot read writes Steam's line and stops trying; "insists" starts it whatever its file says; "silent" never tries and says nothing.
+# Every process it starts gets a link in DIR/proc: a real Steam on the computer that runs this test is never looked at.
+sw="$tmp/steam-web"; swexe="$STEAM_DIR/bin/cef/cef.win7x64/steamwebhelper.exe"
+mkdir -p "$sw" "${swexe%/*}" "$STEAM_DIR/logs" "$STEAM_DIR/package"
+cat >"$sw/steam.py" <<'PY'
+import os, signal, subprocess, sys, time
+d, how, exe, log = sys.argv[1:5]
+NAME = "C:\\Program Files (x86)\\Steam\\bin\\cef\\cef.win7x64\\steamwebhelper.exe"
+procs = []
+def start(*args, name=NAME):
+    p = subprocess.Popen([name, "-c", "import time; time.sleep(600)", *args], executable=sys.executable)
+    os.symlink(f"/proc/{p.pid}", f"{d}/proc/{p.pid}")
+    procs.append(p)
+    return p
+def browser():
+    with open(f"{d}/starts", "a") as f: f.write("x\n")
+    main = start("-lang=en_US")
+    start("--type=gpu-process"); start("--type=utility", "--utility-sub-type=network.mojom.NetworkService")
+    return main
+def end(*_):
+    for p in procs: p.kill(); p.wait()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, end)
+# Not Steam's browser, whatever they are called: these must live.
+others = [start("steamwebhelper.exe", name="tail"), start(name="C:\\Other\\steamwebhelper.exe"), start(name=NAME + ".old"),
+          start(name="C:\\Program Files (x86)\\Steam\\steam.exe")]
+main = browser()
+if how == "twice": browser()
+open(f"{d}/up", "w").close()
+given_up = False
+while True:
+    time.sleep(0.05)
+    with open(f"{d}/others.tmp", "w") as f: f.write(str(sum(p.poll() is None for p in others)))
+    os.replace(f"{d}/others.tmp", f"{d}/others")
+    if main.poll() is None or given_up: continue
+    if how != "silent" and (how == "insists" or os.access(exe, os.R_OK)): main = browser(); continue
+    given_up = True
+    if how != "silent":
+        with open(log, "a") as f: f.write("chrome_ipc_client.cpp (123) : m_hCEFHandle != INVALID_PROCESS_HANDLE\n")
+PY
+# sw_run HOW CODE: CODE with the library's functions, a stand-in Steam and a game that runs and has loaded its save.
+# Every wait is short; sw_wait CONDITION waits up to 10 s for it.
+sw_run() {
+  rm -rf "$sw/run"; mkdir -p "$sw/run/proc"; : >"$swexe"; chmod 640 "$swexe"; rm -f "$(app_manifest)" "$STEAM_DIR/package/"*
+  SW="$sw/run" SWPY="$sw/steam.py" SWEXE="$swexe" HOW="$1" bash -c '
+    set -euo pipefail
+    source "$1"
+    DSP_PROC="$SW/proc"; STEAM_WINE_LOG="$SW/wine.log"; export DSP_LOG_FILE="$SW/server.log"
+    STEAM_WEB_EVERY_S=0.1 STEAM_WEB_AGE_S=0 STEAM_WEB_TRY_S=1 STEAM_WEB_STAYS_S=1 STEAM_WEB_REST_S=0
+    echo "[x] SetLoginState: Success - OK" >"$STEAM_DIR/logs/steamui_login.txt"; : >"$STEAM_WINE_LOG"; : >"$DSP_LOG_FILE"
+    sign_in_page=""
+    pgrep() { [[ "$*" == "-x x11vnc" && -n "$sign_in_page" ]]; }
+    wine() { :; }; wineserver() { :; }
+    sleep 600 & game=$!
+    echo "==== Game load completed ====" >"$SW/game.log"
+    python3 "$SWPY" "$SW" "$HOW" "$SWEXE" "$STEAM_WINE_LOG" & steam=$!
+    trap "kill $game $steam 2>/dev/null; wait $steam 2>/dev/null" EXIT
+    steam_running() { kill -0 "$steam" 2>/dev/null; }
+    sw_wait() { local i; for ((i = 0; i < 200; i++)); do eval "$1" && return 0; sleep 0.05; done; echo "waited for: $1"; cat "$DSP_LOG_FILE"; return 1; }
+    sw_begin() { steam_web_keeper "$game" "$SW/game.log" >/dev/null & steam_web_pid=$!; }
+    starts() { wc -l <"$SW/starts"; }
+    rights() { stat -c %a "$SWEXE"; }
+    said() { grep -cF -- "$1" "$DSP_LOG_FILE" || true; }
+    sw_wait "[[ -f \$SW/up ]]"
+    eval "$2"' _ "$here/../bin/lib.sh" "$2" 2>&1 | paste -sd'|'
+}
+eq "windows: only the browser itself and its parts are found" "3 1 2 bin/cef/cef.win7x64/steamwebhelper.exe" \
+  "$(sw_run gives-up 'echo "$(steam_web_list | wc -l) $(steam_web_count main) $(steam_web_count part) $(steam_web_list | cut -d" " -f3 | sort -u)"')"
+eq "windows: closed, Steam gives up, the file is as before, others live, one line" "0 0|starts 1|rights 640|others 4|lines 1 1|keeper runs|ends with the game" \
+  "$(sw_run gives-up 'sw_begin; sw_wait "((\$(said \"its windows are closed; they used\")))"
+     sleep 0.5; echo "$(steam_web_count main) $(steam_web_count part)"; echo "starts $(starts)"; echo "rights $(rights)"; echo "others $(cat "$SW/others")"
+     echo "lines $(wc -l <"$DSP_LOG_FILE") $(said "GB of memory. They come back when Steam starts again.")"
+     if kill -0 $steam_web_pid; then echo "keeper runs"; fi; kill $game; sw_wait "! kill -0 $steam_web_pid 2>/dev/null"; echo "ends with the game"')"
+eq "windows: never before the save has loaded" "3|closed after it" \
+  "$(sw_run gives-up ': >"$SW/game.log"; steam_web_nap() { sleep 0.1; }; sw_begin; sleep 1; steam_web_list | wc -l
+     echo "==== Game load completed ====" >"$SW/game.log"; sw_wait "((\$(said \"its windows are closed\")))"; echo "closed after it"')"
+eq "windows: a young browser is left alone, without a word" "3 0" \
+  "$(sw_run gives-up 'STEAM_WEB_AGE_S=600; sw_begin; sleep 1; echo "$(steam_web_list | wc -l) $(wc -l <"$DSP_LOG_FILE")"')"
+# Every reason to wait: said once, nothing is touched, and it goes on by itself when the reason is gone.
+eq "windows: waits for the sign-in and says it once" "3 640 1 starts 1|closed after it 2" \
+  "$(sw_run gives-up 'l="$STEAM_DIR/logs/steamui_login.txt"; echo "[x] SetLoginState: WaitingForCredentials - OK" >>"$l"; sw_begin; sleep 1
+     echo "$(steam_web_list | wc -l) $(rights) $(said "left alone for now: Steam does not say that it is signed in (WaitingForCredentials)") starts $(starts)"
+     echo "[x] SetLoginState: Success - OK" >>"$l"; sw_wait "((\$(said \"its windows are closed\")))"; echo "closed after it $(wc -l <"$DSP_LOG_FILE")"')"
+eq "windows: what holds them open" \
+  "|no word: Steam does not say that it is signed in (no word about it)|page: the sign-in page is open|download: Steam is busy with the game's files|installed: |update: Steam is updating itself|extracting: Steam is updating itself|done: |old update: |package: Steam is updating itself|old package: " \
+  "$(sw_run gives-up 'b() { echo "$1: $(steam_web_blocked)"; }; steam_web_blocked; echo
+     STEAM_LOG_MARK="$(log_mark "$STEAM_DIR/logs/steamui_login.txt")"; b "no word"; STEAM_LOG_MARK=0:0
+     sign_in_page=1; b page; sign_in_page=""
+     app_manifest_stub; b download; sed -i "s/\"2\"/\"4\"/" "$(app_manifest)"; b installed; rm "$(app_manifest)"
+     echo "[ 42%] Downloading update (1 of 2 KB)..." >>"$STEAM_WINE_LOG"; b update; echo "[----] Extracting package..." >>"$STEAM_WINE_LOG"; b extracting
+     echo "[----] Update complete, launching..." >>"$STEAM_WINE_LOG"; b done
+     echo "Downloading update" >>"$STEAM_WINE_LOG"; STEAM_WINE_MARK="$(log_mark "$STEAM_WINE_LOG")"; b "old update"
+     : >"$STEAM_DIR/package/steam.zip"; b package; touch -d "-10 min" "$STEAM_DIR/package/steam.zip"; b "old package"')"
+# Steam that opens them again all the same: with a rest between two tries, and three of them at most.
+eq "windows: no tight loop when Steam opens them again" "starts 2|rights 640|again 1|main 1" \
+  "$(sw_run insists 'STEAM_WEB_REST_S=600; sw_begin; sw_wait "((\$(said \"it opened its windows again by itself\")))"; sleep 1.5
+     echo "starts $(starts)"; echo "rights $(rights)"; echo "again $(said "it opened its windows again")"; echo "main $(steam_web_count main)"')"
+eq "windows: three tries, then they stay" "starts 4|rights 640|main 1|1" \
+  "$(sw_run insists 'sw_begin; sw_wait "! kill -0 $steam_web_pid 2>/dev/null"
+     echo "starts $(starts)"; echo "rights $(rights)"; echo "main $(steam_web_count main)"; said "its windows stay open now: it opened them again 3 times"')"
+# What is not as expected: one line, nothing ended.
+eq "windows: two browsers are left alone" "6 1" "$(sw_run twice 'sw_begin; sleep 1; echo "$(steam_web_list | wc -l) $(said "its browser runs more than once")"')"
+eq "windows: no rights to take away (root, some network folders): left alone" "3 640 starts 1 1" \
+  "$(sw_run gives-up 'chmod() { :; }; sw_begin; sw_wait "! kill -0 $steam_web_pid 2>/dev/null"; unset -f chmod
+     echo "$(steam_web_list | wc -l) $(rights) starts $(starts) $(said "stay as they are: the rights of a file cannot be taken away in this Steam folder")"')"
+eq "windows: no file where the browser should be: left alone" "3 1" \
+  "$(sw_run gives-up 'rm "$SWEXE"; sw_begin; sw_wait "! kill -0 $steam_web_pid 2>/dev/null"; echo "$(steam_web_list | wc -l) $(said "the file of its browser is not where it should be")"')"
+# A stop in the very moment the file has no rights, and a kill there: they come back at the stop, and at the next start of Steam.
+eq "windows: a stop in between gives the rights back, at once" "0 640 in time" \
+  "$(sw_run silent 'STEAM_WEB_TRY_S=5; sw_begin; sw_wait "[[ \$(rights) == 0 ]]"; r="$(rights)"; t=$SECONDS; steam_web_end; echo "$r $(rights) $( ((SECONDS - t <= 1)) && echo in time)"')"
+eq "windows: killed in between: the stop gives the rights back" "0 755" \
+  "$(sw_run silent 'STEAM_WEB_TRY_S=5; sw_begin; sw_wait "[[ \$(rights) == 0 ]]"; exec 2>/dev/null; kill -KILL $steam_web_pid; sw_wait "! kill -0 $steam_web_pid 2>/dev/null"; r="$(rights)"; steam_web_end; echo "$r $(rights)"')"
+eq "windows: all of it killed in between: the next start of Steam gives them back first" "0 755" \
+  "$(sw_run silent 'STEAM_WEB_TRY_S=5; sw_begin; sw_wait "[[ \$(rights) == 0 ]]"; exec 2>/dev/null; kill -KILL $steam_web_pid; r="$(rights)"; kill $steam; wait $steam 2>/dev/null || true
+     : >"$STEAM_DIR/steam.exe"; start_steam -silent >/dev/null; echo "$r $(rights)"; rm "$STEAM_DIR/steam.exe"')"
+eq "windows: a file with other rights than none is not touched at a start" 644 "$(chmod 644 "$swexe"; steam_web_rights; stat -c %a "$swexe")"
+# The setting: off unless it says so, and where server.sh starts and ends it.
+eq "windows: the setting" "no no yes yes no yes" "$(for v in "" off on TRUE maybe 1; do STEAM_CLOSE_WINDOWS="$v" steam_close_windows_want && echo yes || echo no; done | paste -sd' ')"
+eq "windows: the setting wins over the variable" "no" "$(DSP_CFG_STEAM_CLOSE_WINDOWS=off STEAM_CLOSE_WINDOWS=on steam_close_windows_want && echo yes || echo no)"
+eq "windows: started after the game, ended before the save of a stop" "1 steam_web_end" \
+  "$(grep -cF 'if steam_close_windows_want; then steam_web_keeper "$game_pid" "$game/BepInEx/LogOutput.log" & steam_web_pid=$!; fi' "$here/../bin/server.sh") $(sed -n '/^keeper_end() {$/{n;s/^ *//p}' "$here/../bin/server.sh")"
+rm -rf "$STEAM_DIR/bin" "$STEAM_DIR/package" "$logdir/steamui_login.txt"
 
 # --- the server log the WebUI shows: log() also appends to DSP_LOG_FILE when set, and never fails for it
 out="$(log "one line")"
