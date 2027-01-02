@@ -2654,11 +2654,19 @@ class Keeper:
     def busy(self):
         if self.worker is not None and self.worker.poll() is not None:
             self.worker = None
+            self.note_slow(None)
         if self.worker is not None and (now := time.monotonic()) - self.worker_told >= WRITE_S:
             self.worker_told = now
+            self.note_slow(time.time() - (now - self.worker_began))
             log(f"Backups: the backup that began {(now - self.worker_began) / 3600:.0f} hours ago is still not done, and no other "
                 "one is made until it is. A very busy server, a long move of old backups, or a disk that does not answer?")
         return self.worker is not None
+
+    def note_slow(self, since):
+        """"slow" in the backup state, for the page (backup_slow in dsp-web): when the backup began that takes hours and holds
+        up all others. None: there is none (anymore)."""
+        if since or state_read(self.cfg).get("slow"):
+            state_write(self.cfg, slow=since and {"since": int(since)})
 
     def stop_worker(self):
         if self.busy():
@@ -2920,6 +2928,7 @@ class Keeper:
         signal.signal(signal.SIGTERM, end)
         signal.signal(signal.SIGINT, end)
         self.clear_partials()
+        self.note_slow(None)  # of a run that ended with its server
         while True:
             if self.server_pid:
                 try:

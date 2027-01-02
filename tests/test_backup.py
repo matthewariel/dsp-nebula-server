@@ -2025,7 +2025,14 @@ class KeeperSteps(Base):
                 busy, err = quiet(k.busy)
             self.assertTrue(busy)
             told.append(err.count("still not done"))
+            # For the page: since when.
+            slow = bk.state_read(k.cfg).get("slow")
+            self.assertTrue(slow is None if h < 2 else abs(time.time() - h // 2 * 2 * 3600 - slow["since"]) < 200, (h, slow))
         self.assertEqual(told, [0, 1, 0, 1, 0])
+        bk.state_write(k.cfg, last_at=5)
+        k.worker.done = True  # it ended after all
+        self.assertFalse(k.busy())
+        self.assertEqual((bk.state_read(k.cfg)["slow"], bk.state_read(k.cfg)["last_at"]), (None, 5))
 
     def test_hourly_errored_autosave(self):
         self.save("mysave")

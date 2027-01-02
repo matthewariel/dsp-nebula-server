@@ -254,7 +254,7 @@ class State(Web):
         self.assertEqual((st, h["cache-control"]), (200, "no-store"))
         self.assertEqual(set(s), {"v", "now", "webui", "status", "world", "players", "port", "join_port", "disk",
                                   "versions", "job", "auth", "vnc", "rev", "speed", "backup", "backup_skipped",
-                                  "notice", "stop"})
+                                  "backup_slow", "notice", "stop"})
         self.assertEqual((s["webui"], s["status"], s["vnc"], s["players"], s["port"], s["join_port"], s["job"]),
                          ("on", None, False, None, 8469, 8469, None))
         self.assertEqual(s["auth"], {"pin_set": False, "authed": False, "writable": True, "why_readonly": ""})
@@ -312,6 +312,12 @@ class State(Web):
         s = self.req("GET", "/api/state")[2]
         self.assertEqual((s["backup_skipped"]["why"], s["backup_skipped"]["since"]), ("no room", s["backup_skipped"]["at"]))
         self.assertLess(abs(s["backup_skipped"]["at"] - time.time()), 60)
+        # A backup that does not end (dsp-backup note_slow): since when. Only while the game runs: the keeper ends with it.
+        self.assertIsNone(s["backup_slow"])
+        bk.state_write(SimpleNamespace(state=self.data / ".backup-state.json"), slow={"since": 1_800_000_000})
+        self.assertEqual(self.req("GET", "/api/state")[2]["backup_slow"], {"since": 1_800_000_000})
+        self.set_status("needs-attention")
+        self.assertIsNone(self.req("GET", "/api/state")[2]["backup_slow"])
         rev = s["rev"]
         self.post("/api/worlds/cancel")
         self.assertNotEqual(self.req("GET", "/api/state")[2]["rev"], rev)

@@ -778,6 +778,12 @@ eq('header: badges', ['Starting', 'Switching', 'Needs attention', 'Stopped', 'St
     .test(skipped({ since: now, at: now, why })[0][3]) ? 'folder' : 'room'));
   eq('backups skipped: none', [[], []], [skipped(null), skipped(undefined)]);
 }
+{ // A backup that does not end: since when, and what to look at.
+  const slow = (x) => V.banners(S('server-running', { backup_slow: x })).map((b) => [b.id, b.tone, b.title, b.text]);
+  eq('a backup that does not end: the banner', [['backup-slow', 'warn', 'A backup does not end', `It began ${hhmm}, and no other one is made until it is done. `
+    + 'Does the disk with the Backups folder still answer? If it does, restart the container: the next backup begins anew.']], slow({ since: now }));
+  eq('a backup that does not end: none', [[], []], [slow(null), slow(undefined)]);
+}
 { // The container gives no answer: nothing in the header says that it runs, and a banner says from when the page is.
   const s = S('server-running', { speed: { running_since: now - 7200 }, backup: { every: 60, due: now + 600 } });
   eq('header: no answer', ['h · port 8469', { label: 'No answer', tone: 'warn' }], ((x) => [x.facts, x.badge])(V.headerView(s, now, 'h', true)));

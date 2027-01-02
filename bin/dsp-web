@@ -1058,6 +1058,16 @@ class App:
             return None
         return {"since": int(s["since"]), "at": int(s["at"]), "why": str(s.get("why") or "")[:300]}
 
+    def backup_slow(self, status):
+        """{since}: the backup that began then is still not done after hours, and no other one is made until it is (a disk that
+        does not answer?). None: there is none. The keeper of dsp-backup writes it ("slow" in its state) while the game runs."""
+        if not status or status.get("state") != "server-running":
+            return None
+        cfg = self.cfg()
+        s = self.cached("backup-slow", stat_key(cfg.state), lambda: self.bk.state_read(cfg).get("slow"))
+        since = s.get("since") if isinstance(s, dict) else None
+        return {"since": int(since)} if isinstance(since, (int, float)) and 0 < since < 1e12 else None
+
     def disk(self):
         cfg = self.cfg()
         out = {}
@@ -1173,7 +1183,8 @@ class App:
         st.update(world=self.world_status(), players=self.players(status), port=port, join_port=self.join_port(port),
                   disk=self.disk(),
                   versions=self.versions(), job=self.job_now(), rev=self.rev(), speed=self.speed(status),
-                  backup=self.backup_next(status), backup_skipped=self.backup_skipped(), stop=self.stop_info(status))
+                  backup=self.backup_next(status), backup_skipped=self.backup_skipped(),
+                  backup_slow=self.backup_slow(status), stop=self.stop_info(status))
         return st
 
     def speed(self, status):

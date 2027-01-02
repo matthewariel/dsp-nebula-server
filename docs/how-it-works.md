@@ -829,6 +829,9 @@ time (`last_timed_at` in `data/.backup-state.json`, else `last_at`; an `activity
 the backup at the first finished autosave after it. Null while backups are off or only at start and updates.
 `backup_skipped` in `/api/state`, in every state: `{since, at, why}` once a backup that was due could not be made (no room, or
 the folder cannot be used), until one works again; else null. The page shows it as a banner on every tab.
+`backup_slow`, while `server-running`: `{since}` when the backup that began then is still not done after two hours (a disk that does
+not answer?); no other one is made until it is. Else null. Also a banner. A network share that hangs can hold up `/api/state`
+itself (it asks the folder for its free room); then the page says *No answer*.
 
 ### Players and game speed (for the stats plugin)
 
