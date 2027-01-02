@@ -907,12 +907,16 @@ class Scenario:
             self.legacy = self.active
         elif self.active != (req.get("to") or frm):
             self.lost(f"{self.active} is running after the start, not {req.get('to') or frm}")
-        # What came in through the import folder: each save once (twice when a start was cut short at the end).
+        # What came in through the import folder: each save once, also when an import or a start was cut short.
+        new = []
         for wid in self.save_ids() - ids - {self.active}:
             got = self.set_at(self.worlds / "worlds" / wid, wid)
             if got not in waiting.values() and wid not in self.maybe:
                 self.lost(f"the new save {wid} is not one that was brought in")
+            new.append(got)
             self.current[wid] = got
+        if any(new.count(s) > 1 for s in waiting.values()):
+            self.lost("a save in the import folder became two saves")
         self.imports = {}
         for s in waiting.values():
             if s not in self.current.values():

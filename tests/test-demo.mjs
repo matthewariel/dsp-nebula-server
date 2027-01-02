@@ -584,7 +584,7 @@ for (const [name, cores, isolated, fixed, both, starts, ticks] of [
   eq('import and load now: players are on, so it asks', [true, 'Players are connected'], [dlg.open, dlg.querySelector('form').children[0].textContent]);
   await send();
   await page.run(10);
-  eq('import and load now: imported, and it loads', ['Imported as save paper-lantern. Loading it now...', 'switching'],
+  eq('import and load now: imported, and it loads', ['Imported as save paper-lantern. Loading it now... The mecha in this save came along. After joining, type /playerdata load mecha in the chat, before picking anything up: it replaces the bag.', 'switching'],
     [page.$('tab-saves').querySelector('.now-text').children[0].textContent, page.demo.status.state]);
   page.close();
 }

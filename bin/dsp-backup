@@ -96,6 +96,7 @@ NAME = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_(start|hourly|activity|upd
 CHUNK = 4 << 20
 SYNC_EVERY = 64 << 20
 READ_MB_S = 100
+IMPORT_WAIT_S = 1800.0  # how long a start waits for a running import: 90 GB at 100 MB/s, read and checked
 # Compression threads (backup_threads): auto is a quarter of the CPU threads this container may use, 1 to
 # THREADS_AUTO_MAX, and 1 when a CPU quota is what limits the container (threads_for). A backup reads READ_MB_S per
 # thread, READ_MAX_MB_S at most: 100 MB/s would hold several threads back at the fast levels. At the strong levels each
@@ -3047,9 +3048,9 @@ def save_details(path):
             if hv >= 5:
                 r.account()
                 out["dyson_gen_gw"] = round(r.u64() * 60 / 1e9, 1)
-            gdv = r.i32()
+            gdv = out["data_version"] = r.i32()
             if gdv >= 4:
-                r.i32()
+                out["data_patch"] = r.i32()
             if gdv >= 3:
                 r.account()
             out["game_name"] = r.text()
@@ -3088,6 +3089,554 @@ def version_tuple(text):
         return tuple(int(x) for x in str(text).split("."))
     except ValueError:
         return ()
+
+
+# --- The mecha of whoever played the imported save
+#
+# The .dsv holds one mecha: the one of the player at that PC. Nebula's .server holds those of the players who
+# joined, and for the host an entry without a mecha. A dedicated server gives out mechas from the .server alone, so the
+# former host would stand there with an empty bag. carry_mecha copies that mecha into the import's own copy of the
+# .server. It knows only the formats listed here, and leaves the .server as it came when anything looks different.
+# The layouts are those of GameData, Player and Mecha in the game and of PlayerData and MechaData in Nebula.
+
+MECHA_FORMATS = {(20, 6, 10), (20, 6, 11), (23, 8, 11)}  # (GameData patch, Player, Mecha), each read in real saves
+SERVER_REVISION = 8            # of Nebula's .server
+SERVER_MAX = 64 << 20          # a .server of real players takes well under 1 MB each
+MECHA_SEARCH = 2 << 30         # the player sits in front of the factories: 130 MB into the largest save seen
+MECHA_SECONDS = 60.0           # reading and searching, without the waits for the game's own saves
+MECHA_BEFORE = 8 << 20         # the mecha in front of the bag, with the drawings of its armor (0.5 MB at most so far)
+MECHA_AFTER = 1 << 20          # what follows the bag up to the factories
+MECHA_TRIES = 2000             # places in front of a bag that may be the start of a player
+MECHA_END = struct.pack("<i", 2119973658)  # the game writes this number after every mecha; the bag follows
+MECHA_BAG = re.compile(re.escape(MECHA_END + struct.pack("<3i", 2, 0, 0)))  # that, and a storage of no building
+# A player: version, planet, 10 or 12 columns of the bag, alive or not, and 105 bytes later the mecha's version.
+PLAYER_START = re.compile(rb"(?=([\1-\x20])\0{3}.{4}[\x0a\x0c]\0{3}[\0\1].{105}([\1-\x20])\0{3})", re.S)
+TECH_BYTES = 222               # Nebula's PlayerTechBonuses
+MECHA_KEYS = ("mecha", *(f"mech{n}" for n in range(2, 10)))  # what the player types after /playerdata load
+
+
+class Unknown(Exception):
+    """Something in a save is not as in the formats carry_mecha knows. The text ends up in the log."""
+
+
+class _Block:
+    """Reads values out of BYTES like the game's BinaryReader. Every read stays inside them, every count has a limit,
+    and it stops at DEADLINE (time.monotonic), because the file may be anything somebody uploaded."""
+
+    def __init__(self, data, at=0, deadline=None):
+        self.data, self.at, self.deadline = data, at, deadline
+
+    def get(self, form):
+        form = "<" + form
+        if self.at + struct.calcsize(form) > len(self.data):
+            raise Unknown("the data ends too early")
+        out = struct.unpack_from(form, self.data, self.at)
+        self.at += struct.calcsize(form)
+        return out
+
+    def i32(self):
+        return self.get("i")[0]
+
+    def skip(self, n):
+        if n < 0 or self.at + n > len(self.data):
+            raise Unknown("the data ends too early")
+        self.at += n
+
+    def count(self, most, least=0):
+        n = self.i32()
+        if not least <= n <= most:
+            raise Unknown(f"a count of {n}")
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise Unknown("reading it took too long")
+        return n
+
+    def flag(self):
+        v = self.get("B")[0]
+        if v > 1:
+            raise Unknown(f"a yes or no that is {v}")
+        return v
+
+    def version(self, *known):
+        v = self.i32()
+        if v not in known:
+            raise Unknown(f"a part with version {v}")
+        return v
+
+    def raw(self, part):
+        """The bytes PART(self) reads over."""
+        start = self.at
+        part(self)
+        return self.data[start:self.at]
+
+    def text(self):  # the game's: 7-bit length, then UTF-8
+        n = shift = 0
+        while True:
+            c = self.get("B")[0]
+            n |= (c & 0x7F) << shift
+            shift += 7
+            if not c & 0x80:
+                break
+            if shift > 14:
+                raise Unknown("a text that is too long")
+        self.skip(n)
+
+    def net_text(self):  # Nebula's: 2 bytes length + 1, then UTF-8; an empty one is 0
+        n = self.get("H")[0]
+        start = self.at
+        self.skip(max(0, n - 1))
+        try:
+            return self.data[start:self.at].decode("utf-8")
+        except UnicodeDecodeError:
+            raise Unknown("a name that is not text") from None
+
+
+def _storage(r):
+    """A StorageComponent. Returns (slots, slots that hold something)."""
+    r.version(2)
+    r.skip(28)
+    size = r.count(400)
+    r.i32()
+    used = 0
+    for _ in range(size):
+        item, only, count, stack, inc = r.get("5i")
+        if not (0 <= item < 12000 and 0 <= only < 12000 and count >= 0 and stack >= 0 and inc >= 0):
+            raise Unknown(f"a slot with item {item}")  # 12000 is the game's limit for item numbers
+        used += bool(item)
+    return size, used
+
+
+def _delivery(r):
+    """The logistics slots. Returns (columns, unlocked, stack multiplier, slots with an item)."""
+    r.version(0)
+    r.count(100, 100)
+    many = r.count(1000)
+    used = 0
+    for _ in range(100):
+        item = r.count(11999)
+        if item:
+            r.skip(24)
+            used += 1
+    r.flag()
+    unlocked = r.flag()
+    r.count(100)
+    return r.count(20), unlocked, many, used
+
+
+def _forge(r):
+    """The queue of the replicator. Returns the number of tasks."""
+    r.version(0)
+    tasks = r.count(1000)
+    for _ in range(tasks):
+        r.version(0)
+        r.skip(16)
+        a, b = r.count(100), r.count(100)
+        r.skip(12 * (a + b) + 4)
+    return tasks
+
+
+def _construction(r):
+    """The construction drones. Returns (drones, whether they are switched on)."""
+    v = r.version(0, 1)
+    r.skip(12)
+    on = r.flag()
+    r.flag()
+    r.flag()
+    drones = r.count(100000)
+    r.skip(16)
+    r.flag()
+    r.skip(20)
+    if v:
+        for size in (8, 8, 12):  # an empty list has no closing number
+            n = r.count(100000)
+            if n:
+                r.skip(size * n + 4)
+    return drones, on
+
+
+def _fleets(r):
+    """A CombatModuleComponent, on the ground or in space. Returns the number of fleets."""
+    v = r.version(0, 1, 2, 3)
+    r.skip(12)
+    for _ in range({0: 4, 1: 2, 2: 3, 3: 4}[v]):
+        r.flag()
+    r.skip(8)
+    fleets = r.i32()
+    r.flag()
+    for _ in range(r.count(20)):
+        v = r.version(0, 1)
+        r.skip(12)
+        r.flag()
+        if v:
+            r.flag()
+        r.skip(56 * r.count(100))
+    r.skip(28 * r.count(20))
+    return fleets
+
+
+def _material(r):
+    r.version(0)
+    r.i32()
+    r.skip(4 * r.count(100))
+
+
+def _appearance(r):
+    """Colors and armor of the mecha (MechaAppearance, MechaArmor, BoneArmor)."""
+    if r.version(0, 1):
+        r.text()
+        r.text()
+        r.skip(r.count(5 << 20))  # a thumbnail
+    colors = r.count(16, 1)
+    r.skip(4 * colors + 64 * 4 * colors + 16)
+    v = r.version(0, 1)
+    for _ in range(1, r.count(256, 1)):
+        if not r.i32():
+            continue
+        bone = r.get("B")[0]
+        if bone > 1:
+            raise Unknown(f"armor with version {bone}")
+        r.skip(5 + 40)
+        r.skip(r.count(2 << 20))
+        for _ in range(r.count(16)):
+            kind = r.i32()
+            if kind not in (1, 2, 3):
+                raise Unknown(f"an armor shape of kind {kind}")
+            r.skip(2)
+            size = r.get("B")[0]
+            r.skip(5 if kind == 2 else 12 * (size + 1) + (kind == 3))
+        if bone:
+            r.skip(32)
+        if not 0 <= r.i32() - 1048231936 <= 256:
+            raise Unknown("armor that ends in the wrong place")
+    if v:
+        for _ in range(r.count(16)):
+            _material(r)
+
+
+def _mecha(r):
+    """The Mecha of a .dsv, version 10 or 11, as what Nebula's entry needs of it."""
+    m = {}
+    v = r.version(10, 11)
+    cap, m["core"], core_gen, reactor_gen, m["reactor_energy"] = r.get("5d")
+    r.skip(8)
+    fuel = r.flag()
+    if v >= 11:
+        r.flag()
+    m["reactor"], m["warp"] = r.raw(_storage), r.raw(_storage)
+    r.skip(8)
+    powers = r.get("10d")
+    instant = r.get("d")[0]
+    levels, speeds = r.get("2i"), r.get("7f")
+    m["forge"] = r.raw(_forge)
+    r.version(0)  # the lab of the mecha
+    r.skip(8 * r.count(1000))
+    start = r.at
+    drones, m["drones_on"] = _construction(r)
+    m["construction"] = r.data[start:r.at]
+    r.skip(48)
+    r.i32()
+    hp_up = r.i32()
+    r.i32()
+    shield = r.flag()
+    r.flag()
+    r.skip(4)
+    radius, capacity = r.get("fq")
+    r.skip(8)
+    hp = r.i32()
+    r.skip(8)
+    shield_energy = r.get("q")[0]
+    r.flag()
+    r.skip(8)
+    ammo = r.get("4i")
+    r.i32()
+    ammo += r.get("3i")
+    laser_on = r.flag()
+    r.i32()
+    recharging = r.flag()
+    laser_energy, laser_cap = r.get("2q")
+    laser_fire = r.i32()
+    r.flag()
+    bomb_fire = r.i32()
+    refill_ammo = r.flag()
+
+    def arms(r):
+        _storage(r)
+        _storage(r)
+        r.skip(2 * 13)  # the two targets
+    fight = r.raw(arms)
+    r.skip(4 * 32)
+    laser = r.get("2f4i")
+    r.skip(8)
+    refill_hangar = r.flag()
+    start = r.at
+    _storage(r)
+    ground = _fleets(r)
+    space = _fleets(r)
+    fight += r.data[start:r.at]
+    r.skip(8 * r.count(100000))
+    m["looks"] = r.raw(_appearance), r.raw(_appearance)
+    m["looks_items"] = r.raw(lambda r: r.skip(8 * r.count(1000)))
+    if r.get("4s")[0] != MECHA_END:
+        raise Unknown("a mecha that ends in the wrong place")
+    # Nebula's order: what research gave this mecha, and its state in a fight.
+    m["tech"] = lambda slots, columns, unlocked, many: struct.pack(
+        "<13d2i7f2iB2idiBf2q2f4i2i", cap, core_gen, reactor_gen, *powers, *levels, *speeds, drones, slots, unlocked,
+        columns, many, instant, hp_up, shield, radius, capacity, laser_cap, *laser, ground, space)
+    m["fight"] = struct.pack("<3Biq7i2Bq2i", fuel, refill_ammo, refill_hangar, hp, shield_energy, *ammo, laser_on,
+                             recharging, laser_energy, laser_fire, bomb_fire) + struct.pack("<i", len(fight)) + fight
+    return m
+
+
+def _player(r, patch, stars, bag_at):
+    """The Player block of a .dsv at R: the planet, the position, the mecha and the bag, read up to the factories that
+    follow. Anything else there (a mod's data, a newer game) does not end in the right place and is Unknown."""
+    p = {}
+    v, planet = r.get("2i")
+    r.skip(4)
+    p["alive"] = r.flag()
+    r.skip(8)
+    p["pos"], p["upos"] = r.get("3f"), r.get("3d")
+    r.skip(24)
+    r.flag()
+    r.skip(36)
+    if (patch, v, struct.unpack_from("<i", r.data, r.at)[0]) not in MECHA_FORMATS:
+        raise Unknown("another version of the game")
+    m = p["mecha"] = _mecha(r)
+    if r.at != bag_at:
+        raise Unknown("a mecha that ends in the wrong place")
+    start = r.at
+    slots = _storage(r)[0]
+    if not 30 <= slots:
+        raise Unknown(f"a bag with {slots} slots")
+    columns, unlocked, many, _ = _delivery(r)
+    bag = r.data[start:r.at]
+    nav = r.version(0, 1, 2, 3)
+    r.flag()
+    r.skip(28 + 4 * nav)
+    for _ in range(3):
+        r.flag()
+    r.skip(36)
+    if v >= 7:  # plants picked up
+        r.version(0)
+        r.skip(8 * r.count(100000))
+        for _ in range(r.count(100000)):
+            r.skip(8)
+            r.skip(8 * r.count(100000))
+    p["sand"] = r.get("q")[0]
+    if v >= 8:  # lists of wanted items
+        r.version(0)
+        for _ in range(r.count(1000)):
+            r.version(0)
+            for _ in range(2):
+                if r.count(1000):
+                    r.text()
+            r.skip(12)
+            r.skip(8 * r.count(1000))
+        r.i32()
+    r.count(20 * stars)  # planets with a factory
+    r.version(1)         # the stations between planets, which come next
+    if planet and not (1 <= planet // 100 <= stars and planet % 100):
+        raise Unknown(f"a planet number {planet}")
+    if not all(math.isfinite(x) for x in (*p["pos"], *p["upos"])) or p["sand"] < 0:
+        raise Unknown("a position that is no number")
+    p["planet"] = planet or -1  # Nebula writes -1 for in space
+    p["tech"] = m["tech"](slots, columns, unlocked, many)
+    p["pack"] = bag + m["reactor"] + m["warp"] + m["forge"] + m["construction"]
+    return p
+
+
+def read_player(path, pause=None, rate=0, seconds=MECHA_SECONDS):
+    """The player and the mecha in the .dsv PATH (see _player). It reads the file in pieces up to the player and holds
+    9 MB of it at most. Unknown when there is none, more than one, or one in a format not listed above."""
+    d = save_details(path)
+    if d.get("error"):
+        raise Unknown("its header cannot be read")
+    patch = d.get("data_patch")
+    if d.get("data_version") != 13 or patch not in {x[0] for x in MECHA_FORMATS}:
+        old = version_tuple(d.get("saved_with")) < (0, 10, 35)
+        raise Unknown(f"the mecha in a save from game {d.get('saved_with')} cannot be read here" + (
+            ". Load it once in the current game on the PC, save, and import that one" if old else ""))
+    why = "no player was found in it"
+    with open(path, "rb") as f:
+        src = Throttled(f, rate, pause)
+        t0, at, tail, seen = time.monotonic(), 0, b"", 0
+        while at < MECHA_SEARCH and (data := src.read(CHUNK)):
+            piece = tail + data
+            bags = [at - len(tail) + x.start() + len(MECHA_END) for x in MECHA_BAG.finditer(piece)]
+            at, tail = at + len(data), piece[-15:]  # one byte less than MECHA_BAG: nothing is found twice
+            if time.monotonic() - t0 - src.paused > seconds:
+                raise Unknown("searching it took too long")
+            for bag in bags:
+                seen += 1
+                if seen > 8:
+                    raise Unknown("too many places look like a player")
+                first = max(0, bag - MECHA_BEFORE)
+                f.seek(first)
+                block = f.read(bag - first + MECHA_AFTER)
+                f.seek(at)
+                fits = []
+                deadline = t0 + src.paused + seconds
+                for n, x in enumerate(PLAYER_START.finditer(block, 0, bag - first)):
+                    if n >= MECHA_TRIES:
+                        raise Unknown("too many places look like a player")
+                    try:
+                        fits.append(_player(_Block(block, x.start(), deadline), patch, d["star_count"], bag - first))
+                    except Unknown as err:
+                        why = f"its data is not as expected ({err})"
+                if len(fits) > 1:
+                    raise Unknown("more than one place looks like a player")
+                if fits:
+                    return fits[0]
+    raise Unknown(why)
+
+
+def _entry(r):
+    """One player in Nebula's .server (PlayerData.Serialize). Blank: nothing of a mecha is in it, as Nebula writes it
+    for the host. Once such an entry was loaded and saved again it holds a bag, but one of 4 slots, which no mecha has."""
+    start = r.at
+    e = {"key": r.net_text(), "name": r.net_text()}
+    place = r.at
+    e["planet"] = r.get("Hi")[1]
+    e["pos"], e["upos"] = r.get("3f"), r.get("3d")
+    r.skip(24)
+    e["place"] = r.data[place:r.at]
+    r.skip(TECH_BYTES + 8)
+    e["blank"] = r.get("2d")[0] == 0
+    if r.flag():
+        r.skip(61)
+        r.skip(r.count(SERVER_MAX))
+        pack = _Block(r.raw(lambda r: r.skip(r.count(SERVER_MAX))), 4)
+        try:
+            size, used = _storage(pack)
+            used += _delivery(pack)[3] + _storage(pack)[1] + _storage(pack)[1] + _forge(pack)
+            e["blank"] = e["blank"] and size == 4 and not used
+        except Unknown:
+            e["blank"] = False
+    for _ in range(2):
+        if r.flag():
+            r.skip(r.count(SERVER_MAX))
+            e["blank"] = False
+    r.skip(8 * r.count(1000))
+    e["raw"] = r.data[start:r.at]
+    return e
+
+
+def read_server(data):
+    """The players in the bytes of a .server, in their order."""
+    r = _Block(data)
+    if r.net_text() != "REV":
+        raise Unknown("the .server file does not begin like one of Nebula's")
+    revision = r.get("H")[0]
+    if revision != SERVER_REVISION:
+        raise Unknown(f"the .server file has revision {revision}, not {SERVER_REVISION}")
+    players = [_entry(r) for _ in range(r.count(10000))]
+    if data[r.at:].strip(b"\0"):  # Nebula writes its whole buffer, so zeros at the end are normal
+        raise Unknown("the .server file holds more than Nebula writes")
+    return players
+
+
+def server_bytes(entries):
+    """A .server with these entries (bytes each)."""
+    return _net_text("REV") + struct.pack("<Hi", SERVER_REVISION, len(entries)) + b"".join(entries)
+
+
+def _net_text(s):
+    b = s.encode("utf-8")
+    return struct.pack("<H", len(b) + 1) + b if b else b"\0\0"
+
+
+def mecha_entry(key, name, place, p):
+    """An entry of a .server for the player P of a .dsv (read_player), as Nebula writes one with a mecha."""
+    m = p["mecha"]
+    out = [_net_text(key), _net_text(name), place, p["tech"],
+           struct.pack("<qddB", p["sand"], m["core"], m["reactor_energy"], 1), m["fight"],
+           struct.pack("<i", len(p["pack"])), p["pack"]]
+    for look in m["looks"]:
+        out += [b"\1", struct.pack("<i", len(look)), look]
+    return b"".join(out) + m["looks_items"]
+
+
+def same_place(e, p):
+    """Whether entry E stands where the player P of the .dsv stands. Nebula notes the host's position in both files at
+    the same moment. In space that is less exact, because the host flies on between the two."""
+    if e["planet"] != p["planet"]:
+        return False
+    if p["planet"] > 0:
+        return max(abs(a - b) for a, b in zip(e["pos"], p["pos"])) < 1
+    return max(abs(a - b) for a, b in zip(e["upos"], p["upos"])) < 1e6
+
+
+def add_mecha(data, p):
+    """(new .server bytes, what the player types) for the player P of the .dsv and DATA, the .server's bytes or None.
+    The bytes are DATA itself when the mecha is in there already.
+    The host's own entry is filled when it is certain which one that is: then he only has to join, and there is
+    nothing to type. Else the mecha goes into an entry of its own, which Nebula's chat command fetches."""
+    players = read_server(data) if data is not None else []
+    if players:
+        host = players[-1]  # Nebula writes the host's entry last, and reads the first of those with one key
+        mine = [e for e in players if e["key"] == host["key"]]
+        if not host["blank"] and same_place(host, p):
+            return data, ""  # never Nebula's own doing: this file had its mecha put in before
+        if all(e["blank"] for e in mine) and same_place(host, p):
+            others = [e["raw"] for e in players if e["key"] != host["key"]]
+            return server_bytes(others + [mecha_entry(host["key"], host["name"], host["place"], p)]), ""
+    for typed in MECHA_KEYS:
+        if not any(e["key"].startswith(typed) for e in players):
+            break
+    else:
+        raise Unknown("the .server file holds too many imported mechas already")
+    place = struct.pack("<Hi3f3d6f", 1, p["planet"], *p["pos"], *p["upos"], *[0.0] * 6)
+    # A key of 28 characters like the real ones: /playerdata list shows the first 5, and a load by one that is longer
+    # than a key fails.
+    entry = mecha_entry(f"{typed}-from-the-imported-save", "imported-mecha", place, p)
+    return server_bytes([entry] + [e["raw"] for e in players]), typed
+
+
+def carry_mecha(dsv, server, pause=None, rate=0):
+    """Puts the mecha of the .dsv's player into SERVER (made when it is missing), both the import's own copies.
+    Returns {"way", "type" (the chat command to type, or ""), "text" (for people, or "")}. The ways: joins (it is there
+    when he joins), command (he has to type one), left (the .server stays as it came; the text says why), there (it is
+    in the .server already), server (a dedicated server saved it: its .server has every mecha)."""
+    partial = server.with_name(f".{server.name}.partial")
+    try:
+        data = None
+        if server.exists():
+            if server.stat().st_size > SERVER_MAX:
+                raise Unknown("the .server file is too large to be one of Nebula's")
+            data = server.read_bytes()
+        p = read_player(dsv, pause, rate)
+        if not p["alive"]:
+            # Nebula's dedicated server marks its own player as dead and switches his drones off.
+            if not p["mecha"]["drones_on"]:
+                return {"way": "server", "type": "", "text": ""}
+            raise Unknown("it was destroyed when the game was saved. Load the save on the PC, respawn, save, and "
+                          "import that one")
+        new, typed = add_mecha(data, p)
+        if new is data:
+            return {"way": "there", "type": "", "text": ""}
+        before = [e["raw"] for e in read_server(data)] if data is not None else []
+        after = read_server(new)
+        kept = [e["raw"] for e in after if e["raw"] in before]
+        gone = [raw for raw in before if raw not in kept]
+        if len(after) != len(kept) + 1 or not all(_entry(_Block(raw))["blank"] for raw in gone):
+            raise Unknown("the new .server file did not pass its check")
+        st = (server if data is not None else dsv).stat()
+        with open(partial, "wb") as f:
+            f.write(new)
+            f.flush()
+            os.fsync(f.fileno())
+        os.utime(partial, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.replace(partial, server)
+        fsync_dir(server.parent)
+    except Exception as err:  # whatever a strange file leads to: the import itself goes on without this
+        partial.unlink(missing_ok=True)
+        why = str(err) if isinstance(err, Unknown) else type(err).__name__
+        return {"way": "left", "type": "", "text":
+                f"The mecha of the player who hosted or played this save did not come along: {why}."}
+    if typed:
+        return {"way": "command", "type": f"/playerdata load {typed}", "text":
+                f"The mecha in this save came along. After joining, type /playerdata load {typed} in the chat, before "
+                "picking anything up: it replaces the bag."}
+    return {"way": "joins", "type": "", "text": "The host's mecha came along: join from the PC that hosted this save."}
 
 
 # --- Worlds
@@ -3299,10 +3848,12 @@ class Worlds:
         self.req_path = cfg.data / ".world-request.json"
         self.applied_path = cfg.data / ".save-applied"
         self.lock_path = cfg.data / ".worlds.lock"
+        self.import_lock_path = cfg.data / ".import.lock"
         self.pid_file = Path(e.get("DSP_SERVER_PIDFILE") or "/tmp/dsp-server.pid")
         self.game_log = e.get("DSP_GAME_LOG") or "/data/game/BepInEx/LogOutput.log"
         self.rate = READ_MB_S * 1e6
         self.lock_fd = None
+        self.importing_now = False
 
     # -- small things
 
@@ -3337,6 +3888,33 @@ class Worlds:
     def __exit__(self, *_):
         self.unlock()
         return False
+
+    @contextlib.contextmanager
+    def importing(self, wait=10.0):
+        """Holds data/.import.lock for a whole import, from the look at the files to their move to done/. Without it a
+        start would import again what the WebUI is just importing. The saves lock is not for that: a large save takes
+        minutes, and a switch must not wait for it. It is a lock of the system, so a killed import leaves none behind."""
+        if self.importing_now:
+            yield
+            return
+        self.cfg.data.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.import_lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            t0 = time.monotonic()
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() - t0 >= wait:
+                        raise Fail("busy", "Another import is running; try again when it is done.") from None
+                    time.sleep(0.2)
+            self.importing_now = True
+            self.finish_moves()
+            yield
+        finally:
+            self.importing_now = False
+            os.close(fd)
 
     def state(self):
         return read_json(self.state_path)
@@ -3380,11 +3958,11 @@ class Worlds:
         d.update({k: v for k, v in fields.items() if v is not None})
         write_json(self.dir / wid / "world.json", d)
 
-    def make_world(self, wid, name, source, folder=None):
+    def make_world(self, wid, name, source, folder=None, **more):
         folder = folder or self.dir / wid
         folder.mkdir(parents=True, exist_ok=True)
         write_json(folder / "world.json", {"id": wid, "name": clean_text(name) or wid, "created": int(time.time()),
-                                           "source": source})
+                                           "source": source, **more})
 
     def free_id(self, base):
         base = base if not id_problem(base) else (slug(base) or "save")
@@ -3618,8 +4196,9 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         names = set(e["files"])
         server = folder / f"{stem}.server"
         if f"{stem}.server" not in names:
-            e["warnings"].append({"code": "no-server", "text": "no .server file: players join with fresh mechas; "
-                                  "factories, research and the galaxy are kept"})
+            e["warnings"].append({"code": "no-server", "text": "no .server file: players join with fresh mechas, only the "
+                                  "one of the player who made the save can come along; factories, research and the "
+                                  "galaxy are kept"})
         elif f"{stem}.dsv" in names:
             dm, sm = (folder / f"{stem}.dsv").stat().st_mtime, server.stat().st_mtime
             if not dm - 600 <= sm <= dm + 5:
@@ -3673,9 +4252,41 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         (self.rejected / f"{stem}.why.txt").write_text(
             f"{stem}.dsv was not imported ({time.strftime('%Y-%m-%d %H:%M')}):\n" + "".join(f"- {w}\n" for w in why_lines))
 
+    def finish_moves(self):
+        """Moves the originals of imported saves to done/. Their list stands in the world.json ("moving") until that is
+        done, so an import killed right after the save was in place is finished here, not made a second time."""
+        for wid in self.ids():
+            files = self.info(wid).get("moving")
+            if not isinstance(files, dict):
+                continue
+            stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+            try:
+                self.done.mkdir(parents=True, exist_ok=True)
+                for name, facts in files.items():
+                    p = self.imp / Path(name).name
+                    try:
+                        st = p.lstat()
+                    except FileNotFoundError:
+                        continue  # moved already
+                    if facts == [st.st_size, st.st_mtime_ns]:  # else somebody put another file there since
+                        dst = self.done / p.name
+                        os.replace(p, dst if not dst.exists() else self.done / f"{stamp}_{p.name}")
+                with self.lock(None):
+                    d = self.info(wid)
+                    d.pop("moving", None)
+                    write_json(self.dir / wid / "world.json", d)
+            except OSError as err:
+                log(f"Saves: WARNING: the files of the imported save {wid} could not move to import/done/: "
+                    f"{err.strerror or err}")
+
     def import_set(self, name, source="import", wid=None, display=None, allow_mismatch=False):
         """Makes save NAME of import/ (or of the Save folder: source save-folder) a world. Copies (as this user),
-        checks the copy (header, sha256), then puts it in place in one rename; the files in import/ move to done/."""
+        checks the copy (header, sha256), puts the host's mecha into the copy of the .server (carry_mecha), then puts
+        it in place in one rename; the files in import/ move to done/ as they came."""
+        with self.importing():
+            return self.import_one(name, source, wid, display, allow_mismatch)
+
+    def import_one(self, name, source, wid, display, allow_mismatch):
         if not isinstance(name, str) or not name or name.startswith(".") or "/" in name or name != Path(name).name:
             raise Fail("bad-request", "name a save by its file name without .dsv")
         folder = self.imp if source == "import" else self.saves
@@ -3709,6 +4320,9 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         self.dir.mkdir(parents=True, exist_ok=True)
         if free_bytes(self.dir) - need < SAVE_DISK_MIN:
             raise Fail("no-room", f"importing needs {human(need)} and leaves less than {human(SAVE_DISK_MIN)} free")
+        moving = {}  # taken before the copy: a file that is replaced meanwhile stays in import/
+        if source == "import":
+            moving = {"moving": {p.name: [st.st_size, st.st_mtime_ns] for p in files for st in [p.stat()]}}
         stage = self.dir / f".import-{wid}-{os.getpid()}"
         shutil.rmtree(stage, ignore_errors=True)
         stage.mkdir()
@@ -3719,9 +4333,10 @@ Backups are in the backups folder, one subfolder per save. Never change anything
                 copy_verified(p, stage / (wid + p.name[len(name):]), self.rate, pause)
             if why_not(read_header(stage / f"{wid}.dsv")):
                 raise Fail("refused", f"the copy of {name}.dsv is not complete")
+            mecha = carry_mecha(stage / f"{wid}.dsv", stage / f"{wid}.server", pause, self.rate)
             self.make_world(wid, display or (e["save"].get("game_name") or name),
                             f"imported from {name}.dsv" + (" (Save folder)" if source == "save-folder" else ""),
-                            folder=stage)
+                            folder=stage, **moving)
             with self.lock():
                 if (self.dir / wid).exists():
                     raise Fail("exists", f"there is a save {wid} already")
@@ -3730,18 +4345,29 @@ Backups are in the backups folder, one subfolder per save. Never change anything
         except BaseException:
             shutil.rmtree(stage, ignore_errors=True)
             raise
-        if source == "import":
-            stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-            self.done.mkdir(parents=True, exist_ok=True)
-            for p in files:
-                dst = self.done / p.name
-                os.replace(p, dst if not dst.exists() else self.done / f"{stamp}_{p.name}")
+        self.finish_moves()
         log(f"Saves: imported {name}.dsv as save {wid} ({human(need)}, {time.monotonic() - t0:.0f} s)"
             + "".join(f"; note: {w['text']}" for w in e["warnings"]))
-        return {"id": wid, "name": self.info(wid).get("name", wid), "warnings": e["warnings"]}
+        if mecha["text"]:
+            log(f"Saves: {wid}: {mecha['text']}")
+        return {"id": wid, "name": self.info(wid).get("name", wid), "warnings": e["warnings"], "mecha": mecha}
 
     def import_all(self):
-        """At the start: every good set in import/ becomes a world; refused ones go to rejected/."""
+        """At the start: every good set in import/ becomes a world; refused ones go to rejected/. An import that is
+        running (the WebUI's goes on while the server restarts) is waited for: it takes its files out of import/."""
+        try:
+            with self.importing(0):
+                return self.import_folder()
+        except Fail:
+            log("Saves: an import is running; waiting for it")
+        try:
+            with self.importing(IMPORT_WAIT_S):
+                return self.import_folder()
+        except Fail:
+            log("Saves: WARNING: the import is still running; what is left in import/ is imported at the next start")
+            return []
+
+    def import_folder(self):
         try:
             got = self.scan()
         except OSError:
@@ -5405,6 +6031,8 @@ def world_main(cfg, argv):
                     code, why = (err.code, err.message) if isinstance(err, Fail) else ("io", f"{err.strerror or err}")
                     r["load_error"] = {"error": code, "message": why}
                     text += f". It was not loaded: {why}"
+            if r["mecha"]["text"]:
+                text += f"{'' if text.endswith('.') else '.'} {r['mecha']['text']}"
             return out(r, text)
         if c == "load":
             need(1)

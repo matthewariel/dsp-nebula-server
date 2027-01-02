@@ -1052,8 +1052,14 @@ const notImported = (job) => `Not imported: ${jobView(job).text.replace(/([^.!?]
 
 // The line above those rows, where the row of the save was: the import that runs, or how it ended. { tone, text, id }
 // (id: the job, once it can be dismissed), or null. A failed one whose row is back is told there.
-// STATE: an import that was to be loaded says how far that is.
+// STATE: an import that was to be loaded says how far that is. Last comes what became of the mecha in the save, which
+// may be something to type in the game; amber when it did not come along.
 export function importNow(job, scan, state) {
+  const now = importLine(job, scan, state), mecha = ((job && job.result) || {}).mecha;
+  if (!now || !mecha || !mecha.text || !jobOk(job)) return now;
+  return { ...now, text: `${now.text} ${mecha.text}`, tone: mecha.way === 'left' && now.tone === 'ok' ? 'warn' : now.tone };
+}
+function importLine(job, scan, state) {
   if (!importOf(job)) return null;
   if (job.running) return { tone: 'busy', text: `Importing ${job.save || job.label}...`, id: null };
   if (jobOk(job)) {

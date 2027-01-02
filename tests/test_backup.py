@@ -5,7 +5,8 @@ and update steps (with stand-ins for the clock, the players and dsp-mods). World
 migration from 1.0, the import folder, world apply (happy path, a failure injected at each step, a stop after each
 journal step, then resume), switch back and needs attention, SAVE once per value, per-world backups and prune,
 trash, restore, the JSON commands, and the request plus SIGHUP against a stand-in server.sh. Moving old backups: killed
-at every file operation, two paths to one folder, no room, and a scheduled backup that waits.
+at every file operation, two paths to one folder, no room, and a scheduled backup that waits. The mecha in an imported
+save, with made-up .dsv and .server files, and one import at a time.
 Compression needs Python 3.14 (compression.zstd, as in the image); with an older Python those checks are skipped.
 Usage: python3 tests/test_backup.py"""
 import hashlib
@@ -14,6 +15,7 @@ import importlib.util
 import io
 import itertools
 import json
+import random
 import re
 import os
 import shutil
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -30,6 +33,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
 PATH = str(Path(__file__).resolve().parent.parent / "bin" / "dsp-backup")
 _loader = importlib.machinery.SourceFileLoader("dsp_backup", PATH)
 bk = importlib.util.module_from_spec(importlib.util.spec_from_loader("dsp_backup", _loader))
@@ -56,6 +60,15 @@ def quiet(fn, *a, **k):
     with redirect_stderr(err):
         r = fn(*a, **k)
     return r, err.getvalue()
+
+
+def wait_for(ready, seconds=30):
+    """Until READY() is true; a test that waits for longer fails."""
+    end = time.monotonic() + seconds
+    while not ready():
+        if time.monotonic() > end:
+            raise AssertionError("waited in vain")
+        time.sleep(0.02)
 
 
 class Base(unittest.TestCase):
@@ -2375,9 +2388,9 @@ def text7(s):
 
 
 def full_dsv(path, name="My Cluster", seed=12345, stars=64, tick=3600 * 60 * 5, peace=False, hv=7, dv=7,
-             version=(0, 10, 35, 29659), size=6000, complete=True, age=120):
+             version=(0, 10, 35, 29659), size=6000, complete=True, age=120, gd=(4, 0), body=b""):
     """A save with every header field save_details reads (GameSave.SaveCurrentGame, GameData.ImportGameDesc,
-    GameDesc.Import), then filler."""
+    GameDesc.Import), then BODY (see made_player) and filler. GD: version and patch of the game's data."""
     flags = (b"\0" + (b"\1" if peace else b"\0")) if hv >= 7 else b""
     flags += b"\0" if hv >= 8 else b""
     account = struct.pack("<iiQ", 0, 1, 76561198000000000) + text7("someone")
@@ -2385,7 +2398,7 @@ def full_dsv(path, name="My Cluster", seed=12345, stars=64, tick=3600 * 60 * 5, 
         + struct.pack("<qq", tick, 638700000000000000) + struct.pack("<i", 3) + b"img"
     if hv >= 5:
         head += account + struct.pack("<Q", 1000)
-    head += struct.pack("<i", 4) + struct.pack("<i", 0) + account + text7(name)
+    head += struct.pack("<ii", *gd) + account + text7(name)
     head += struct.pack("<i", dv) + struct.pack("<q", 638600000000000000)
     if dv >= 6:
         head += struct.pack("<4i", 0, 10, 35, 29659)
@@ -2393,6 +2406,7 @@ def full_dsv(path, name="My Cluster", seed=12345, stars=64, tick=3600 * 60 * 5, 
     head += struct.pack("<i", 2) + struct.pack("<2i", 1, 2) + b"\1"
     if dv >= 7:
         head += (b"\1" if peace else b"\0") + b"\0"
+    head += body
     pre = b"VFSAVE"
     total = len(pre) + 12 + len(head)
     size = max(size, total)
@@ -2675,7 +2689,7 @@ class Import(WBase):
                                  (True, "mine-1", {"error": "players-connected", "message": why}))
                 self.assertNotIn("load", r)
             else:
-                self.assertEqual(out.getvalue(), f"Imported as save mine-0. It was not loaded: {why}\n")
+                self.assertEqual(out.getvalue().partition(". The mecha ")[0], f"Imported as save mine-0. It was not loaded: {why}")
         self.assertIsNone(self.w_.request())
 
     def test_old_named_save_in_save_folder(self):
@@ -2693,6 +2707,445 @@ class Import(WBase):
         with self.assertRaises(bk.Fail) as f:
             self.w_.import_set("big")
         self.assertEqual(f.exception.code, "no-room")
+
+
+# Made-up players, mechas and .server files for the import of a mecha. Written from the layouts in the game and in
+# Nebula, apart from the code that reads them; every value is invented.
+
+def made_storage(slots, items=()):
+    out = struct.pack("<10i", 2, 0, 0, 0, 0, 0, 0, 0, slots, 0)
+    for k in range(slots):
+        item, count = items[k] if k < len(items) else (0, 0)
+        out += struct.pack("<5i", item, 0, count, 100 if item else 0, 0)
+    return out
+
+
+def made_delivery(items=(), columns=2):
+    out = struct.pack("<3i", 0, 100, 1)
+    for k in range(100):
+        out += struct.pack("<7i", *items[k], 0, 0, 0, 100, 10, 20) if k < len(items) else b"\0\0\0\0"
+    return out + struct.pack("<2B2i", 1, 1, 4, columns)
+
+
+def made_drones(on=1):
+    return struct.pack("<4i3B3iiiB5f", 1, 0, 0, 0, on, 1, 1, 12, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0) \
+        + struct.pack("<i2ii", 1, 5, 6, 1) + struct.pack("<2i", 0, 0)
+
+
+def made_fleets(n):
+    out = struct.pack("<4i4Bfii", 3, 0, 0, 0, 1, 1, 1, 1, 0.5, 0, n) + b"\1" + struct.pack("<i", 1)
+    out += struct.pack("<4iBBi", 1, 0, 5101, 0, 1, 0, 2) + b"\7" * (2 * 56)
+    return out + struct.pack("<i", 1) + b"\0" * 28
+
+
+def made_appearance(armor=False):
+    """Colors without armor, or with one piece of it that has a shape of each kind."""
+    out = struct.pack("<i", 1) + text7("") + text7("Made up") + struct.pack("<i", 3) + b"png" + struct.pack("<i", 2)
+    out += b"\0" * (4 * 2 + 64 * 4 * 2 + 16) + struct.pack("<2i", 1, 256)
+    for k in range(1, 256):
+        if not (armor and k == 9):
+            out += b"\0\0\0\0"
+            continue
+        out += struct.pack("<iB5B10f", k, 1, 2, 2, 2, 1, 0, *[1.0] * 10) + struct.pack("<i", 128) + b"v" * 128
+        out += struct.pack("<i", 3) + struct.pack("<i3B", 1, 1, 0, 1) + b"c" * 24
+        out += struct.pack("<i2BB5B", 2, 1, 0, 1, 0, 0, 0, 0, 0) + struct.pack("<i4B", 3, 1, 0, 1, 1) + b"e" * 24
+        out += struct.pack("<8i", *range(8)) + struct.pack("<i", 1048231936 + k)
+    return out + struct.pack("<i", 1) + struct.pack("<3i2i", 0, 1, 2, 7, 8)
+
+
+def made_player(planet=103, pos=(10.5, 200.25, -3.0), upos=(1e5, -2e5, 3e5), alive=1, drones_on=1, version=8,
+                mecha=11, bag=((1101, 77), (1210, 5)), slots=60, sand=4321, armor=False, factories=2, tail=b""):
+    """What stands in a .dsv around its player: some bytes, the planet, the player with the mecha and the bag, the number
+    of planets with a factory and the stations between planets."""
+    out = b"galaxy, history and statistics" * 9 + struct.pack("<i", planet)
+    out += struct.pack("<3iB2i", version, planet, 10, alive, 3, 0) + struct.pack("<3f3d4f", *pos, *upos, 0, 0, 0, 1)
+    out += struct.pack("<ifB3d3i", 0, 0.0, 0, 0, 0, 0, 0, 0, 0)
+    out += struct.pack("<i5d2iB", mecha, 2e8, 1.5e8, 1e6, 2e6, 3e6, 0, 0, 1) + (b"\1" if mecha >= 11 else b"")
+    out += made_storage(4, [(1801, 30)]) + made_storage(1, [(1210, 20)]) + struct.pack("<d", 0)
+    out += struct.pack("<10d", *range(101, 111)) + struct.pack("<d", 111) + struct.pack("<2i7f", 3, 4, *range(1, 8))
+    out += struct.pack("<2i", 0, 1) + struct.pack("<5i2i", 0, 1, 2, 3, 4, 1, 1) + struct.pack("<7i", *range(7))  # a task
+    out += struct.pack("<2i2i", 0, 1, 1101, 5)  # the lab
+    out += made_drones(drones_on) + struct.pack("<3fi3fi3fi", *[0] * 12)
+    out += struct.pack("<3i2B2f2q3iq", 0, 500, 0, 1, 1, 0.0, 9.5, 7000, 0, 1234, 0, 0, 6500) + struct.pack("<Bq", 0, 0)
+    out += struct.pack("<8iBiB2qiBiB", 1601, 2, 50, 0, 0, 1, 2, 3, 1, 0, 0, 900, 1000, 4, 0, 5, 1)
+    out += made_storage(3, [(1601, 100)]) + made_storage(1) + struct.pack("<B3i", 3, 0, 0, 0) * 2
+    out += struct.pack("<2fif4i", *[0] * 8) * 4 + struct.pack("<2f4i2iB", 50, 60, 1, 2, 3, 4, 0, 0, 1)
+    out += made_storage(5, [(5101, 8)]) + made_fleets(3) + made_fleets(2) + struct.pack("<i2i", 1, 1101, 9)
+    out += made_appearance(armor) + made_appearance() + struct.pack("<i2i", 1, 1202, 3) + struct.pack("<i", 2119973658)
+    out += made_storage(slots, bag) + made_delivery([(1101,), (1104,)])
+    out += struct.pack("<iBi3d3i3Bi4d", 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    if version >= 7:
+        out += struct.pack("<2i2i", 0, 1, 1030, 2) + struct.pack("<iqi2i", 1, 5, 1, 1031, 4)
+    out += struct.pack("<q", sand) + tail
+    if version >= 8:
+        out += struct.pack("<4i", 0, 1, 0, 4) + text7("List") + struct.pack("<i3i", 0, 2, 5, 10) + struct.pack("<i2i", 1, 1101, 50)
+        out += struct.pack("<i", 0)
+    return out + struct.pack("<3i", factories, 1, 0)
+
+
+def net_text(s):
+    return struct.pack("<H", len(s.encode()) + 1) + s.encode() if s else b"\0\0"
+
+
+def made_entry(key, name, planet=103, pos=(10.5, 200.25, -3.0), upos=(1e5, -2e5, 3e5), bag=None, slots=60, looks=False):
+    """A player in a .server; BAG None: without a mecha, as Nebula writes the host's."""
+    out = net_text(key) + net_text(name) + struct.pack("<Hi3f3d6f", 1, planet, *pos, *upos, *[0.0] * 6) + b"\0" * 222
+    out += struct.pack("<q2d", 11, 0 if bag is None or not bag else 5e6, 0)
+    if bag is None:
+        out += b"\0"
+    else:
+        fight, pack = b"fight", made_storage(slots, bag) + made_delivery() + made_storage(4) + made_storage(1) \
+            + struct.pack("<2i", 0, 0) + made_drones()
+        out += b"\1" + b"\0" * 61 + struct.pack("<i", len(fight)) + fight + struct.pack("<i", len(pack)) + pack
+    look = b"\1" + struct.pack("<i", 4) + b"look"
+    return out + (look if looks else b"\0") * 2 + struct.pack("<i", 0)
+
+
+def made_server(*entries, revision=8, tail=b"\0" * 40):
+    return net_text("REV") + struct.pack("<Hi", revision, len(entries)) + b"".join(entries) + tail
+
+
+HOST, GUEST, OTHER = ("host0000000000000000000000k=", "guest000000000000000000000k=", "other000000000000000000000k=")
+
+
+class ImportMecha(WBase):
+    """The mecha in an imported .dsv goes into the import's copy of the .server (carry_mecha)."""
+
+    def setUp(self):
+        super().setUp()
+        self.w_ = self.w()
+        self.w_.layout()
+        quiet(self.w_.init)
+        self.imp = self.root / "import"
+
+    def put(self, server, stem="mine", gd=(13, 23), game=(0, 10, 35, 29659), **player):
+        """A set in import/; SERVER: its bytes, or None for none."""
+        size = player.pop("size", 6000)
+        full_dsv(self.imp / f"{stem}.dsv", name="Made Up", gd=gd, version=game, body=made_player(**player), size=size)
+        if server is not None:
+            (self.imp / f"{stem}.server").write_bytes(server)
+            os.utime(self.imp / f"{stem}.server", (time.time() - 121,) * 2)
+
+    def bring(self, wid="mine", stem="mine"):
+        """Imports the set: (what the result says of the mecha, the players of the save's .server, the log)."""
+        before = {p.name: p.read_bytes() for p in self.imp.iterdir() if p.is_file() and p.name.startswith(stem + ".")}
+        r, err = quiet(self.w_.import_set, stem, wid=wid)
+        for name, data in before.items():  # the originals, and the .dsv, stay as they came
+            self.assertEqual((self.imp / "done" / name).read_bytes(), data, name)
+            (self.imp / "done" / name).unlink()
+        folder = self.root / "worlds" / wid
+        self.assertEqual((folder / f"{wid}.dsv").read_bytes(), before[f"{stem}.dsv"])
+        self.assertEqual([p.name for p in folder.iterdir() if p.name.startswith(".")], [])
+        s = folder / f"{wid}.server"
+        self.now = s.read_bytes() if s.exists() else None
+        players = []
+        if self.now is not None and r["mecha"]["way"] in ("joins", "command"):
+            players = bk.read_server(self.now)
+        return r["mecha"], players, err
+
+    def check_entry(self, raw, key, name):
+        """An entry with the mecha of made_player, field by field as Nebula reads it (PlayerData.Deserialize)."""
+        at = len(net_text(key) + net_text(name))
+        self.assertEqual(raw[:at], net_text(key) + net_text(name))
+
+        def get(form):
+            nonlocal at
+            out = struct.unpack_from("<" + form, raw, at)
+            at += struct.calcsize("<" + form)
+            return out
+
+        def block():
+            nonlocal at
+            n = get("i")[0]
+            at += n
+            return raw[at - n:at]
+        self.assertEqual(get("Hi3f3d6f"), (1, 103, 10.5, 200.25, -3.0, 1e5, -2e5, 3e5, *[0.0] * 6))
+        self.assertEqual(get("13d"), (2e8, 1e6, 2e6, *range(101, 111)))
+        self.assertEqual(get("2i7f"), (3, 4, *range(1, 8)))
+        self.assertEqual(get("2iB2i"), (12, 60, 1, 2, 1))       # drones, slots, logistics on, columns, stack
+        self.assertEqual(get("diBf2q"), (111, 500, 1, 9.5, 7000, 1000))
+        self.assertEqual(get("2f4i2i"), (50, 60, 1, 2, 3, 4, 3, 2))
+        self.assertEqual(get("q2dB"), (4321, 1.5e8, 3e6, 1))
+        self.assertEqual(get("3Biq"), (1, 1, 1, 1234, 6500))
+        self.assertEqual(get("7i2Bq2i"), (1601, 2, 50, 0, 1, 2, 3, 1, 0, 900, 4, 5))
+        target = struct.pack("<B3i", 3, 0, 0, 0)
+        self.assertEqual(block(), made_storage(3, [(1601, 100)]) + made_storage(1) + target * 2
+                         + made_storage(5, [(5101, 8)]) + made_fleets(3) + made_fleets(2))
+        task = struct.pack("<2i", 0, 1) + struct.pack("<5i2i", 0, 1, 2, 3, 4, 1, 1) + struct.pack("<7i", *range(7))
+        self.assertEqual(block(), made_storage(60, [(1101, 77), (1210, 5)]) + made_delivery([(1101,), (1104,)])
+                         + made_storage(4, [(1801, 30)]) + made_storage(1, [(1210, 20)]) + task + made_drones())
+        for armor in (True, False):
+            self.assertEqual(get("B"), (1,))
+            self.assertEqual(block(), made_appearance(armor))
+        self.assertEqual(get("i2i"), (1, 1202, 3))
+        self.assertEqual(at, len(raw))
+
+    def test_the_host_gets_the_mecha(self):
+        """A save hosted on a PC: the host's entry is filled, the others and the originals stay byte for byte."""
+        guests = made_entry(GUEST, "Guest", bag=[(1104, 9)], looks=True), made_entry(OTHER, "Other", planet=-1, bag=[(1, 1)])
+        self.put(made_server(*guests, made_entry(HOST, "Host")), armor=True)
+        mecha, players, err = self.bring()
+        self.assertEqual((mecha["way"], mecha["text"]),
+                         ("joins", "The host's mecha came along: join from the PC that hosted this save."))
+        self.assertEqual([e["key"] for e in players], [GUEST, OTHER, HOST])
+        self.assertEqual(tuple(e["raw"] for e in players[:2]), guests)
+        self.check_entry(players[2]["raw"], HOST, "Host")
+        self.assertIn(mecha["text"], err)
+        self.assertNotIn("someone", err)  # the account name in the .dsv
+        self.assertNotIn("moving", self.w_.info("mine"))
+        s, d = (self.root / "worlds" / "mine" / f"mine{x}" for x in (".server", ".dsv"))
+        self.assertLess(s.stat().st_mtime, d.stat().st_mtime)  # its own time, by which a pair is known
+
+    def test_the_host_who_loaded_his_own_save(self):
+        """Nebula reads the first of two entries with one key, so an empty first one must not hide the filled one. Loaded
+        and saved again, such an entry has a bag of 4 empty slots."""
+        for first in (made_entry(HOST, "Host", planet=205), made_entry(HOST, "Host", planet=205, bag=[], slots=4)):
+            self.put(made_server(first, made_entry(GUEST, "Guest"), made_entry(HOST, "Host")))
+            mecha, players, _ = self.bring()
+            self.assertEqual((mecha["way"], [e["key"] for e in players]), ("joins", [GUEST, HOST]))
+            self.assertFalse(players[1]["blank"])
+            shutil.rmtree(self.root / "worlds" / "mine")
+
+    def test_the_formats_of_older_games(self):
+        for mecha in (10, 11):
+            self.put(made_server(made_entry(HOST, "Host")), gd=(13, 20), version=6, mecha=mecha, armor=True)
+            got, players, _ = self.bring(wid=f"mine-{mecha}")
+            self.assertEqual(got["way"], "joins")
+            self.check_entry(players[0]["raw"], HOST, "Host")
+
+    def test_in_space(self):
+        self.put(made_server(made_entry(HOST, "Host", planet=-1, pos=(0, 0, 0), upos=(1e5, -2e5, 3.5e5))), planet=0,
+                 pos=(0, 0, 0))
+        mecha, players, _ = self.bring()
+        self.assertEqual((mecha["way"], players[0]["planet"]), ("joins", -1))
+
+    def test_a_real_mecha_is_never_replaced(self):
+        """The host's key has a mecha from when he played on a server: that stays, the one in the .dsv comes beside it."""
+        entries = (made_entry(HOST, "Host", bag=[(1104, 9)]), made_entry(HOST, "Host"))
+        self.put(made_server(*entries), armor=True)
+        mecha, players, _ = self.bring()
+        self.assertEqual((mecha["way"], mecha["type"]), ("command", "/playerdata load mecha"))
+        self.assertEqual(tuple(e["raw"] for e in players[1:]), entries)
+        self.check_entry(players[0]["raw"], "mecha-from-the-imported-save", "imported-mecha")
+        # One bag slot is enough to be a mecha, also without energy.
+        self.assertFalse(bk.read_server(made_server(made_entry(HOST, "Host", bag=[], slots=40)))[0]["blank"])
+        self.assertFalse(bk.read_server(made_server(made_entry(HOST, "Host", looks=True)))[0]["blank"])
+
+    def test_no_server_file(self):
+        """A single-player save: a .server with an entry the player fetches with a chat command."""
+        self.put(None, armor=True)
+        mecha, players, _ = self.bring()
+        self.assertEqual((mecha["way"], mecha["type"], len(players)), ("command", "/playerdata load mecha", 1))
+        self.assertIn("type /playerdata load mecha in the chat", mecha["text"])
+        self.check_entry(players[0]["raw"], "mecha-from-the-imported-save", "imported-mecha")
+        key = players[0]["key"]
+        self.assertEqual((len(key), key[:5]), (28, "mecha"))  # Nebula cuts 5 characters off for its list
+
+    def test_not_certain_which_entry(self):
+        """The last entry stands somewhere else: another save's .server, or not the host's entry."""
+        for n, other in enumerate((dict(planet=104), dict(pos=(10.5, 150.0, -3.0)))):
+            entries = made_entry(GUEST, "Guest", bag=[(1, 1)]), made_entry(HOST, "Host", **other)
+            self.put(made_server(*entries))
+            mecha, players, _ = self.bring(wid=f"mine-{n}")
+            self.assertEqual((mecha["way"], tuple(e["raw"] for e in players[1:])), ("command", entries))
+        taken = made_entry("mecha-from-the-imported-save", "imported-mecha", bag=[(1, 1)])
+        self.put(made_server(taken, made_entry(HOST, "Host", planet=104)))
+        mecha, players, _ = self.bring(wid="again")
+        self.assertEqual((mecha["type"], players[1]["raw"], len(players[0]["key"])), ("/playerdata load mech2", taken, 28))
+
+    def same(self, way, server, text="", wid="mine", **player):
+        """The .server of the import is the one that came, and the result says WAY and TEXT."""
+        shutil.rmtree(self.root / "worlds" / wid, ignore_errors=True)
+        self.put(server, **player)
+        mecha, _, err = self.bring(wid)
+        self.assertEqual((mecha["way"], self.now), (way, server))
+        self.assertIn(text, mecha["text"])
+        if not text:
+            self.assertEqual(mecha["text"], "")
+        return err
+
+    def test_nothing_to_bring(self):
+        # A dedicated server's own player: dead, his drones off. And a file that holds the mecha already.
+        self.same("server", made_server(made_entry(HOST, "Host")), alive=0, drones_on=0)
+        self.same("server", None, alive=0, drones_on=0)
+        self.same("there", made_server(made_entry(HOST, "Host", bag=[(1, 1)])))
+
+    def test_unknown_formats_leave_the_server_file(self):
+        host = made_entry(HOST, "Host")
+        good = made_server(host)
+        for text, server, player in (
+                ("revision 7", made_server(host, revision=7), {}), ("revision 9", made_server(host, revision=9), {}),
+                ("more than Nebula writes", made_server(host, tail=b"\0\0mod"), {}),
+                ("does not begin like", net_text("no") + good, {}), ("ends too early", good[:200], {}),
+                ("another version of the game", good, dict(version=7)),
+                ("another version of the game", good, dict(version=6)),
+                ("another version of the game", good, dict(mecha=12)),
+                ("Load it once in the current game", good, dict(gd=(13, 8), game=(0, 10, 29, 22015))),
+                ("cannot be read here", good, dict(gd=(14, 23))), ("cannot be read here", good, dict(gd=(13, 24))),
+                ("respawn", good, dict(alive=0)), ("item 12001", good, dict(bag=[(12001, 1)])),
+                ("a part with version", good, dict(tail=b"a mod's data")), ("planet number", good, dict(planet=6501)),
+                ("no number", good, dict(pos=(float("nan"), 0, 0))), ("a bag with 20", good, dict(slots=20))):
+            with self.subTest(text=text, player=player):
+                self.same("left", server, text, **player)
+
+    def test_cut_or_flipped_anywhere(self):
+        """Any damage leaves the .server as it came or gives one that reads back: never an exception, never a half one."""
+        rng = random.Random(7)
+        body = made_player(armor=True)
+        full_dsv(self.imp / "x.dsv", gd=(13, 23), body=body, size=0)
+        dsv, good = (self.imp / "x.dsv").read_bytes(), made_server(made_entry(GUEST, "G", bag=[(1, 1)]), made_entry(HOST, "H"))
+        d, s = Path(self.tmp.name) / "d.dsv", Path(self.tmp.name) / "s.server"
+        ways = {}
+        for n in range(600):
+            a, b = bytearray(dsv), bytearray(good)
+            hurt = a if n % 3 else b
+            low = len(dsv) - len(body) if hurt is a else 0
+            if n % 5 == 0:
+                del hurt[rng.randrange(low, len(hurt)):]
+            else:
+                hurt[rng.randrange(low, len(hurt))] = rng.randrange(256)
+            d.write_bytes(a), s.write_bytes(b)
+            r = bk.carry_mecha(d, s)
+            ways[r["way"]] = ways.get(r["way"], 0) + 1
+            self.assertFalse(s.with_name(".s.server.partial").exists())
+            if r["way"] in ("joins", "command"):
+                bk.read_server(s.read_bytes())
+            else:
+                self.assertEqual(s.read_bytes(), bytes(b))
+        self.assertGreater(ways["left"], 100)
+        self.assertGreater(ways["joins"], 100)
+
+    def test_limits(self):
+        """A file made to keep the import busy, or to fill the memory, is given up on."""
+        good = made_server(made_entry(HOST, "Host"))
+        end = struct.pack("<4i", 2119973658, 2, 0, 0)
+        self.put(good, size=0)
+        d, s = self.imp / "mine.dsv", self.imp / "mine.server"
+        head = d.read_bytes()
+        for text, data in (("too many places", head[:900] + end * 20),
+                           ("no player was found", head[:900] + b"x" * 5000)):
+            d.write_bytes(data)
+            self.assertIn(text, bk.carry_mecha(d, s)["text"])
+        d.write_bytes(head)
+        with self.assertRaisesRegex(bk.Unknown, "searching it took too long"):
+            bk.read_player(d, seconds=-1)
+        with self.assertRaisesRegex(bk.Unknown, "reading it took too long"):
+            bk._Block(struct.pack("<i", 1), deadline=time.monotonic() - 1).count(5)
+        with mock.patch.object(bk, "SERVER_MAX", 100):
+            self.assertIn("too large", bk.carry_mecha(d, s)["text"])
+        self.assertEqual(s.read_bytes(), good)
+
+    def test_found_across_the_pieces_it_is_read_in(self):
+        """The player of a large save lies anywhere: also right where one piece ends and the next begins."""
+        body = made_player()
+        full_dsv(self.imp / "a.dsv", gd=(13, 23), body=body, size=0)
+        data = (self.imp / "a.dsv").read_bytes()
+        at = len(data) - len(body) + body.index(struct.pack("<4i", 2119973658, 2, 0, 0))
+        for piece in (at, at + 1, at + 4, at + 15, at + 16, 997):
+            with mock.patch.object(bk, "CHUNK", piece):
+                self.assertEqual(bk.read_player(self.imp / "a.dsv")["sand"], 4321, piece - at)
+
+    def test_a_full_disk_does_not_stop_the_import(self):
+        self.put(made_server(made_entry(HOST, "Host")))
+        with mock.patch.object(bk, "server_bytes", side_effect=OSError(28, "No space left on device")):
+            mecha, _, _ = self.bring()
+        self.assertEqual((mecha["way"], self.now), ("left", made_server(made_entry(HOST, "Host"))))
+
+    def test_the_console_says_it(self):
+        self.put(None)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            quiet(bk.main, ["world", "import", "mine"])
+        self.assertRegex(out.getvalue(), r"^Imported as save made-up\. The mecha .* type /playerdata load mecha ")
+
+
+class ImportLock(WBase):
+    """One import at a time, also across a restart of the server."""
+
+    def setUp(self):
+        super().setUp()
+        self.w_ = self.w()
+        self.w_.layout()
+        quiet(self.w_.init)
+        self.imp = self.root / "import"
+
+    def made(self):
+        return [i for i in self.w_.ids() if i != self.w_.active()]
+
+    def running_import(self, hold):
+        """An import in a process of its own (the WebUI's job) that stands still at HOLD until it gets a line."""
+        code = ("import sys; sys.argv = ['x']; sys.path.insert(0, %r)\n" % str(HERE)
+                + "import test_backup as t; bk = t.bk; w = bk.Worlds(bk.Config())\n"
+                + "def stop():\n    print('here', flush=True); sys.stdin.readline()\n" + hold
+                + "\nprint(w.import_set('mine', wid='own-name')['id'], flush=True)")
+        p = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, env=dict(os.environ))
+        self.addCleanup(lambda: (p.kill(), p.wait(), p.stdin.close(), p.stdout.close()))
+        self.assertEqual(p.stdout.readline(), "here\n")
+        return p
+
+    COPYING = "copy = bk.copy_verified\ndef slow(*a):\n    stop(); return copy(*a)\nbk.copy_verified = slow"
+    PLACED = "bk.Worlds.finish_moves = lambda w: w.info('own-name') and stop()"
+
+    def test_a_start_waits_for_the_running_import(self):
+        """The server restarts while the WebUI imports: the start does not import the same save again."""
+        self.set_of(self.imp, "mine")
+        p = self.running_import(self.COPYING)
+        got = []
+        t = threading.Thread(target=lambda: got.append(quiet(self.w().import_all)))
+        t.start()
+        wait_for(lambda: t.is_alive() and self.import_busy())
+        with self.assertRaises(bk.Fail) as f:  # another import by hand
+            with self.w().importing(0):
+                pass
+        self.assertEqual(f.exception.code, "busy")
+        with self.w().lock(0):  # the saves lock is free: a switch does not wait for the import
+            pass
+        p.stdin.write("go\n" * 9)
+        p.stdin.flush()
+        self.assertEqual(p.stdout.readline(), "here\n")
+        t.join(60)
+        self.assertEqual((self.made(), got[0][0]), (["own-name"], []))
+        self.assertIn("an import is running; waiting for it", got[0][1])
+
+    def import_busy(self):
+        try:
+            with self.w().importing(0):
+                return False
+        except bk.Fail:
+            return True
+
+    def test_a_killed_import_leaves_no_lock(self):
+        self.set_of(self.imp, "mine")
+        p = self.running_import(self.COPYING)
+        self.assertTrue(self.import_busy())
+        p.kill()
+        p.wait()
+        got, _ = quiet(self.w().init)
+        self.assertEqual((got, self.made()), (["my-cluster"], ["my-cluster"]))
+
+    def test_a_start_gives_up_on_an_import_that_hangs(self):
+        self.set_of(self.imp, "mine")
+        self.running_import(self.COPYING)
+        with mock.patch.object(bk, "IMPORT_WAIT_S", 0.3):
+            got, err = quiet(self.w().import_all)
+        self.assertEqual(got, [])
+        self.assertIn("still running", err)
+
+    def test_killed_before_the_originals_moved(self):
+        """The save is in place, its originals still in import/: the next start moves them and makes no second save."""
+        self.set_of(self.imp, "mine")
+        self.set_of(self.imp, "next", name="Next")
+        p = self.running_import(self.PLACED)
+        p.kill()
+        p.wait()
+        self.assertEqual((self.made(), (self.imp / "mine.dsv").exists()), (["own-name"], True))
+        (self.imp / "mine.server").write_bytes(b"a new file under that name")  # stays, it was not imported
+        got, _ = quiet(self.w().import_all)
+        self.assertEqual((got, self.made()), (["next"], ["next", "own-name"]))
+        self.assertEqual(sorted(x.name for x in (self.imp / "done").iterdir()), ["mine.dsv", "next.dsv", "next.server"])
+        self.assertTrue((self.imp / "mine.server").exists())
+        self.assertNotIn("moving", self.w_.info("own-name"))
 
 
 class Switch(WBase):

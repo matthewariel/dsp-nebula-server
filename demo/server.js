@@ -325,7 +325,7 @@ export class Demo {
     }
     const players = this.imports.get(`${stem}.server`);
     if (!players) {
-      warnings.push({ code: 'no-server', text: 'no .server file: players join with fresh mechas; factories, research and the galaxy are kept' });
+      warnings.push({ code: 'no-server', text: 'no .server file: players join with fresh mechas, only the one of the player who made the save can come along; factories, research and the galaxy are kept' });
     } else if (players.mtime < dsv.mtime - 600 || players.mtime > dsv.mtime + 5) {
       warnings.push({ code: 'server-mismatch', text: 'the .server file was saved at another time than the .dsv, so it may belong to another save (players\' mechas)' });
     }
@@ -683,7 +683,11 @@ export class Demo {
         resources: s.resource_multiplier, gameName: s.game_name, version: s.saved_with, server: set.files.includes(`${name}.server`), mods: set.mod_files || [] });
       for (const [file] of this.setFiles(name)) this.imports.delete(file);
       this.log(`Saves: imported ${name}.dsv as save ${id} (${human(set.size)}, 4 s)${set.warnings.map((w) => `; note: ${w.text}`).join('')}`);
-      const answer = { id, name: title, warnings: set.warnings };
+      const mecha = set.files.includes(`${name}.server`)
+        ? { way: 'joins', type: '', text: "The host's mecha came along: join from the PC that hosted this save." }
+        : { way: 'command', type: '/playerdata load mecha', text: 'The mecha in this save came along. After joining, type /playerdata load mecha in the chat, before picking anything up: it replaces the bag.' };
+      this.log(`Saves: ${id}: ${mecha.text}`);
+      const answer = { id, name: title, warnings: set.warnings, mecha };
       if (load === 'no') return answer;
       try { return { ...answer, load: this.askLoad(id, load === 'now', force) }; } catch (err) {
         if (!(err instanceof Refuse)) throw err;
