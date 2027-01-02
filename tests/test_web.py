@@ -3158,6 +3158,20 @@ class SteamFiles(unittest.TestCase):
         self.assertEqual((a.phase(), self.whole(a), a.old.exists()), ("", before, False))
         self.assertEqual(sorted(a.reg.read_bytes().split(b"\n")), sorted(reg.split(b"\n")))
 
+    def test_a_folder_that_is_a_link_is_refused(self):
+        """Only the link would be deleted in the end, and the old account's files would stay where it points to."""
+        a = self.account()
+        config, elsewhere = a.prefix / STEAM_DIR / "config", self.b / "elsewhere"
+        config.rename(elsewhere)
+        config.symlink_to(elsewhere)
+        before = self.whole(a)
+        for go in (lambda: a.apply("switch"), lambda: a.ask("switch", "web")):
+            with self.assertRaises(bk.Fail) as e:
+                go()
+            self.assertEqual(e.exception.code, "refused")
+            self.assertIn("config in Steam's folder is a link", e.exception.message)
+        self.assertEqual((a.phase(), self.whole(a), a.old.exists(), config.is_symlink()), ("", before, False, True))
+
     def test_the_old_one_is_gone_once_the_game_has_loaded(self):
         a = self.account()
         a.apply("switch")
@@ -3504,6 +3518,13 @@ esac
         for path in ("/api/steam/switch", "/api/steam/keep-old"):
             r = self.post(path, {})
             self.assertEqual((r[0], r[2]["error"]), (401, "pin-required"), path)
+        # And so does the name; the settings can be read without it.
+        for host in (None, f"203.0.113.9:{self.port}"):
+            r = self.req("GET", "/api/settings", host=host)
+            self.assertEqual((r[0], r[2]["steam"]), (200, None), host)
+        h = self.post("/api/login", {"pin": "246810"})[1]
+        r = self.req("GET", "/api/settings", headers={"Cookie": h["set-cookie"].split(";")[0]})
+        self.assertEqual(r[2]["steam"], {"signed_in": True, "name": "Old Name"})
 
 
 class StopRequests(Web):

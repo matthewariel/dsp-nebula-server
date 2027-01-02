@@ -1881,8 +1881,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         out["multiplayer"] = app.bk.Multiplayer(app.cfg()).show()
                     except OSError as err:
                         out["multiplayer"] = {"error": f"nebula.cfg cannot be read ({err.strerror or err})"}
-                    # Who is signed in to Steam, by the display name only. Here and not in /api/state, which anybody may read.
-                    out["steam"] = app.steam.show() if app.steam else None
+                    # Who is signed in to Steam, by the display name only, and only for those who may change things: with the
+                    # name anybody finds the profile, and this page may be open to the internet.
+                    out["steam"] = app.steam.show() if app.steam and self.auth()["writable"] else None
                     return self.send_json(200, out)
                 except app.bk.SettingsUnreadable:
                     raise Refuse(503, "settings-unreadable", READONLY_TEXT["settings"])

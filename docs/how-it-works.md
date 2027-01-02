@@ -1298,11 +1298,13 @@ Each move is a rename on the same disk and can be done twice, so the next start 
 
 - **The old sign-in is deleted** (`dsp-steam loaded`) once a save has loaded with the new account. Until then *Keep the
   old account* brings it back: also when the new account turns out not to own the game.
+- **What is not deleted:** copies of `/steam`, such as an Appdata backup; the image never signs an account out at Steam. A
+  config folder (or one of the others above) that is a link is refused, because only the link would be deleted.
 - **The new account does not own the game.** Without the game's files: the download ends at a line in Steam's
   `content_log.txt` that says so, or after the usual wait without progress. With them: the game ends at its start and its log has
   `SteamAPI_Init() failed`, which Valve gives for an account without a license ([5]), among other reasons; so the page says "most likely".
   The exact words in `content_log.txt` are a guess (*No License*, *No subscription*): nobody has seen them here yet.
-- **The name** on the card is Steam's public display name (`PersonaName`), only in `GET /api/settings`. It is left out when it
+- **The name** on the card is Steam's public display name (`PersonaName`), only in `GET /api/settings` and only for those who may change things. It is left out when it
   equals the login name. `/api/state` has `steam: {another, old, asked}`: which buttons there are. Nothing here writes a
   name or an ID to the log, `status.json` or the support bundle.
 

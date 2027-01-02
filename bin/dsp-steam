@@ -135,6 +135,14 @@ class Account:
         """What holds a sign-in right now, as paths below the prefix."""
         return sorted(str(p.relative_to(self.prefix)) for pattern in HOLDERS for p in self.prefix.glob(pattern))
 
+    def check_links(self):
+        """Refuses to go on when somebody has moved one of these folders elsewhere and left a link: only the link would be moved
+        and deleted, and the old sign-in would stay where it points to."""
+        for name in self.live():
+            if (self.prefix / name).is_symlink():
+                raise self.bk.Fail("refused", f"The folder {Path(name).name} in Steam's folder is a link, so the sign-in in it cannot be "
+                                   "set aside. Put the folder itself in the link's place, then try again.")
+
     def show(self):
         """For the page's settings: {signed_in, name}. The name is "" when there is none to show."""
         account = self.saved()
@@ -251,6 +259,7 @@ class Account:
         action = action or self.request()
         phase = self.phase()
         if action == "switch" and (phase == "signed" or (not phase and self.live())):
+            self.check_links()
             if phase:
                 self.clear()
             else:
@@ -319,6 +328,7 @@ class Account:
                 raise fail("refused", "SETUP is off, so this server cannot show Steam's sign-in window. Turn SETUP on, or use the steam-login mode.")
             if not self.saved():
                 raise fail("refused", "No Steam account is signed in yet. The sign-in page opens by itself.")
+            self.check_links()
         elif phase not in ("waiting", "signed"):
             raise fail("refused", "There is no old account to go back to.")
         worlds = self.bk.Worlds(self.bk.Config())
