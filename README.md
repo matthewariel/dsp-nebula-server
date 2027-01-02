@@ -855,8 +855,8 @@ game or Nebula is updated.
   Nebula release for ... is out.`
 - **When an update does not load:** the previous game and mods come back by themselves (`game/.previous`,
   `mods/.previous`), the log says `Nebula ... did not load with game ...; went back to ...`, and that pair is not
-  tried again (when the game just stopped while loading, without Nebula's own error, it is tried again after 24
-  hours: that can be a one-off). The next Nebula release is tried by itself. The same goes for a mod you added or
+  tried again (when the game just stopped or hung while loading, without Nebula's own error, it is tried again
+  after 24 hours: that can be a one-off). The next Nebula release is tried by itself. The same goes for a mod you added or
   its new version: the server starts with the mods from before, and the log says which change is held back.
 - **Pinning:** *Settings > Updates > Nebula version*: *Pinned* and a version to stay on it; the game then stays on
   the version that Nebula is made for. *Automatic updates* off turns all of this off (the server then never looks).
@@ -910,7 +910,7 @@ Test images (`dev`) and images you build yourself never ask.
 | `Backups: 12 backups ... need about ...` | The kept backups would not fit on the disk. Lower *Backups to keep* (WebUI, *Backups*), or point *Backups* at a bigger disk. |
 | `Settings: BACKUP_KEEP=24 in the template is ignored` (or another variable) | The WebUI's value wins. Change it there, or press *Use template value* next to it. See [Environment variables](#environment-variables-compose--docker-run). |
 | The WebUI says *Read-only* | Opened by a name that is not a home-network name, or a PIN is set and this browser has not entered it. See [WebUI](#webui). |
-| The WebUI shows *No save could be loaded* | The save did not load and there was none to go back to. *Try again*, or load another save on *Saves*. |
+| The WebUI shows *No save could be loaded* | The save did not load and there was none to go back to. When the message says *the game refused it*, the save may be damaged: restore a backup of it. Otherwise *Try again*, or load another save on *Saves*. |
 | An upload on the *Saves* tab stops with *the connection broke off* | The container log says why (often: not enough free disk space, or a file that is not a save). Large saves can also be copied into `saves/import/` over the network share. |
 | `Backups: skipped a backup ...`, or the WebUI says *No backup could be made since ...* | The disk is nearly full. Free some space (the game's own saves need it), lower *Backups to keep* (the ones over it go at the next backup), or point *Backups* at a bigger disk. |
 | `No game in /game` or `No mods in /mods`, with `read-only` | The folder must be writable for the first start. |

@@ -2901,6 +2901,26 @@ class Switch(WBase):
         self.assertNotIn("needs_attention", w.state())
         # an ordinary failed start (no switch pending) is not ours
         self.assertEqual(quiet(w.failed, "x")[0], 1)
+        self.assertNotIn("needs_attention", w.state())
+
+    def test_a_save_the_game_refused_needs_attention(self):
+        """Without a switch to go back from, it would be refused at every start: the server waits, over a restart too, until the
+        save is tried again or another one is loaded. After a switch it goes back as always."""
+        w = self.w()
+        world = w.active()
+        code, _ = quiet(bk.main, ["world", "failed", "the game refused it (Incomplete game save)", "--refused"])
+        self.assertEqual(code, 3)
+        st = bk.Worlds(bk.Config()).state()
+        self.assertEqual((st["needs_attention"]["world"], "Incomplete game save" in st["needs_attention"]["error"]), (world, True))
+        self.assertIsNone(w.request())
+        w.loaded()
+        self.assertNotIn("needs_attention", w.state())
+
+    def test_a_refused_save_after_a_switch_goes_back(self):
+        w = self.request()
+        quiet(w.apply)
+        self.assertEqual(quiet(w.failed, "the game refused it", True)[0], 0)
+        self.assertEqual((w.request()["to"], w.request()["back"]), ("main", True))
 
     def test_new_world_and_restore_request(self):
         w = self.w()

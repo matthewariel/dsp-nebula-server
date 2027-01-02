@@ -466,6 +466,28 @@ load_text() {
   if [[ -n "${3:-}" ]]; then facts+="${facts:+, }$(bytes_text "$3")"; fi
   printf '%s' "$name${facts:+ ($facts)}"
 }
+# load_refused GAME_LOG PLAYER_LOG: why the game did not take the save it was to load; empty while it still loads or has loaded.
+# The program stays up then, without a world, and refuses every player. Read from what the game writes to its own log
+# (player.log), never from the time: a huge save takes many minutes. The game logs "Frame 1 Load Complete" when a load
+# begins (the first one is the scene behind the menu), then, for a save it does not take, a reason or an error, and "Game loaded.
+# Loading total time" without the "GameMain.Begin()" that comes before it in every good load.
+load_refused() {
+  grep -q 'Starting dedicated server, loading save' "$1" 2>/dev/null || return 0
+  if grep -q '==== Game load completed ====' "$1" 2>/dev/null; then return 0; fi
+  # 64 MB at most: a game that writes errors without end would keep this busy, and what matters is at the top.
+  head -c 67108864 "$2" 2>/dev/null | tr -d '\r' | LC_ALL=C awk '
+    /^Frame 1 Load Complete/ { loads++; why = ""; begun = 0; over = 0 }
+    /^GameMain\.Begin\(\)/ { begun = 1 }
+    /^Game loaded\. Loading total time/ { over = 1 }
+    !over && !begun && why == "" && /^(Game save not exist|Invalid game save file|Incomplete game save|Game save is too old|[A-Za-z_.]*Exception:)/ { why = $0 }
+    END { if (loads > 1 && over && !begun && why != "") print substr(why, 1, 200) }' || true
+}
+# load_last WORLD: the seconds the last good load of this save took, from when the game started; empty when that is not known.
+LOAD_LAST="${DSP_LOAD_LAST:-/data/.last-load}"
+load_last() {
+  [[ -n "$1" && -f "$LOAD_LAST" ]] || return 0
+  sed -n 's/^{"world":"'"$1"'","seconds":\([0-9]\{1,6\}\)}$/\1/p' "$LOAD_LAST" 2>/dev/null || true
+}
 bytes_gb() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1e9 }'; }
 # What Steam is doing with the app right now, from the same log: Downloading, Verifying, Committing, ... or empty.
 game_phase() {

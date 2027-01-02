@@ -13,6 +13,8 @@
 #   3. When the pair that starts is new or not known to load, its first load is watched (update_watch). When Nebula
 #      says it is incompatible, or the game ends before it has loaded, the old game and mods come back by themselves
 #      (update_rollback), the pair is remembered as bad (not tried again), and server.sh starts once more.
+#      Until that pair has loaded, UPDATE_PENDING stays, also when the container is restarted in between. A first load
+#      that hangs (update_hung) is rolled back too: at once while it is watched, else at the next start (update_unfinished).
 # While the server runs, dsp-backup's keeper checks every UPDATE_CHECK_HOURS and restarts the server for an update
 # once nobody has been connected for 5 minutes (server.sh, SIGUSR1).
 # Settings (Settings > Updates; the environment only seeds them, see server.sh): AUTO_UPDATE (on; off = never look),
@@ -28,6 +30,9 @@ SWAP_JOURNAL=.swap.json
 # A game update needs room for the download next to the game and the kept previous game.
 GAME_UPDATE_FREE_KB=$((10 * 1000 * 1000))
 UPDATE_WAIT_S="${UPDATE_WAIT_S:-3600}"
+# Seconds until a first load counts as hung that has not even begun to read the save. It takes about a minute, whatever the
+# size of the save. Half of it is enough when somebody restarts the server then: they saw that it does not go on.
+UPDATE_HUNG_S="${UPDATE_HUNG_S:-600}"
 
 # The setting (DSP_CFG_AUTO_UPDATE, lib.sh settings_load), else AUTO_UPDATE: anything but off, 0, false or no is on.
 updates_on() {
@@ -255,6 +260,72 @@ update_pending() {
     "$1" "$2" "$3" "$4" "${5:-}" "${6:-}" >"$UPDATE_PENDING"
 }
 
+# update_pending_fits: an update waits for its first load, and it is the pair of game and Nebula that is installed now.
+update_pending_fits() {
+  [[ -f "$UPDATE_PENDING" ]] || return 1
+  local p; p="$(<"$UPDATE_PENDING")"
+  [[ "$(json_get game <<<"$p")" == "$(game_version "$GAME_DIR")" && "$(json_get nebula <<<"$p")" == "$(nebula_version "$MODS_DIR/profile.lock")" ]]
+}
+# update_mark KEY VALUE: one more field in UPDATE_PENDING, and the list of mods it is about, which the settings may no
+# longer have at the next start.
+update_mark() {
+  python - "$UPDATE_PENDING" "$1" "$2" "$(mods_spec)" <<'PY'
+import json, os, sys
+path, key, value, mods = sys.argv[1:]
+data = json.load(open(path))
+data[key] = value
+data.setdefault("mods", mods)
+with open(path + ".tmp", "w") as f:
+    f.write(json.dumps(data) + "\n")
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(path + ".tmp", path)
+PY
+}
+# update_hung live|stop: the first load after an update hangs; "stop": somebody stops or restarts the server now. Judged by how
+# far it came, never by the time alone, because the load of a huge save takes many minutes:
+#   - It has not begun to read the save after UPDATE_HUNG_S (at a stop: half of it).
+#   - It reads the save, and takes three times as long as the last good load of the same save did (data/.last-load, load_watch),
+#     and longer than the setting "Save load time-out" (at a stop: 5 minutes). Without such a load nothing is said.
+# Only when the update changed something: else there is nothing to go back to.
+update_hung() {
+  local p took last limit
+  [[ -f "$UPDATE_PENDING" && -n "${load_started:-}" && -n "${game:-}" ]] || return 1
+  p="$(<"$UPDATE_PENDING")"
+  [[ "$p" == *'changed":true'* || "$p" == *'changed": true'* ]] || return 1
+  took=$(($(date +%s) - load_started))
+  if ! grep -qE 'Starting dedicated server|Listening server on port' "$game/BepInEx/LogOutput.log" 2>/dev/null; then
+    limit="$UPDATE_HUNG_S"; if [[ "$1" == stop ]]; then limit=$((limit / 2)); fi
+    ((took >= limit)); return
+  fi
+  last="$(load_last "${DSP_WORLD:-}")"
+  [[ -n "$last" ]] && ((took >= 300 && took >= 3 * last)) || return 1
+  [[ "$1" != stop ]] || return 0
+  limit="$(timeout 5 dsp-backup settings get world_load_timeout_min 2>/dev/null)" || return 1
+  [[ "$limit" =~ ^[0-9]{1,5}$ ]] && ((10#$limit > 0 && took >= 10#$limit * 60))
+}
+# update_stopped: called at every stop before the save has loaded. A first load that hung is noted, so the next start
+# goes back instead of hanging again. Any other load was only stopped early: it is watched again at the next start.
+update_stopped() {
+  [[ -f "$UPDATE_PENDING" ]] || return 0
+  if update_hung stop; then
+    log "Updates: the first load after the update hung; the next start goes back to the game and the mods from before"
+    update_mark hung true || true
+  fi
+}
+# update_unfinished: at a start, before the setup looks at the mods. Carries out the rollback of a load that hung, and
+# finishes one that was cut short. Once: a rollback ends with UPDATE_PENDING gone.
+update_unfinished() {
+  [[ -f "$UPDATE_PENDING" ]] || return 0
+  local p; p="$(<"$UPDATE_PENDING")"
+  if [[ -z "$(json_get undo <<<"$p")" ]]; then
+    [[ "$(json_get hung <<<"$p")" == true ]] && update_pending_fits || return 0
+  fi
+  log "$(update_rollback)"
+  # shellcheck disable=SC2034  # read by server.sh's rollback_restart
+  DSP_ROLLED_BACK=1
+}
+
 # update_on_start: the whole start-time step. Never stops the start on a network problem.
 update_on_start() {
   local plan action text want game nebula from_game from_nebula game_changed mods_changed pid
@@ -310,9 +381,10 @@ update_on_start() {
         nebula="$from_nebula"
       fi ;;
   esac
-  rm -f "$UPDATE_PENDING"
   if [[ "$game_changed" == true || "$mods_changed" == true ]]; then
     update_pending "$game_changed" "$mods_changed" "$game" "$(nebula_version "$MODS_DIR/profile.lock")" "$from_game" "$from_nebula"
+  elif update_pending_fits; then
+    :  # changed at an earlier start and not loaded since: still watched, with what it goes back to
   elif [[ "$(json_get watch <<<"$plan")" == true || "$action" == game ]]; then
     update_pending false false "$game" "$(nebula_version "$MODS_DIR/profile.lock")" "$game" "$from_nebula"
   fi
@@ -321,9 +393,10 @@ update_on_start() {
 
 # update_watch GAME_PID LOG SERVER_PID: run in the background by server.sh while an update's first load is pending.
 # Nebula's own words for a failed patch end the watch with SIGUSR2 to the server script (which then rolls back);
-# the load completing ends it as a success (update_loaded). A game that ends before either is server.sh's to see.
+# the load completing ends it as a success (update_loaded). So does a load that hangs, looked at every 30 seconds.
+# A game that ends before any of these is server.sh's to see.
 update_watch() {
-  local pid="$1" log="$2" server="$3"
+  local pid="$1" log="$2" server="$3" n=0
   while kill -0 "$pid" 2>/dev/null; do
     # Nebula's failure first: the game goes on loading without Nebula, so both can be in the log by the next look.
     if grep -qE 'Nebula Multiplayer Mod is incompatible with game version|Unhandled exception occurred while patching the game' "$log" 2>/dev/null; then
@@ -331,6 +404,12 @@ update_watch() {
       return 0
     fi
     if grep -q '==== Game load completed ====' "$log" 2>/dev/null; then update_loaded; return 0; fi
+    if ((++n % 10 == 0)) && update_hung live; then
+      log "Updates: the first load after the update hangs"
+      update_mark hung true || true
+      kill -USR2 "$server" 2>/dev/null || true
+      return 0
+    fi
     sleep 3
   done
 }
@@ -350,13 +429,24 @@ update_loaded() {
 
 # update_rollback [crash]: the watched pair did not load. It is remembered as bad ("crash": the game ended before
 # it had loaded, without Nebula's own words; tried again after 24 hours); what changed goes back to the previous
-# game and mods. Prints the message (also for the page).
+# game and mods. Prints the message (also for the page). A load that hung counts as a crash the first time; the second
+# time the pair is not tried again, or the server would hang once a day for ever.
+# The field undo is written first and says that the rollback has begun: cut short anywhere, the next start finishes it.
 update_rollback() {
   [[ -f "$UPDATE_PENDING" ]] || return 1
-  local p game nebula mods=""; p="$(<"$UPDATE_PENDING")"
+  local p game nebula why mods=""; p="$(<"$UPDATE_PENDING")"
   game="$(json_get game <<<"$p")"; nebula="$(json_get nebula <<<"$p")"
-  if [[ "$(json_get mods_changed <<<"$p")" == true ]]; then mods="$(mods_spec)"; fi
-  update_record bad "$game" "$nebula" "${1:-}" "$mods"
+  why="$(json_get undo <<<"$p")"
+  if [[ -z "$why" ]]; then
+    why="${1:-words}"
+    if [[ "$(json_get hung <<<"$p")" == true ]]; then
+      why=crash; if pair_bad "$game" "$nebula"; then why=words; fi
+    fi
+    update_mark undo "$why" || true
+  fi
+  if [[ "$(json_get mods_changed <<<"$p")" == true ]]; then mods="$(json_get mods <<<"$p")"; mods="${mods:-$(mods_spec)}"; fi
+  if [[ "$why" == words ]]; then why=""; fi
+  update_record bad "$game" "$nebula" "$why" "$mods"
   if [[ -n "$mods" ]]; then dsp-mods rollback "$MODS_DIR" >&2 || true; fi
   if [[ "$(json_get game_changed <<<"$p")" == true ]]; then game_swap_back "$GAME_DIR" >&2 || true; fi
   rm -f "$UPDATE_PENDING"

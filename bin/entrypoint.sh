@@ -86,7 +86,7 @@ if [[ "$(id -u)" == 0 ]]; then
   # Written again below by the dsp user, whose id may differ from the last start's. The setup page's status is from
   # the last start too (a restarted container keeps /tmp): without this, the health check would read it. And a request
   # made in the first seconds would signal the number in dsp-server.pid, which this start's server has not claimed yet.
-  rm -f /tmp/dsp-mode /tmp/dsp-login/status.json /tmp/dsp-web.pid /tmp/dsp-save-stop /tmp/dsp-start /tmp/dsp-server.pid
+  rm -f /tmp/dsp-mode /tmp/dsp-login/status.json /tmp/dsp-web.pid /tmp/dsp-save-stop /tmp/dsp-start /tmp/dsp-server.pid /tmp/dsp-load-refused
   rm -rf /tmp/dsp-web  # the WebUI's job files, made by the user of the last start
   exec setpriv --reuid "$PUID" --regid "$PGID" --init-groups "$0" "$@"
 fi

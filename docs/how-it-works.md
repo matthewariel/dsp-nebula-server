@@ -346,6 +346,15 @@ for from `/mods/state.json`.
    rolled back the same way, and `first_run` leaves the old mods in place while the list is still the one that did not load
    (`mods_held`). A load of the old mods does not take that list off the record, a load of changed ones does.
 
+   `/data/.update-pending` stays until that pair has loaded, was rolled back, or another game or Nebula is installed, also
+   when the container is restarted in between. A first load that *hangs* (`update_hung`) is rolled back as well: one that
+   has not begun to read the save after 10 minutes, or that takes three times as long as the last good load of the same
+   save (`/data/.last-load`) and longer than *Save load time-out*. Without an earlier load of that save, a hang while it
+   is read is not recognized, because a huge save takes many minutes. Stopped or restarted while it hangs (5 minutes are
+   enough then), it gets the field `hung`, and the next start rolls back before it looks at the mods (`update_unfinished`).
+   Stopped earlier, it is only watched again. The first hang counts as `crash` (24 h), a second one of the same pair for
+   good. The rollback writes the field `undo` first, so one that was cut short is finished by the next start.
+
 While the server runs, the keeper (`dsp-backup keeper`) runs the same check every `UPDATE_CHECK_HOURS` (the first one
 hour after the start; `UPDATE_CHECK_SECONDS` overrides it for tests). When it would update, it downloads the new mods
 ahead (`dsp-mods fetch`), logs `Update ready: ...`, and counts players as established TCP connections on the port
@@ -414,6 +423,8 @@ running world only.
 | `data/.world-request.json` | the pending request, `{action: switch, to, when: idle\|now, by, created}` or `{action: restore, backup, when}`; plus `journal` once `world apply` has begun (for a restore: `begun`) |
 | `data/.save-applied` | `{value, identity}`: SAVE applies once per value and file |
 | `data/.worlds.lock` | `flock`: every command that changes worlds takes it (10 s, then `busy`); `world apply` waits for it |
+| `/data/.last-load` | the world loaded last and the seconds it took; only `update_hung` compares with it |
+| `/tmp/dsp-load-refused` | why the game did not take the save in this run (`load_watch`) |
 | `/tmp/dsp-server.pid` | `server.sh`'s pid (the same across its `exec`s); `world load --now` sends SIGHUP to it, only when `/proc/<pid>/cmdline` names `server.sh` |
 
 World id: `[a-z0-9][a-z0-9_-]{0,39}`, not `import`, `previous`, `trash`, `worlds`, `done`, `rejected`, `saves`,
@@ -490,6 +501,14 @@ request (SIGHUP) or a stop; a restart or reboot keeps it waiting (`world apply -
 retry`) gives the world one more go, as do a restore over it and a restart for new settings. The health check stays healthy while it waits (an autoheal restart would only
 land there again).
 
+**A save the game refuses.** A damaged save, or one from a newer game, does not end the program: it stays up without a world and
+refuses every player. `load_watch` in `server.sh` reads the game's own log (`/data/logs/player.log`, emptied at every start)
+every 5 seconds until the save has loaded. The load of a save is over when `Game loaded. Loading total time` is there; when
+`GameMain.Begin()` is missing before it and the game gave a reason or an error, the save was refused (`load_refused`). Seen
+for 30 seconds, it ends the game, and `world failed ... --refused` goes back to the world before, or to `needs_attention`
+without one. The time a load takes plays no part. Not seen: a load that goes on without end, and an error of a mod
+after the save itself was read.
+
 **SAVE** (`world save-var`): never while a request is pending (it waits for the next start, and is not recorded);
 a world id that is not running becomes a switch request; a stem in `Save/` is loaded
 at this start (1.0 behavior) when its `.dsv` is complete; either is recorded in `.save-applied` with its identity
@@ -535,7 +554,7 @@ Every command prints one JSON object on stdout with `--json`: `{"ok": true, ...}
 that value (SAVE is then not applied again, so switching stays possible).
 
 A backup is named as `dsp-backup list` shows it, or `<world>/<name>` when two worlds have one of that name.
-Internal (server.sh and the keeper): `world init`, `world apply`, `world save-var VALUE`, `world failed WHY`,
+Internal (server.sh and the keeper): `world init`, `world apply`, `world save-var VALUE`, `world failed WHY [--refused]`,
 `world loaded`, `world active`, `settings seed`, `settings shell [--started]`, `settings get KEY`. Console only: `settings reset pin`,
 `settings reset KEY`.
 
