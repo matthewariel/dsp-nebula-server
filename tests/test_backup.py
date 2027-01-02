@@ -5500,6 +5500,31 @@ class KeeperReloadRestart(Base):
         self.assertEqual(ended, [1515])  # the backup under way is ended with the server only
         self.assertEqual((code, err.count("restarting for the new settings"), err.count("10 minutes ago and still runs")), (0, 3, 2), err)
 
+    def test_a_canceled_restart_is_not_announced_again(self):
+        """The server did not react, and the restart was canceled: ten minutes later the log says that it is not asked again."""
+        k, asked, t = self.keeper(), [], [5000.0]
+        del k.hup  # the real one
+        mp = bk.Multiplayer(bk.Config())
+        mp.restart_path.parent.mkdir(parents=True, exist_ok=True)
+        bk.write_json(mp.restart_path, {"when": "now", "created": 2})
+        self.loaded(k)
+
+        def kill(pid, sig):
+            if sig == 0 and t[0] > 5000 + 1500:
+                raise ProcessLookupError
+            if sig:
+                asked.append(t[0] - 5000)
+
+        def sleep(s):
+            t[0] += s
+            if t[0] - 5000 == 300:
+                mp.restart_path.unlink()
+        k.step_backup = lambda: None
+        with mock.patch.object(bk.os, "kill", kill), mock.patch.object(bk.time, "sleep", sleep), \
+                mock.patch.object(bk.time, "monotonic", lambda: t[0]), mock.patch.object(bk.signal, "signal"):
+            code, err = self.run_to_the_end(k)
+        self.assertEqual((code, asked, err.count("canceled meanwhile"), err.count("it is asked again")), (0, [0], 1, 0), err)
+
     def run_to_the_end(self, k):
         """(exit code, log) of the keeper's loop."""
         def go():

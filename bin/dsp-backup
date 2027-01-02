@@ -2787,9 +2787,17 @@ class Keeper:
         if time.monotonic() - self.asked_at < ASK_AGAIN_S:
             return True
         self.asked_at = None
-        log(f"WARNING: The server was asked to save and restart {ASK_AGAIN_S // 60} minutes ago and still runs. The backups go "
-            "on, and it is asked again. If that does not help, restart the container.")
+        if self.restart_wanted():
+            log(f"WARNING: The server was asked to save and restart {ASK_AGAIN_S // 60} minutes ago and still runs. The backups go "
+                "on, and it is asked again. If that does not help, restart the container.")
+        else:
+            log(f"WARNING: The server was asked to save and restart {ASK_AGAIN_S // 60} minutes ago and still runs. The request was "
+                "canceled meanwhile, so it is not asked again. The backups go on.")
         return False
+
+    def restart_wanted(self):
+        """What server.sh was asked to restart for is still to be done: a switch or restore, a restart for new settings, an update."""
+        return bool((self.worlds and self.worlds.request()) or self.mp.restart_request() or self.ready is not None)
 
     def hup(self, why):
         return self.ask(signal.SIGHUP, why)
