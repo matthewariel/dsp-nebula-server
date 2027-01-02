@@ -150,10 +150,21 @@ LOG_AUTH = re.compile(r"(?i)(authorization:)[^\r\n]*")
 JOIN_USER = "nebula-player"  # the user name every Nebula client sends with it
 # Where an address stands in the logs (see address_hider). A pattern for addresses anywhere would take versions such as
 # 5.4.17.0 for one. In the server log: who used the page. In the game's log: the address a player typed to join (Host), the
-# tunnel's address, and IPv6 addresses in brackets; Nebula itself takes out only IPv4 and IPv6 written in full.
+# tunnel's address, what a proxy or a browser adds to a request (X-Forwarded-For and the like), and IPv6 addresses;
+# Nebula itself takes out only IPv4 and IPv6 written in full.
 LOG_CLIENT = re.compile(r"(\bWebUI: (?:logs download(?:ed)? by |error answering )?)([0-9A-Fa-f.:]*[0-9A-Fa-f])")
 LOG_HOST = re.compile(r"(?i)(^\s*Host:[ \t]*|>> Ngrok address:[ \t]*)([^\r\n]*[^\s])")
+LOG_FORWARDED = re.compile(r"(?i)(^\s*(?:X-Forwarded-For|X-Forwarded-Host|X-Real-IP|CF-Connecting-IP|Forwarded|Origin|Referer):[ \t]*)"
+                           r"([^\r\n]*[^\s])")
+# In such a value: of a web address only the host, as the rest may hold the name once more. Then each place, which is an
+# address or a name, maybe behind "for=" or "https://". What only looks like one is a word before "=", as in "proto=https".
+LOG_URL = re.compile(r"://(?:[^\s/?#@]*@)?([^\s/?#@,;\"]*)[^\s,;\"]*")
+LOG_PLACE = re.compile(r"(?i)((?:^|[\s,;])(?:(?:for|by|host)=)?\"?(?:[a-z][a-z0-9+.-]*://)?)"
+                       r"((?:[0-9a-f:]{0,40}:)?\(IPv[46] Address\)|\[[^\]]{0,60}\]|[0-9a-f]{0,4}:[0-9a-f.]{0,15}:[0-9a-f:.]{0,40}"
+                       r"|[^\s,;:/\"=\[\]]+(?=[\s,;:/\"\[\]]|$))")
 LOG_IPV6 = re.compile(r"\[([0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)(?:%\w+)?\]")
+# Without brackets a time such as 12:34:56 looks much the same, so each one found is tried as an address first.
+LOG_IPV6_BARE = re.compile(r"(?<![\w:.])[0-9A-Fa-f]{0,4}:[0-9A-Fa-f.]{0,15}:[0-9A-Fa-f:.]{0,40}(?![\w:(])")
 STEAM_ID = re.compile(r"(?<!\d)7656119\d{10}(?!\d)")
 LOG_HIDDEN = b"(a line about a password or key, removed)\n"
 LOG_LINE_MAX = 1 << 20  # a longer run with no line end is filtered in parts (memory stays small)
@@ -478,10 +489,36 @@ def address_hider():
         hidden = address(name)
         return m.group(0) if hidden == name else m.group(1) + hidden
 
+    def place(m):
+        """One address or name in the value of a header that LOG_FORWARDED knows."""
+        name = m.group(2).lower()
+        if name in ("localhost", "unknown", "null") or "address)" in name:  # the last is Nebula's own word
+            return m.group(0)
+        if name.startswith("["):
+            return m.group(0)  # LOG_IPV6 finds it
+        try:
+            ipaddress.ip_address(name)
+        except ValueError:
+            return m.group(0) if ":" in name else m.group(1) + number("server name", name)
+        return m.group(1) + address(name)
+
+    def bare(m):
+        """An IPv6 address without brackets. A port, a colon or the end of a sentence may follow right behind it."""
+        found = m.group(0)
+        for text in (found, found.rstrip(":."), found.rpartition(":")[0]):
+            try:
+                ipaddress.ip_address(text)
+            except ValueError:
+                continue
+            return address(text) + found[len(text):]
+        return found
+
     def hide(text):
         text = LOG_CLIENT.sub(lambda m: m.group(1) + address(m.group(2)), text)
         text = LOG_HOST.sub(host, text)
+        text = LOG_FORWARDED.sub(lambda m: m.group(1) + LOG_PLACE.sub(place, LOG_URL.sub(r"://\1", m.group(2))), text)
         text = LOG_IPV6.sub(lambda m: m.group(0) if address(m.group(1)) == m.group(1) else f"[{address(m.group(1))}]", text)
+        text = LOG_IPV6_BARE.sub(bare, text)
         return STEAM_ID.sub("(Steam ID)", text)
     return hide
 

@@ -1971,6 +1971,28 @@ class LogBundle(Web):
         self.start(DSP_LOG_FILE=self.data / "logs" / "server.log")
         self.assertEqual(self.files_of(self.bundle()[3])["LogOutput.log"], "[Info   : SomeMod] got (removed) here\n" * 4)
 
+    def test_addresses_that_a_proxy_adds(self):
+        """Behind a proxy or a tunnel a request names the player's address and the server's name in headers of their own."""
+        self.fill()
+        lines = [
+            ("   X-Forwarded-For: 203.0.113.7, 192.168.1.2, 2001:db8::9,[2001:db8::9]:44\r", "   X-Forwarded-For: (public address 1), 192.168.1.2, (public address 2),[(public address 2)]:44\r"),
+            ("   x-forwarded-host: play.example.org:8479\r", "   x-forwarded-host: (server name 3):8479\r"),
+            ("   X-Real-IP: 203.0.113.7\r", "   X-Real-IP: (public address 1)\r"),
+            ("   CF-Connecting-IP: 2001:db8::9\r", "   CF-Connecting-IP: (public address 2)\r"),
+            ('   Forwarded: for="[2001:db8::9]:4711";proto=https;by=203.0.113.43:80;host=play.example.org, for=10.0.0.5',
+             '   Forwarded: for="[(public address 2)]:4711";proto=https;by=(public address 4):80;host=(server name 3), for=10.0.0.5'),
+            ("   Origin: https://play.example.org:8443", "   Origin: https://(server name 3):8443"),
+            ("   Origin: http://192.168.1.5:8479", "   Origin: http://192.168.1.5:8479"),
+            ("   Origin: null", "   Origin: null"),
+            ("   Referer: https://me:pw@play.example.org/a?x=play.example.org", "   Referer: https://(server name 3)"),
+            ("   X-Forwarded-For: (IPv4 Address), ::ffff:(IPv4 Address), (IPv6 Address), unknown", "   X-Forwarded-For: (IPv4 Address), ::ffff:(IPv4 Address), (IPv6 Address), unknown"),
+            ("[Info] 2001:db8::9: gone, 2001:db8:1:2:3:4:5:6:42574 and ::ffff:203.0.113.7 came.", "[Info] (public address 2): gone, (public address 5):42574 and (public address 1) came."),
+            ("[Info] fe80::1%3 fd00::1 ::1 ::ffff:192.168.1.2 at 12:34:56, game 0.10.35.29659, std::dead", "[Info] fe80::1%3 fd00::1 ::1 ::ffff:192.168.1.2 at 12:34:56, game 0.10.35.29659, std::dead"),
+        ]
+        self.glog.write_bytes("".join(before + "\n" for before, _ in lines).encode())
+        self.start(DSP_LOG_FILE=self.data / "logs" / "server.log")
+        self.assertEqual(self.files_of(self.bundle()[3])["LogOutput.log"].split("\n")[:-1], [after for _, after in lines])
+
     def test_public_addresses(self):
         """Public addresses, the server's name on the internet and Steam IDs go; home addresses and versions stay."""
         self.fill()

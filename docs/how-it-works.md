@@ -858,8 +858,9 @@ hash, salt, credential or key (`ServerPassword`, `RemoteAccessPassword`, the PIN
 (empty ones stay empty; the PIN record keeps its `state`), in `nebula.cfg` every such `Name = value` line, and in
 the game's log every line that mentions one, as on the Server tab. From every log: the known secret values, also in base64;
 what follows `Authorization:` (websocket-sharp logs each join's request with it, which is `nebula-player:<join password>` in
-base64; the Server tab and the container's output leave it out too); public IP addresses behind `WebUI:` and in brackets, the
-value of `Host:` and Nebula's Ngrok address, each as `(public address 1)` or `(server name 2)`, the same number for the same one
+base64; the Server tab and the container's output leave it out too); public IP addresses behind `WebUI:`, public IPv6
+addresses anywhere, the value of `Host:` and Nebula's Ngrok address, and the addresses and names in `X-Forwarded-For`,
+`X-Forwarded-Host`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded`, `Origin` and `Referer`, each as `(public address 1)` or `(server name 2)`, the same number for the same one
 (`address_hider`); Steam IDs. A `settings.json` that is not valid JSON is
 left out. Each log is its last 20 MB (whole lines), the logs 60 MB in all, the newest first
 (`DSP_LOGS_FILE_MAX`, `DSP_LOGS_TOTAL_MAX`: tests only). It is made while it is sent: each log is copied through a
